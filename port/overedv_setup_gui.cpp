@@ -34,6 +34,11 @@
 #endif
 
 #define SDL_MAIN_HANDLED
+#if defined(_WIN32) && defined(__clang__)
+/* Prevent SDL2's legacy Clang-11 _m_prefetch fallback in SDL_endian.h from colliding
+ * with Clang 19+/22's real _m_prefetch builtin. */
+#  include <prfchwintrin.h>
+#endif
 #if __has_include(<SDL2/SDL.h>)
 #  include <SDL2/SDL.h>
 #else
