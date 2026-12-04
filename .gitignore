@@ -16,3 +16,5 @@ overedv_game.dll
 overedv_game.map
 build_manifest.json
 .overedv_build.lock
+dist/
+port/overedv.ico

@@ -19,7 +19,7 @@ This repository contains **zero game assets, keys, or Sony firmware bytes**. To 
 ./OveredV-x86_64.AppImage --setup
 ```
 
-On the player's machine, first-run recompilation requires only **`python3`**, **`clang`**, and **`lld`** (no CMake, Ninja, or libc/SDK headers — `overedv_game.so` / `overedv_game.dll` links completely freestanding).
+On the player's machine, **no Python or C/C++ compiler install is required** — if Python (`>= 3.10`) or `clang`/`lld` is missing, the Setup Wizard automatically downloads pinned, SHA-256-verified portable builds from `scripts/toolchain.json` into `<data_dir>/tools/` and links `overedv_game.so` / `overedv_game.dll` completely freestanding.
 
 ---
 

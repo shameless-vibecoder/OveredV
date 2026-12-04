@@ -79,8 +79,9 @@ def extract_linux(archive: Path, llvm_major: int, stage: Path, extra_files: list
     # Stream-extract bin/clang*, bin/lld*, bin/ld.lld, and headers into a scratch dir
     # so symlinks (bin/clang -> clang-22, bin/ld.lld -> lld) resolve cleanly to real files.
     with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td)
+        tmp = Path(td).resolve()
         links: dict[str, str] = {}
+        reg_files: dict[str, Path] = {}
         with tarfile.open(archive, "r|xz") as tf:
             for m in tf:
                 rel = safe_rel(m.name)
@@ -93,25 +94,39 @@ def extract_linux(archive: Path, llvm_major: int, stage: Path, extra_files: list
                 if not (is_bin or is_hdr):
                     continue
                 if m.issym() or m.islnk():
-                    target = m.linkname
+                    target = m.linkname.replace("\\", "/")
+                    if target.startswith("/") or (len(target) >= 2 and target[1] == ":"):
+                        raise RuntimeError(f"Unsafe absolute archive link target in {m.name}: {target}")
                     if m.islnk():
-                        t_rel = safe_rel(target) or target
-                        links[rel] = t_rel
+                        t_rel = safe_rel(target)
                     else:
-                        links[rel] = posixpath.normpath(posixpath.join(posixpath.dirname(rel), target))
+                        t_rel = posixpath.normpath(posixpath.join(posixpath.dirname(rel), target))
+                    if not t_rel or t_rel.startswith("/") or t_rel == ".." or t_rel.startswith("../"):
+                        raise RuntimeError(f"Archive link escapes root in {m.name}: {target} -> {t_rel}")
+                    links[rel] = t_rel
                 elif m.isreg():
-                    dst = (stage if is_hdr else tmp) / rel
+                    base = stage.resolve() if is_hdr else tmp
+                    dst = (base / rel).resolve()
+                    try:
+                        dst.relative_to(base)
+                    except ValueError:
+                        raise RuntimeError(f"Archive member escapes staging root: {m.name}")
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     with tf.extractfile(m) as src, open(dst, "wb") as out:
                         shutil.copyfileobj(src, out, CHUNK)
                     if is_bin:
                         os.chmod(dst, 0o755)
+                        reg_files[rel] = dst
 
         def resolve_bin(rel: str) -> Path:
             cur = rel
+            seen: set[str] = set()
             for _ in range(8):
-                if (tmp / cur).is_file():
-                    return tmp / cur
+                if cur in seen:
+                    break
+                seen.add(cur)
+                if cur in reg_files:
+                    return reg_files[cur]
                 if cur in links:
                     cur = links[cur]
                 else:

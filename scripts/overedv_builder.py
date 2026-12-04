@@ -19,16 +19,200 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
-from pathlib import Path
+import urllib.request
+import zipfile
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def load_spu_table(src_root: Path) -> dict:
     return json.loads((src_root / "scripts" / "spu_table.json").read_text(encoding="utf-8"))
+
+
+def load_toolchain_manifest(src_root: Path) -> dict:
+    p = src_root / "scripts" / "toolchain.json"
+    if not p.is_file():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8")).get("tools", {})
+    except Exception:
+        return {}
+
+
+def current_llvm_tool_key() -> str:
+    return "llvm-win64" if os.name == "nt" else "llvm-linux-x64"
+
+
+def compiler_subprocess_env(clang_bin: str) -> dict[str, str]:
+    env = os.environ.copy()
+    if os.name != "nt" and clang_bin:
+        llvm_lib = Path(clang_bin).resolve().parent.parent / "lib"
+        if llvm_lib.is_dir():
+            prev = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{llvm_lib}:{prev}".rstrip(":")
+    return env
+
+
+def _safe_extract_zip(zip_path: Path, dst_dir: Path) -> None:
+    dst_real = dst_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for zi in zf.infolist():
+            name = zi.filename.replace("\\", "/")
+            if not name or name.endswith("/"):
+                continue
+            parts = PurePosixPath(name).parts
+            if name.startswith("/") or ".." in parts or (parts and ":" in parts[0]):
+                raise RuntimeError(f"Refusing unsafe zip entry: {zi.filename!r}")
+            target = (dst_real / PurePosixPath(*parts)).resolve()
+            try:
+                target.relative_to(dst_real)
+            except ValueError:
+                raise RuntimeError(f"Zip entry escapes destination: {zi.filename!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(zi, "r") as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out, 1 << 20)
+
+
+def _safe_extract_tar(tar_path: Path, dst_dir: Path) -> None:
+    dst_real = dst_dir.resolve()
+    with tarfile.open(tar_path, "r:*") as tf:
+        for m in tf.getmembers():
+            name = m.name.replace("\\", "/")
+            while name.startswith("./"):
+                name = name[2:]
+            if not name or name == ".":
+                continue
+            parts = PurePosixPath(name).parts
+            if name.startswith("/") or ".." in parts or (parts and ":" in parts[0]):
+                raise RuntimeError(f"Refusing unsafe tar entry: {m.name!r}")
+            if not (m.isdir() or m.isreg()):
+                raise RuntimeError(f"Refusing non-regular tar entry: {m.name!r}")
+            target = (dst_real / PurePosixPath(*parts)).resolve()
+            try:
+                target.relative_to(dst_real)
+            except ValueError:
+                raise RuntimeError(f"Tar entry escapes destination: {m.name!r}")
+            if m.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(m)
+                if src is None:
+                    continue
+                with src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out, 1 << 20)
+                if m.mode & 0o111:
+                    os.chmod(target, 0o755)
+                else:
+                    os.chmod(target, 0o644)
+
+
+def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_prefix: str = "Portable LLVM") -> None:
+    url = str(entry.get("url") or "").strip()
+    exp_sha = str(entry.get("sha256") or "").strip().lower()
+    exp_size = int(entry.get("size") or 0)
+    if not url or not exp_sha or exp_size <= 0:
+        raise RuntimeError(f"{label_prefix} download entry is not pinned in scripts/toolchain.json")
+
+    stamp = dst_dir / ".toolchain.stamp"
+    if stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == exp_sha:
+        return
+
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    ext = ".zip" if url.lower().endswith(".zip") else (".tar.xz" if url.lower().endswith(".tar.xz") else ".tar.gz")
+    dl_tmp = dst_dir.parent / f".dl_{dst_dir.name}.{os.getpid()}{ext}"
+    unpack_tmp = dst_dir.parent / f".unpack_{dst_dir.name}.{os.getpid()}"
+    try:
+        em.emit("log", line=f"Downloading {label_prefix} ({exp_size / (1024 * 1024):.1f} MB)...")
+        req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.1"})
+        h = hashlib.sha256()
+        got = 0
+        t0 = time.monotonic()
+        last_emit = 0.0
+        with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                h.update(chunk)
+                got += len(chunk)
+                now = time.monotonic()
+                if now - last_emit >= 0.25 or got >= exp_size:
+                    last_emit = now
+                    frac = min(1.0, got / float(exp_size))
+                    elapsed = max(0.05, now - t0)
+                    eta = (elapsed / frac - elapsed) if frac > 0.02 else None
+                    em.emit(
+                        "progress",
+                        fraction=frac * 0.85,
+                        done=got,
+                        total=exp_size,
+                        eta_s=eta,
+                        label=f"Downloading {label_prefix}: {got / (1024*1024):.1f} / {exp_size / (1024*1024):.1f} MB",
+                    )
+
+        got_sha = h.hexdigest().lower()
+        if got != exp_size or got_sha != exp_sha:
+            raise RuntimeError(
+                f"{label_prefix} download integrity check failed!\n"
+                f"Expected: {exp_sha} ({exp_size} bytes)\n"
+                f"Got:      {got_sha} ({got} bytes)"
+            )
+
+        em.emit("progress", fraction=0.90, done=exp_size, total=exp_size, label=f"Extracting {label_prefix}...")
+        em.emit("log", line=f"Verified SHA-256 ({got_sha[:16]}...); extracting into {dst_dir}...")
+        if unpack_tmp.exists():
+            shutil.rmtree(unpack_tmp)
+        unpack_tmp.mkdir(parents=True, exist_ok=True)
+        if ext == ".zip":
+            _safe_extract_zip(dl_tmp, unpack_tmp)
+        else:
+            _safe_extract_tar(dl_tmp, unpack_tmp)
+        (unpack_tmp / ".toolchain.stamp").write_text(exp_sha + "\n", encoding="utf-8")
+
+        backup = dst_dir.parent / f".old_{dst_dir.name}.{os.getpid()}"
+        if backup.exists():
+            shutil.rmtree(backup)
+        if dst_dir.exists():
+            os.replace(dst_dir, backup)
+        os.replace(unpack_tmp, dst_dir)
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        em.emit("progress", fraction=1.0, done=exp_size, total=exp_size, label=f"{label_prefix} ready")
+    finally:
+        dl_tmp.unlink(missing_ok=True)
+        if unpack_tmp.exists():
+            shutil.rmtree(unpack_tmp, ignore_errors=True)
+
+
+def ensure_compiler(
+    data_dir: Path,
+    src_root: Path,
+    em: Emitter,
+    explicit_clang: str | None = None,
+) -> dict[str, str | None]:
+    comp = find_compiler(data_dir, explicit_clang=explicit_clang)
+    if comp["clang"] and comp["lld"]:
+        return comp
+    tools_mf = load_toolchain_manifest(src_root)
+    key = current_llvm_tool_key()
+    entry = tools_mf.get(key)
+    if not entry or not entry.get("sha256"):
+        raise RuntimeError(
+            "Compiler (clang + lld) not found locally and no pinned portable LLVM archive is available."
+        )
+    llvm_dir = data_dir / "tools" / "llvm"
+    download_and_extract_tool(entry, llvm_dir, em, label_prefix=f"Portable LLVM {entry.get('version', '')}".strip())
+    comp = find_compiler(data_dir, explicit_clang=explicit_clang)
+    if not comp["clang"] or not comp["lld"]:
+        raise RuntimeError(f"Portable LLVM extracted into {llvm_dir}, but clang/lld binaries were not found")
+    return comp
 
 OVEREDV_SPLIT_ABI = 4
 OVEREDV_MANIFEST_VERSION = 1
@@ -212,7 +396,13 @@ def compute_toolkit_fingerprint(
     h.update(f"mode={mode}\0abi={OVEREDV_SPLIT_ABI}\0mf={OVEREDV_MANIFEST_VERSION}\0".encode())
     if clang_bin:
         try:
-            ver = subprocess.check_output([clang_bin, "--version"], stderr=subprocess.STDOUT, text=True, timeout=10)
+            ver = subprocess.check_output(
+                [clang_bin, "--version"],
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=10,
+                env=compiler_subprocess_env(clang_bin),
+            )
             h.update(f"clang={ver.splitlines()[0] if ver else clang_bin}\0".encode())
         except Exception:
             h.update(f"clang={clang_bin}\0".encode())
@@ -660,14 +850,28 @@ def scan_environment(
             dlc_rap = str(c.resolve())
             break
 
-    # 5. Compiler (clang + lld)
+    # 5. Compiler (local clang+lld OR auto-downloaded portable LLVM)
     comp = find_compiler(data_dir, explicit_clang=clang_path)
-    comp_ok = bool(comp["clang"] and comp["lld"])
-    comp_msg = (
-        f"Ready ({Path(comp['clang']).name} + {Path(comp['lld']).name})"
-        if comp_ok
-        else "Missing clang or lld - install clang & lld (e.g. apt/pacman/LLVM)"
-    )
+    tools_mf = load_toolchain_manifest(src_root)
+    llvm_entry = tools_mf.get(current_llvm_tool_key()) or {}
+    llvm_pinned = bool(llvm_entry.get("url") and llvm_entry.get("sha256") and int(llvm_entry.get("size") or 0) > 0)
+    if comp["clang"] and comp["lld"]:
+        comp_ok = True
+        comp_status = "ready"
+        comp_msg = f"Ready ({Path(comp['clang']).name} + {Path(comp['lld']).name})"
+    elif llvm_pinned:
+        comp_ok = True
+        comp_status = "auto_download"
+        mb = int(llvm_entry["size"]) / (1024 * 1024)
+        comp_msg = f"Portable LLVM {llvm_entry.get('version', '')} ({mb:.0f} MB) will download automatically"
+    else:
+        comp_ok = False
+        comp_status = "missing"
+        comp_msg = (
+            "Install LLVM (winget install LLVM.LLVM)"
+            if os.name == "nt"
+            else "Missing clang or lld - install clang & lld"
+        )
 
     # 6. Existing compiled game module status
     mod_name = "overedv_game.dll" if os.name == "nt" else "overedv_game.so"
@@ -726,6 +930,7 @@ def scan_environment(
         },
         "compiler": {
             "ok": comp_ok,
+            "status": comp_status,
             "clang": comp["clang"],
             "lld": comp["lld"],
             "message": comp_msg,
@@ -817,12 +1022,19 @@ def decrypt_with_rpcs3(
     return results
 
 
-def _run_logged(cmd: list[str], cwd: Path, em: Emitter, label: str = "") -> None:
+def _run_logged(
+    cmd: list[str],
+    cwd: Path,
+    em: Emitter,
+    label: str = "",
+    env: dict[str, str] | None = None,
+) -> None:
     if label:
         em.emit("log", line=label)
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -1024,6 +1236,12 @@ def compile_freestanding_game_module(
     err_box: list[str] = []
 
     toolkit_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, clang_bin)
+    comp_env = compiler_subprocess_env(clang_bin)
+    win_cl_prefix = (
+        [clang_bin, "--driver-mode=cl", "/nologo"]
+        if (is_win and Path(clang_bin).name.lower() == "clang.exe")
+        else [clang_bin, "/nologo"]
+    )
 
     def compile_one(item: tuple[str, Path, list[str]]) -> tuple[Path, int]:
         name, src, flags = item
@@ -1043,10 +1261,10 @@ def compile_freestanding_game_module(
 
         tmp_o = obj_dir / f"{name}.tmp.{os.getpid()}{ext}"
         if is_win:
-            cmd = [clang_bin, "/nologo", *flags, "/c", str(src), f"/Fo{tmp_o}"]
+            cmd = [*win_cl_prefix, *flags, "/c", str(src), f"/Fo{tmp_o}"]
         else:
             cmd = [clang_bin, *flags, "-c", str(src), "-o", str(tmp_o)]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, env=comp_env)
         if r.returncode != 0:
             cancel_ev.set()
             try:
@@ -1109,7 +1327,7 @@ def compile_freestanding_game_module(
             k32_lib = obj_dir / f"kernel32_min.{os.getpid()}.lib"
             _run_logged(
                 [lld_bin, "/lib", "/machine:x64", f"/def:{k32_def}", f"/out:{k32_lib}"],
-                data_dir, em, label="Generating minimal kernel32 import library...",
+                data_dir, em, label="Generating minimal kernel32 import library...", env=comp_env,
             )
             link_cmd = [
                 lld_bin, "/dll", "/nodefaultlib", "/noentry", "/opt:ref",
@@ -1128,7 +1346,7 @@ def compile_freestanding_game_module(
                 "-o", str(tmp_mod),
                 f"@{rsp}",
             ]
-        _run_logged(link_cmd, data_dir, em, label=f"Linking {mod_name} ({len(obj_paths)} objects)...")
+        _run_logged(link_cmd, data_dir, em, label=f"Linking {mod_name} ({len(obj_paths)} objects)...", env=comp_env)
         os.replace(tmp_mod, out_mod)
     finally:
         rsp.unlink(missing_ok=True)
@@ -1487,13 +1705,20 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         em.emit("log", line="SPU lift cache up to date; skipping.")
     em.emit("progress", fraction=1.0, done=1, total=1, label="SPU lift complete")
 
+    # Ensure local or portable LLVM compiler is present (auto-downloads once if needed)
+    comp = find_compiler(data_dir, explicit_clang=args.clang)
+    if not comp["clang"] or not comp["lld"]:
+        em.emit("step", index=4, total=total_steps, name="Compiling Game Module",
+                detail="Downloading portable LLVM compiler (one-time)...")
+        comp = ensure_compiler(data_dir, src_root, em, explicit_clang=args.clang)
+
     # Steps 4 & 5: Compile & Link freestanding game module
     game_mod = compile_freestanding_game_module(
         data_dir,
         src_root,
         ps3recomp_dir,
-        info["compiler"]["clang"],
-        info["compiler"]["lld"],
+        comp["clang"],
+        comp["lld"],
         jobs,
         em,
         step_index=4,
@@ -1558,6 +1783,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--build", action="store_true", help="decrypt (if needed), lift, and compile overedv_game")
     ap.add_argument("--compile-only", action="store_true",
                     help="compile freestanding overedv_game from existing work/ lift in --data-dir")
+    ap.add_argument("--ensure-compiler", action="store_true",
+                    help="download and verify portable LLVM if no local clang/lld is available")
     ap.add_argument("--json", action="store_true", help="emit structured JSON-lines progress for GUI")
     ap.add_argument("--data-dir", default=str(default_data_dir()), help="persistent OveredV data directory")
     ap.add_argument("--src-root", default=str(ROOT), help="OveredV source/scripts root")
@@ -1577,12 +1804,15 @@ def main(argv: list[str] | None = None) -> int:
     ps3recomp_dir = Path(args.ps3recomp).resolve() if args.ps3recomp else (src_root / "ps3recomp")
 
     try:
-        if args.compile_only:
-            comp = find_compiler(data_dir, explicit_clang=args.clang)
-            if not comp["clang"] or not comp["lld"]:
-                em.emit("error", message="Compiler (clang + lld) not found")
-                return 1
+        if args.ensure_compiler:
             with DataDirLock(data_dir):
+                comp = ensure_compiler(data_dir, src_root, em, explicit_clang=args.clang)
+            print(json.dumps(comp, indent=2))
+            return 0
+
+        if args.compile_only:
+            with DataDirLock(data_dir):
+                comp = ensure_compiler(data_dir, src_root, em, explicit_clang=args.clang)
                 mod = compile_freestanding_game_module(
                     data_dir, src_root, ps3recomp_dir, comp["clang"], comp["lld"],
                     recommended_jobs(args.jobs), em, step_index=0, total_steps=2,

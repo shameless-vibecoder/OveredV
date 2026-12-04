@@ -132,9 +132,21 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ inputs.release_tag }}"
+          if tag_obj=$(gh api "repos/${{ github.repository }}/git/ref/tags/$TAG" 2>/dev/null); then
+            obj_type=$(printf '%s' "$tag_obj" | python3 -B -c "import json,sys; d=json.load(sys.stdin); print(d['object']['type'])")
+            obj_sha=$(printf '%s' "$tag_obj" | python3 -B -c "import json,sys; d=json.load(sys.stdin); print(d['object']['sha'])")
+            if [ "$obj_type" = "tag" ]; then
+              obj_sha=$(gh api "repos/${{ github.repository }}/git/tags/$obj_sha" --jq '.object.sha')
+            fi
+            if [ "$obj_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag $TAG points to $obj_sha, not built commit $GITHUB_SHA. Use a new release_tag."
+              exit 1
+            fi
+          fi
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
+              --target "$GITHUB_SHA" \
               --title "Portable LLVM ${LLVM_VERSION} Toolchain (OveredV Setup Auto-Download)" \
               --notes "Stripped, SHA-256-verified portable LLVM ${LLVM_VERSION} archives (clang + lld + built-in headers only) auto-downloaded by the OveredV Setup Wizard on first run so players do not need to install any compiler."
           fi

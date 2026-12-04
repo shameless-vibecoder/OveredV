@@ -1,0 +1,24 @@
+1 ICON "overedv.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "OveredV Contributors"
+      VALUE "FileDescription", "OveredV - Armored Core V Static Recompilation"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "ProductName", "OveredV"
+      VALUE "ProductVersion", "0.1.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 0x04B0
+  END
+END

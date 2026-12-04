@@ -169,10 +169,26 @@ echo "==> Staging clean-room OveredV host, Setup Wizard, and recompiler toolkit"
 install -m 0755 "$HOST_BIN" "$APPDIR/usr/bin/OveredV"
 install -m 0755 "$SETUP_BIN" "$APPDIR/usr/bin/overedv-setup"
 
-# Stage clean-room Python scripts & manifest
-for f in overedv_builder.py acv_setup.py build_spu_jobs.py gen_prx_glue.py rap2rifkey.py spu_table.json; do
+# Stage clean-room Python scripts & manifests
+for f in overedv_builder.py acv_setup.py build_spu_jobs.py gen_prx_glue.py rap2rifkey.py spu_table.json toolchain.json; do
     install -m 0644 "$DIR/scripts/$f" "$APPDIR/usr/share/overedv/scripts/$f"
 done
+
+# Stage project & bundled third-party licenses
+mkdir -p "$APPDIR/usr/share/licenses/overedv"
+for f in LICENSE THIRD_PARTY_NOTICES.md; do
+    if [ -f "$DIR/$f" ]; then
+        install -m 0644 "$DIR/$f" "$APPDIR/usr/share/licenses/overedv/$f"
+    fi
+done
+if [ -n "${OVEREDV_BUNDLE_LICENSES_DIRS:-}" ]; then
+    IFS=':' read -r -a _lic_dirs <<< "$OVEREDV_BUNDLE_LICENSES_DIRS"
+    for _ld in "${_lic_dirs[@]}"; do
+        if [ -d "$_ld" ]; then
+            cp -r "$_ld" "$APPDIR/usr/share/licenses/"
+        fi
+    done
+fi
 
 # Stage clean-room freestanding game-module glue & SPU/Edge hooks
 for f in acv_game_calls.h acv_game_module.cpp acv_spu_hooks.c acv_edge_hooks.c; do
@@ -304,6 +320,18 @@ if [ -r "$APPDIR/usr/lib/libSDL2-2.0.so.0" ] && LC_ALL=C grep -aq "libSDL3\.so\.
         exit 1
     fi
     bundle_lib "$sdl3_src" "libSDL3.so.0"
+fi
+
+# Optional: bundle standalone MPEG-2-only FFmpeg libraries when provided (e.g. from release CI)
+if [ -n "${OVEREDV_BUNDLE_FFMPEG_DIR:-}" ] && [ -d "$OVEREDV_BUNDLE_FFMPEG_DIR" ]; then
+    for ffso in "$OVEREDV_BUNDLE_FFMPEG_DIR"/libavcodec.so.* "$OVEREDV_BUNDLE_FFMPEG_DIR"/libavutil.so.*; do
+        if [ -r "$ffso" ] && [ ! -L "$ffso" ]; then
+            soname="$(readelf -d "$ffso" 2>/dev/null | awk '/SONAME/ {gsub(/[\[\]]/, "", $5); print $5; exit}')"
+            if [ -n "$soname" ]; then
+                bundle_lib "$ffso" "$soname"
+            fi
+        fi
+    done
 fi
 
 # Report host glibc ABI floor
@@ -714,8 +742,14 @@ else
             break
         fi
     done
-    if [ -n "$RAP" ] && command -v python3 >/dev/null 2>&1; then
-        PS3_RIF_KEY="$(python3 -B "$HERE/usr/share/overedv/scripts/rap2rifkey.py" "$RAP" --hex)" && export PS3_RIF_KEY
+    PY_BIN=""
+    if command -v python3 >/dev/null 2>&1; then
+        PY_BIN="python3"
+    elif [ -x "$DATA_BASE/tools/python/bin/python3" ]; then
+        PY_BIN="$DATA_BASE/tools/python/bin/python3"
+    fi
+    if [ -n "$RAP" ] && [ -n "$PY_BIN" ]; then
+        PS3_RIF_KEY="$("$PY_BIN" -B "$HERE/usr/share/overedv/scripts/rap2rifkey.py" "$RAP" --hex)" && export PS3_RIF_KEY
     fi
 fi
 

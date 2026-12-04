@@ -26,6 +26,8 @@
 #else
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -41,13 +43,18 @@
 #include "acv_font.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -415,6 +422,85 @@ std::wstring quote_win_arg_w(const std::wstring& a)
 }
 #endif
 
+/* Always keep UI/CLI strings UTF-8 and convert via wide paths on Windows so non-ASCII
+ * user folders (e.g. Japanese usernames / portable directories) never corrupt under ACP. */
+inline std::filesystem::path u8_path(const std::string& s)
+{
+#ifdef _WIN32
+    return std::filesystem::path(utf8_to_wide(s));
+#else
+    return std::filesystem::path(s);
+#endif
+}
+
+inline std::string path_u8(const std::filesystem::path& p)
+{
+#ifdef _WIN32
+    return wide_to_utf8(p.wstring());
+#else
+    return p.string();
+#endif
+}
+
+inline std::string env_u8(const char* name)
+{
+#ifdef _WIN32
+    std::wstring wn = utf8_to_wide(name);
+    DWORD n = GetEnvironmentVariableW(wn.c_str(), nullptr, 0);
+    if (n == 0) return "";
+    std::wstring buf(n, L'\0');
+    DWORD got = GetEnvironmentVariableW(wn.c_str(), buf.data(), n);
+    if (got == 0) return "";
+    buf.resize(got);
+    return wide_to_utf8(buf);
+#else
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+#endif
+}
+
+/* Cross-platform interprocess lock for portable Python bootstrap */
+struct BootstrapLock {
+#ifdef _WIN32
+    HANDLE h = INVALID_HANDLE_VALUE;
+    bool acquire(const std::filesystem::path& lock_path, const std::atomic<bool>& cancel)
+    {
+        for (int attempt = 0; attempt < 600 && !cancel.load(); ++attempt) {
+            h = CreateFileW(lock_path.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
+                            0 /* exclusive */, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return false;
+    }
+    ~BootstrapLock()
+    {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+#else
+    int fd = -1;
+    bool acquire(const std::filesystem::path& lock_path, const std::atomic<bool>& cancel)
+    {
+        fd = open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+        if (fd < 0) return false;
+        for (int attempt = 0; attempt < 600 && !cancel.load(); ++attempt) {
+            if (flock(fd, LOCK_EX | LOCK_NB) == 0) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        close(fd);
+        fd = -1;
+        return false;
+    }
+    ~BootstrapLock()
+    {
+        if (fd >= 0) {
+            flock(fd, LOCK_UN);
+            close(fd);
+        }
+    }
+#endif
+};
+
 /* Native OS folder/file dialog (no shell interpolation!) */
 std::string pick_os_path(bool pick_file, const std::string& title)
 {
@@ -431,15 +517,19 @@ std::string pick_os_path(bool pick_file, const std::string& title)
         if (GetOpenFileNameW(&ofn)) return wide_to_utf8(buf.data());
         return "";
     } else {
+        HRESULT hr_co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         BROWSEINFOW bi{};
         bi.lpszTitle = wtitle.c_str();
         bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
         PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
-        if (!pidl) return "";
-        wchar_t buf[32768] = {};
-        bool ok = SHGetPathFromIDListW(pidl, buf) != FALSE;
-        CoTaskMemFree(pidl);
-        return ok ? wide_to_utf8(buf) : "";
+        std::string out;
+        if (pidl) {
+            wchar_t buf[32768] = {};
+            if (SHGetPathFromIDListW(pidl, buf) != FALSE) out = wide_to_utf8(buf);
+            CoTaskMemFree(pidl);
+        }
+        if (SUCCEEDED(hr_co)) CoUninitialize();
+        return out;
     }
 #else
     struct DialogResult {
@@ -565,11 +655,14 @@ struct SetupApp {
     double eta_s = -1.0;
     std::string progress_label;
     std::deque<std::string> logs;
+    std::string bootstrap_status;
     std::string error_msg;
     std::string error_detail;
     std::string done_module;
     std::atomic<bool> worker_running{false};
     std::atomic<bool> cancel_requested{false};
+    bool python_explicit = false;
+    bool python_ready = false;
     std::thread worker_thread;
     std::mutex proc_mtx;
 #ifndef _WIN32
@@ -876,6 +969,405 @@ struct SetupApp {
 #endif
     }
 
+    /* Clean-room FIPS 180-4 SHA-256 for verifying portable Python downloads natively */
+    static bool sha256_file_info(const std::filesystem::path& p, uint64_t& out_size, std::string& out_hex)
+    {
+        static const uint32_t K[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+        };
+        auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
+        std::ifstream f(p, std::ios::binary);
+        if (!f) return false;
+        uint32_t st[8] = {
+            0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+            0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+        };
+        uint8_t blk[64];
+        size_t blen = 0;
+        uint64_t total = 0;
+        auto process = [&](const uint8_t* b) {
+            uint32_t w[64];
+            for (int i = 0; i < 16; ++i) {
+                w[i] = (static_cast<uint32_t>(b[i * 4]) << 24) |
+                       (static_cast<uint32_t>(b[i * 4 + 1]) << 16) |
+                       (static_cast<uint32_t>(b[i * 4 + 2]) << 8) |
+                        static_cast<uint32_t>(b[i * 4 + 3]);
+            }
+            for (int i = 16; i < 64; ++i) {
+                uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+                uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+            }
+            uint32_t a = st[0], b0 = st[1], c = st[2], d = st[3], e = st[4], f0 = st[5], g = st[6], h = st[7];
+            for (int i = 0; i < 64; ++i) {
+                uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+                uint32_t ch = (e & f0) ^ ((~e) & g);
+                uint32_t t1 = h + S1 + ch + K[i] + w[i];
+                uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+                uint32_t maj = (a & b0) ^ (a & c) ^ (b0 & c);
+                uint32_t t2 = S0 + maj;
+                h = g; g = f0; f0 = e; e = d + t1; d = c; c = b0; b0 = a; a = t1 + t2;
+            }
+            st[0] += a; st[1] += b0; st[2] += c; st[3] += d;
+            st[4] += e; st[5] += f0; st[6] += g; st[7] += h;
+        };
+        std::vector<uint8_t> buf(65536);
+        while (f) {
+            f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            size_t n = static_cast<size_t>(f.gcount());
+            total += n;
+            size_t off = 0;
+            while (off < n) {
+                size_t take = std::min(64 - blen, n - off);
+                std::memcpy(blk + blen, buf.data() + off, take);
+                blen += take;
+                off += take;
+                if (blen == 64) { process(blk); blen = 0; }
+            }
+        }
+        uint64_t bits = total * 8ull;
+        blk[blen++] = 0x80u;
+        if (blen > 56) {
+            std::memset(blk + blen, 0, 64 - blen);
+            process(blk);
+            blen = 0;
+        }
+        std::memset(blk + blen, 0, 56 - blen);
+        for (int i = 0; i < 8; ++i) blk[56 + i] = static_cast<uint8_t>((bits >> (56 - i * 8)) & 0xFFu);
+        process(blk);
+        char hex[65];
+        for (int i = 0; i < 8; ++i) std::snprintf(hex + i * 8, 9, "%08x", st[i]);
+        hex[64] = '\0';
+        out_size = total;
+        out_hex = hex;
+        return true;
+    }
+
+    int run_tool_quiet(const std::vector<std::string>& argv, int timeout_ms = 60000)
+    {
+        if (cancel_requested.load()) return 130;
+#ifdef _WIN32
+        std::wstring cmdline;
+        for (size_t i = 0; i < argv.size(); ++i) {
+            if (i) cmdline.push_back(L' ');
+            cmdline += quote_win_arg_w(utf8_to_wide(argv[i]));
+        }
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> mcmd(cmdline.begin(), cmdline.end());
+        mcmd.push_back(L'\0');
+        HANDLE job = CreateJobObjectW(nullptr, nullptr);
+        if (job) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        }
+        BOOL ok = CreateProcessW(nullptr, mcmd.data(), nullptr, nullptr, FALSE,
+                                 CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+        if (!ok) {
+            if (job) CloseHandle(job);
+            return 127;
+        }
+        if (job) AssignProcessToJobObject(job, pi.hProcess);
+        {
+            std::lock_guard<std::mutex> plk(proc_mtx);
+            if (cancel_requested.load()) {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                if (job) CloseHandle(job);
+                return 130;
+            }
+            child_proc = pi.hProcess;
+            child_job = job;
+        }
+        ResumeThread(pi.hThread);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        bool timed_out = false;
+        while (WaitForSingleObject(pi.hProcess, 50) == WAIT_TIMEOUT) {
+            if (cancel_requested.load() || std::chrono::steady_clock::now() >= deadline) {
+                timed_out = true;
+                if (job) TerminateJobObject(job, 1);
+                else TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 1000);
+                break;
+            }
+        }
+        DWORD ec = 1;
+        GetExitCodeProcess(pi.hProcess, &ec);
+        {
+            std::lock_guard<std::mutex> plk(proc_mtx);
+            child_proc = nullptr;
+            child_job = nullptr;
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (job) CloseHandle(job);
+        return timed_out ? 124 : static_cast<int>(ec);
+#else
+        pid_t pid = fork();
+        if (pid == 0) {
+            setpgid(0, 0);
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, STDIN_FILENO);
+                dup2(dn, STDOUT_FILENO);
+                dup2(dn, STDERR_FILENO);
+                close(dn);
+            }
+            std::vector<char*> cargv;
+            cargv.reserve(argv.size() + 1);
+            for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
+            cargv.push_back(nullptr);
+            execvp(cargv[0], cargv.data());
+            _exit(127);
+        }
+        if (pid < 0) return 127;
+        setpgid(pid, pid);
+        {
+            std::lock_guard<std::mutex> plk(proc_mtx);
+            if (cancel_requested.load()) {
+                kill(-pid, SIGKILL);
+                waitpid(pid, nullptr, 0);
+                return 130;
+            }
+            child_pgid = pid;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        int st = 0;
+        bool timed_out = false;
+        while (true) {
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid) break;
+            if (r < 0) { st = 1; break; }
+            if (cancel_requested.load() || std::chrono::steady_clock::now() >= deadline) {
+                timed_out = true;
+                kill(-pid, SIGTERM);
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                kill(-pid, SIGKILL);
+                waitpid(pid, &st, 0);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        {
+            std::lock_guard<std::mutex> plk(proc_mtx);
+            child_pgid = -1;
+        }
+        if (timed_out) return 124;
+        return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+#endif
+    }
+
+    bool probe_python(const std::string& bin)
+    {
+        if (cancel_requested.load()) return false;
+        return run_tool_quiet(
+            {bin, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"},
+            15000) == 0;
+    }
+
+    /* Ensures a working Python >= 3.10 is available: checks portable cache, system PATH,
+     * and if neither exists automatically downloads the pinned official portable Python
+     * under an interprocess lock inside a private unique temp directory. */
+    bool ensure_python()
+    {
+        if (cancel_requested.load()) return false;
+        if (python_ready && probe_python(python_bin)) return true;
+
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path tools_dir = u8_path(data_dir) / "tools";
+        const fs::path py_dir = tools_dir / "python";
+#ifdef _WIN32
+        const fs::path cached_py = py_dir / "python.exe";
+        const char* tool_key = "python-win64";
+        const char* def_url  = "https://www.python.org/ftp/python/3.13.9/python-3.13.9-embed-amd64.zip";
+        const uint64_t def_sz = 10926675ull;
+        const char* def_sha  = "91d828c2da3a029b41699e918674a0cb379c02cf20dab9c501306885f837402a";
+#else
+        const fs::path cached_py = py_dir / "bin" / "python3";
+        const char* tool_key = "python-linux-x64";
+        const char* def_url  = "https://github.com/astral-sh/python-build-standalone/releases/download/20261021/cpython-3.13.17%2B20261021-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz";
+        const uint64_t def_sz = 35356674ull;
+        const char* def_sha  = "f829adc9d888e76c8801b4799ed444188d35239fcae3a9808a99ec5cb0d8d92c";
+#endif
+
+        if (python_explicit && probe_python(python_bin)) {
+            python_ready = true;
+            return true;
+        }
+        if (fs::is_regular_file(cached_py, ec) && probe_python(path_u8(cached_py))) {
+            python_bin = path_u8(cached_py);
+            python_ready = true;
+            return true;
+        }
+        if (!python_explicit && probe_python(python_bin)) {
+            python_ready = true;
+            return true;
+        }
+        if (cancel_requested.load()) return false;
+
+        fs::create_directories(tools_dir, ec);
+        BootstrapLock lock;
+        if (!lock.acquire(tools_dir / ".python_bootstrap.lock", cancel_requested)) {
+            return false;
+        }
+        /* Re-check after acquiring lock in case a sibling instance just finished installing */
+        if (fs::is_regular_file(cached_py, ec) && probe_python(path_u8(cached_py))) {
+            python_bin = path_u8(cached_py);
+            python_ready = true;
+            return true;
+        }
+        if (cancel_requested.load()) return false;
+
+        /* Read pinned Python URL/size/SHA-256 from scripts/toolchain.json if present */
+        std::string url = def_url;
+        uint64_t exp_sz = def_sz;
+        std::string exp_sha = def_sha;
+        {
+            std::ifstream tf(u8_path(src_root) / "scripts" / "toolchain.json");
+            if (tf) {
+                std::string text((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+                std::string tools_obj = json_get_object(text, "tools");
+                std::string entry = json_get_object(tools_obj, tool_key);
+                std::string u = json_get_string(entry, "url");
+                std::string sh = json_get_string(entry, "sha256");
+                double sz = json_get_number(entry, "size", 0.0);
+                if (!u.empty() && !sh.empty() && sz > 0.0) {
+                    url = u;
+                    exp_sha = sh;
+                    exp_sz = static_cast<uint64_t>(sz);
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            bootstrap_status = "Downloading portable Python (one-time)...";
+        }
+        /* Private unique staging directory inside tools/ (prevents races and TOCTOU) */
+        const uint64_t nonce = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+#ifdef _WIN32
+        const uint64_t my_pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+        const uint64_t my_pid = static_cast<uint64_t>(getpid());
+#endif
+        const fs::path stage_dir = tools_dir / (".py_stage_" + std::to_string(my_pid) + "_" + std::to_string(nonce));
+        fs::create_directories(stage_dir, ec);
+        if (ec) return false;
+#ifndef _WIN32
+        chmod(stage_dir.c_str(), 0700);
+#endif
+        auto cleanup_stage = [&]() {
+            std::error_code cec;
+            fs::remove_all(stage_dir, cec);
+        };
+
+#ifdef _WIN32
+        const fs::path dl_path = stage_dir / "python.zip";
+        int rc = run_tool_quiet(
+            {"curl.exe", "-fSL", "--retry", "3", "--connect-timeout", "30", "--max-time", "240",
+             "-o", path_u8(dl_path), url},
+            260000);
+#else
+        const fs::path dl_path = stage_dir / "python.tar.gz";
+        int rc = run_tool_quiet(
+            {"curl", "-fSL", "--retry", "3", "--connect-timeout", "30", "--max-time", "240",
+             "-o", path_u8(dl_path), url},
+            260000);
+        if (rc == 127 && !cancel_requested.load()) {
+            rc = run_tool_quiet(
+                {"wget", "-q", "--timeout=30", "--tries=3", "-O", path_u8(dl_path), url},
+                260000);
+        }
+#endif
+        if (rc != 0 || cancel_requested.load()) {
+            cleanup_stage();
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            bootstrap_status = "Verifying & unpacking portable Python...";
+        }
+        uint64_t got_sz = 0;
+        std::string got_sha;
+        if (!sha256_file_info(dl_path, got_sz, got_sha) || got_sz != exp_sz || got_sha != exp_sha) {
+            cleanup_stage();
+            return false;
+        }
+        if (cancel_requested.load()) {
+            cleanup_stage();
+            return false;
+        }
+
+        const fs::path unpack_tmp = stage_dir / "unpacked";
+        fs::create_directories(unpack_tmp, ec);
+#ifdef _WIN32
+        rc = run_tool_quiet({"tar.exe", "-xf", path_u8(dl_path), "-C", path_u8(unpack_tmp)}, 120000);
+        /* Remove embeddable ._pth so standard sys.path works for script subdirectories */
+        if (rc == 0) {
+            for (const auto& ent : fs::directory_iterator(unpack_tmp, ec)) {
+                if (ent.path().extension() == L"._pth") fs::remove(ent.path(), ec);
+            }
+        }
+        const fs::path staged_py = unpack_tmp / "python.exe";
+#else
+        rc = run_tool_quiet(
+            {"tar", "-xzf", path_u8(dl_path), "-C", path_u8(unpack_tmp), "--strip-components=1"},
+            120000);
+        const fs::path staged_py = unpack_tmp / "bin" / "python3";
+#endif
+        fs::remove(dl_path, ec);
+        if (rc != 0 || cancel_requested.load() || !fs::is_regular_file(staged_py, ec) ||
+            !probe_python(path_u8(staged_py))) {
+            cleanup_stage();
+            return false;
+        }
+
+        /* Protected swap with rollback so an existing installation is never lost */
+        const fs::path backup_dir = stage_dir / "prev_python";
+        bool moved_old = false;
+        if (fs::exists(py_dir, ec)) {
+            fs::rename(py_dir, backup_dir, ec);
+            if (ec) {
+                cleanup_stage();
+                return false;
+            }
+            moved_old = true;
+        }
+        fs::rename(unpack_tmp, py_dir, ec);
+        if (ec) {
+            if (moved_old) {
+                std::error_code rbec;
+                fs::rename(backup_dir, py_dir, rbec);
+            }
+            cleanup_stage();
+            return false;
+        }
+        cleanup_stage();
+        if (fs::is_regular_file(cached_py, ec) && probe_python(path_u8(cached_py))) {
+            python_bin = path_u8(cached_py);
+            python_ready = true;
+            std::lock_guard<std::mutex> lk(mtx);
+            bootstrap_status.clear();
+            return true;
+        }
+        return false;
+    }
+
     void start_scan()
     {
         if (worker_running.exchange(true)) return;
@@ -884,14 +1376,32 @@ struct SetupApp {
             std::lock_guard<std::mutex> plk(proc_mtx);
             cancel_requested.store(false);
         }
-        auto argv = base_builder_argv("--scan");
-        worker_thread = std::thread([this, argv]() {
+        worker_thread = std::thread([this]() {
+            if (!ensure_python()) {
+                if (!cancel_requested.load()) {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    bootstrap_status.clear();
+                    scan.loaded = true;
+                    scan.disc_msg = "Could not download portable Python - check internet connection or install Python 3";
+                }
+                worker_running.store(false);
+                return;
+            }
+            if (cancel_requested.load()) {
+                worker_running.store(false);
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                bootstrap_status.clear();
+            }
+            auto argv = base_builder_argv("--scan");
             int rc = run_builder_sync(argv);
             if (rc != 0) {
                 std::lock_guard<std::mutex> lk(mtx);
                 if (!scan.loaded) {
                     scan.loaded = true;
-                    scan.disc_msg = "Auto-scan failed - install python3 (and clang + lld) and click Re-Scan";
+                    scan.disc_msg = "Auto-scan failed - check internet connection and click Re-Scan";
                 }
             }
             worker_running.store(false);
@@ -1018,9 +1528,11 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     const bool busy = app.worker_running.load();
 
     if (app.mode == ViewMode::Configure) {
-        font.draw(36, 106, 1.0f, kColCyan, "1. VERIFY YOUR COPY OF ARMORED CORE V");
-        font.draw(36, 126, 0.84f, kColTextDim,
-                  "If you already have Armored Core V v01.03 installed in RPCS3, everything is auto-detected below.");
+        font.draw(36, 108, 1.0f, kColCyan, "1. VERIFY YOUR COPY OF ARMORED CORE V");
+        const char* sub_hint = !app.bootstrap_status.empty()
+            ? app.bootstrap_status.c_str()
+            : "If you already have Armored Core V v01.03 installed in RPCS3, everything is auto-detected below.";
+        font.draw(36, 129, 0.85f, !app.bootstrap_status.empty() ? kColOrange : kColTextDim, sub_hint);
 
         struct RowCard {
             const char* title;
@@ -1032,7 +1544,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             const char* btn;
             int act;
         };
-        RowCard rows[5] = {
+        RowCard rows[4] = {
             {
                 "Armored Core V Game Folder (US BLUS30516)",
                 "Expected: Folder containing PS3_GAME/ (US disc dump, BLUS30516)",
@@ -1061,48 +1573,42 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             },
             {
                 "RPCS3 Emulator (Only if your files are still encrypted)",
-                "Expected: rpcs3.AppImage / rpcs3 (Linux) or rpcs3.exe (Windows)",
+#ifdef _WIN32
+                "Expected: rpcs3.exe (leave blank if your files are already decrypted)",
+#else
+                "Expected: rpcs3.AppImage or rpcs3 (leave blank if your files are already decrypted)",
+#endif
                 app.scan.rpcs3_ok, false,
                 !app.scan.rpcs3_needed ? "NOT NEEDED" : (app.scan.rpcs3_ok ? "READY" : "REQUIRED"),
                 app.scan.rpcs3_msg,
                 "BROWSE RPCS3", ACT_BROWSE_RPCS3
             },
-            {
-                "Local C/C++ Compiler (clang + lld)",
-                "Expected: System clang & lld (pacman -S clang lld / apt install clang lld)",
-                app.scan.compiler_ok, false,
-                app.scan.compiler_ok ? "READY" : "MISSING",
-                app.scan.compiler_msg,
-                nullptr, ACT_NONE
-            },
         };
 
-        for (int i = 0; i < 5; ++i) {
-            const int ry = 148 + i * 74;
-            fill_rect(r, 36, ry, kWinW - 72, 68, kColCard);
-            draw_border(r, 36, ry, kWinW - 72, 68, rows[i].ok ? 0x2B4954FFu : 0x5B3538FFu);
+        for (int i = 0; i < 4; ++i) {
+            const int ry = 156 + i * 86;
+            fill_rect(r, 36, ry, kWinW - 72, 76, kColCard);
+            draw_border(r, 36, ry, kWinW - 72, 76, rows[i].ok ? 0x2B4954FFu : 0x5B3538FFu);
             /* Status pill */
             uint32_t pill_col = rows[i].ok ? (rows[i].warn ? kColCyan : kColGreen) : kColRed;
-            fill_rect(r, 46, ry + 20, 114, 28, 0x0B1016FFu);
-            draw_border(r, 46, ry + 20, 114, 28, pill_col);
+            fill_rect(r, 46, ry + 24, 114, 28, 0x0B1016FFu);
+            draw_border(r, 46, ry + 24, 114, 28, pill_col);
             const float bw = font.measure(rows[i].badge, 0.80f);
-            font.draw(46.0f + (114.0f - std::min(bw, 106.0f)) * 0.5f, static_cast<float>(ry + 27),
+            font.draw(46.0f + (114.0f - std::min(bw, 106.0f)) * 0.5f, static_cast<float>(ry + 31),
                       0.80f, pill_col, rows[i].badge, 106.0f);
 
-            const float text_max = rows[i].btn ? static_cast<float>(kWinW - 390) : static_cast<float>(kWinW - 230);
-            font.draw(176, static_cast<float>(ry + 8), 0.94f, kColText, rows[i].title, text_max);
-            font.draw(176, static_cast<float>(ry + 28), 0.78f, 0x7EC2D4FFu, rows[i].expected, text_max);
-            font.draw(176, static_cast<float>(ry + 47), 0.78f, kColTextDim, rows[i].detail.c_str(), text_max);
+            const float text_max = static_cast<float>(kWinW - 390);
+            font.draw(176, static_cast<float>(ry + 11), 0.96f, kColText, rows[i].title, text_max);
+            font.draw(176, static_cast<float>(ry + 32), 0.80f, 0x7EC2D4FFu, rows[i].expected, text_max);
+            font.draw(176, static_cast<float>(ry + 52), 0.78f, kColTextDim, rows[i].detail.c_str(), text_max);
 
-            if (rows[i].btn) {
-                add_button(kWinW - 186, ry + 17, 138, 34, rows[i].btn, rows[i].act, 0, !busy);
-            }
+            add_button(kWinW - 186, ry + 21, 138, 34, rows[i].btn, rows[i].act, 0, !busy);
         }
 
-        /* Options bar: RPCS3 save import + data dir */
-        const int oy = 526;
-        fill_rect(r, 36, oy, kWinW - 72, 42, kColPanel);
-        draw_border(r, 36, oy, kWinW - 72, 42, kColBorder);
+        /* Options & automatic toolchain bar */
+        const int oy = 504;
+        fill_rect(r, 36, oy, kWinW - 72, 64, kColPanel);
+        draw_border(r, 36, oy, kWinW - 72, 64, kColBorder);
         if (!app.scan.rpcs3_save.empty()) {
             hits.push_back({48, oy + 8, 280, 26, ACT_TOGGLE_IMPORT_SAVE});
             fill_rect(r, 50, oy + 12, 18, 18, 0x0B1016FFu);
@@ -1110,11 +1616,14 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             if (app.import_save) fill_rect(r, 54, oy + 16, 10, 10, kColOrange);
             font.draw(76, static_cast<float>(oy + 13), 0.88f, kColText, "Import my RPCS3 save data");
         } else {
-            font.draw(50, static_cast<float>(oy + 14), 0.84f, kColTextDim,
+            font.draw(50, static_cast<float>(oy + 12), 0.84f, kColTextDim,
                       "Optional: DLC .rap & saves are detected automatically from RPCS3.");
         }
         std::string dd = "Data folder: " + app.data_dir;
-        font.draw(380, static_cast<float>(oy + 14), 0.80f, kColTextDim, dd.c_str(), static_cast<float>(kWinW - 430));
+        font.draw(380, static_cast<float>(oy + 13), 0.80f, kColTextDim, dd.c_str(), static_cast<float>(kWinW - 430));
+        std::string cinfo = "Build tools: " + app.scan.compiler_msg;
+        font.draw(50, static_cast<float>(oy + 39), 0.78f,
+                  app.scan.compiler_ok ? 0x7EC2D4FFu : kColAmber, cinfo.c_str(), static_cast<float>(kWinW - 100));
 
         /* Bottom primary actions */
         const int by = 584;
@@ -1238,6 +1747,207 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     SDL_RenderPresent(r);
 }
 
+#ifdef _WIN32
+std::string win_exe_dir()
+{
+    std::vector<wchar_t> buf(32768, L'\0');
+    DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n == 0) return ".";
+    std::filesystem::path p(std::wstring(buf.data(), n));
+    return wide_to_utf8(p.parent_path().wstring());
+}
+
+std::map<std::string, std::string> parse_acv_env_win(const std::filesystem::path& env_path)
+{
+    std::map<std::string, std::string> out;
+    std::ifstream f(env_path);
+    if (!f) return out;
+    std::string raw;
+    while (std::getline(f, raw)) {
+        while (!raw.empty() && (raw.back() == '\r' || raw.back() == '\n')) raw.pop_back();
+        size_t s = raw.find_first_not_of(" \t");
+        if (s == std::string::npos || raw[s] == '#') continue;
+        std::string line = raw.substr(s);
+        if (line.rfind("export ", 0) == 0) line = line.substr(7);
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+        size_t vs = v.find_first_not_of(" \t");
+        if (vs != std::string::npos) v = v.substr(vs);
+        /* Unescape POSIX single-quoted strings written by overedv_builder.py */
+        if (v.size() >= 2 && v.front() == '\'' && v.back() == '\'') {
+            v = v.substr(1, v.size() - 2);
+            size_t pos = 0;
+            while ((pos = v.find("'\"'\"'", pos)) != std::string::npos) {
+                v.replace(pos, 5, "'");
+                pos += 1;
+            }
+        } else if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
+            v = v.substr(1, v.size() - 2);
+        }
+        if (!k.empty()) out[k] = v;
+    }
+    return out;
+}
+
+bool win_game_ready(const std::filesystem::path& data_dir,
+                    std::map<std::string, std::string>& env_out)
+{
+    namespace fs = std::filesystem;
+    env_out = parse_acv_env_win(data_dir / "gamedata" / "acv_paths.env");
+    auto pick = [&](const char* key, const fs::path& fallback) -> std::string {
+        auto it = env_out.find(key);
+        if (it != env_out.end() && !it->second.empty()) return it->second;
+        return wide_to_utf8(fallback.wstring());
+    };
+    std::string mod   = pick("PS3_GAME_MODULE", data_dir / "overedv_game.dll");
+    std::string eboot = pick("ACV_EBOOT", data_dir / "work" / "game" / "EBOOT.elf");
+    std::string sre   = pick("PS3_LIBSRE_IMAGE", data_dir / "work" / "libsre" / "libsre_image.bin");
+    std::string jq    = pick("PS3_LIBSPURS_JQ_IMAGE", data_dir / "work" / "libspurs_jq" / "libspurs_jq_image.bin");
+    std::string vfs   = env_out.count("PS3_VFS_ROOT") ? env_out["PS3_VFS_ROOT"] : "";
+    std::error_code ec;
+    if (vfs.empty() && fs::is_directory(data_dir / "gamedata" / "PS3_GAME", ec)) {
+        vfs = wide_to_utf8((data_dir / "gamedata").wstring());
+    }
+    if (!fs::is_regular_file(utf8_to_wide(mod), ec)) return false;
+    if (!fs::is_regular_file(utf8_to_wide(eboot), ec)) return false;
+    if (!fs::is_regular_file(utf8_to_wide(sre), ec)) return false;
+    if (!fs::is_regular_file(utf8_to_wide(jq), ec)) return false;
+    if (vfs.empty() || !fs::is_directory(fs::path(utf8_to_wide(vfs)) / "PS3_GAME", ec)) return false;
+    env_out["PS3_GAME_MODULE"] = mod;
+    env_out["ACV_EBOOT"] = eboot;
+    env_out["PS3_LIBSRE_IMAGE"] = sre;
+    env_out["PS3_LIBSPURS_JQ_IMAGE"] = jq;
+    env_out["PS3_VFS_ROOT"] = vfs;
+    return true;
+}
+
+int win_launch_host(const std::filesystem::path& host_exe,
+                    const std::filesystem::path& data_dir,
+                    const std::filesystem::path& src_root,
+                    const std::string& python_bin,
+                    const std::map<std::string, std::string>& env_map,
+                    const std::vector<std::string>& extra_args)
+{
+    namespace fs = std::filesystem;
+    auto set_ev = [](const char* k, const std::string& v) {
+        if (!v.empty()) SetEnvironmentVariableW(utf8_to_wide(k).c_str(), utf8_to_wide(v).c_str());
+    };
+    auto set_ev_default = [](const char* k, const std::string& v) {
+        std::wstring wk = utf8_to_wide(k);
+        if (GetEnvironmentVariableW(wk.c_str(), nullptr, 0) == 0 && !v.empty()) {
+            SetEnvironmentVariableW(wk.c_str(), utf8_to_wide(v).c_str());
+        }
+    };
+
+    const fs::path gd = data_dir / "gamedata";
+    std::error_code ec;
+    fs::create_directories(gd / "dev_hdd0", ec);
+    fs::create_directories(gd / "dev_hdd1", ec);
+    fs::create_directories(gd / "savedata", ec);
+
+    for (const auto& kv : env_map) set_ev(kv.first.c_str(), kv.second);
+    set_ev_default("PS3_HDD0_ROOT", wide_to_utf8((gd / "dev_hdd0").wstring()));
+    set_ev_default("PS3_HDD1_ROOT", wide_to_utf8((gd / "dev_hdd1").wstring()));
+    set_ev_default("PS3_SAVEDATA_ROOT", wide_to_utf8((gd / "savedata").wstring()));
+    set_ev_default("PS3_TITLE", "OveredV - Armored Core V");
+
+    /* Required ACV BLUS30516 v01.03 runtime settings */
+    set_ev("SPU_INTERP_UNLIFTED", "1");
+    set_ev_default("AUDIO_LAG_BLOCKS", "2");
+    set_ev("YDKJ_NO_REENTRY_ISO", "1");
+    set_ev("SPURS_PM_SONY_ABI", "1");
+    set_ev("SPURS_PM_YIELD_AFTER", "64");
+    set_ev_default("SPURS_BOOST_MULTI_SPUS", "4");
+    set_ev_default("SPURS_ROUND_NOTIFY_SKIP", "40459180,01D7A980,01D7AA00");
+    set_ev_default("GCM_JUMP_PARK_WAIT_MS", "3000");
+    set_ev("LIBSRE_LLE", "1");
+    set_ev("LIBSRE_LLE_ONLY",
+           "0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,"
+           "C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F");
+
+    /* Optional DLC .rap -> PS3_RIF_KEY */
+    const fs::path rap = gd / "exdata" / "UP0700-BLUS30516_00-ACVDLC0000010000.rap";
+    const fs::path rap_py = src_root / "scripts" / "rap2rifkey.py";
+    if (GetEnvironmentVariableW(L"PS3_RIF_KEY", nullptr, 0) == 0 &&
+        fs::is_regular_file(rap) && fs::is_regular_file(rap_py)) {
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE rd = nullptr, wr = nullptr;
+        if (CreatePipe(&rd, &wr, &sa, 0)) {
+            SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+            std::wstring cmd = quote_win_arg_w(utf8_to_wide(python_bin)) + L" -B " +
+                               quote_win_arg_w(rap_py.wstring()) + L" " +
+                               quote_win_arg_w(rap.wstring()) + L" --hex";
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+            si.hStdOutput = wr;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            std::vector<wchar_t> mcmd(cmd.begin(), cmd.end());
+            mcmd.push_back(L'\0');
+            BOOL ok = CreateProcessW(nullptr, mcmd.data(), nullptr, nullptr, TRUE,
+                                     CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+            CloseHandle(wr);
+            if (ok) {
+                std::string hex;
+                char buf[128];
+                DWORD nr = 0;
+                while (ReadFile(rd, buf, sizeof(buf), &nr, nullptr) && nr > 0) hex.append(buf, nr);
+                WaitForSingleObject(pi.hProcess, 5000);
+                DWORD ec2 = 1;
+                GetExitCodeProcess(pi.hProcess, &ec2);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                while (!hex.empty() && (hex.back() == '\r' || hex.back() == '\n' || hex.back() == ' ')) hex.pop_back();
+                if (ec2 == 0 && hex.size() == 32) set_ev("PS3_RIF_KEY", hex);
+            }
+            CloseHandle(rd);
+        }
+    }
+
+    std::wstring cmd = quote_win_arg_w(host_exe.wstring()) + L" " +
+                       quote_win_arg_w(utf8_to_wide(env_map.at("ACV_EBOOT")));
+    for (const auto& a : extra_args) cmd += L" " + quote_win_arg_w(utf8_to_wide(a));
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    HANDLE h_log = INVALID_HANDLE_VALUE;
+    DWORD flags = 0;
+    BOOL inherit = FALSE;
+    if (GetConsoleWindow() == nullptr) {
+        SECURITY_ATTRIBUTES sa_log{sizeof(sa_log), nullptr, TRUE};
+        const fs::path log_path = data_dir / "overedv.log";
+        h_log = CreateFileW(log_path.wstring().c_str(), GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, &sa_log,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h_log != INVALID_HANDLE_VALUE) {
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = INVALID_HANDLE_VALUE;
+            si.hStdOutput = h_log;
+            si.hStdError = h_log;
+            inherit = TRUE;
+        }
+        flags = CREATE_NO_WINDOW;
+    }
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> mcmd(cmd.begin(), cmd.end());
+    mcmd.push_back(L'\0');
+    std::wstring wcwd = data_dir.wstring();
+    BOOL launched = CreateProcessW(host_exe.wstring().c_str(), mcmd.data(), nullptr, nullptr, inherit,
+                                   flags, nullptr, wcwd.c_str(), &si, &pi);
+    if (h_log != INVALID_HANDLE_VALUE) CloseHandle(h_log);
+    if (!launched) return 1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD ec_host = 0;
+    GetExitCodeProcess(pi.hProcess, &ec_host);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(ec_host);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1245,6 +1955,8 @@ int main(int argc, char** argv)
     SetupApp app;
     std::string screenshot_path;
     std::string mock_state;
+    bool force_setup = false;
+    std::vector<std::string> game_args;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1252,35 +1964,69 @@ int main(int argc, char** argv)
             if (i + 1 < argc) dst = argv[++i];
         };
         if (a == "-h" || a == "--help") {
-            std::printf("Usage: overedv-setup [--src-root DIR] [--ps3recomp DIR] [--data-dir DIR] [--python BIN]\n");
+            std::printf("Usage: overedv-setup [--setup] [--src-root DIR] [--ps3recomp DIR] [--data-dir DIR] [--python BIN]\n");
             return 0;
-        } else if (a == "--python") need(app.python_bin);
+        } else if (a == "--setup" || a == "--reconfigure") force_setup = true;
+        else if (a == "--python") { need(app.python_bin); app.python_explicit = true; }
         else if (a == "--builder") need(app.builder_script);
         else if (a == "--src-root") need(app.src_root);
         else if (a == "--ps3recomp") need(app.ps3recomp_dir);
         else if (a == "--data-dir") need(app.data_dir);
         else if (a == "--screenshot") need(screenshot_path);
         else if (a == "--mock-state") need(mock_state);
+        else game_args.push_back(a);
     }
 
+#ifdef _WIN32
+    const std::string exe_dir = win_exe_dir();
+    if (app.src_root.empty()) app.src_root = exe_dir;
+#else
     if (app.src_root.empty()) app.src_root = ".";
+#endif
     if (app.builder_script.empty()) app.builder_script = app.src_root + "/scripts/overedv_builder.py";
     if (app.data_dir.empty()) {
-        const char* e = std::getenv("OVEREDV_DATA_DIR");
-        if (e && *e) app.data_dir = e;
+        const std::string e = env_u8("OVEREDV_DATA_DIR");
+        if (!e.empty()) app.data_dir = e;
         else {
 #ifdef _WIN32
-            const char* la = std::getenv("LOCALAPPDATA");
-            app.data_dir = (la && *la) ? (std::string(la) + "\\OveredV") : ".\\OveredV";
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            const fs::path ed = u8_path(exe_dir);
+            if (fs::exists(ed / "portable.txt", ec) || fs::exists(ed / "overedv_game.dll", ec)) {
+                app.data_dir = exe_dir;
+            } else {
+                const std::string la = env_u8("LOCALAPPDATA");
+                app.data_dir = !la.empty() ? (la + "\\OveredV") : (exe_dir + "\\OveredV");
+            }
 #else
-            const char* xdg = std::getenv("XDG_DATA_HOME");
-            const char* home = std::getenv("HOME");
-            if (xdg && *xdg) app.data_dir = std::string(xdg) + "/OveredV";
-            else if (home && *home) app.data_dir = std::string(home) + "/.local/share/OveredV";
+            const std::string xdg = env_u8("XDG_DATA_HOME");
+            const std::string home = env_u8("HOME");
+            if (!xdg.empty()) app.data_dir = xdg + "/OveredV";
+            else if (!home.empty()) app.data_dir = home + "/.local/share/OveredV";
             else app.data_dir = "./OveredV";
 #endif
         }
     }
+
+#ifdef _WIN32
+    std::error_code win_ec;
+    const std::filesystem::path win_host_exe = std::filesystem::path(utf8_to_wide(exe_dir)) / "bin" / "OveredV-Host.exe";
+    const bool has_win_host = std::filesystem::is_regular_file(win_host_exe, win_ec);
+    if (has_win_host && !force_setup && screenshot_path.empty()) {
+        std::map<std::string, std::string> env_map;
+        const std::filesystem::path dd(utf8_to_wide(app.data_dir));
+        if (win_game_ready(dd, env_map)) {
+            const std::filesystem::path cached_py = dd / "tools" / "python" / "python.exe";
+            std::string py_use = std::filesystem::is_regular_file(cached_py, win_ec)
+                ? wide_to_utf8(cached_py.wstring()) : app.python_bin;
+            return win_launch_host(win_host_exe, dd, std::filesystem::path(utf8_to_wide(app.src_root)),
+                                   py_use, env_map, game_args);
+        }
+    }
+#else
+    (void)force_setup;
+    (void)game_args;
+#endif
 
     SDL_SetMainReady();
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
@@ -1464,5 +2210,18 @@ int main(int argc, char** argv)
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(win);
     SDL_Quit();
+#ifdef _WIN32
+    if (exit_code == kExitLaunch && has_win_host) {
+        std::map<std::string, std::string> env_map;
+        const std::filesystem::path dd(utf8_to_wide(app.data_dir));
+        if (win_game_ready(dd, env_map)) {
+            const std::filesystem::path cached_py = dd / "tools" / "python" / "python.exe";
+            std::string py_use = std::filesystem::is_regular_file(cached_py, win_ec)
+                ? wide_to_utf8(cached_py.wstring()) : app.python_bin;
+            return win_launch_host(win_host_exe, dd, std::filesystem::path(utf8_to_wide(app.src_root)),
+                                   py_use, env_map, game_args);
+        }
+    }
+#endif
     return exit_code;
 }

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/overedv_builder.py (PARAM.SFO parsing, wrong-region
 detection, env file quoting, constructor stripping, and scan edge cases)."""
+import hashlib
 import json
 import struct
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -92,6 +94,47 @@ class TestOveredvBuilder(unittest.TestCase):
                     with ob.DataDirLock(d):
                         pass
 
+    def test_download_and_extract_tool_integrity_and_zipslip(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            z_ok = root / "tool.zip"
+            with zipfile.ZipFile(z_ok, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("bin/clang.exe", b"fake-clang")
+                zf.writestr("lib/clang/22/include/stdint.h", b"/* h */")
+            ok_bytes = z_ok.read_bytes()
+            ok_sha = hashlib.sha256(ok_bytes).hexdigest()
+            em = ob.Emitter(json_mode=False)
+
+            dst = root / "out" / "llvm"
+            ob.download_and_extract_tool(
+                {"url": z_ok.as_uri(), "size": len(ok_bytes), "sha256": ok_sha},
+                dst,
+                em,
+                label_prefix="Test LLVM",
+            )
+            self.assertEqual((dst / "bin" / "clang.exe").read_bytes(), b"fake-clang")
+            self.assertEqual((dst / ".toolchain.stamp").read_text(encoding="utf-8").strip(), ok_sha)
+
+            # Wrong SHA-256 must be rejected before extraction
+            with self.assertRaises(RuntimeError):
+                ob.download_and_extract_tool(
+                    {"url": z_ok.as_uri(), "size": len(ok_bytes), "sha256": "0" * 64},
+                    root / "out" / "bad_sha",
+                    em,
+                )
+
+            # Zip-slip traversal entry must be rejected
+            z_bad = root / "evil.zip"
+            with zipfile.ZipFile(z_bad, "w") as zf:
+                zf.writestr("../escape.txt", b"nope")
+            bad_bytes = z_bad.read_bytes()
+            with self.assertRaises(RuntimeError):
+                ob.download_and_extract_tool(
+                    {"url": z_bad.as_uri(), "size": len(bad_bytes), "sha256": hashlib.sha256(bad_bytes).hexdigest()},
+                    root / "out" / "evil",
+                    em,
+                )
+
     def test_strip_constructor(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "in.c"
@@ -119,6 +162,25 @@ class TestOveredvBuilder(unittest.TestCase):
             self.assertFalse(info["disc"]["ok"])
             self.assertIn("BLES01440", info["disc"]["message"])
             self.assertFalse(info["can_build"])
+
+    def test_pack_llvm_rejects_escaping_symlinks(self):
+        import io
+        import tarfile
+        import pack_llvm
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for label, target in (("abs", "/etc/hostname"), ("rel", "../../../etc/passwd")):
+                tar_p = root / f"bad_{label}.tar.xz"
+                with tarfile.open(tar_p, "w:xz") as tf:
+                    ti = tarfile.TarInfo("llvm-22.1.8/bin/clang")
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = target
+                    tf.addfile(ti)
+                stage = root / f"stage_{label}"
+                stage.mkdir()
+                with self.assertRaises(RuntimeError):
+                    pack_llvm.extract_linux(tar_p, 22, stage, [])
 
 
 if __name__ == "__main__":

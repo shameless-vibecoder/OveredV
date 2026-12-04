@@ -1,0 +1,512 @@
+name: Build & Publish OveredV Release (Linux + Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish (e.g. v0.1.0-alpha)'
+        required: true
+        default: 'v0.1.0-alpha'
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: true
+        default: true
+        type: boolean
+      publish:
+        description: 'Publish to GitHub Releases (off: build & verify artifacts only)'
+        required: true
+        default: true
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  PS3RECOMP_COMMIT: '9ff4bd239f6c22ec03efc3fc0de52993ded21fbc'
+  VULKAN_HEADERS_VERSION: 'v1.3.275'
+  VULKAN_HEADERS_SHA: '217e93c664ec6704ec2d8c36fa116c1a4a1e2d40'
+  VKD3D_VERSION: '2.1'
+  VKD3D_SHA256: '7510146aff2adfb4ae07ab890701a607e5ff7c66e57100cfc9f630ec92eeda6a'
+  FFMPEG_VERSION: '8.1.3'
+  FFMPEG_SIZE: '11732036'
+  FFMPEG_SHA256: '7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3'
+  SDL2_VERSION: '2.32.8'
+  SDL2_WIN_SIZE: '6184152'
+  SDL2_WIN_SHA256: 'a16e5f0e5de87a804e3c240a7d92aca0318fda176b22d95550c6512fc4f18172'
+
+jobs:
+  build-linux:
+    name: Build Universal Linux AppImage (ubuntu-22.04, glibc 2.35)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      DEPS_DIR: ${{ github.workspace }}/.ci-cache/vkd3d
+      FFMPEG_DIR: ${{ github.workspace }}/.ci-cache/ffmpeg
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld cmake ninja-build pkg-config libsdl2-dev \
+            glslang-dev glslang-tools spirv-tools spirv-headers \
+            bison flex libjson-perl nasm desktop-file-utils libfuse2 \
+            curl ca-certificates git python3 xz-utils
+
+      - name: Restore vkd3d + Vulkan Headers cache
+        id: vkd3d-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DEPS_DIR }}
+          key: overedv-vkd3d-${{ env.VKD3D_VERSION }}-vk-${{ env.VULKAN_HEADERS_VERSION }}-ubuntu-22.04-v1
+
+      - name: Build vkd3d 2.1 + Vulkan Headers v1.3.275
+        if: steps.vkd3d-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$DEPS_DIR/include"
+          git clone --depth 1 --branch "$VULKAN_HEADERS_VERSION" \
+            https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan-headers"
+          test "$(git -C "$RUNNER_TEMP/vulkan-headers" rev-parse HEAD)" = "$VULKAN_HEADERS_SHA"
+          cp -r "$RUNNER_TEMP/vulkan-headers/include/vulkan" \
+                "$RUNNER_TEMP/vulkan-headers/include/vk_video" \
+                "$DEPS_DIR/include/"
+          rm -rf "$RUNNER_TEMP/vulkan-headers"
+
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -O "https://dl.winehq.org/vkd3d/source/vkd3d-$VKD3D_VERSION.tar.xz"
+          echo "$VKD3D_SHA256  vkd3d-$VKD3D_VERSION.tar.xz" | sha256sum -c -
+          tar xf "vkd3d-$VKD3D_VERSION.tar.xz"
+          cd "vkd3d-$VKD3D_VERSION"
+          ./configure -q --prefix="$DEPS_DIR" --disable-doxygen-doc CPPFLAGS="-I$DEPS_DIR/include"
+          make -s -j"$(nproc)"
+          make -s install
+          mkdir -p "$DEPS_DIR/share/licenses/vkd3d"
+          cp LICENSE COPYING AUTHORS "$DEPS_DIR/share/licenses/vkd3d/"
+          {
+            echo "vkd3d $VKD3D_VERSION, unchanged, LGPL 2.1 or later."
+            echo "Source: https://dl.winehq.org/vkd3d/source/vkd3d-$VKD3D_VERSION.tar.xz (SHA-256 $VKD3D_SHA256)"
+          } > "$DEPS_DIR/share/licenses/vkd3d/README.txt"
+
+      - name: Restore minimal LGPL FFmpeg cache
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.FFMPEG_DIR }}
+          key: overedv-ffmpeg-${{ env.FFMPEG_SHA256 }}-mpeg2-ubuntu-22.04-v1
+
+      - name: Build minimal LGPL MPEG-2 FFmpeg (libavcodec + libavutil)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -o ffmpeg.tar.xz \
+            "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz"
+          test "$(stat -c %s ffmpeg.tar.xz)" = "$FFMPEG_SIZE"
+          echo "$FFMPEG_SHA256  ffmpeg.tar.xz" | sha256sum -c -
+          tar xf ffmpeg.tar.xz
+          cd "ffmpeg-$FFMPEG_VERSION"
+          opts=(
+            --enable-shared --disable-static --disable-programs --disable-doc
+            --disable-autodetect --disable-network --disable-everything
+            --disable-avdevice --disable-avformat --disable-avfilter
+            --disable-swscale --disable-swresample
+            --enable-decoder=mpeg2video --enable-parser=mpegvideo
+          )
+          ./configure --prefix="$FFMPEG_DIR" "${opts[@]}" | tee configure.txt
+          grep -qx 'License: LGPL version 2.1 or later' configure.txt
+          make -s -j"$(nproc)"
+          make -s install
+          mkdir -p "$FFMPEG_DIR/share/licenses/ffmpeg"
+          cp COPYING.LGPLv2.1 LICENSE.md CREDITS "$FFMPEG_DIR/share/licenses/ffmpeg/"
+          {
+            echo "FFmpeg $FFMPEG_VERSION, unchanged: libavcodec + libavutil (MPEG-2 video only), LGPL 2.1 or later."
+            echo "Source: https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz (SHA-256 $FFMPEG_SHA256)"
+            echo "Configured with: ./configure ${opts[*]}"
+          } > "$FFMPEG_DIR/share/licenses/ffmpeg/README.txt"
+
+      - name: Clone & patch pinned ps3recomp
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
+          bash scripts/apply_patches.sh ps3recomp
+
+      - name: Build clean-room split host & Setup Wizard
+        run: |
+          set -euo pipefail
+          PKG_CONFIG_PATH="$DEPS_DIR/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+            cmake -S port -B work/build_host -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER=clang \
+              -DCMAKE_CXX_COMPILER=clang++ \
+              -DPS3RECOMP_DIR="$PWD/ps3recomp" \
+              -DOVEREDV_SPLIT=ON \
+              -DPS3RECOMP_RSX_D3D12_VKD3D=ON \
+              -DPS3RECOMP_RSX_VULKAN=ON \
+              -DPS3RECOMP_FFMPEG_RUNTIME=ON \
+              -DPS3RECOMP_FFMPEG_INCLUDE_DIR="$FFMPEG_DIR/include" \
+              -DPS3RECOMP_VULKAN_INCLUDE_DIR="$DEPS_DIR/include"
+          cmake --build work/build_host --target OveredV overedv-setup -j "$(nproc)"
+
+      - name: Package & verify OveredV-x86_64.AppImage
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          LD_LIBRARY_PATH="$DEPS_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          OVEREDV_BUNDLE_FFMPEG_DIR="$FFMPEG_DIR/lib" \
+          OVEREDV_BUNDLE_LICENSES_DIRS="$FFMPEG_DIR/share/licenses/ffmpeg:$DEPS_DIR/share/licenses/vkd3d" \
+            ./scripts/build_appimage.sh \
+              --host-build work/build_host \
+              --out dist/OveredV-x86_64.AppImage
+
+          # Verify glibc floor <= 2.35 and bundled MPEG-2 FFmpeg libs
+          python3 -B - work/AppDir <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          appdir = Path(sys.argv[1])
+          libs = list((appdir / "usr/lib").glob("*.so*"))
+          names = {p.name for p in libs}
+          assert any(n.startswith("libavcodec.so.") for n in names), f"Missing bundled libavcodec: {names}"
+          assert any(n.startswith("libavutil.so.") for n in names), f"Missing bundled libavutil: {names}"
+          assert any(n.startswith("libvkd3d.so.") for n in names), f"Missing bundled libvkd3d: {names}"
+          assert any(n.startswith("libSDL2") for n in names), f"Missing bundled libSDL2: {names}"
+
+          files = [appdir / "usr/bin/OveredV", appdir / "usr/bin/overedv-setup"] + libs
+          max_ver = (0, 0, 0)
+          for f in files:
+              out = subprocess.run(["readelf", "-V", str(f)], capture_output=True, text=True, check=True).stdout
+              for m in re.finditer(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", out):
+                  v = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+                  if v > max_ver:
+                      max_ver = v
+          print(f"Verified AppImage max GLIBC floor: {max_ver[0]}.{max_ver[1]}.{max_ver[2]}")
+          assert max_ver <= (2, 35, 99), f"GLIBC floor too new for universal portability: {max_ver}"
+          PY
+
+          # Headless smoke test of bundled Setup Wizard inside AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software \
+            ./dist/OveredV-x86_64.AppImage --setup --screenshot /tmp/ci_linux_wiz.bmp
+          test -s /tmp/ci_linux_wiz.bmp
+          ls -lh dist/OveredV-x86_64.AppImage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/OveredV-x86_64.AppImage
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Standalone Bundle (OveredV-win64.zip)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Shell
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Verify clang-cl, ninja, and Python
+        run: |
+          $ErrorActionPreference = "Stop"
+          clang-cl --version
+          ninja --version
+          python --version
+
+      - name: Download & verify official SDL2 VC package
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "SDL2-devel-$env:SDL2_VERSION-VC.zip"
+          $url = "https://github.com/libsdl-org/SDL/releases/download/release-$env:SDL2_VERSION/SDL2-devel-$env:SDL2_VERSION-VC.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $len = (Get-Item $zip).Length
+          if ($len -ne [int64]$env:SDL2_WIN_SIZE) { throw "SDL2 zip size mismatch: $len" }
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($hash -ne $env:SDL2_WIN_SHA256) { throw "SDL2 zip SHA-256 mismatch: $hash" }
+          $dst = Join-Path $env:RUNNER_TEMP "sdl2"
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $sdlRoot = Join-Path $dst "SDL2-$env:SDL2_VERSION"
+          if (-not (Test-Path (Join-Path $sdlRoot "lib\x64\SDL2.dll"))) { throw "SDL2.dll missing in $sdlRoot" }
+          "SDL2_ROOT=$sdlRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Generate clean-room stark ACV 'V' Windows icon (port/overedv.ico)
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import struct, sys, zlib
+
+          out_path = sys.argv[1]
+          W = H = 256
+          px = bytearray(W * H * 4)
+          V_POLY = [
+              (28.0, 28.0), (66.0, 28.0), (128.0, 153.0),
+              (190.0, 28.0), (228.0, 28.0), (128.0, 228.0),
+          ]
+          def in_poly(x, y):
+              inside = False
+              j = len(V_POLY) - 1
+              for i, (xi, yi) in enumerate(V_POLY):
+                  xj, yj = V_POLY[j]
+                  if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi) + xi):
+                      inside = not inside
+                  j = i
+              return inside
+          OFFS = (0.125, 0.375, 0.625, 0.875)
+          for y in range(H):
+              t_v = max(0.0, min(1.0, (y - 28.0) / 200.0))
+              fg = int(round(238.0 - 14.0 * t_v))
+              row_off = y * W * 4
+              for x in range(W):
+                  hits = 0
+                  if 26 <= x <= 230 and 26 <= y <= 230:
+                      for sy in OFFS:
+                          for sx in OFFS:
+                              if in_poly(x + sx, y + sy):
+                                  hits += 1
+                  i = row_off + x * 4
+                  v = 0 if hits == 0 else (fg if hits == 16 else int(round(fg * hits / 16.0)))
+                  px[i] = px[i + 1] = px[i + 2] = v
+                  px[i + 3] = 255
+          def chunk(tag, data):
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+          raw_rows = b"".join(b"\x00" + bytes(px[y * W * 4:(y + 1) * W * 4]) for y in range(H))
+          ihdr = struct.pack(">IIBBBBB", W, H, 8, 6, 0, 0, 0)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw_rows, 9)) + chunk(b"IEND", b"")
+          ico_hdr = struct.pack("<HHH", 0, 1, 1)
+          ico_dir = struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(png), 6 + 16)
+          with open(out_path, "wb") as f:
+              f.write(ico_hdr + ico_dir + png)
+          print(f"Generated {out_path} ({len(ico_hdr + ico_dir + png)} bytes)")
+          '@ | python -B - port/overedv.ico
+          if ($LASTEXITCODE -ne 0) { throw "Failed to generate port/overedv.ico" }
+
+      - name: Clone & patch pinned ps3recomp
+        run: |
+          $ErrorActionPreference = "Stop"
+          git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
+          if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+          git -C ps3recomp checkout --force $env:PS3RECOMP_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+          python -B scripts/acv_setup.py --apply-patches-only
+          if ($LASTEXITCODE -ne 0) { throw "apply-patches failed" }
+
+      - name: Build clean-room Windows split host & Setup Wizard (static CRT /MT)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repo = (Get-Location).Path
+          cmake -S port -B work/build_host -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=clang-cl `
+            -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            -DPS3RECOMP_STATIC_CRT=ON `
+            -DPS3RECOMP_DIR="$repo\ps3recomp" `
+            -DOVEREDV_SPLIT=ON `
+            -DCMAKE_PREFIX_PATH="$env:SDL2_ROOT" `
+            -DSDL2_DIR="$env:SDL2_ROOT\cmake"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+          cmake --build work/build_host --target OveredV overedv-setup -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+
+      - name: Stage, verify clean-room & pack OveredV-win64.zip
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "dist\OveredV"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist
+          New-Item -ItemType Directory -Force "$stage\bin", "$stage\scripts", "$stage\port", "$stage\ps3recomp", "$stage\licenses\SDL2" | Out-Null
+
+          # Top-level double-click launcher (overedv-setup.exe -> OveredV.exe)
+          Copy-Item work\build_host\overedv-setup.exe "$stage\OveredV.exe"
+          Copy-Item "$env:SDL2_ROOT\lib\x64\SDL2.dll" "$stage\SDL2.dll"
+          if (Test-Path "$env:SDL2_ROOT\COPYING.txt") { Copy-Item "$env:SDL2_ROOT\COPYING.txt" "$stage\licenses\SDL2\" }
+
+          # Clean-room split host + auto-downloaded LGPL MPEG-2 FFmpeg DLLs
+          Copy-Item work\build_host\OveredV.exe "$stage\bin\OveredV-Host.exe"
+          $ffBin = "work\build_host\ffmpeg-win64\bin"
+          if (Test-Path $ffBin) {
+            Copy-Item "$ffBin\avcodec-*.dll", "$ffBin\avutil-*.dll" "$stage\bin\"
+            if (Test-Path "work\build_host\ffmpeg-win64\share\licenses\ffmpeg") {
+              Copy-Item -Recurse "work\build_host\ffmpeg-win64\share\licenses\ffmpeg" "$stage\licenses\ffmpeg"
+            }
+          }
+
+          # Clean-room scripts, glue & ps3recomp lifters/headers
+          foreach ($f in @("overedv_builder.py","acv_setup.py","build_spu_jobs.py","gen_prx_glue.py","rap2rifkey.py","spu_table.json","toolchain.json")) {
+            Copy-Item "scripts\$f" "$stage\scripts\$f"
+          }
+          foreach ($f in @("acv_game_calls.h","acv_game_module.cpp","acv_spu_hooks.c","acv_edge_hooks.c")) {
+            Copy-Item "port\$f" "$stage\port\$f"
+          }
+          @'
+          import shutil, sys
+          from pathlib import Path
+          src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+          def copy_rel(rel: Path):
+              t = dst / rel
+              t.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(src / rel, t)
+          for p in sorted((src / "tools").rglob("*.py")):
+              rel = p.relative_to(src)
+              if "__pycache__" in rel.parts or any(x in rel.parts for x in ("regress","harness","compare","ghidra","rpcs3_probe")):
+                  continue
+              if p.name.startswith("test_"):
+                  continue
+              copy_rel(rel)
+          if (src / "tools/nid_from_protos.json").is_file():
+              copy_rel(Path("tools/nid_from_protos.json"))
+          for b in ("include", "runtime"):
+              for p in sorted((src / b).rglob("*.h")):
+                  rel = p.relative_to(src)
+                  if "tests" not in rel.parts:
+                      copy_rel(rel)
+          for rel_s in ("runtime/ppu/game_module.c", "runtime/ppu/game_libc.c", "runtime/ppu/game_libc_kernel32.def"):
+              if (src / rel_s).is_file():
+                  copy_rel(Path(rel_s))
+          '@ | python -B - ps3recomp "$stage\ps3recomp"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to stage ps3recomp clean-room toolkit" }
+
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md "$stage\"
+          @'
+          OveredV - Armored Core V (BLUS30516 v01.03) Static Recompilation
+          ================================================================
+
+          HOW TO PLAY (Windows 10 / 11, x64):
+            1. Extract this entire zip folder somewhere writable (e.g. C:\Games\OveredV).
+            2. Double-click OveredV.exe.
+            3. Follow the on-screen Setup Wizard to point at your own PS3 copy of
+               Armored Core V (BLUS30516) + Update 01.03 + PS3 firmware.
+               (No Python or C++ compiler install needed - OveredV downloads portable
+               build tools automatically on first run.)
+            4. Click "LAUNCH OVEREDV". Every launch after that opens the game directly.
+
+          TIPS:
+            - Press F1 in-game to change resolution (720p-4K), AA, upscaling, and controls.
+            - To re-open the Setup Wizard later, run: OveredV.exe --setup
+            - For portable saves/data beside the exe, create an empty "portable.txt" here.
+            - Game log (if needed for troubleshooting): %LOCALAPPDATA%\OveredV\overedv.log
+          '@ | Set-Content -Path "$stage\README.txt" -Encoding utf8
+
+          # Clean-room verification (zero game/firmware files, host binary size check)
+          @'
+          import sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          forbidden_ext = {".elf", ".bin", ".prx", ".sprx", ".rap", ".sfo", ".edat", ".sdat", ".o", ".obj", ".so"}
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
+              if p.name.lower().startswith("overedv_game.") or p.suffix.lower() in forbidden_ext:
+                  sys.exit(f"Clean-room violation in Windows bundle: {p}")
+          host = root / "bin/OveredV-Host.exe"
+          mb = host.stat().st_size / (1024 * 1024)
+          assert mb < 32.0, f"OveredV-Host.exe too large ({mb:.1f} MB) - looks monolithic!"
+          assert (root / "OveredV.exe").is_file()
+          assert (root / "SDL2.dll").is_file()
+          assert list((root / "bin").glob("avcodec-*.dll")), "Missing bundled FFmpeg avcodec DLL!"
+          assert list((root / "bin").glob("avutil-*.dll")), "Missing bundled FFmpeg avutil DLL!"
+          print(f"Verified Windows clean-room bundle: OveredV-Host.exe = {mb:.2f} MB")
+          '@ | python -B - "$stage"
+          if ($LASTEXITCODE -ne 0) { throw "Windows clean-room verification failed" }
+
+          # Smoke-test OveredV.exe --setup --screenshot headless (Start-Process -Wait for GUI subsystem exe)
+          $env:SDL_VIDEODRIVER = "dummy"
+          $env:SDL_RENDER_DRIVER = "software"
+          $wizBmp = Join-Path $env:RUNNER_TEMP "ci_win_wiz.bmp"
+          $proc = Start-Process -FilePath "$stage\OveredV.exe" `
+            -ArgumentList "--setup", "--screenshot", $wizBmp `
+            -NoNewWindow -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "OveredV.exe setup smoke test failed ($($proc.ExitCode))" }
+          if (-not (Test-Path $wizBmp) -or (Get-Item $wizBmp).Length -eq 0) { throw "Setup screenshot not created" }
+
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\OveredV-win64.zip" -CompressionLevel Optimal
+          Get-Item dist\OveredV-win64.zip | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/OveredV-win64.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+          IS_PRE: ${{ github.event_name == 'push' && 'true' || inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum OveredV-x86_64.AppImage OveredV-win64.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          cat > release_notes.md <<'NOTES'
+          ## OveredV — Armored Core V Static Recompilation (Alpha)
+
+          Play **Armored Core V** (`BLUS30516` US v01.03) natively on Linux and Windows — **no Python, compiler, or terminal setup required.**
+
+          ### Downloads
+          - **Linux (x86-64, Ubuntu 22.04+ / Steam Deck / Fedora / Arch / Bazzite):** Download **`OveredV-x86_64.AppImage`**, mark executable (`chmod +x` or right-click -> Properties -> Executable), and double-click it.
+          - **Windows 10 / 11 (x64, DirectX 12):** Download **`OveredV-win64.zip`**, extract it, and double-click **`OveredV.exe`**.
+
+          ### First-Time Setup
+          1. Launch OveredV — the built-in graphical **Setup Wizard** opens automatically.
+          2. Point it at your own legally dumped PS3 copy of **Armored Core V (`BLUS30516`)**, **Update `01.03`**, and **PS3 firmware** (auto-detected automatically if you already have RPCS3 installed).
+          3. Click **Start Setup & Build** — OveredV downloads portable build tools automatically if needed, compiles your local game module, and launches straight into the game.
+          4. Every launch after that skips setup and boots straight into Armored Core V (pass `--setup` anytime to re-open the wizard).
+
+          ### Clean-Room Notice
+          These release binaries contain **zero copyrighted game files, game code, encryption keys, or Sony PS3 firmware**.
+          NOTES
+
+          # Verify an existing tag points at the exact built commit ($GITHUB_SHA)
+          if tag_obj=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$REL_TAG" 2>/dev/null); then
+            obj_type=$(printf '%s' "$tag_obj" | python3 -B -c "import json,sys; d=json.load(sys.stdin); print(d['object']['type'])")
+            obj_sha=$(printf '%s' "$tag_obj" | python3 -B -c "import json,sys; d=json.load(sys.stdin); print(d['object']['sha'])")
+            if [ "$obj_type" = "tag" ]; then
+              obj_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$obj_sha" --jq '.object.sha')
+            fi
+            if [ "$obj_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag $REL_TAG points to $obj_sha, not built commit $GITHUB_SHA. Refusing to mismatch binaries and source tag."
+              exit 1
+            fi
+          fi
+
+          if gh release view "$REL_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" \
+              OveredV-x86_64.AppImage OveredV-win64.zip SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$REL_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release_notes.md
+          else
+            PRE_FLAG=""
+            if [ "$IS_PRE" = "true" ]; then PRE_FLAG="--prerelease"; fi
+            gh release create "$REL_TAG" \
+              OveredV-x86_64.AppImage OveredV-win64.zip SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "OveredV $REL_TAG" \
+              --notes-file release_notes.md \
+              $PRE_FLAG
+          fi

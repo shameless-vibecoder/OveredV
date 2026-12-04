@@ -18,16 +18,17 @@ You need your own copy of the **US PlayStation 3 version (`BLUS30516`) with Upda
 
 ## How to Play
 
-**OveredV bundles the graphical Setup Wizard, recompiler, and game launcher into one AppImage.**
+**No terminal, Python, or C++ compiler install required.** OveredV bundles the graphical Setup Wizard, recompiler, and game launcher into one download, and automatically fetches portable build tools on first run if needed.
 
-1. Download **`OveredV-x86_64.AppImage`** (Linux) or build it locally (see below).
-2. Double-click **`OveredV-x86_64.AppImage`**.
-3. On first launch, the built-in **Setup Wizard** opens:
+- **Linux (Ubuntu 22.04+, Steam Deck, Fedora, Arch, Bazzite):** Download **`OveredV-x86_64.AppImage`** from [Releases](https://github.com/shameless-vibecoder/OveredV/releases), make it executable, and double-click it.
+- **Windows 10 / 11 (x64, DirectX 12):** Download **`OveredV-win64.zip`** from [Releases](https://github.com/shameless-vibecoder/OveredV/releases), extract it, and double-click **`OveredV.exe`**.
+
+1. On first launch, the built-in **Setup Wizard** opens:
    - Automatically finds your *Armored Core V* (`BLUS30516` v01.03) dump, PS3 firmware (`libsre` / `libspurs_jq`), and RPCS3 install if you have one (and can import your RPCS3 save).
-   - Decrypts your copy using your own RPCS3 (or accepts files you already decrypted), recompiles the game locally on your PC, and shows a live progress bar.
-4. Click **Launch OveredV**. Every time you open OveredV after that, it boots straight into the game.
+   - Decrypts your copy using your own RPCS3 (or accepts files you already decrypted), downloads portable build tools automatically if not installed, compiles your local game module, and shows a live progress bar.
+2. Click **Launch OveredV**. Every time you open OveredV after that, it boots straight into the game.
 
-*(To re-open the setup wizard later, run `./OveredV-x86_64.AppImage --setup`.)*
+*(To re-open the setup wizard later, run OveredV with `--setup`.)*
 
 ## Features
 
@@ -50,12 +51,7 @@ Press **`F1`** in-game at any time to adjust settings live.
 - Your own legally dumped PS3 copy of *Armored Core V* (**`BLUS30516`** US) + **Update `01.03`**.
 - PS3 firmware modules **`libsre.sprx`** and **`libspurs_jq.sprx`** (automatically found if you have RPCS3 with PS3 firmware installed).
 - **RPCS3** (used once during setup to decrypt your files), or already-decrypted `EBOOT.elf` + `.prx` files.
-- **One-time local build tools:** `python3`, `clang`, and `lld` (no CMake, Ninja, or libc/SDK headers needed on your PC — the Setup Wizard compiles a freestanding game module):
-  - Arch / CachyOS: `sudo pacman -S python clang lld`
-  - Ubuntu / Debian: `sudo apt install python3 clang lld`
-  - Fedora: `sudo dnf install python3 clang lld`
-  - Windows: [Python 3](https://www.python.org/downloads/) + [LLVM (clang-cl + lld-link)](https://releases.llvm.org/)
-- A 64-bit x86-64 Linux (Vulkan GPU) or Windows 10/11 (DirectX 12 GPU) PC with SSE4.1.
+- A 64-bit x86-64 Linux (Vulkan GPU) or Windows 10/11 (DirectX 12 GPU) PC with SSE4.1 (and an internet connection on first run if portable build tools need to be fetched).
 
 ## Building from Source & Utilities
 
