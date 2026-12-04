@@ -1,0 +1,148 @@
+name: Build Stripped LLVM Toolchain Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub release tag to publish stripped LLVM archives to'
+        required: true
+        default: 'toolchain-llvm-22.1.8'
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  LLVM_VERSION: 22.1.8
+  PKG_VERSION: 22.1.8-1
+  WINDOWS_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/clang%2Bllvm-22.1.8-x86_64-pc-windows-msvc.tar.xz
+  WINDOWS_SHA256: d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234
+  LINUX_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-Linux-X64.tar.xz
+  LINUX_SHA256: df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384
+  LICENSE_LLVM_URL: https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/llvm/LICENSE.TXT
+  LICENSE_CLANG_URL: https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/clang/LICENSE.TXT
+  LICENSE_LLD_URL: https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/lld/LICENSE.TXT
+  LIBXML2_URL: https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.14.tar.xz
+  LIBXML2_SHA256: 60d74a257d1ccec0475e749cba2f21559e48139efba6ff28224357c7c798dfee
+
+jobs:
+  pack-windows:
+    name: Pack stripped LLVM (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download official LLVM 22.1.8 Windows archive & licenses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path work\licenses, dist | Out-Null
+          curl.exe -fL --retry 3 -o work\llvm-win64.tar.xz "$env:WINDOWS_URL"
+          curl.exe -fL --retry 3 -o work\licenses\LLVM-LICENSE.TXT "$env:LICENSE_LLVM_URL"
+          curl.exe -fL --retry 3 -o work\licenses\CLANG-LICENSE.TXT "$env:LICENSE_CLANG_URL"
+          curl.exe -fL --retry 3 -o work\licenses\LLD-LICENSE.TXT "$env:LICENSE_LLD_URL"
+
+      - name: Strip, pack LZMA zip, and smoke-test freestanding DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/${{ github.repository }}/releases/download/${{ inputs.release_tag }}/llvm-win64-$env:PKG_VERSION.zip"
+          python -B scripts/pack_llvm.py pack `
+            --system windows `
+            --archive work\llvm-win64.tar.xz `
+            --source-sha256 "$env:WINDOWS_SHA256" `
+            --llvm-version "$env:LLVM_VERSION" `
+            --name llvm-win64 `
+            --version "$env:PKG_VERSION" `
+            --licenses work\licenses `
+            --url "$url" `
+            --out dist
+          python -B -c "import zipfile; zipfile.ZipFile('dist/llvm-win64-$env:PKG_VERSION.zip').extractall('work/unpacked')"
+          python -B scripts/pack_llvm.py smoke --tools work\unpacked --work work\smoke
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llvm-win64
+          path: dist/*
+
+  pack-linux:
+    name: Pack stripped LLVM (Linux x64, glibc 2.35)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download official LLVM 22.1.8 Linux archive & licenses
+        run: |
+          set -euo pipefail
+          mkdir -p work/licenses dist
+          curl -fL --retry 3 -o work/llvm-linux.tar.xz "$LINUX_URL"
+          curl -fL --retry 3 -o work/licenses/LLVM-LICENSE.TXT "$LICENSE_LLVM_URL"
+          curl -fL --retry 3 -o work/licenses/CLANG-LICENSE.TXT "$LICENSE_CLANG_URL"
+          curl -fL --retry 3 -o work/licenses/LLD-LICENSE.TXT "$LICENSE_LLD_URL"
+
+      - name: Build minimal glibc-only libxml2.so.2, pack tar.xz, and smoke-test freestanding .so
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o work/libxml2.tar.xz "$LIBXML2_URL"
+          echo "${LIBXML2_SHA256}  work/libxml2.tar.xz" | sha256sum -c -
+          tar -xJf work/libxml2.tar.xz -C work
+          (
+            cd work/libxml2-2.9.14
+            ./configure --disable-static --enable-shared \
+              --without-python --without-lzma --without-icu --without-zlib \
+              --without-ftp --without-http --without-html --without-catalog
+            make -j"$(nproc)" libxml2.la
+          )
+          cp work/libxml2-2.9.14/Copyright work/licenses/LIBXML2-LICENSE.TXT
+          XML2_SO="$(readlink -f work/libxml2-2.9.14/.libs/libxml2.so.2)"
+          URL="https://github.com/${{ github.repository }}/releases/download/${{ inputs.release_tag }}/llvm-linux-x64-${PKG_VERSION}.tar.xz"
+          python3 -B scripts/pack_llvm.py pack \
+            --system linux \
+            --archive work/llvm-linux.tar.xz \
+            --source-sha256 "$LINUX_SHA256" \
+            --llvm-version "$LLVM_VERSION" \
+            --name llvm-linux-x64 \
+            --version "$PKG_VERSION" \
+            --licenses work/licenses \
+            --url "$URL" \
+            --extra "lib/libxml2.so.2=$XML2_SO" \
+            --out dist
+          mkdir -p work/unpacked
+          tar -xJf "dist/llvm-linux-x64-${PKG_VERSION}.tar.xz" -C work/unpacked
+          LD_LIBRARY_PATH="$PWD/work/unpacked/lib" ldd work/unpacked/bin/clang work/unpacked/bin/ld.lld
+          python3 -B scripts/pack_llvm.py smoke --tools work/unpacked --work work/smoke
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llvm-linux-x64
+          path: dist/*
+
+  publish:
+    name: Publish toolchain GitHub Release
+    needs: [pack-windows, pack-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create or update GitHub release with stripped LLVM archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "Portable LLVM ${LLVM_VERSION} Toolchain (OveredV Setup Auto-Download)" \
+              --notes "Stripped, SHA-256-verified portable LLVM ${LLVM_VERSION} archives (clang + lld + built-in headers only) auto-downloaded by the OveredV Setup Wizard on first run so players do not need to install any compiler."
+          fi
+          gh release upload "$TAG" \
+            artifacts/llvm-win64/* \
+            artifacts/llvm-linux-x64/* \
+            --repo "${{ github.repository }}" \
+            --clobber
+          echo "=== Published Toolchain Manifests ==="
+          cat artifacts/llvm-win64/*.json
+          cat artifacts/llvm-linux-x64/*.json
