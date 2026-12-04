@@ -264,11 +264,11 @@ def apply_patches_python(root: Path, expected_commit: str) -> None:
     if not patches:
         raise RuntimeError("No patches found")
     if expected_commit:
-        subprocess.run(["git", "-C", str(checkout), "checkout", expected_commit], check=True)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "-C", str(checkout), "checkout", expected_commit], check=True)
     for patch in patches:
         print(f"Applying {patch.name}", flush=True)
-        subprocess.run(["git", "-C", str(checkout), "apply", "--check", str(patch)], check=True)
-        subprocess.run(["git", "-C", str(checkout), "apply", str(patch)], check=True)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "-C", str(checkout), "apply", "--check", str(patch)], check=True)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "-C", str(checkout), "apply", str(patch)], check=True)
 
 
 def build_pipeline_commands(root: Path, jobs: int, apply_patches: bool) -> list:

@@ -53,7 +53,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld cmake ninja-build pkg-config libsdl2-dev \
+            clang lld cmake ninja-build pkg-config libsdl2-dev libvulkan-dev \
             glslang-dev glslang-tools spirv-tools spirv-headers \
             bison flex libjson-perl nasm desktop-file-utils libfuse2 \
             curl ca-certificates git python3 xz-utils
@@ -291,8 +291,9 @@ jobs:
       - name: Clone & patch pinned ps3recomp
         run: |
           $ErrorActionPreference = "Stop"
-          git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
+          git clone -c core.autocrlf=false --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
           if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+          git -C ps3recomp config core.autocrlf false
           git -C ps3recomp checkout --force $env:PS3RECOMP_COMMIT
           if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
           python -B scripts/acv_setup.py --apply-patches-only
