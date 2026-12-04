@@ -74,17 +74,263 @@ class TestOveredvBuilder(unittest.TestCase):
             parsed = ob.parse_env_file(env_p)
             self.assertEqual(parsed, src)
 
-    def test_firmware_hash_mismatch_rejected(self):
+    def test_firmware_prx_validation_and_multi_fw_support(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            fw = root / "fw"
-            fw.mkdir()
-            # Valid ELF magic but wrong content/size -> must be rejected by hash verification
-            (fw / "libsre.prx").write_bytes(b"\x7fELF" + b"\x00" * 64)
-            (fw / "libspurs_jq.prx").write_bytes(b"\x7fELF" + b"\x00" * 64)
-            info = ob.scan_environment(root / "data", ROOT, firmware_dir=str(fw))
-            self.assertFalse(info["firmware"]["ok"])
-            self.assertIn("mismatch", info["firmware"]["message"].lower())
+            fw_bad = root / "fw_bad"
+            fw_bad.mkdir()
+            # Valid ELF magic but truncated / wrong e_type+e_machine -> rejected
+            (fw_bad / "libsre.prx").write_bytes(b"\x7fELF" + b"\x00" * 64)
+            (fw_bad / "libspurs_jq.prx").write_bytes(b"\x7fELF" + b"\x00" * 64)
+            info_bad = ob.scan_environment(root / "data1", ROOT, firmware_dir=str(fw_bad))
+            self.assertFalse(info_bad["firmware"]["ok"])
+            self.assertIn("invalid", info_bad["firmware"]["message"].lower())
+
+            # Build structurally valid 64-bit BE PPC64 PS3 PRX (PT_LOAD + PT_SCE_PPURELA)
+            def _make_prx(
+                fill: bytes,
+                *,
+                e_type: int = 0xFFA4,
+                phnum: int = 2,
+                include_rela: bool = True,
+                load_filesz: int = 0x2000,
+                load_memsz: int = 0x2200,
+                load_vaddr: int = 0,
+            ) -> bytes:
+                buf = bytearray(16384)
+                buf[:4] = b"\x7fELF"
+                buf[4] = 2  # ELFCLASS64
+                buf[5] = 2  # ELFDATA2MSB
+                struct.pack_into(">HH", buf, 16, e_type, 0x0015)  # ET_SCE_PRX, EM_PPC64
+                struct.pack_into(">Q", buf, 0x20, 0x40)  # e_phoff
+                struct.pack_into(">HH", buf, 0x36, 0x38, phnum)  # e_phentsize, e_phnum
+                if phnum >= 1:
+                    struct.pack_into(
+                        ">IIQQQQQQ", buf, 0x40,
+                        1, 5, 0x100, load_vaddr, 0x200, load_filesz, load_memsz, 0x1000,
+                    )
+                if phnum >= 2 and include_rela:
+                    struct.pack_into(
+                        ">IIQQQQQQ", buf, 0x40 + 0x38,
+                        0x700000A4, 0, 0x2100, 0, 0, 24 * 4, 0, 4,
+                    )
+                buf[0x200:0x200 + len(fill)] = fill
+                return bytes(buf)
+
+            df = root / "dev_flash"
+            ext = df / "sys" / "external"
+            ext.mkdir(parents=True)
+            vsh = df / "vsh" / "etc"
+            vsh.mkdir(parents=True)
+            (vsh / "version.txt").write_text("release:04.9200:\nbuild:50780:\n", encoding="utf-8")
+            (ext / "libsre.prx").write_bytes(_make_prx(b"FW492_LIBSRE"))
+            (ext / "libspurs_jq.prx").write_bytes(_make_prx(b"FW492_JQ"))
+
+            self.assertEqual(ob.detect_ps3_fw_version(df), "4.92")
+            info_ok = ob.scan_environment(root / "data2", ROOT, firmware_dir=str(df))
+            self.assertTrue(info_ok["firmware"]["ok"])
+            self.assertEqual(info_ok["firmware"]["status"], "decrypted")
+            self.assertIn("4.92", info_ok["firmware"]["message"])
+
+            # Structural rejection cases: ET_EXEC, missing phdrs, missing PPURELA, OOB filesz, excessive memsz
+            bad_cases = {
+                "exec.elf": _make_prx(b"X", e_type=2),
+                "no_phdr.prx": _make_prx(b"X", phnum=0),
+                "no_rela.prx": _make_prx(b"X", phnum=1, include_rela=False),
+                "oob_filesz.prx": _make_prx(b"X", load_filesz=0x8000, load_memsz=0x8000),
+                "huge_memsz.prx": _make_prx(b"X", load_vaddr=0x100000, load_memsz=0x200000),
+            }
+            for fname, blob in bad_cases.items():
+                p = root / fname
+                p.write_bytes(blob)
+                self.assertFalse(ob.is_ps3_prx_elf(p), f"{fname} should have been rejected")
+
+    def test_prx_exports_and_dynamic_jq_pm_extraction(self):
+        from unittest import mock
+        import build_spu_jobs
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            em = ob.Emitter(json_mode=False)
+
+            # 1. validate_lifted_prx_exports accepts complete libsre & libspurs_jq and enforces library ownership
+            sre_map = {f"0x{n:08X}": "0x30001000" for n in ob.REQUIRED_LIBSRE_NIDS}
+            for i in range(25):
+                sre_map[f"0x1000{i:04X}"] = "0x30002000"
+            sre_json = root / "libsre_exports.json"
+            sre_json.write_text(json.dumps({"exports": {"cellSpurs": sre_map}}), encoding="utf-8")
+            ob.validate_lifted_prx_exports("libsre", sre_json)
+
+            jq_map = {f"0x{n:08X}": "0x30201000" for n in ob.REQUIRED_LIBSPURS_JQ_NIDS}
+            for i in range(25):
+                jq_map[f"0x2000{i:04X}"] = "0x30202000"
+            jq_json = root / "libspurs_jq_exports.json"
+            jq_json.write_text(json.dumps({"exports": {"cellSpursJq": jq_map}}), encoding="utf-8")
+            ob.validate_lifted_prx_exports("libspurs_jq", jq_json)
+
+            # Swapped modules must fail
+            with self.assertRaises(RuntimeError):
+                ob.validate_lifted_prx_exports("libsre", jq_json)
+            with self.assertRaises(RuntimeError):
+                ob.validate_lifted_prx_exports("libspurs_jq", sre_json)
+
+            # Required NIDs placed under an unrelated library (while cellSpurs/cellSpursJq only have dummy entries) must fail
+            wrong_lib_sre = root / "wrong_lib_sre.json"
+            wrong_lib_sre.write_text(json.dumps({
+                "exports": {
+                    "cellSpurs": {f"0x1000{i:04X}": "0x30002000" for i in range(25)},
+                    "unrelated": {f"0x{n:08X}": "0x30001000" for n in ob.REQUIRED_LIBSRE_NIDS},
+                }
+            }), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                ob.validate_lifted_prx_exports("libsre", wrong_lib_sre)
+
+            wrong_lib_jq = root / "wrong_lib_jq.json"
+            wrong_lib_jq.write_text(json.dumps({
+                "exports": {
+                    "cellSpursJq": {f"0x2000{i:04X}": "0x30202000" for i in range(25)},
+                    "unrelated": {f"0x{n:08X}": "0x30201000" for n in ob.REQUIRED_LIBSPURS_JQ_NIDS},
+                }
+            }), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                ob.validate_lifted_prx_exports("libspurs_jq", wrong_lib_jq)
+
+            # Removing a single required NID must fail
+            missing_one = dict(sre_map)
+            del missing_one[f"0x{next(iter(ob.REQUIRED_LIBSRE_NIDS)):08X}"]
+            missing_one_p = root / "missing_one.json"
+            missing_one_p.write_text(json.dumps({"exports": {"cellSpurs": missing_one}}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                ob.validate_lifted_prx_exports("libsre", missing_one_p)
+
+            # 2. Dynamic bridge base computation
+            self.assertEqual(ob.compute_prx_bridge_bases(205632, 65536), (0x30040000, 0x30220000))
+            self.assertEqual(ob.compute_prx_bridge_bases(0x51000, 0x25000), (0x30060000, 0x30230000))
+            with self.assertRaises(RuntimeError):
+                ob.compute_prx_bridge_bases(0x200000, 65536)
+            with self.assertRaises(RuntimeError):
+                ob.compute_prx_bridge_bases(205632, 0x200000)
+
+            # 3. extract_jq_pm_from_image Pass 1 (exact), Pass 2 (relocated), second-half change, Pass 3 (descriptor), and corrupt reject
+            pm_payload = b"\x43\x63\xde\x02" + bytes((i * 37) & 0xFF for i in range(31484))
+            pm_fnv = ob._spu_fnv1a64(pm_payload[:16384])
+            pm_sha = hashlib.sha256(pm_payload).hexdigest()
+            table = {
+                "jobs": {
+                    "jq_pm": {
+                        "source_offset": 4096,
+                        "size": 31488,
+                        "fp_bytes": 16384,
+                        "fnv": f"0x{pm_fnv:016X}",
+                        "sha256": pm_sha,
+                    }
+                }
+            }
+
+            # Pass 1: exact offset + exact full SHA-256
+            img1 = bytearray(48 * 1024)
+            img1[4096:4096 + 31488] = pm_payload
+            out1, exact1 = ob.extract_jq_pm_from_image(bytes(img1), table, em)
+            self.assertTrue(exact1)
+            self.assertEqual(out1, pm_payload)
+
+            # Pass 2: relocated to different 128-byte aligned offset (8192) + exact full SHA-256
+            img2 = bytearray(48 * 1024)
+            img2[8192:8192 + 31488] = pm_payload
+            out2, exact2 = ob.extract_jq_pm_from_image(bytes(img2), table, em)
+            self.assertTrue(exact2)
+            self.assertEqual(out2, pm_payload)
+
+            # Regression: same 16 KiB prefix FNV, but tail past 0x4000 changed and enlarged -> MUST use descriptor & exact=False
+            base = 0x30200000
+            img_tail = bytearray(64 * 1024)
+            mod_tail_pm = bytearray(pm_payload + b"\xAB" * 256)  # 31744 bytes
+            mod_tail_pm[0x4600] ^= 0xFF
+            img_tail[4096:4096 + len(mod_tail_pm)] = mod_tail_pm
+            img_tail[0xE000:0xE007] = b"_sreJQ\x00"
+            img_tail[0xE020:0xE029] = b"JobQueue\x00"
+            struct.pack_into(
+                ">IIIII",
+                img_tail,
+                0xE100,
+                base + 0xE000,
+                base + 0xE040,
+                len(mod_tail_pm),
+                base + 4096,
+                base + 0xE020,
+            )
+            out_tail, exact_tail = ob.extract_jq_pm_from_image(bytes(img_tail), table, em, base=base)
+            self.assertFalse(exact_tail)
+            self.assertEqual(out_tail, bytes(mod_tail_pm))
+
+            # Pass 3: modified jq_pm prefix located via Sony _sreJQ/JobQueue descriptor (even with decoy strings)
+            img3 = bytearray(64 * 1024)
+            mod_pm = bytes((i * 19 + 7) & 0xFF for i in range(31376))  # 0x7A90 unaligned -> padded to 31488
+            pm_off = 0x3000
+            img3[pm_off:pm_off + len(mod_pm)] = mod_pm
+            # Place decoy strings before real strings to verify multi-occurrence scanning
+            img3[0x100:0x107] = b"_sreJQ\x00"
+            img3[0x120:0x129] = b"JobQueue\x00"
+            sre_str_off = 0xE000
+            jq_str_off = 0xE020
+            img3[sre_str_off:sre_str_off + 7] = b"_sreJQ\x00"
+            img3[jq_str_off:jq_str_off + 9] = b"JobQueue\x00"
+            desc_off = 0xE100
+            struct.pack_into(
+                ">IIIII",
+                img3,
+                desc_off,
+                base + sre_str_off,
+                base + 0xE040,
+                len(mod_pm),
+                base + pm_off,
+                base + jq_str_off,
+            )
+            out3, exact3 = ob.extract_jq_pm_from_image(bytes(img3), table, em, base=base)
+            self.assertFalse(exact3)
+            self.assertEqual(len(out3), 31488)
+            self.assertEqual(out3[:len(mod_pm)], mod_pm)
+
+            # Corrupt image with neither FNV nor descriptor must raise RuntimeError
+            with self.assertRaises(RuntimeError):
+                ob.extract_jq_pm_from_image(b"\x00" * 65536, table, em)
+
+            # 4. build_spu_jobs.py: absent extra_funcs injects 0x5000,0x5838; explicit "" suppresses it
+            for mode, meta_entry, expect_flag in (
+                ("ref", {"base": "0xA00", "entry": "0xA00", "fp_bytes": 16384}, True),
+                ("alt", {"base": "0xA00", "entry": "0xA00", "fp_bytes": 16384, "extra_funcs": ""}, False),
+            ):
+                jdir = root / f"jobs_{mode}"
+                ldir = root / f"lifted_{mode}"
+                jdir.mkdir()
+                ldir.mkdir()
+                (jdir / "jq_pm.bin").write_bytes(b"\x00" * 256)
+                (jdir / "jobs.json").write_text(
+                    json.dumps({"jq_pm": meta_entry, "_jq_overlays": [], "_fmod_overlays": []}),
+                    encoding="utf-8",
+                )
+                seen_cmds: list[list[str]] = []
+
+                def _fake_spu_run(cmd, **_kw):
+                    seen_cmds.append(list(cmd))
+                    return mock.Mock(returncode=0, stdout="functions: 1\n", stderr="")
+
+                fake_wrap_mod = mock.Mock(wrap=lambda raw, base=0, entry=0: b"\x7fELF" + raw)
+                with mock.patch.dict(sys.modules, {"wrap_spu_elf": fake_wrap_mod}), \
+                     mock.patch.object(build_spu_jobs.subprocess, "run", side_effect=_fake_spu_run):
+                    rc = build_spu_jobs.main([
+                        "--jobs", str(jdir),
+                        "--lifted", str(ldir),
+                        "--ps3recomp", str(root),
+                        "--eboot", str(root / "no_eboot.elf"),
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(seen_cmds), 1)
+                if expect_flag:
+                    self.assertIn("--extra-funcs", seen_cmds[0])
+                    self.assertIn("0x5000,0x5838", seen_cmds[0])
+                else:
+                    self.assertNotIn("--extra-funcs", seen_cmds[0])
 
     def test_data_dir_lock_prevents_concurrent_builders(self):
         with tempfile.TemporaryDirectory() as td:

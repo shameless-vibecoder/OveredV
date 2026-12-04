@@ -67,7 +67,7 @@ def main(argv=None):
         if code_end:
             cmd += ["--code-end", str(code_end)]
         extra_funcs = meta.get("extra_funcs")
-        if not extra_funcs and name == "jq_pm":
+        if "extra_funcs" not in meta and name == "jq_pm":
             extra_funcs = "0x5000,0x5838"
         if extra_funcs:
             cmd += ["--extra-funcs", str(extra_funcs)]

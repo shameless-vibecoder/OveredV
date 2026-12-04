@@ -863,6 +863,253 @@ def is_elf_file(path: Path) -> bool:
         return False
 
 
+def is_ps3_prx_elf(path: Path) -> bool:
+    """Validate that a file is a structurally sound decrypted PPC64 PS3 PRX ELF."""
+    try:
+        st = path.stat()
+        file_sz = st.st_size
+        if file_sz < 8192 or file_sz > 8 * 1024 * 1024:
+            return False
+        with path.open("rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 64 or hdr[:4] != b"\x7fELF":
+                return False
+            if hdr[4] != 2 or hdr[5] != 2:  # ELFCLASS64, ELFDATA2MSB
+                return False
+            e_type, e_machine = struct.unpack_from(">HH", hdr, 16)
+            if e_type != 0xFFA4 or e_machine != 0x0015:  # ET_SCE_PRX, EM_PPC64
+                return False
+            e_phoff = struct.unpack_from(">Q", hdr, 0x20)[0]
+            e_phentsize, e_phnum = struct.unpack_from(">HH", hdr, 0x36)
+            if e_phentsize != 0x38 or not (1 <= e_phnum <= 64):
+                return False
+            ph_bytes = e_phnum * 0x38
+            if e_phoff < 64 or e_phoff + ph_bytes > file_sz:
+                return False
+            f.seek(e_phoff)
+            ph_data = f.read(ph_bytes)
+        if len(ph_data) != ph_bytes:
+            return False
+        load_count = 0
+        has_rela = False
+        max_end = 0
+        for i in range(e_phnum):
+            p_type, _p_flags, p_off, p_vaddr, p_paddr, p_filesz, p_memsz, _p_align = struct.unpack_from(
+                ">IIQQQQQQ", ph_data, i * 0x38
+            )
+            if p_type == 1:  # PT_LOAD
+                if p_memsz < p_filesz or p_off + p_filesz > file_sz:
+                    return False
+                end = p_vaddr + p_memsz
+                if end > 0x1F0000:  # must fit comfortably inside the 2 MiB PRX guest slot
+                    return False
+                if load_count == 0 and p_paddr + 52 > file_sz:
+                    return False
+                if end > max_end:
+                    max_end = end
+                load_count += 1
+            elif p_type == 0x700000A4:  # PT_SCE_PPURELA
+                if p_off + p_filesz > file_sz or (p_filesz % 24) != 0:
+                    return False
+                has_rela = True
+        return load_count >= 1 and has_rela and max_end > 0
+    except OSError:
+        return False
+
+
+def detect_ps3_fw_version(dev_flash: Path | None) -> str:
+    """Read official PS3 version string (e.g. '4.92') from dev_flash/vsh/etc/version.txt if present."""
+    if not dev_flash:
+        return ""
+    vt = dev_flash / "vsh" / "etc" / "version.txt"
+    if not vt.is_file():
+        return ""
+    try:
+        first = vt.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+        m = re.search(r"release:\s*0*(\d+)\.(\d{2})", first)
+        if m:
+            return f"{m.group(1)}.{m.group(2)}"
+    except Exception:
+        pass
+    return ""
+
+
+REQUIRED_LIBSRE_NIDS = frozenset({
+    0x011EE38B, 0x1656D49F, 0x1D2BCA4B, 0x73E06F91, 0x8A85674D,
+})
+REQUIRED_LIBSPURS_JQ_NIDS = frozenset({
+    0x0F03F712, 0x26FA81B4, 0x43DDAB4F, 0x8C97A96C, 0x8CE4CFFA, 0x983BE7FC,
+    0xB53436E7, 0xC39173A4, 0xC485D207, 0xF11FE0F1, 0xF244E799, 0xF5DE6363,
+    0xFACB3CED,
+})
+
+
+def validate_lifted_prx_exports(mod: str, exports_json: Path) -> None:
+    """Verify lifted PS3 firmware PRX exports the NIDs required by OveredV (works across 4.8x-4.92+)."""
+    data = json.loads(exports_json.read_text(encoding="utf-8"))
+    exports = data.get("exports") or {}
+    if mod == "libsre":
+        spurs_fns = exports.get("cellSpurs") or {}
+        spurs_nids = {int(str(nid_s), 16) for nid_s in spurs_fns.keys()}
+        missing = sorted(REQUIRED_LIBSRE_NIDS - spurs_nids)
+        if missing or len(spurs_fns) < 20:
+            miss_s = ", ".join(f"0x{n:08X}" for n in missing[:8])
+            detail = (
+                f"missing {len(missing)} required cellSpurs NID export(s): {miss_s}"
+                if missing
+                else f"only {len(spurs_fns)} cellSpurs exports found"
+            )
+            raise RuntimeError(
+                f"libsre.prx failed export verification ({detail}).\n"
+                "Make sure you are using official PS3 system firmware (dev_flash/sys/external/libsre.sprx)."
+            )
+    elif mod == "libspurs_jq":
+        jq_fns = exports.get("cellSpursJq") or {}
+        jq_nids = {int(str(nid_s), 16) for nid_s in jq_fns.keys()}
+        missing = sorted(REQUIRED_LIBSPURS_JQ_NIDS - jq_nids)
+        if missing or len(jq_fns) < 20:
+            miss_s = ", ".join(f"0x{n:08X}" for n in missing[:8])
+            detail = (
+                f"missing {len(missing)} required cellSpursJq NID export(s): {miss_s}"
+                if missing
+                else f"only {len(jq_fns)} cellSpursJq exports found"
+            )
+            raise RuntimeError(
+                f"libspurs_jq.prx failed export verification ({detail}).\n"
+                "Make sure you are using official PS3 system firmware (dev_flash/sys/external/libspurs_jq.sprx)."
+            )
+
+
+def compute_prx_bridge_bases(libsre_img_sz: int, jq_img_sz: int) -> tuple[int, int]:
+    """Compute non-overlapping 64 KiB-aligned bridge guest addresses past each PRX image."""
+    libsre_bridge = max(0x30040000, (0x30000000 + libsre_img_sz + 0xFFFF) & ~0xFFFF)
+    jq_bridge = max(0x30220000, (0x30200000 + jq_img_sz + 0xFFFF) & ~0xFFFF)
+    if libsre_bridge >= 0x30200000:
+        raise RuntimeError(f"libsre_image.bin too large ({libsre_img_sz} bytes; overlaps libspurs_jq base)")
+    if jq_bridge >= 0x30400000:
+        raise RuntimeError(f"libspurs_jq_image.bin too large ({jq_img_sz} bytes)")
+    return libsre_bridge, jq_bridge
+
+
+def _spu_fnv1a64(buf: bytes) -> int:
+    # Matches ps3recomp's spu_workload_fingerprint / build_spu_jobs.py basis
+    h = 1469598103934665603
+    for b in buf:
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def extract_jq_pm_from_image(
+    jq_img: bytes,
+    table: dict,
+    em: Emitter,
+    base: int = 0x30200000,
+) -> tuple[bytes, bool]:
+    """Locate and extract the embedded CellSpursJobQueue SPU policy module (jq_pm)
+    from any official PS3 firmware's relocated libspurs_jq_image.bin."""
+    jq_meta = (table.get("jobs") or {}).get("jq_pm") or {}
+    def_off = int(jq_meta.get("source_offset", 29184))
+    def_size = int(jq_meta.get("size", 31488))
+    fp_bytes = int(jq_meta.get("fp_bytes", 16384))
+    exp_fnv = int(str(jq_meta.get("fnv", "0x176499270D9C012A")), 16)
+    exp_sha256 = str(jq_meta.get("sha256") or "").strip().lower()
+
+    def _is_exact_ref(pm: bytes) -> bool:
+        if len(pm) < fp_bytes or _spu_fnv1a64(pm[:fp_bytes]) != exp_fnv:
+            return False
+        if exp_sha256:
+            return len(pm) == def_size and hashlib.sha256(pm).hexdigest() == exp_sha256
+        return len(pm) == def_size
+
+    prefix_fallback: tuple[int, bytes] | None = None
+
+    # 1. Fast path: exact reference offset, prefix FNV, and full SHA-256 match
+    if def_off + def_size <= len(jq_img):
+        cand = jq_img[def_off:def_off + def_size]
+        if _is_exact_ref(cand):
+            return cand, True
+        if _spu_fnv1a64(cand[:fp_bytes]) == exp_fnv:
+            prefix_fallback = (def_off, cand)
+
+    # 2. Relocated exact reference: same SPU policy module at a different 128-byte aligned offset
+    if len(jq_img) >= def_size:
+        # Fast prologue pre-check before full FNV scan across all 128-byte boundaries
+        for check_prologue in (True, False):
+            for off in range(0, len(jq_img) - def_size + 1, 128):
+                if check_prologue and jq_img[off:off + 4] != b"\x43\x63\xde\x02":
+                    continue
+                if _spu_fnv1a64(jq_img[off:off + fp_bytes]) == exp_fnv:
+                    cand = jq_img[off:off + def_size]
+                    if _is_exact_ref(cand):
+                        em.emit("log", line=f"Located jq_pm policy module at relocated offset {off} (0x{off:X}).")
+                        return cand, True
+                    if prefix_fallback is None:
+                        prefix_fallback = (off, cand)
+
+    # 3. Descriptor fallback: parse Sony's CellSpursJobQueue PM struct referencing "_sreJQ\0" & "JobQueue\0"
+    def _find_all_offsets(buf: bytes, needle: bytes) -> list[int]:
+        offs: list[int] = []
+        p = 0
+        while True:
+            idx = buf.find(needle, p)
+            if idx < 0:
+                break
+            offs.append(idx)
+            p = idx + 1
+        return offs
+
+    sre_offs = _find_all_offsets(jq_img, b"_sreJQ\x00")
+    jq_offs = _find_all_offsets(jq_img, b"JobQueue\x00")
+    if sre_offs and jq_offs:
+        ea_jq_set = {base + o for o in jq_offs}
+        for sre_off in sre_offs:
+            ea_sre = base + sre_off
+            pat_sre = struct.pack(">I", ea_sre)
+            pos = 0
+            while True:
+                hit = jq_img.find(pat_sre, pos)
+                if hit < 0 or hit + 20 > len(jq_img):
+                    break
+                pos = hit + 1
+                if hit % 4 != 0:
+                    continue
+                w0, _w1, pm_size, pm_ea, w4 = struct.unpack_from(">IIIII", jq_img, hit)
+                if w0 != ea_sre or w4 not in ea_jq_set:
+                    continue
+                if not (0x4000 <= pm_size <= 0x10000):
+                    continue
+                if pm_ea < base:
+                    continue
+                pm_off = pm_ea - base
+                aligned_size = (pm_size + 127) & ~127
+                if pm_off % 128 != 0 or pm_off + pm_size > len(jq_img):
+                    continue
+                if pm_off + aligned_size <= len(jq_img):
+                    pm = jq_img[pm_off:pm_off + aligned_size]
+                else:
+                    pm = jq_img[pm_off:pm_off + pm_size].ljust(aligned_size, b"\x00")
+                if any(pm[:256]):
+                    exact = _is_exact_ref(pm)
+                    em.emit(
+                        "log",
+                        line=f"Extracted jq_pm policy module via descriptor at 0x{pm_off:X} ({aligned_size} bytes, "
+                             f"fnv=0x{_spu_fnv1a64(pm[:min(len(pm), fp_bytes)]):016X}, exact={exact}).",
+                    )
+                    return pm, exact
+
+    # 4. Prefix-FNV fallback if descriptor could not be parsed but the 16 KiB prefix matched
+    if prefix_fallback is not None:
+        off, cand = prefix_fallback
+        em.emit("log", line=f"Located modified jq_pm via prefix FNV at 0x{off:X} ({len(cand)} bytes).")
+        return cand, False
+
+    raise RuntimeError(
+        f"Could not locate CellSpursJobQueue SPU policy module (jq_pm) inside libspurs_jq_image.bin "
+        f"({len(jq_img)} bytes).\n"
+        "Make sure you are using official PS3 system firmware (dev_flash/sys/external/libspurs_jq.sprx)."
+    )
+
+
 def is_sce_encrypted(path: Path) -> bool:
     try:
         with path.open("rb") as f:
@@ -1474,38 +1721,37 @@ def scan_environment(
     for d in fw_dirs:
         if not d.is_dir():
             continue
-        if (d / "libsre.sprx").is_file() and d.name == "external" and d.parent.name == "sys":
+        if ((d / "libsre.sprx").is_file() or (d / "libsre.prx").is_file()) and d.name == "external" and d.parent.name == "sys":
             if not dev_flash_dir:
                 dev_flash_dir = str(d.parent.parent.resolve())
-        for mod, exp_key in (("libsre", "libsre_prx"), ("libspurs_jq", "libspurs_jq_prx")):
+        for mod in ("libsre", "libspurs_jq"):
             if not fw_found[mod]["prx"]:
                 prx = d / f"{mod}.prx"
-                if prx.is_file() and is_elf_file(prx):
-                    exp_fw = exp_inputs.get(exp_key)
-                    if exp_fw:
-                        if prx.stat().st_size == exp_fw["size"] and sha256_file(prx) == exp_fw["sha256"].lower():
-                            fw_found[mod]["prx"] = str(prx.resolve())
-                        else:
-                            fw_mismatch = True
-                    else:
+                if prx.is_file():
+                    if is_ps3_prx_elf(prx):
                         fw_found[mod]["prx"] = str(prx.resolve())
+                    else:
+                        fw_mismatch = True
             if not fw_found[mod]["sprx"]:
                 sprx = d / f"{mod}.sprx"
                 if sprx.is_file() and is_sce_encrypted(sprx):
                     fw_found[mod]["sprx"] = str(sprx.resolve())
 
+    fw_ver = detect_ps3_fw_version(Path(dev_flash_dir) if dev_flash_dir else None)
+    fw_ver_tag = f"PS3 {fw_ver} " if fw_ver else "PS3 "
+
     if fw_found["libsre"]["prx"] and fw_found["libspurs_jq"]["prx"]:
         fw_status = "decrypted"
-        fw_msg = "libsre.prx & libspurs_jq.prx verified"
+        fw_msg = f"{fw_ver_tag}libsre.prx & libspurs_jq.prx verified"
     elif (fw_found["libsre"]["prx"] or fw_found["libsre"]["sprx"]) and (
         fw_found["libspurs_jq"]["prx"] or fw_found["libspurs_jq"]["sprx"]
     ):
         fw_status = "encrypted"
-        fw_msg = "Found in PS3 dev_flash (will auto-decrypt via RPCS3)"
+        fw_msg = f"Found in {fw_ver_tag}dev_flash (will auto-decrypt via RPCS3)"
     else:
         fw_status = "missing"
         fw_msg = (
-            "Firmware PRX hash mismatch (expected official PS3 4.91/4.92 libsre & libspurs_jq)"
+            "Invalid firmware PRX (expected decrypted PS3 PPC64 libsre.prx & libspurs_jq.prx)"
             if fw_mismatch
             else "Not found - install PS3 firmware in RPCS3 or browse to dev_flash/"
         )
@@ -2347,20 +2593,31 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             f"Got:      {got_sha} ({eboot_elf.stat().st_size} bytes)\n"
             f"Make sure you are using US BLUS30516 Update 01.03."
         )
+    # Validate decrypted PS3 firmware PRXs structurally (works across official PS3 4.8x - 4.92+
+    # without locking players to one specific firmware build's SHA-256; exports & jq_pm are
+    # verified dynamically in Steps 2 and 3).
+    fw_ver_str = detect_ps3_fw_version(
+        Path(info["firmware"]["dev_flash"]) if info["firmware"].get("dev_flash") else None
+    )
     for fw_label, fw_path, exp_key in (
         ("libsre.prx", libsre_prx, "libsre_prx"),
         ("libspurs_jq.prx", libspurs_jq_prx, "libspurs_jq_prx"),
     ):
-        exp_fw = table["inputs"].get(exp_key)
-        if exp_fw:
-            got_fw_sha = sha256_file(fw_path)
-            if fw_path.stat().st_size != exp_fw["size"] or got_fw_sha != exp_fw["sha256"].lower():
-                raise RuntimeError(
-                    f"Decrypted {fw_label} hash mismatch!\n"
-                    f"Expected: {exp_fw['sha256']} ({exp_fw['size']} bytes)\n"
-                    f"Got:      {got_fw_sha} ({fw_path.stat().st_size} bytes)\n"
-                    f"Make sure you are using official PS3 firmware (4.91/4.92)."
-                )
+        if not is_ps3_prx_elf(fw_path):
+            raise RuntimeError(
+                f"Decrypted {fw_label} is not a valid PS3 PPC64 PRX ELF ({fw_path.stat().st_size} bytes).\n"
+                "Make sure you are using official PS3 system firmware installed in RPCS3."
+            )
+        got_fw_sha = sha256_file(fw_path)
+        exp_fw = table["inputs"].get(exp_key) or {}
+        same_ref = (
+            bool(exp_fw)
+            and fw_path.stat().st_size == exp_fw.get("size")
+            and got_fw_sha == str(exp_fw.get("sha256", "")).lower()
+        )
+        ver_note = f"PS3 {fw_ver_str}, " if fw_ver_str else ""
+        ref_note = "matches reference" if same_ref else "dynamic PRX verification"
+        em.emit("log", line=f"Verified {fw_label} ({ver_note}{fw_path.stat().st_size} bytes, sha256={got_fw_sha[:12]}..., {ref_note}).")
 
     # Stage v01.03 patch data (dev_hdd0/game/BLUS30516) if found in RPCS3 and not already in data_dir
     patch_dst = data_dir / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID
@@ -2449,11 +2706,15 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             ("libspurs_jq", libspurs_jq_prx, "0x30200000"),
         )):
             mod_dir = work / mod
-            (mod_dir / "lifted").mkdir(parents=True, exist_ok=True)
+            lifted_dir = mod_dir / "lifted"
+            if lifted_dir.exists():
+                shutil.rmtree(lifted_dir)
+            lifted_dir.mkdir(parents=True, exist_ok=True)
             _run_logged(
                 [sys.executable, "-B", str(tools / "lift_prx.py"), str(prx_p), "--base", base, "-o", str(mod_dir)],
                 data_dir, em, label=f"Extracting {mod}...",
             )
+            validate_lifted_prx_exports(mod, mod_dir / f"{mod}_exports.json")
             toc = str(json.loads((mod_dir / f"{mod}_exports.json").read_text(encoding="utf-8"))["toc"])
             _run_logged(
                 [
@@ -2468,13 +2729,16 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                 data_dir, em, label=f"Lifting {mod}...",
             )
             em.emit("progress", fraction=0.4 * (idx_m + 1), done=idx_m + 1, total=3, label=f"Lifted {mod}")
+        libsre_img_sz = (work / "libsre" / "libsre_image.bin").stat().st_size
+        jq_img_sz = (work / "libspurs_jq" / "libspurs_jq_image.bin").stat().st_size
+        libsre_bridge, jq_bridge = compute_prx_bridge_bases(libsre_img_sz, jq_img_sz)
         (work / "gen").mkdir(parents=True, exist_ok=True)
         _run_logged(
             [
                 sys.executable, "-B", str(src_root / "scripts" / "gen_prx_glue.py"),
                 "--out", str(work / "gen" / "prx_glue.c"),
-                f"libsre={work / 'libsre'}:0x30040000",
-                f"libspurs_jq={work / 'libspurs_jq'}:0x30220000",
+                f"libsre={work / 'libsre'}:0x{libsre_bridge:08X}",
+                f"libspurs_jq={work / 'libspurs_jq'}:0x{jq_bridge:08X}",
             ],
             data_dir, em, label="Generating prx_glue.c...",
         )
@@ -2568,14 +2832,16 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             data_dir, em, label="Applying ACV graphics dispatcher SPU hooks...",
         )
 
-        # Extract jq_pm.bin from relocated libspurs_jq_image.bin + lift JobQueue/FMOD overlays
+        # Extract jq_pm.bin dynamically from relocated libspurs_jq_image.bin (works across PS3 4.8x-4.92+)
         jq_img = (work / "libspurs_jq" / "libspurs_jq_image.bin").read_bytes()
-        jq_pm = jq_img[29184:29184 + 31488]
-        if len(jq_pm) != 31488:
-            raise RuntimeError(f"Short JobQueue policy module in libspurs_jq_image.bin ({len(jq_pm)} bytes)")
+        jq_pm, jq_pm_exact = extract_jq_pm_from_image(jq_img, table, em, base=0x30200000)
         (spu_jobs_dir / "jq_pm.bin").write_bytes(jq_pm)
+        jq_meta_out: dict[str, object] = {"base": "0xA00", "entry": "0xA00", "fp_bytes": 16384}
+        if not jq_pm_exact:
+            # Avoid injecting 4.88-specific extra_funcs if a different PS3 firmware modified jq_pm code
+            jq_meta_out["extra_funcs"] = ""
         (spu_jobs_dir / "jobs.json").write_text(
-            '{"jq_pm":{"base":"0xA00","entry":"0xA00","fp_bytes":16384}}\n',
+            json.dumps({"jq_pm": jq_meta_out}) + "\n",
             encoding="utf-8",
         )
 
