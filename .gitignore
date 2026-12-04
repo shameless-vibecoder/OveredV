@@ -11,3 +11,8 @@ ps3recomp/
 soulbrandt-ref/
 *.AppImage
 AppDir/
+overedv_game.so
+overedv_game.dll
+overedv_game.map
+build_manifest.json
+.overedv_build.lock

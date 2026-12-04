@@ -13,7 +13,9 @@
 #  include "ps3emu/ppu_lift.h"
 extern "C" {
 extern uint8_t* vm_base;
+#ifndef PS3_GAME_SPLIT
 extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#endif
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 void ps3_indirect_call(ppu_context* ctx);
 }
@@ -25,45 +27,7 @@ static inline void acv_drain_trampoline(ppu_context* ctx)
         tf(ctx);
     }
 }
-/* Complete table of all 112 CMenuDialog::Update (vt[+0x20]) virtuals across all 248
- * CMenuDialog subclasses, PLUS all 32 CMenuDlgObj::Update (vt[+0x20]) virtuals across
- * all 71 CMenuDlgObj subclasses in BLUS30516 v01.03. Hooking both guarantees coverage
- * whether a scene invokes CMenuDialog::Update virtually (CMenuDialogStack::Update) or
- * directly (static call -> virtual child CMenuDlgObj::Update inside func_00651200). */
-#define ACV_CMENUDIALOG_UPDATES(X) \
-    X(004876A0) X(004B86D8) X(004B8724) X(004C8188) X(004C8CD8) X(004C92F4) X(004CAD0C) X(004CAD80) \
-    X(004CADF4) X(004D0004) X(004D1698) X(004D2FE4) X(004D6618) X(004DC144) X(004E3310) X(004E46C8) \
-    X(004E7320) X(004E7374) X(004E73C8) X(004E7A4C) X(004E7BA8) X(004E8B9C) X(004E9430) X(004EE3E8) \
-    X(004F1F88) X(004F2BF8) X(004F2EB4) X(004F4D28) X(004F6F78) X(004F8970) X(004F92F0) X(004FC948) \
-    X(004FF384) X(004FFFF0) X(00503C94) X(00516CEC) X(00516D40) X(0051747C) X(0051AE58) X(0051AEAC) \
-    X(00522D58) X(00526A34) X(0052A76C) X(0052BD48) X(0052C490) X(0052E584) X(0052F668) X(0052F7BC) \
-    X(00532470) X(005335C4) X(0053C748) X(00543388) X(00543CAC) X(00543E98) X(00546EE0) X(00547FA8) \
-    X(00549D2C) X(0054A494) X(0054C03C) X(00550680) X(00551C34) X(00552630) X(00554828) X(00554BD8) \
-    X(0055AB98) X(0055E298) X(0055E5E0) X(0055F494) X(005650A0) X(0056BCEC) X(0056D708) X(0056F9E8) \
-    X(00575674) X(0057C9B4) X(0057E9E0) X(00581CFC) X(00582B50) X(0058463C) X(005877CC) X(0058B1A8) \
-    X(0058EA64) X(00592D6C) X(0059B548) X(0059B738) X(0059FD60) X(005A354C) X(005A5190) X(005A7728) \
-    X(005A863C) X(005AAAA0) X(005AE280) X(005AFDB8) X(005B25A0) X(005EFF38) X(005F8B48) X(005F9D98) \
-    X(005FB0D0) X(0060E5E0) X(0060E9A8) X(0060F1E8) X(00625FAC) X(006265B8) X(00651200) X(007063F4) \
-    X(007169A0) X(00780174) X(00780F24) X(007FC1F0) X(0081A324) X(0092EA68) X(009745CC) X(00CBE8B0)
-
-#define ACV_CMENUDLGOBJ_UPDATES(X) \
-    X(00495000) X(004985AC) X(0049897C) X(00499824) X(0049C9F0) X(004A48A0) X(004A4E90) X(004C90F0) \
-    X(004E4960) X(004E7D40) X(004E7F20) X(004F4FF8) X(0051B5F0) X(0051B6DC) X(005265A8) X(0052BF0C) \
-    X(0052F0BC) X(0054A6F8) X(0054C33C) X(005503E4) X(00551D0C) X(00553FCC) X(0055FA98) X(00598640) \
-    X(0059B9A4) X(005AE388) X(005B02A0) X(00659424) X(00715414) X(0071FA84) X(008EF8D0) X(009659FC)
-
-/* Lifted virtuals:
- * - 0x011C6BC4: per-frame virtual inside CMenuManager::Update (func_00482228 @ loc_0048229C)
- * - 0x00CF16D0: CLockSightManager::Update (3D targeting reticle projection & camera angles)
- * - ACV_CMENUDIALOG_UPDATES: all 112 CMenuDialog::Update virtuals across all 248 dialog classes
- * - ACV_CMENUDLGOBJ_UPDATES: all 32 CMenuDlgObj::Update virtuals across all 71 widget classes. */
-void func_011C6BC4(ppu_context* ctx);
-void func_00CF16D0(ppu_context* ctx);
-void func_004987A0(ppu_context* ctx);
-#define ACV_DECL_DLG_UPDATE(HEX) void func_##HEX(ppu_context* ctx);
-ACV_CMENUDIALOG_UPDATES(ACV_DECL_DLG_UPDATE)
-ACV_CMENUDLGOBJ_UPDATES(ACV_DECL_DLG_UPDATE)
-#undef ACV_DECL_DLG_UPDATE
+#include "acv_game_calls.h"
 #endif
 
 namespace acv {
@@ -2119,10 +2083,10 @@ void ui_mouse_install_hooks()
 {
     ppu_register_function(kAddrMgrTickFunc, acv_menu_mgr_tick_hook);
     ppu_register_function(0x00CF16D0u, acv_locksight_mgr_update_hook);
-#define ACV_REG_DLG_UPDATE(HEX) ppu_register_function(0x##HEX##u, acv_dlg_update_hook<func_##HEX>);
+#define ACV_REG_DLG_UPDATE(HEX) ppu_register_function(0x##HEX##u, acv_dlg_update_hook<ACV_LIFTED_FN(HEX)>);
     ACV_CMENUDIALOG_UPDATES(ACV_REG_DLG_UPDATE)
 #undef ACV_REG_DLG_UPDATE
-#define ACV_REG_DLGOBJ_UPDATE(HEX) ppu_register_function(0x##HEX##u, acv_dlgobj_update_hook<func_##HEX>);
+#define ACV_REG_DLGOBJ_UPDATE(HEX) ppu_register_function(0x##HEX##u, acv_dlgobj_update_hook<ACV_LIFTED_FN(HEX)>);
     ACV_CMENUDLGOBJ_UPDATES(ACV_REG_DLGOBJ_UPDATE)
 #undef ACV_REG_DLGOBJ_UPDATE
 }

@@ -1,61 +1,105 @@
 #!/usr/bin/env bash
-# Package a locally compiled OveredV binary (build/OveredV) into a self-contained
-# Linux AppImage (OveredV-x86_64.AppImage) that bundles non-base runtime libraries
-# (vkd3d, glslang, SPIRV-Tools, SDL2/SDL3), rap2rifkey.py, icon, desktop entry, and
-# a portable AppRun launcher.
+# Build the all-in-one clean-room OveredV Linux AppImage (OveredV-x86_64.AppImage).
+#
+# Architecture (Soulbrandt-style split host + graphical setup wizard + game wrapper):
+#   - usr/bin/OveredV        : clean-room split host binary (ZERO copyrighted game code)
+#   - usr/bin/overedv-setup  : native ACV-themed SDL2 graphical Setup & Recompiler Wizard
+#   - usr/lib/               : bundled non-base shared libs (vkd3d, glslang, SPIRV, SDL2/SDL3)
+#   - usr/share/overedv/     : clean-room Python lifters, headers, and freestanding module glue
+#
+# First launch opens the graphical Setup Wizard, verifies the player's own Armored Core V
+# (BLUS30516 v01.03) files, lifts & compiles a freestanding local overedv_game.so on the
+# player's machine, and launches straight into the game. Every launch after that boots
+# directly into OveredV (pass --setup to re-open the wizard).
 #
 # Usage:
-#   ./scripts/build_appimage.sh [--out OveredV-x86_64.AppImage] [--no-download]
-#
-# Clean-room note:
-#   The resulting .AppImage contains statically recompiled game code from YOUR copy
-#   of EBOOT.elf. Keep it for personal use only and never upload or redistribute it.
+#   ./scripts/build_appimage.sh [--out OveredV-x86_64.AppImage] [--host-build work/build_host]
+#                               [--rebuild] [--icon path.png] [--no-download] [--appdir-only]
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$DIR/OveredV-x86_64.AppImage"
-BIN="$DIR/build/OveredV"
+HOST_BUILD="$DIR/work/build_host"
 APPDIR="$DIR/work/AppDir"
+CUSTOM_ICON=""
+REBUILD=0
 NO_DOWNLOAD=0
 APPDIR_ONLY=0
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --out)
             [ $# -ge 2 ] || { echo "ERROR: --out requires a path" >&2; exit 2; }
             OUT="$2"; shift 2 ;;
-        --bin)
-            [ $# -ge 2 ] || { echo "ERROR: --bin requires a path" >&2; exit 2; }
-            BIN="$2"; shift 2 ;;
+        --host-build)
+            [ $# -ge 2 ] || { echo "ERROR: --host-build requires a directory" >&2; exit 2; }
+            HOST_BUILD="$2"; shift 2 ;;
         --appdir)
             [ $# -ge 2 ] || { echo "ERROR: --appdir requires a path" >&2; exit 2; }
             APPDIR="$2"; shift 2 ;;
+        --icon)
+            [ $# -ge 2 ] || { echo "ERROR: --icon requires a PNG path" >&2; exit 2; }
+            CUSTOM_ICON="$2"; shift 2 ;;
+        --rebuild)
+            REBUILD=1; shift ;;
         --no-download)
             NO_DOWNLOAD=1; shift ;;
         --appdir-only)
             APPDIR_ONLY=1; shift ;;
         -h|--help)
-            sed -n '2,15p' "$0"; exit 0 ;;
+            sed -n '2,18p' "$0"; exit 0 ;;
         *)
             echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
-if [ ! -x "$BIN" ]; then
-    echo "ERROR: $BIN not found or not executable." >&2
-    echo "Build first with: python3 scripts/acv_setup.py --run --apply-patches" >&2
+# Auto-build clean-room split host + native graphical setup wizard when missing,
+# not configured in split mode, or --rebuild is passed.
+HOST_BIN="$HOST_BUILD/OveredV"
+SETUP_BIN="$HOST_BUILD/overedv-setup"
+CACHE_FILE="$HOST_BUILD/CMakeCache.txt"
+SPLIT_CONFIRMED=0
+if [ -f "$CACHE_FILE" ] \
+    && grep -qx "OVEREDV_SPLIT:BOOL=ON" "$CACHE_FILE" \
+    && grep -qx "PS3RECOMP_GAME_SPLIT:BOOL=ON" "$CACHE_FILE"; then
+    SPLIT_CONFIRMED=1
+fi
+if [ "$REBUILD" = "1" ] || [ "$SPLIT_CONFIRMED" != "1" ] || [ ! -x "$HOST_BIN" ] || [ ! -x "$SETUP_BIN" ]; then
+    echo "==> Building clean-room split host & setup wizard in $HOST_BUILD"
+    cmake -S "$DIR/port" -B "$HOST_BUILD" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER="${CC:-clang}" \
+        -DCMAKE_CXX_COMPILER="${CXX:-clang++}" \
+        -DPS3RECOMP_DIR="$DIR/ps3recomp" \
+        -DOVEREDV_SPLIT=ON \
+        -DPS3RECOMP_RSX_D3D12_VKD3D=ON \
+        -DPS3RECOMP_RSX_VULKAN=ON \
+        -DPS3RECOMP_FFMPEG_RUNTIME=ON
+    cmake --build "$HOST_BUILD" --target OveredV overedv-setup -j "$JOBS"
+fi
+
+if [ ! -f "$CACHE_FILE" ] \
+    || ! grep -qx "OVEREDV_SPLIT:BOOL=ON" "$CACHE_FILE" \
+    || ! grep -qx "PS3RECOMP_GAME_SPLIT:BOOL=ON" "$CACHE_FILE"; then
+    echo "ERROR: Refusing to package $HOST_BUILD: CMakeCache.txt does not confirm OVEREDV_SPLIT=ON and PS3RECOMP_GAME_SPLIT=ON." >&2
+    exit 1
+fi
+
+if [ ! -x "$HOST_BIN" ] || [ ! -x "$SETUP_BIN" ]; then
+    echo "ERROR: Expected split binaries not found: $HOST_BIN / $SETUP_BIN" >&2
     exit 1
 fi
 
 # Validate staging and output paths so --appdir can never delete an unrelated
 # directory (e.g. repo root or $HOME) and in-repo outputs stay strictly in
-# gitignored paths so game-derived binaries can never be committed by accident.
-python3 -B - "$DIR" "$BIN" "$APPDIR" "$OUT" "$APPDIR_ONLY" <<'PY'
+# gitignored paths.
+python3 -B - "$DIR" "$HOST_BUILD" "$APPDIR" "$OUT" "$APPDIR_ONLY" <<'PY'
 import os, sys
 from pathlib import Path
 
 repo = Path(os.path.realpath(sys.argv[1]))
-bin_p = Path(os.path.realpath(sys.argv[2]))
+host_b = Path(os.path.realpath(sys.argv[2]))
 appdir = Path(os.path.realpath(sys.argv[3]))
 out_p = Path(os.path.realpath(sys.argv[4]))
 appdir_only = sys.argv[5] == "1"
@@ -68,7 +112,7 @@ def is_same_or_inside(child: Path, parent: Path) -> bool:
     except ValueError:
         return False
 
-if appdir in (Path("/"), home, repo) or is_same_or_inside(repo, appdir) or is_same_or_inside(bin_p, appdir):
+if appdir in (Path("/"), home, repo) or is_same_or_inside(repo, appdir) or is_same_or_inside(host_b, appdir):
     sys.exit(f"ERROR: Refusing unsafe --appdir path: {appdir}")
 
 if is_same_or_inside(appdir, repo):
@@ -80,7 +124,7 @@ if is_same_or_inside(appdir, repo):
     if not allowed_stage:
         sys.exit(
             f"ERROR: In-repo --appdir '{appdir}' must be inside work/, build/, or AppDir/ "
-            "(all gitignored) to prevent tracking game-derived binaries."
+            "(all gitignored)."
         )
 
 if appdir.exists():
@@ -104,25 +148,76 @@ if not appdir_only:
         if not allowed_out:
             sys.exit(
                 f"ERROR: In-repo --out '{out_p}' must end in .AppImage or live under work/ or build/ "
-                "(gitignored) to prevent tracking game-derived binaries."
+                "(gitignored)."
             )
     if out_p.exists() and out_p.is_dir():
         sys.exit(f"ERROR: --out points to a directory: {out_p}")
 PY
 
 rm -rf "$APPDIR"
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$APPDIR/usr/share/overedv"
+mkdir -p \
+    "$APPDIR/usr/bin" \
+    "$APPDIR/usr/lib" \
+    "$APPDIR/usr/share/overedv/scripts" \
+    "$APPDIR/usr/share/overedv/port" \
+    "$APPDIR/usr/share/overedv/ps3recomp"
 printf 'OveredV AppDir staging marker\n' > "$APPDIR/.overedv-appdir-marker"
 
-echo "==> Staging OveredV binary and helpers into $APPDIR"
-install -m 0755 "$BIN" "$APPDIR/usr/bin/OveredV"
-install -m 0644 "$DIR/scripts/rap2rifkey.py" "$APPDIR/usr/share/overedv/rap2rifkey.py"
+echo "==> Staging clean-room OveredV host, Setup Wizard, and recompiler toolkit"
+install -m 0755 "$HOST_BIN" "$APPDIR/usr/bin/OveredV"
+install -m 0755 "$SETUP_BIN" "$APPDIR/usr/bin/overedv-setup"
+
+# Stage clean-room Python scripts & manifest
+for f in overedv_builder.py acv_setup.py build_spu_jobs.py gen_prx_glue.py rap2rifkey.py spu_table.json; do
+    install -m 0644 "$DIR/scripts/$f" "$APPDIR/usr/share/overedv/scripts/$f"
+done
+
+# Stage clean-room freestanding game-module glue & SPU/Edge hooks
+for f in acv_game_calls.h acv_game_module.cpp acv_spu_hooks.c acv_edge_hooks.c; do
+    install -m 0644 "$DIR/port/$f" "$APPDIR/usr/share/overedv/port/$f"
+done
+
+# Stage clean-room ps3recomp lifters, freestanding headers, and module runtime C sources
+python3 -B - "$DIR/ps3recomp" "$APPDIR/usr/share/overedv/ps3recomp" <<'PY'
+import shutil, sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+
+def copy_rel(rel: Path):
+    target = dst / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src / rel, target)
+
+# 1. Lifter & extractor Python tools (skip tests, __pycache__, scratch logs)
+for p in sorted((src / "tools").rglob("*.py")):
+    rel = p.relative_to(src)
+    parts = rel.parts
+    if "__pycache__" in parts or any(part in ("regress", "harness", "compare", "ghidra", "rpcs3_probe") for part in parts):
+        continue
+    if p.name.startswith("test_"):
+        continue
+    copy_rel(rel)
+for extra in ("tools/nid_from_protos.json",):
+    if (src / extra).is_file():
+        copy_rel(Path(extra))
+
+# 2. All clean-room public & runtime headers (skip tests/)
+for base_dir in ("include", "runtime"):
+    for p in sorted((src / base_dir).rglob("*.h")):
+        rel = p.relative_to(src)
+        if "tests" in rel.parts:
+            continue
+        copy_rel(rel)
+
+# 3. Freestanding module C sources & Windows kernel32 .def
+for rel_s in ("runtime/ppu/game_module.c", "runtime/ppu/game_libc.c", "runtime/ppu/game_libc_kernel32.def"):
+    if (src / rel_s).is_file():
+        copy_rel(Path(rel_s))
+PY
 
 # Bundle non-system-base shared libraries (vkd3d, glslang, SPIRV-Tools, SDL2/SDL3)
-# so the AppImage runs as a single self-contained executable on Linux systems with
-# a compatible host glibc/libstdc++ (core libc/libstdc++/Vulkan/X11/Wayland/audio
-# driver libs stay on the host). To run on an older glibc target (e.g. SteamOS or
-# older Ubuntu LTS), build on that oldest target distro/container.
 bundle_lib() {
     local src="$1"
     local soname="$2"
@@ -153,11 +248,12 @@ is_bundle_candidate() {
 }
 
 echo "==> Bundling non-base shared libraries"
-LDD_OUT="$(ldd "$BIN")"
+LDD_OUT="$(ldd "$HOST_BIN"; printf '\n'; ldd "$SETUP_BIN")"
 PARSED_LIBS="$(python3 -B - "$LDD_OUT" <<'PY'
 import re, sys
 text = sys.argv[1]
 missing = []
+seen = set()
 rows = []
 for raw in text.splitlines():
     line = raw.strip()
@@ -172,10 +268,11 @@ for raw in text.splitlines():
             continue
         m = re.match(r"^(.*?)\s+\(0x[0-9a-fA-F]+\)$", right)
         path = m.group(1).strip() if m else right
-        if soname and path:
+        if soname and path and soname not in seen:
+            seen.add(soname)
             rows.append((soname, path))
 if missing:
-    sys.exit("ERROR: Unresolved shared libraries reported by ldd: " + ", ".join(missing))
+    sys.exit("ERROR: Unresolved shared libraries reported by ldd: " + ", ".join(sorted(set(missing))))
 for s, p in rows:
     print(f"{s}\t{p}")
 PY
@@ -187,8 +284,6 @@ while IFS=$'\t' read -r soname libpath; do
 done <<< "$PARSED_LIBS"
 
 # Arch/CachyOS ships sdl2-compat, where libSDL2-2.0.so.0 dlopens libSDL3.so.0 at runtime.
-# Bundle libSDL3.so.0 whenever the bundled libSDL2 references it so sdl2-compat does
-# not fail on hosts without system SDL3 installed.
 if [ -r "$APPDIR/usr/lib/libSDL2-2.0.so.0" ] && LC_ALL=C grep -aq "libSDL3\.so\.0" "$APPDIR/usr/lib/libSDL2-2.0.so.0"; then
     sdl3_src=""
     if command -v ldconfig >/dev/null 2>&1; then
@@ -209,13 +304,13 @@ if [ -r "$APPDIR/usr/lib/libSDL2-2.0.so.0" ] && LC_ALL=C grep -aq "libSDL3\.so\.
     bundle_lib "$sdl3_src" "libSDL3.so.0"
 fi
 
-# Report host glibc ABI floor so users know the minimum glibc version needed to run this build.
+# Report host glibc ABI floor
 if command -v readelf >/dev/null 2>&1; then
-    MAX_GLIBC="$(python3 -B - "$APPDIR/usr/bin/OveredV" "$APPDIR/usr/lib" <<'PY'
+    MAX_GLIBC="$(python3 -B - "$APPDIR/usr/bin/OveredV" "$APPDIR/usr/bin/overedv-setup" "$APPDIR/usr/lib" <<'PY'
 import re, subprocess, sys
 from pathlib import Path
 
-files = [Path(sys.argv[1])] + sorted(Path(sys.argv[2]).glob("*.so*"))
+files = [Path(sys.argv[1]), Path(sys.argv[2])] + sorted(Path(sys.argv[3]).glob("*.so*"))
 best = None
 for f in files:
     if not f.is_file():
@@ -234,87 +329,125 @@ PY
     fi
 fi
 
-echo "==> Generating OveredV 256x256 icon"
-python3 -B - "$APPDIR/overedv.png" <<'PY'
-import math, struct, sys, zlib
+# Clean-room integrity check: guarantee zero game/firmware binaries or monolithic lifted code in AppDir
+python3 -B - "$APPDIR" <<'PY'
+import re, subprocess, sys
+from pathlib import Path
+
+appdir = Path(sys.argv[1])
+forbidden_ext = {".elf", ".bin", ".prx", ".sprx", ".rap", ".sfo", ".edat", ".sdat", ".o", ".obj"}
+for p in appdir.rglob("*"):
+    if not p.is_file():
+        continue
+    name = p.name.lower()
+    if name.startswith("overedv_game.") or name == ".git":
+        sys.exit(f"ERROR: Clean-room violation in AppDir: {p}")
+    if p.suffix.lower() in forbidden_ext:
+        sys.exit(f"ERROR: Unexpected binary/game artifact in AppDir: {p}")
+
+# Verify OveredV binary is a clean-room split host (NOT a monolithic lifted game executable)
+host_bin = appdir / "usr" / "bin" / "OveredV"
+size_mb = host_bin.stat().st_size / (1024 * 1024)
+if size_mb > 32.0:
+    sys.exit(f"ERROR: Clean-room violation: OveredV binary is {size_mb:.1f} MB (looks monolithic, not split host)")
+sym_out = ""
+for cmd in (["nm", "-C", "--defined-only", str(host_bin)], ["readelf", "-sW", str(host_bin)]):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if r.returncode == 0 and r.stdout:
+            sym_out = r.stdout
+            break
+    except FileNotFoundError:
+        continue
+if sym_out:
+    if re.search(r"(?:^|\s)(func_[0-9A-Fa-f]{8}|libsre_function_table|libspurs_jq_function_table|spu_0000_at_)", sym_out):
+        sys.exit("ERROR: Clean-room violation: OveredV binary contains lifted PPU/PRX/SPU symbols!")
+    if "ps3_game_title_fn" not in sym_out and "ps3_game_load" not in sym_out:
+        sys.exit("ERROR: OveredV binary is missing split-host loader symbols (ps3_game_title_fn / ps3_game_load)")
+PY
+
+if [ -n "$CUSTOM_ICON" ]; then
+    echo "==> Staging custom icon from $CUSTOM_ICON"
+    if [ ! -r "$CUSTOM_ICON" ]; then
+        echo "ERROR: --icon file not readable: $CUSTOM_ICON" >&2
+        exit 1
+    fi
+    cp "$CUSTOM_ICON" "$APPDIR/overedv.png"
+else
+    echo "==> Generating stark white ACV 'V' 256x256 icon"
+    python3 -B - "$APPDIR/overedv.png" <<'PY'
+import struct, sys, zlib
 
 out_path = sys.argv[1]
 W = H = 256
 px = bytearray(W * H * 4)
 
-def put(x, y, r, g, b, a=255):
-    if 0 <= x < W and 0 <= y < H:
-        i = (y * W + x) * 4
-        if a >= 255 or px[i + 3] == 0:
-            px[i:i+4] = bytes((r, g, b, a))
-        else:
-            fa = a / 255.0
-            ia = 1.0 - fa
-            px[i]   = int(r * fa + px[i] * ia)
-            px[i+1] = int(g * fa + px[i+1] * ia)
-            px[i+2] = int(b * fa + px[i+2] * ia)
-            px[i+3] = min(255, int(a + px[i+3] * ia))
+# Crisp, minimalist geometric Armored Core V "V" silhouette on pure matte black
+# (clean-room vector polygon, 4x4 supersampled anti-aliasing, razor-sharp apex).
+V_POLY = [
+    (28.0,  28.0),   # top-left outer
+    (66.0,  28.0),   # top-left inner
+    (128.0, 153.0),  # sharp inner apex
+    (190.0, 28.0),   # top-right inner
+    (228.0, 28.0),   # top-right outer
+    (128.0, 228.0),  # razor-sharp outer apex
+]
 
-def seg_dist(x, y, ax, ay, bx, by):
-    vx, vy = bx - ax, by - ay
-    wx, wy = x - ax, y - ay
-    l2 = vx * vx + vy * vy
-    t = 0.0 if l2 == 0.0 else max(0.0, min(1.0, (wx * vx + wy * vy) / l2))
-    dx, dy = x - (ax + t * vx), y - (ay + t * vy)
-    return math.hypot(dx, dy)
+def point_in_poly(x: float, y: float, poly: list[tuple[float, float]]) -> bool:
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi) + xi):
+            inside = not inside
+        j = i
+    return inside
 
-cx = cy = 127.5
+# 4x4 stratified supersampling grid for razor-sharp diagonals
+OFFS = (0.125, 0.375, 0.625, 0.875)
+
 for y in range(H):
+    # Pure matte black background (#000000)
+    bg_r = bg_g = bg_b = 0
+
+    # Crisp flat ACV silver-white (#EDEDED top -> #DFDFDF bottom)
+    t_v = max(0.0, min(1.0, (y - 28.0) / (228.0 - 28.0)))
+    fg_r = fg_g = fg_b = int(round(238.0 - 14.0 * t_v))
+
+    row_off = y * W * 4
     for x in range(W):
-        # Chamfered octagonal armored plate silhouette (wide flat edges + 45-deg corners)
-        ax, ay = abs(x - cx), abs(y - cy)
-        d_oct = max(ax - 116.0, ay - 116.0, (ax + ay) * 0.70710678 - 134.0)
-        if d_oct > 1.5:
-            continue
-        # Gunmetal vertical gradient with subtle blueprint grid
-        t = y / (H - 1)
-        br = int(20 + 10 * (1.0 - t))
-        bg = int(25 + 12 * (1.0 - t))
-        bb = int(32 + 16 * (1.0 - t))
-        if (x % 32 == 0 or y % 32 == 0) and d_oct < -10.0:
-            br += 6; bg += 11; bb += 14
-        # Outer steel bevel + cyan inner trim
-        if -5.5 <= d_oct <= 0.5:
-            br, bg, bb = 62, 76, 94
-        elif -10.0 <= d_oct <= -7.5:
-            br, bg, bb = 72, 184, 206
-        alpha = 255 if d_oct <= 0.0 else int(max(0.0, 1.0 - d_oct / 1.5) * 255)
-        put(x, y, br, bg, bb, alpha)
-
-        # Cyan ACV lock-on reticle arcs (drawn behind the V emblem)
-        d_c = math.hypot(x - cx, y - cy)
-        if abs(d_c - 78.0) < 2.2 and (ax < 22.0 or ay < 22.0):
-            put(x, y, 78, 214, 232, 175)
-
-        # Glowing fiery-orange Overed "V" chevron emblem (cleanly inside the plate)
-        d_l = seg_dist(x, y, 66.0, 66.0, 127.5, 194.0)
-        d_r = seg_dist(x, y, 189.0, 66.0, 127.5, 194.0)
-        d_v = min(d_l, d_r)
-        if d_v < 22.0:
-            if d_v < 11.5:
-                # Bright orange-gold core
-                g_val = int(130 + 78 * max(0.0, 1.0 - d_v / 11.5))
-                put(x, y, 248, g_val, 34, 255)
-            elif d_v < 14.5:
-                put(x, y, 224, 92, 18, 255)
-            else:
-                glow = int(max(0.0, 1.0 - (d_v - 14.5) / 7.5) * 110)
-                put(x, y, 255, 120, 24, glow)
+        hits = 0
+        if 26 <= x <= 230 and 26 <= y <= 230:
+            for sy in OFFS:
+                py = y + sy
+                for sx in OFFS:
+                    if point_in_poly(x + sx, py, V_POLY):
+                        hits += 1
+        i = row_off + x * 4
+        if hits == 0:
+            px[i] = bg_r; px[i + 1] = bg_g; px[i + 2] = bg_b; px[i + 3] = 255
+        elif hits == 16:
+            px[i] = fg_r; px[i + 1] = fg_g; px[i + 2] = fg_b; px[i + 3] = 255
+        else:
+            cov = hits / 16.0
+            ic = 1.0 - cov
+            px[i]     = int(round(fg_r * cov + bg_r * ic))
+            px[i + 1] = int(round(fg_g * cov + bg_g * ic))
+            px[i + 2] = int(round(fg_b * cov + bg_b * ic))
+            px[i + 3] = 255
 
 def chunk(tag, data):
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-raw_rows = b"".join(b"\x00" + bytes(px[y*W*4:(y+1)*W*4]) for y in range(H))
+raw_rows = b"".join(b"\x00" + bytes(px[y * W * 4:(y + 1) * W * 4]) for y in range(H))
 ihdr = struct.pack(">IIBBBBB", W, H, 8, 6, 0, 0, 0)
 png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw_rows, 9)) + chunk(b"IEND", b"")
 with open(out_path, "wb") as f:
     f.write(png)
 PY
+fi
 cp "$APPDIR/overedv.png" "$APPDIR/.DirIcon"
 
 cat > "$APPDIR/OveredV.desktop" <<'EOF'
@@ -322,7 +455,7 @@ cat > "$APPDIR/OveredV.desktop" <<'EOF'
 Type=Application
 Name=OveredV
 GenericName=Armored Core V Static Recompilation
-Comment=Native PC static recompilation of Armored Core V (BLUS30516 v01.03)
+Comment=All-in-one setup wizard and native PC static recompilation of Armored Core V (BLUS30516 v01.03)
 Exec=OveredV
 Icon=overedv
 Categories=Game;ActionGame;
@@ -335,10 +468,12 @@ fi
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash
-# OveredV AppImage portable entrypoint.
-# Resolves game data (work/game/EBOOT.elf or EBOOT.elf, gamedata/, and PS3_GAME/)
-# relative to the directory containing the .AppImage so double-clicking works
-# without any external .sh launcher.
+# OveredV All-in-One AppImage Entrypoint (Setup Wizard + Recompiler + Game Wrapper).
+#
+# - First launch (or --setup): opens the native graphical Setup & Recompiler Wizard,
+#   which locates/verifies your BLUS30516 v01.03 files, builds a local freestanding
+#   overedv_game.so, and immediately boots OveredV when you click LAUNCH OVEREDV.
+# - Subsequent launches: skips setup and boots straight into Armored Core V.
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -348,7 +483,6 @@ APPIMAGE_HOME=""
 if [ -n "${APPIMAGE:-}" ]; then
     APPIMAGE_REAL="$(readlink -f "$APPIMAGE" 2>/dev/null || printf '%s' "$APPIMAGE")"
     HOST_DIR="$(dirname "$APPIMAGE_REAL")"
-    # Optional portable .AppImage.home directory support
     if [ -d "${APPIMAGE_REAL}.home" ]; then
         APPIMAGE_HOME="${APPIMAGE_REAL}.home"
         export HOME="$APPIMAGE_HOME"
@@ -357,110 +491,192 @@ else
     HOST_DIR="$ORIG_PWD"
 fi
 
-# Prefer sibling gamedata/ next to the AppImage; fall back to .AppImage.home/gamedata/
-if [ -d "$HOST_DIR/gamedata" ] || [ -z "$APPIMAGE_HOME" ] || [ ! -d "$APPIMAGE_HOME/gamedata" ]; then
+# Resolve writable player data directory:
+#   1. Explicit OVEREDV_DATA_DIR
+#   2. Portable <AppImage>.home/OveredV (if <AppImage>.home exists)
+#   3. Sibling $HOST_DIR (if an existing overedv_game.so or gamedata/acv_paths.env is already there)
+#   4. Standard XDG data dir (${XDG_DATA_HOME:-$HOME/.local/share}/OveredV)
+if [ -n "${OVEREDV_DATA_DIR:-}" ]; then
+    DATA_BASE="$OVEREDV_DATA_DIR"
+elif [ -n "$APPIMAGE_HOME" ]; then
+    if [ -f "$APPIMAGE_HOME/overedv_game.so" ] || [ -d "$APPIMAGE_HOME/gamedata" ]; then
+        DATA_BASE="$APPIMAGE_HOME"
+    else
+        DATA_BASE="$APPIMAGE_HOME/OveredV"
+    fi
+elif [ -f "$HOST_DIR/overedv_game.so" ] || [ -f "$HOST_DIR/gamedata/acv_paths.env" ]; then
     DATA_BASE="$HOST_DIR"
 else
-    DATA_BASE="$APPIMAGE_HOME"
+    DATA_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/OveredV"
 fi
-DATA_DIR="$DATA_BASE/gamedata"
+if ! mkdir -p "$DATA_BASE" 2>/dev/null; then
+    echo "ERROR: Could not create data directory: $DATA_BASE" >&2
+    exit 1
+fi
+DATA_BASE="$(cd "$DATA_BASE" && pwd -P)" || {
+    echo "ERROR: Could not resolve data directory: $DATA_BASE" >&2
+    exit 1
+}
 
-notify_err() {
-    local msg="$1"
-    printf 'ERROR: %s\n' "$msg" >&2
-    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ ! -t 1 ]; then
-        if command -v kdialog >/dev/null 2>&1; then
-            kdialog --title "OveredV" --error "$msg" 2>/dev/null || true
-        elif command -v zenity >/dev/null 2>&1; then
-            zenity --error --title="OveredV" --text="$msg" 2>/dev/null || true
-        fi
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PYTHONDONTWRITEBYTECODE=1
+
+FORCE_SETUP=0
+SETUP_EXTRA_ARGS=()
+GAME_ARGS=()
+if [ $# -gt 0 ] && { [ "$1" = "--setup" ] || [ "$1" = "--reconfigure" ]; }; then
+    FORCE_SETUP=1
+    shift
+    SETUP_EXTRA_ARGS=("$@")
+else
+    GAME_ARGS=("$@")
+fi
+
+resolve_game_paths() {
+    DATA_DIR="$DATA_BASE/gamedata"
+    # Re-source generated local paths
+    if [ -r "$DATA_DIR/acv_paths.env" ]; then
+        # shellcheck disable=SC1091
+        . "$DATA_DIR/acv_paths.env"
+    elif [ -r "$HOST_DIR/gamedata/acv_paths.env" ]; then
+        # shellcheck disable=SC1091
+        . "$HOST_DIR/gamedata/acv_paths.env"
+    fi
+
+    # 1. Freestanding game module (overedv_game.so)
+    GAME_MOD="${PS3_GAME_MODULE:-}"
+    if [ -z "$GAME_MOD" ] || [ ! -r "$GAME_MOD" ]; then
+        for cand in \
+            "$DATA_BASE/overedv_game.so" \
+            "$HOST_DIR/overedv_game.so" \
+            "$ORIG_PWD/overedv_game.so"; do
+            if [ -n "$cand" ] && [ -r "$cand" ]; then
+                GAME_MOD="$cand"
+                break
+            fi
+        done
+    fi
+
+    # 2. Decrypted BLUS30516 v01.03 EBOOT.elf
+    EBOOT="${ACV_EBOOT:-}"
+    if [ -z "$EBOOT" ] || [ ! -r "$EBOOT" ]; then
+        for cand in \
+            "$DATA_BASE/work/game/EBOOT.elf" \
+            "$HOST_DIR/work/game/EBOOT.elf" \
+            "$HOST_DIR/EBOOT.elf" \
+            "$DATA_DIR/EBOOT.elf" \
+            "$ORIG_PWD/work/game/EBOOT.elf"; do
+            if [ -n "$cand" ] && [ -r "$cand" ]; then
+                EBOOT="$cand"
+                break
+            fi
+        done
+    fi
+
+    # 3. Auto-discover RPCS3 config dir
+    if [ -z "${RPCS3_DIR:-}" ]; then
+        for cand in \
+            "$HOME/.config/rpcs3" \
+            "$HOME/.var/app/net.rpcs3.RPCS3/config/rpcs3"; do
+            if [ -d "$cand" ]; then
+                RPCS3_DIR="$cand"
+                break
+            fi
+        done
+    fi
+
+    # 4. PS3_VFS_ROOT (parent dir of PS3_GAME/)
+    if [ -z "${PS3_VFS_ROOT:-}" ] || [ ! -d "${PS3_VFS_ROOT}/PS3_GAME" ]; then
+        for cand in \
+            "$DATA_DIR" \
+            "$HOST_DIR/gamedata" \
+            "$HOST_DIR/game" \
+            "$HOST_DIR" \
+            "$ORIG_PWD/gamedata" \
+            "${RPCS3_DIR:+$RPCS3_DIR/games/Armored Core V}" \
+            "${RPCS3_DIR:+$RPCS3_DIR/games/BLUS30516}" \
+            "${RPCS3_DIR:+$RPCS3_DIR/dev_hdd0/disc/BLUS30516}"; do
+            if [ -n "$cand" ] && [ -d "$cand/PS3_GAME" ]; then
+                PS3_VFS_ROOT="$cand"
+                break
+            fi
+        done
+    fi
+
+    # 5. Relocated firmware PRX images (libsre_image.bin & libspurs_jq_image.bin)
+    if [ -z "${PS3_LIBSRE_IMAGE:-}" ] || [ ! -r "${PS3_LIBSRE_IMAGE}" ]; then
+        for cand in \
+            "$DATA_BASE/work/libsre/libsre_image.bin" \
+            "$HOST_DIR/work/libsre/libsre_image.bin"; do
+            if [ -r "$cand" ]; then
+                PS3_LIBSRE_IMAGE="$cand"
+                break
+            fi
+        done
+    fi
+    if [ -z "${PS3_LIBSPURS_JQ_IMAGE:-}" ] || [ ! -r "${PS3_LIBSPURS_JQ_IMAGE}" ]; then
+        for cand in \
+            "$DATA_BASE/work/libspurs_jq/libspurs_jq_image.bin" \
+            "$HOST_DIR/work/libspurs_jq/libspurs_jq_image.bin"; do
+            if [ -r "$cand" ]; then
+                PS3_LIBSPURS_JQ_IMAGE="$cand"
+                break
+            fi
+        done
+    fi
+
+    # 6. Optional PS3_DEV_FLASH
+    if [ -z "${PS3_DEV_FLASH:-}" ] || [ ! -d "${PS3_DEV_FLASH}" ]; then
+        for cand in \
+            "$DATA_DIR/dev_flash" \
+            "$HOST_DIR/gamedata/dev_flash" \
+            "${RPCS3_DIR:+$RPCS3_DIR/dev_flash}"; do
+            if [ -n "$cand" ] && [ -d "$cand" ]; then
+                PS3_DEV_FLASH="$cand"
+                break
+            fi
+        done
     fi
 }
 
-cd "$DATA_BASE" || true
+is_ready_to_play() {
+    [ -n "${GAME_MOD:-}" ] && [ -r "$GAME_MOD" ] \
+        && [ -n "${EBOOT:-}" ] && [ -r "$EBOOT" ] \
+        && [ -n "${PS3_VFS_ROOT:-}" ] && [ -d "$PS3_VFS_ROOT/PS3_GAME" ] \
+        && [ -n "${PS3_LIBSRE_IMAGE:-}" ] && [ -r "$PS3_LIBSRE_IMAGE" ] \
+        && [ -n "${PS3_LIBSPURS_JQ_IMAGE:-}" ] && [ -r "$PS3_LIBSPURS_JQ_IMAGE" ]
+}
 
-# Optional local overrides (same format as run.sh)
-if [ -r "$DATA_DIR/acv_paths.env" ]; then
-    # shellcheck disable=SC1091
-    . "$DATA_DIR/acv_paths.env"
-elif [ -r "$HOST_DIR/gamedata/acv_paths.env" ]; then
-    # shellcheck disable=SC1091
-    . "$HOST_DIR/gamedata/acv_paths.env"
+resolve_game_paths
+
+if [ "$FORCE_SETUP" = "1" ] || ! is_ready_to_play; then
+    set +e
+    "$HERE/usr/bin/overedv-setup" \
+        --src-root "$HERE/usr/share/overedv" \
+        --ps3recomp "$HERE/usr/share/overedv/ps3recomp" \
+        --data-dir "$DATA_BASE" \
+        "${SETUP_EXTRA_ARGS[@]}"
+    SETUP_RC=$?
+    set -e
+    # Exit code 42 means the user clicked "LAUNCH OVEREDV" after a completed build.
+    if [ "$SETUP_RC" -ne 42 ]; then
+        exit "$SETUP_RC"
+    fi
+    resolve_game_paths
+    if ! is_ready_to_play; then
+        echo "ERROR: Setup finished but required game files are still missing in $DATA_BASE." >&2
+        exit 1
+    fi
 fi
 
-# Locate decrypted BLUS30516 v01.03 EBOOT.elf
-EBOOT="${ACV_EBOOT:-}"
-if [ -z "$EBOOT" ]; then
-    for cand in \
-        "$HOST_DIR/work/game/EBOOT.elf" \
-        "$HOST_DIR/EBOOT.elf" \
-        "$DATA_DIR/EBOOT.elf" \
-        "${APPIMAGE_HOME:+$APPIMAGE_HOME/work/game/EBOOT.elf}" \
-        "${APPIMAGE_HOME:+$APPIMAGE_HOME/EBOOT.elf}" \
-        "$ORIG_PWD/work/game/EBOOT.elf" \
-        "$ORIG_PWD/EBOOT.elf"; do
-        if [ -n "$cand" ] && [ -r "$cand" ]; then
-            EBOOT="$cand"
-            break
-        fi
-    done
-fi
-
-if [ -z "$EBOOT" ] || [ ! -r "$EBOOT" ]; then
-    notify_err "Could not find decrypted BLUS30516 v01.03 EBOOT.elf.
-Place EBOOT.elf in '$HOST_DIR/work/game/EBOOT.elf' or '$HOST_DIR/EBOOT.elf' (or set ACV_EBOOT)."
+if ! cd "$DATA_BASE"; then
+    echo "ERROR: Failed to enter data directory: $DATA_BASE" >&2
     exit 1
 fi
 
-# Auto-discover RPCS3 config directory if RPCS3_DIR is unset
-if [ -z "${RPCS3_DIR:-}" ]; then
-    for cand in \
-        "$HOME/.config/rpcs3" \
-        "$HOME/.var/app/net.rpcs3.RPCS3/config/rpcs3"; do
-        if [ -d "$cand" ]; then
-            RPCS3_DIR="$cand"
-            break
-        fi
-    done
-fi
-
-# Auto-discover PS3_VFS_ROOT (parent dir of PS3_GAME/)
-if [ -z "${PS3_VFS_ROOT:-}" ]; then
-    for cand in \
-        "$DATA_DIR" \
-        "$HOST_DIR/gamedata" \
-        "$HOST_DIR/game" \
-        "$HOST_DIR" \
-        "$ORIG_PWD/gamedata" \
-        "${RPCS3_DIR:+$RPCS3_DIR/games/Armored Core V}" \
-        "${RPCS3_DIR:+$RPCS3_DIR/games/BLUS30516}" \
-        "${RPCS3_DIR:+$RPCS3_DIR/dev_hdd0/disc/BLUS30516}"; do
-        if [ -n "$cand" ] && [ -d "$cand/PS3_GAME" ]; then
-            PS3_VFS_ROOT="$cand"
-            break
-        fi
-    done
-fi
-
-if [ -z "${PS3_VFS_ROOT:-}" ] || [ ! -d "$PS3_VFS_ROOT/PS3_GAME" ]; then
-    notify_err "Could not locate your BLUS30516 disc dump (PS3_GAME/).
-Place PS3_GAME/ in '$DATA_DIR/PS3_GAME/', set PS3_VFS_ROOT, or configure '$DATA_DIR/acv_paths.env'."
-    exit 1
-fi
-
-# Auto-discover PS3_DEV_FLASH (optional)
-if [ -z "${PS3_DEV_FLASH:-}" ]; then
-    for cand in \
-        "$DATA_DIR/dev_flash" \
-        "$HOST_DIR/gamedata/dev_flash" \
-        "${RPCS3_DIR:+$RPCS3_DIR/dev_flash}"; do
-        if [ -n "$cand" ] && [ -d "$cand" ]; then
-            PS3_DEV_FLASH="$cand"
-            break
-        fi
-    done
-fi
-
+export PS3_GAME_MODULE="$GAME_MOD"
+export PS3_LIBSRE_IMAGE
+export PS3_LIBSPURS_JQ_IMAGE
 export PS3_VFS_ROOT
 export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$DATA_DIR/dev_hdd0}"
 export PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$DATA_DIR/dev_hdd1}"
@@ -468,7 +684,7 @@ export PS3_SAVEDATA_ROOT="${PS3_SAVEDATA_ROOT:-$DATA_DIR/savedata}"
 if [ -n "${PS3_DEV_FLASH:-}" ]; then
     export PS3_DEV_FLASH
 fi
-export PS3_TITLE="${PS3_TITLE:-OveredV — Armored Core V}"
+export PS3_TITLE="${PS3_TITLE:-OveredV - Armored Core V}"
 
 # Required ACV BLUS30516 v01.03 runtime settings
 export SPU_INTERP_UNLIFTED=1
@@ -497,14 +713,12 @@ else
         fi
     done
     if [ -n "$RAP" ] && command -v python3 >/dev/null 2>&1; then
-        PS3_RIF_KEY="$(python3 -B "$HERE/usr/share/overedv/rap2rifkey.py" "$RAP" --hex)" && export PS3_RIF_KEY
+        PS3_RIF_KEY="$(python3 -B "$HERE/usr/share/overedv/scripts/rap2rifkey.py" "$RAP" --hex)" && export PS3_RIF_KEY
     fi
 fi
 
 mkdir -p "$PS3_HDD1_ROOT" "$PS3_SAVEDATA_ROOT"
-
-export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$HERE/usr/bin/OveredV" "$EBOOT" "$@"
+exec "$HERE/usr/bin/OveredV" "$EBOOT" "${GAME_ARGS[@]}"
 EOF
 chmod 0755 "$APPDIR/AppRun"
 bash -n "$APPDIR/AppRun"
@@ -538,7 +752,7 @@ if [ -z "$TOOL" ]; then
     mv "$TOOL.tmp" "$TOOL"
 fi
 
-echo "==> Building $OUT"
+echo "==> Building clean-room all-in-one $OUT"
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"
 if [[ "$TOOL" == *.AppImage ]]; then
@@ -548,4 +762,4 @@ else
 fi
 chmod 0755 "$OUT"
 ls -lh "$OUT"
-echo "Done! Launch with: $OUT"
+echo "Done! Launch with: $OUT (or $OUT --setup to re-open the Setup Wizard)"

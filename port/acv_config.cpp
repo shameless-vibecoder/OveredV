@@ -152,11 +152,11 @@ void init_default_servers(LauncherConfig& cfg)
         true
     });
     cfg.servers.push_back({
-        "Custom Server (psnr / Private)",
+        "Custom Server (Experimental — psnr)",
         NetMode::Custom,
         cfg.custom_server_host,
         cfg.custom_server_port,
-        "psnr matching / private server (default port 36100)",
+        "Experimental: private psnr server only (default port 36100; no public matchmaking yet)",
         true
     });
 }

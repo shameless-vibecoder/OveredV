@@ -1,8 +1,29 @@
 # OveredV — Armored Core V (`BLUS30516` v01.03) End-User Setup & Build Guide
 
-This repository contains **zero game assets, keys, or Sony firmware bytes**. To build and run the static recompilation, supply your own legally dumped PlayStation 3 disc files, v01.03 update, and PS3 firmware modules.
+This repository contains **zero game assets, keys, or Sony firmware bytes**. To run the static recompilation, supply your own legally dumped PlayStation 3 disc files, v01.03 update, and PS3 firmware modules.
 
-## 1. Prerequisites
+## 0. Quickest Path — All-in-One Graphical Setup AppImage (Recommended)
+
+`OveredV-x86_64.AppImage` packages the clean-room `OveredV` split host (`OVEREDV_SPLIT=ON`), the native ACV-themed SDL2 graphical **Setup & Recompiler Wizard** (`overedv-setup`), bundled runtime libraries (`vkd3d`, `glslang`, `SPIRV-Tools`, `SDL2`/`SDL3`), and clean-room Python lifters + freestanding headers into a single ~10 MB executable with **zero game bytes inside**:
+
+```bash
+# Build the clean-room all-in-one AppImage (requires clang, lld, cmake, ninja, SDL2, vkd3d)
+./scripts/build_appimage.sh
+
+# Launch! First run opens the graphical Setup Wizard (auto-detects RPCS3, disc, v01.03,
+# firmware, decrypts via RPCS3 if needed, compiles freestanding overedv_game.so locally,
+# then boots straight into Armored Core V). Future runs skip setup automatically.
+./OveredV-x86_64.AppImage
+
+# Re-open the graphical Setup Wizard anytime:
+./OveredV-x86_64.AppImage --setup
+```
+
+On the player's machine, first-run recompilation requires only **`python3`**, **`clang`**, and **`lld`** (no CMake, Ninja, or libc/SDK headers — `overedv_game.so` / `overedv_game.dll` links completely freestanding).
+
+---
+
+## 1. Manual CLI Build Prerequisites (Developers)
 
 - **Linux (x86-64, Vulkan GPU with `vkd3d-proton` / D3D12 support)** or **Windows (x86-64, native D3D12 with `clang-cl` + Ninja)**
 - **Host toolchain:** `python3` / `python`, `clang` + `clang++` (Linux) or `clang-cl` (Windows), `cmake`, `ninja`, `git`
@@ -45,7 +66,7 @@ Run the complete pipeline (applies `patches/0001..0048` to `ps3recomp/`, lifts P
 python3 scripts/acv_setup.py --run --apply-patches --jobs 8
 ```
 
-Optional: build a self-contained Linux AppImage (`OveredV-x86_64.AppImage`) that bundles `build/OveredV`, `rap2rifkey.py`, icon, and non-base runtime libraries (`vkd3d`/`glslang`/`SPIRV-Tools`/`SDL2`/`SDL3`) so you can run or double-click a single file without `run.sh` (the resulting AppImage requires a host glibc matching or newer than the build machine; build on an older baseline distro/container to move a single AppImage to an older glibc host):
+Optional: build the clean-room all-in-one Linux AppImage (`OveredV-x86_64.AppImage`) using the split host (`OVEREDV_SPLIT=ON`) + native Setup Wizard (`overedv-setup`) + bundled runtime libraries (`vkd3d`/`glslang`/`SPIRV-Tools`/`SDL2`/`SDL3`). The AppImage contains zero game bytes and requires a host glibc matching or newer than the build machine (build on an older baseline distro/container for older glibc hosts):
 
 ```bash
 ./scripts/build_appimage.sh
@@ -84,7 +105,7 @@ run.bat
   - Click inside the game window (during 3D AC piloting) or press **`F2`** to capture the mouse for right-stick camera look; press **`Esc`** (or **`F2`** / **`F1`**) to release the cursor.
   - Default Type-A layout: `W/A/S/D` move (`LAlt` walk), Mouse (`I/J/K/L` fallback) camera, `LMB`/`RMB` right/left arm weapons (`R2`/`L2`), `Q`/`E` (`Mouse4`/`Mouse3`/`Mouse5`) shoulders (`L1`/`R1`), `Space`/`Enter` Jump/Confirm (`Cross`), `LShift`/`F` High Boost (`Square`), `C`/`Backspace` Scan/Back (`Circle`), `R`/`1` Bay Switch (`Triangle`), `LCtrl`/`X` Glide Boost (`L3`), `V`/`G` Recon (`R3`), `Tab` Mission Pause Menu (`Select`), `P`/`F4` Freeze Pause / Button Guide (`Start`), Arrow keys (D-pad).
 - Save profiles are isolated under `gamedata/profiles/<name>/` (your `Default` save in `gamedata/savedata/` is never overwritten by custom profiles).
-- **Custom Server (`psnr`):** Select `Custom Server (psnr / Private)` in the launcher menu (default server port `36100`, configurable `P2P UDP Port` default `3658` — set distinct P2P ports such as `36581` / `36582` when running multiple clients on the same machine/LAN) or pass `--psnr host[:port] --username Callsign` (or `PS3_NET_ONLINE=1 PSNR_SERVER=host:36100 PS3_NET_P2P_PORT=36581 PS3_NP_ONLINE_ID=Callsign`).
+- **Custom Server (`psnr` — Experimental):** Select `Custom Server (Experimental — psnr)` in the launcher's `Online (Exp.)` tab (default server port `36100`, configurable `P2P UDP Port` default `3658` — set distinct P2P ports such as `36581` / `36582` when running multiple clients on the same machine/LAN) or pass `--psnr host[:port] --username Callsign` (or `PS3_NET_ONLINE=1 PSNR_SERVER=host:36100 PS3_NET_P2P_PORT=36581 PS3_NP_ONLINE_ID=Callsign`). There is no public matchmaking server yet; offline solo play is the default.
 - **In-Window Keyboard Text Input (`cellOskDialog`):** Prompts such as `Name AC`, `Pilot Name`, and `Save AC Data` open a native D3D12 text-input dialog inside the game window on both Linux and Windows (`Enter` confirm, `Del`/`CLEAR` clear, `Esc` cancel). Set `PS3_OSK_TEXT="<value>"` for scripted input or `ACV_OSK_OVERLAY=0` to disable the native overlay (automatically disabled under `PS3_NO_USER_INPUT=1`, `PAD_FILE`, or `ACV_AUTOPAD=1`).
 - Set `ACV_SKIP_MENU=1` to bypass the pre-boot launcher menu.
 

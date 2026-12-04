@@ -27,6 +27,14 @@
 #include "spu_context.h"
 #include "spu_helpers.h"
 #include "spu_interp.h"
+#ifdef PS3_GAME_FREESTANDING
+void* acv_host_malloc(size_t sz);
+#define ACV_EDGE_MALLOC(sz) acv_host_malloc(sz)
+static inline float acv_fmaxf(float a, float b) { return a > b ? a : b; }
+#else
+#define ACV_EDGE_MALLOC(sz) malloc(sz)
+static inline float acv_fmaxf(float a, float b) { return fmaxf(a, b); }
+#endif
 #if defined(__SSE4_1__) || defined(__x86_64__) || defined(_M_X64)
 #if defined(__FMA__)
 #include <immintrin.h>
@@ -212,7 +220,7 @@ static SPU_THREAD_LOCAL spu_context* t_edge_shadow = NULL;
 static spu_context* eg_get_shadow(const spu_context* src)
 {
     if (!t_edge_shadow) {
-        t_edge_shadow = (spu_context*)malloc(sizeof(spu_context));
+        t_edge_shadow = (spu_context*)ACV_EDGE_MALLOC(sizeof(spu_context));
         if (!t_edge_shadow) return NULL;
     }
     memcpy(t_edge_shadow, src, sizeof(spu_context));
@@ -648,8 +656,8 @@ static int edge_xform_impl(spu_context* ctx, void (*lifted_fn)(spu_context*))
             uint32_t gfl = eg_be32(gp + 8), rfl = eg_be32(rp + 8);
             uint32_t gw3 = eg_be32(gp + 12), rw3 = eg_be32(rp + 12);
             float dx = fabsf(gsx - rsx), dy = fabsf(gsy - rsy);
-            float scale = fmaxf(1.0f, fmaxf(fabsf(rsx), fabsf(rsy)));
-            float err = fmaxf(dx, dy) / scale;
+            float scale = acv_fmaxf(1.0f, acv_fmaxf(fabsf(rsx), fabsf(rsy)));
+            float err = acv_fmaxf(dx, dy) / scale;
             /* Vertices nearly on the w=0 plane (|screen| > 1e5 px) magnify 1-ULP FMA/non-FMA cw differences. */
             float tol = (scale > 1e5f) ? 2e-3f : 1e-4f;
             if (!(err <= tol) || gfl != rfl || gw3 != rw3) {
@@ -1137,7 +1145,7 @@ static int edge_skin_impl(spu_context* ctx, void (*lifted_fn)(spu_context*))
                     float rlen2 = rx * rx + ry * ry + rz * rz;
                     if (isnan(rlen2) || rlen2 > 1.1f) continue;
                 }
-                float scale = fmaxf(1.0f, fabsf(ref));
+                float scale = acv_fmaxf(1.0f, fabsf(ref));
                 float err = fabsf(got - ref) / scale;
                 if (!(err <= tol)) {
                     bad = 1;
@@ -1622,7 +1630,7 @@ static int edge_decomp_v_impl(spu_context* ctx, uint32_t start_lsa)
             for (uint32_t i = 0; i < num_verts * 4u; i++) {
                 float g = eg_bef32(ctx->ls + ut0 + i * 4u);
                 float r = eg_bef32(shadow->ls + ut0 + i * 4u);
-                float sc = fmaxf(1.0f, fabsf(r));
+                float sc = acv_fmaxf(1.0f, fabsf(r));
                 if (!(fabsf(g - r) <= 1e-5f * sc)) {
                     bad = 1;
                     if (t_dec_bad < 8) {

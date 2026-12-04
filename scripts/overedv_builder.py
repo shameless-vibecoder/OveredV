@@ -1,0 +1,1618 @@
+#!/usr/bin/env python3
+"""All-in-one clean-room setup, auto-discovery, RPCS3 decryptor, lifter, and
+freestanding game-module compiler for OveredV (Armored Core V BLUS30516 v01.03).
+
+Used both by the native graphical Setup Wizard (overedv-setup --json) and as a
+standalone CLI tool. Ships zero game bytes, zero firmware, and zero keys.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_spu_table(src_root: Path) -> dict:
+    return json.loads((src_root / "scripts" / "spu_table.json").read_text(encoding="utf-8"))
+
+OVEREDV_SPLIT_ABI = 4
+OVEREDV_MANIFEST_VERSION = 1
+EXPECTED_TITLE_ID = "BLUS30516"
+DLC_RAP_NAME = "UP0700-BLUS30516_00-ACVDLC0000010000.rap"
+SAVE_DIR_NAME = "BLUS30516GAMEDAT0C8"
+
+
+class Emitter:
+    def __init__(self, json_mode: bool = False):
+        self.json_mode = json_mode
+        self._lock = threading.Lock()
+
+    def emit(self, kind: str, **payload) -> None:
+        with self._lock:
+            if self.json_mode:
+                obj = {"type": kind, **payload}
+                sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
+                sys.stdout.flush()
+            else:
+                if kind == "step":
+                    print(f"[{payload.get('index', 0) + 1}/{payload.get('total', 1)}] "
+                          f"{payload.get('name', '')}: {payload.get('detail', '')}", flush=True)
+                elif kind == "progress":
+                    pct = int(round(float(payload.get("fraction", 0.0)) * 100.0))
+                    eta = payload.get("eta_s")
+                    eta_s = f" (ETA {int(eta)}s)" if eta is not None and eta >= 1 else ""
+                    print(f"  {pct:3d}% {payload.get('label', '')}{eta_s}", flush=True)
+                elif kind == "log":
+                    print(f"  | {payload.get('line', '')}", flush=True)
+                elif kind == "error":
+                    print(f"ERROR: {payload.get('message', '')}", file=sys.stderr, flush=True)
+                    if payload.get("detail"):
+                        print(payload["detail"], file=sys.stderr, flush=True)
+                elif kind == "done":
+                    print(f"READY: {payload.get('game_module', '')}", flush=True)
+
+
+def parse_param_sfo(path: Path) -> dict[str, str]:
+    """Minimal pure-Python PS3 PARAM.SFO parser returning string/int fields."""
+    data = path.read_bytes()
+    if len(data) < 20 or data[:4] != b"\x00PSF":
+        raise ValueError("Not a valid PS3 PARAM.SFO file")
+    key_off, data_off, count = struct.unpack_from("<III", data, 8)
+    out: dict[str, str] = {}
+    for i in range(count):
+        off = 20 + i * 16
+        if off + 16 > len(data):
+            break
+        k_off, fmt, v_len, _v_max, v_off = struct.unpack_from("<HHIII", data, off)
+        k_start = key_off + k_off
+        k_end = data.find(b"\x00", k_start)
+        if k_end < 0:
+            continue
+        key = data[k_start:k_end].decode("utf-8", errors="replace")
+        v_start = data_off + v_off
+        raw = data[v_start:v_start + v_len]
+        if fmt == 0x0404 and len(raw) >= 4:
+            out[key] = str(struct.unpack_from("<I", raw, 0)[0])
+        else:
+            out[key] = raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    return out
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_elf_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def is_sce_encrypted(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == b"SCE\x00"
+    except OSError:
+        return False
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if v:
+                try:
+                    parts = shlex.split(v, posix=True)
+                    v = " ".join(parts) if len(parts) > 1 else (parts[0] if parts else "")
+                except ValueError:
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                        v = v[1:-1]
+            if k:
+                out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def write_env_file(path: Path, kv: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# Generated by OveredV Setup Wizard (personal local paths; never commit)"]
+    for k, v in kv.items():
+        if v:
+            # Safe POSIX single-quoted assignment
+            sq = "'" + v.replace("'", "'\"'\"'") + "'"
+            lines.append(f"export {k}={sq}")
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class DataDirLock:
+    """Cross-process exclusive lock preventing concurrent builders from corrupting data_dir."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.lock_path = data_dir / ".overedv_build.lock"
+        self._fp = None
+
+    def __enter__(self) -> "DataDirLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fp = open(self.lock_path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fp.seek(0)
+                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fp.close()
+            raise RuntimeError(
+                f"Another OveredV setup/build process is already running in {self.lock_path.parent}"
+            )
+        self._fp = fp
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._fp is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self._fp.seek(0)
+                    msvcrt.locking(self._fp.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self._fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                self._fp.close()
+                self._fp = None
+
+
+def compute_toolkit_fingerprint(
+    src_root: Path,
+    ps3recomp_dir: Path,
+    clang_bin: str | None = None,
+    mode: str = "compile",
+) -> str:
+    """Fast deterministic fingerprint over headers+compiler (compile) or lifter scripts (lift)."""
+    h = hashlib.sha256()
+    h.update(f"mode={mode}\0abi={OVEREDV_SPLIT_ABI}\0mf={OVEREDV_MANIFEST_VERSION}\0".encode())
+    if clang_bin:
+        try:
+            ver = subprocess.check_output([clang_bin, "--version"], stderr=subprocess.STDOUT, text=True, timeout=10)
+            h.update(f"clang={ver.splitlines()[0] if ver else clang_bin}\0".encode())
+        except Exception:
+            h.update(f"clang={clang_bin}\0".encode())
+    watch_paths: list[Path] = []
+    if mode == "lift":
+        for rel in (
+            "scripts/overedv_builder.py",
+            "scripts/build_spu_jobs.py",
+            "scripts/gen_prx_glue.py",
+            "scripts/spu_table.json",
+        ):
+            p = src_root / rel
+            if p.is_file():
+                watch_paths.append(p)
+        tools_dir = ps3recomp_dir / "tools"
+        if tools_dir.is_dir():
+            for p in sorted(tools_dir.rglob("*.py")):
+                if "__pycache__" in p.parts or "tests" in p.parts:
+                    continue
+                watch_paths.append(p)
+    else:
+        for rel in ("port/acv_game_calls.h",):
+            p = src_root / rel
+            if p.is_file():
+                watch_paths.append(p)
+        for base_dir in (ps3recomp_dir / "include", ps3recomp_dir / "runtime"):
+            if base_dir.is_dir():
+                for p in sorted(base_dir.rglob("*.h")):
+                    if "tests" in p.parts:
+                        continue
+                    watch_paths.append(p)
+        k32 = ps3recomp_dir / "runtime" / "ppu" / "game_libc_kernel32.def"
+        if k32.is_file():
+            watch_paths.append(k32)
+    for p in watch_paths:
+        try:
+            st = p.stat()
+            h.update(f"{p.name}:{st.st_size}:{st.st_mtime_ns}\0".encode())
+        except OSError:
+            pass
+    return h.hexdigest()[:24]
+
+
+def host_has_fma() -> bool:
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return False
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        try:
+            text = cpuinfo.read_text(encoding="utf-8", errors="ignore")[:8192]
+            return bool(re.search(r"[ \t]fma([ \t\r\n]|$)", text))
+        except OSError:
+            pass
+    return False
+
+
+def available_memory_mb() -> int:
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return max(512, int(parts[1]) // 1024)
+        except OSError:
+            pass
+    return 8192
+
+
+def recommended_jobs(requested: int | None = None) -> int:
+    cpus = os.cpu_count() or 4
+    # Each large lifted PPU TU takes ~0.7-1.4 GB RAM at -O1; keep a safe ceiling
+    mem_cap = max(1, (available_memory_mb() - 2048) // 1200)
+    auto = max(1, min(cpus, mem_cap))
+    if requested and requested > 0:
+        return max(1, min(requested, cpus))
+    return auto
+
+
+def find_rpcs3_dirs(extra_dirs: list[Path]) -> list[Path]:
+    cands: list[Path] = []
+    home = Path.home()
+    env_r = os.environ.get("RPCS3_DIR", "").strip()
+    if env_r:
+        cands.append(Path(env_r))
+    for d in extra_dirs:
+        env_map = parse_env_file(d / "gamedata" / "acv_paths.env")
+        if env_map.get("RPCS3_DIR"):
+            cands.append(Path(env_map["RPCS3_DIR"]))
+        # Portable AppImage .home layouts nearby
+        for pat in ("rpcs3*.AppImage.home/.config/rpcs3", "../rpcs3*.AppImage.home/.config/rpcs3"):
+            for m in d.glob(pat):
+                cands.append(m)
+    if os.name == "nt":
+        for envk in ("APPDATA", "LOCALAPPDATA"):
+            base = os.environ.get(envk, "")
+            if base:
+                cands.append(Path(base) / "rpcs3")
+    else:
+        cands.extend([
+            home / ".config" / "rpcs3",
+            home / ".var" / "app" / "net.rpcs3.RPCS3" / "config" / "rpcs3",
+        ])
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in cands:
+        try:
+            rp = str(p.resolve())
+        except OSError:
+            continue
+        if rp not in seen and p.is_dir():
+            seen.add(rp)
+            out.append(p)
+    return out
+
+
+def find_rpcs3_binary(rpcs3_dirs: list[Path], explicit: str | None = None) -> str | None:
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return str(p)
+        if shutil.which(explicit):
+            return shutil.which(explicit)
+    # Check beside portable .AppImage.home folders
+    for rd in rpcs3_dirs:
+        for parent in (rd.parent, rd.parent.parent, rd.parent.parent.parent):
+            if not parent.is_dir():
+                continue
+            for name in parent.iterdir():
+                lname = name.name.lower()
+                if name.is_file() and (
+                    (os.name == "nt" and lname == "rpcs3.exe")
+                    or (os.name != "nt" and lname.startswith("rpcs3") and lname.endswith(".appimage"))
+                ):
+                    return str(name)
+    for exe in ("rpcs3.exe",) if os.name == "nt" else ("rpcs3",):
+        hit = shutil.which(exe)
+        if hit:
+            return hit
+    if os.name != "nt" and shutil.which("flatpak"):
+        r = subprocess.run(
+            ["flatpak", "info", "net.rpcs3.RPCS3"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if r.returncode == 0:
+            return "flatpak:net.rpcs3.RPCS3"
+    return None
+
+
+def find_compiler(data_dir: Path, explicit_clang: str | None = None) -> dict[str, str | None]:
+    is_win = os.name == "nt"
+    clang_names = ("clang-cl.exe", "clang.exe") if is_win else ("clang",)
+    lld_names = ("lld-link.exe",) if is_win else ("ld.lld", "lld")
+    search_dirs: list[Path] = []
+    if explicit_clang:
+        ep = Path(explicit_clang)
+        search_dirs.append(ep.parent if ep.is_file() else ep)
+    search_dirs.append(data_dir / "tools" / "llvm" / "bin")
+    if is_win:
+        search_dirs.append(Path(r"C:\Program Files\LLVM\bin"))
+    clang_bin = None
+    lld_bin = None
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        if not clang_bin:
+            for n in clang_names:
+                if (d / n).is_file():
+                    clang_bin = str(d / n)
+                    break
+        if not lld_bin:
+            for n in lld_names:
+                if (d / n).is_file():
+                    lld_bin = str(d / n)
+                    break
+    if not clang_bin:
+        for n in clang_names:
+            hit = shutil.which(n)
+            if hit:
+                clang_bin = hit
+                break
+    if not lld_bin:
+        for n in lld_names:
+            hit = shutil.which(n)
+            if hit:
+                lld_bin = hit
+                break
+    return {"clang": clang_bin, "lld": lld_bin}
+
+
+def validate_disc_dir(cand: Path) -> tuple[bool, str, str]:
+    """Return (ok, title_id, message) for a candidate PS3_VFS_ROOT (or PS3_GAME dir)."""
+    if (cand / "PARAM.SFO").is_file() and cand.name == "PS3_GAME":
+        cand = cand.parent
+    sfo = cand / "PS3_GAME" / "PARAM.SFO"
+    if not sfo.is_file():
+        return False, "", "No PS3_GAME/PARAM.SFO found in folder"
+    try:
+        meta = parse_param_sfo(sfo)
+    except Exception as e:
+        return False, "", f"Unreadable PARAM.SFO: {e}"
+    tid = meta.get("TITLE_ID", "").strip()
+    title = meta.get("TITLE", "").strip() or "PS3 Title"
+    if tid != EXPECTED_TITLE_ID:
+        region_hint = ""
+        if tid == "BLES01440":
+            region_hint = " (Europe)"
+        elif tid == "BLJM60378":
+            region_hint = " (Japan)"
+        return (
+            False,
+            tid,
+            f"Found {title} [{tid}{region_hint}] - OveredV requires US {EXPECTED_TITLE_ID} v01.03 only",
+        )
+    return True, tid, f"{title} ({tid})"
+
+
+def scan_environment(
+    data_dir: Path,
+    src_root: Path,
+    *,
+    vfs_root: str | None = None,
+    eboot_path: str | None = None,
+    firmware_dir: str | None = None,
+    rpcs3_bin: str | None = None,
+    clang_path: str | None = None,
+) -> dict:
+    """Auto-discover game disc, v01.03 update EBOOT, PS3 firmware, RPCS3, DLC, save, and compiler."""
+    table = load_spu_table(src_root)
+    exp_inputs = table["inputs"]
+
+    search_roots = [data_dir, src_root]
+    env_map: dict[str, str] = {}
+    for base in (data_dir, src_root):
+        for k, v in parse_env_file(base / "gamedata" / "acv_paths.env").items():
+            env_map.setdefault(k, v)
+
+    rpcs3_dirs = find_rpcs3_dirs(search_roots)
+    rpcs3_exe = find_rpcs3_binary(rpcs3_dirs, explicit=rpcs3_bin)
+
+    # 1. Disc dump (PS3_VFS_ROOT)
+    # If the user explicitly browsed to a folder (--vfs-root), validate that folder directly
+    # so picking a wrong region (e.g. BLES01440) immediately reports the error clearly.
+    disc_candidates: list[Path] = []
+    if vfs_root:
+        disc_candidates.append(Path(vfs_root))
+    else:
+        if os.environ.get("PS3_VFS_ROOT"):
+            disc_candidates.append(Path(os.environ["PS3_VFS_ROOT"]))
+        if env_map.get("PS3_VFS_ROOT"):
+            disc_candidates.append(Path(env_map["PS3_VFS_ROOT"]))
+        for base in (data_dir, src_root):
+            disc_candidates.extend([base / "gamedata", base / "game", base])
+        for rd in rpcs3_dirs:
+            disc_candidates.extend([
+                rd / "games" / "Armored Core V",
+                rd / "games" / EXPECTED_TITLE_ID,
+                rd / "dev_hdd0" / "disc" / EXPECTED_TITLE_ID,
+            ])
+            games_dir = rd / "games"
+            if games_dir.is_dir():
+                for sub in sorted(games_dir.iterdir()):
+                    if sub.is_dir():
+                        disc_candidates.append(sub)
+
+    found_disc = None
+    disc_msg = "Not found - browse to your BLUS30516 folder containing PS3_GAME/"
+    disc_ok = False
+    for cand in disc_candidates:
+        if not cand.exists():
+            if vfs_root:
+                disc_msg = f"Folder does not exist: {cand}"
+            continue
+        actual = cand.parent if cand.name == "PS3_GAME" else cand
+        ok, tid, msg = validate_disc_dir(actual)
+        if ok:
+            found_disc = str(actual.resolve())
+            disc_ok = True
+            disc_msg = msg
+            break
+        elif vfs_root:
+            disc_msg = msg
+
+    # 2. v01.03 EBOOT (decrypted EBOOT.elf OR encrypted EBOOT.BIN)
+    eboot_cands: list[Path] = []
+    if eboot_path:
+        ep = Path(eboot_path)
+        if ep.is_dir():
+            eboot_cands.extend([
+                ep / "EBOOT.elf",
+                ep / "EBOOT.ELF",
+                ep / "EBOOT.BIN",
+                ep / "USRDIR" / "EBOOT.elf",
+                ep / "USRDIR" / "EBOOT.BIN",
+                ep / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.BIN",
+                ep / "dev_hdd0" / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.BIN",
+            ])
+        else:
+            eboot_cands.append(ep)
+    else:
+        for base in (data_dir, src_root):
+            eboot_cands.extend([
+                base / "work" / "game" / "EBOOT.elf",
+                base / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.elf",
+                base / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.BIN",
+            ])
+        for rd in rpcs3_dirs:
+            eboot_cands.extend([
+                rd / "dev_hdd0" / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.elf",
+                rd / "dev_hdd0" / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.BIN",
+            ])
+
+    found_eboot_elf = None
+    found_eboot_bin = None
+    eboot_status = "missing"
+    eboot_msg = "Not found - needs BLUS30516 Update 01.03 EBOOT.BIN or decrypted EBOOT.elf"
+    exp_elf_sha = exp_inputs["eboot_elf"]["sha256"].lower()
+    exp_bin_sha = exp_inputs["eboot_bin"]["sha256"].lower()
+    saw_wrong_eboot = False
+    for cand in eboot_cands:
+        if not cand.is_file():
+            continue
+        if is_elf_file(cand):
+            if cand.stat().st_size == exp_inputs["eboot_elf"]["size"] and sha256_file(cand) == exp_elf_sha:
+                found_eboot_elf = str(cand.resolve())
+                eboot_status = "decrypted"
+                eboot_msg = "BLUS30516 v01.03 EBOOT.elf verified"
+                break
+            saw_wrong_eboot = True
+        elif is_sce_encrypted(cand):
+            if cand.stat().st_size == exp_inputs["eboot_bin"]["size"] and sha256_file(cand) == exp_bin_sha:
+                found_eboot_bin = str(cand.resolve())
+                if not found_eboot_elf:
+                    eboot_status = "encrypted"
+                    eboot_msg = "BLUS30516 v01.03 EBOOT.BIN verified (will auto-decrypt via RPCS3)"
+            else:
+                saw_wrong_eboot = True
+    if not found_eboot_elf and not found_eboot_bin and eboot_path and saw_wrong_eboot:
+        eboot_msg = "Wrong EBOOT version or SHA-256 (needs BLUS30516 Update 01.03)"
+    if found_eboot_elf and not found_eboot_bin:
+        # Also record EBOOT.BIN if present next to it or in RPCS3
+        for cand in eboot_cands:
+            if cand.is_file() and is_sce_encrypted(cand) and cand.stat().st_size == exp_inputs["eboot_bin"]["size"]:
+                if sha256_file(cand) == exp_bin_sha:
+                    found_eboot_bin = str(cand.resolve())
+                    break
+
+    # Also detect v01.03 patch data directory (dev_hdd0/game/BLUS30516)
+    patch_game_dir = None
+    patch_cands: list[Path] = []
+    for eb_found in (found_eboot_elf, found_eboot_bin):
+        if eb_found:
+            p = Path(eb_found)
+            if p.parent.name == "USRDIR" and (p.parent / "bind" / "patch.bnd").is_file():
+                patch_cands.append(p.parent.parent)
+    for base in (data_dir, src_root):
+        patch_cands.append(base / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID)
+    for rd in rpcs3_dirs:
+        patch_cands.append(rd / "dev_hdd0" / "game" / EXPECTED_TITLE_ID)
+    for cand in patch_cands:
+        if (cand / "USRDIR" / "bind" / "patch.bnd").is_file():
+            patch_game_dir = str(cand.resolve())
+            break
+    if eboot_status in ("decrypted", "encrypted") and not patch_game_dir:
+        eboot_status = "missing"
+        eboot_msg = "Update 01.03 data (USRDIR/bind/patch.bnd) not found - install v01.03 PKG in RPCS3"
+
+    # 3. PS3 Firmware modules (libsre & libspurs_jq — decrypted .prx or encrypted .sprx)
+    fw_dirs: list[Path] = []
+    if firmware_dir:
+        fp = Path(firmware_dir)
+        fw_dirs.extend([fp, fp / "sys" / "external", fp / "dev_flash" / "sys" / "external"])
+    else:
+        if os.environ.get("PS3_DEV_FLASH"):
+            df = Path(os.environ["PS3_DEV_FLASH"])
+            fw_dirs.extend([df / "sys" / "external", df])
+        if env_map.get("PS3_DEV_FLASH"):
+            df = Path(env_map["PS3_DEV_FLASH"])
+            fw_dirs.extend([df / "sys" / "external", df])
+        for base in (data_dir, src_root):
+            fw_dirs.extend([base / "work" / "firmware", base / "gamedata" / "dev_flash" / "sys" / "external"])
+        for rd in rpcs3_dirs:
+            fw_dirs.append(rd / "dev_flash" / "sys" / "external")
+
+    fw_found: dict[str, dict[str, str | None]] = {
+        "libsre": {"prx": None, "sprx": None},
+        "libspurs_jq": {"prx": None, "sprx": None},
+    }
+    fw_mismatch = False
+    dev_flash_dir = None
+    for d in fw_dirs:
+        if not d.is_dir():
+            continue
+        if (d / "libsre.sprx").is_file() and d.name == "external" and d.parent.name == "sys":
+            if not dev_flash_dir:
+                dev_flash_dir = str(d.parent.parent.resolve())
+        for mod, exp_key in (("libsre", "libsre_prx"), ("libspurs_jq", "libspurs_jq_prx")):
+            if not fw_found[mod]["prx"]:
+                prx = d / f"{mod}.prx"
+                if prx.is_file() and is_elf_file(prx):
+                    exp_fw = exp_inputs.get(exp_key)
+                    if exp_fw:
+                        if prx.stat().st_size == exp_fw["size"] and sha256_file(prx) == exp_fw["sha256"].lower():
+                            fw_found[mod]["prx"] = str(prx.resolve())
+                        else:
+                            fw_mismatch = True
+                    else:
+                        fw_found[mod]["prx"] = str(prx.resolve())
+            if not fw_found[mod]["sprx"]:
+                sprx = d / f"{mod}.sprx"
+                if sprx.is_file() and is_sce_encrypted(sprx):
+                    fw_found[mod]["sprx"] = str(sprx.resolve())
+
+    if fw_found["libsre"]["prx"] and fw_found["libspurs_jq"]["prx"]:
+        fw_status = "decrypted"
+        fw_msg = "libsre.prx & libspurs_jq.prx verified"
+    elif (fw_found["libsre"]["prx"] or fw_found["libsre"]["sprx"]) and (
+        fw_found["libspurs_jq"]["prx"] or fw_found["libspurs_jq"]["sprx"]
+    ):
+        fw_status = "encrypted"
+        fw_msg = "Found in PS3 dev_flash (will auto-decrypt via RPCS3)"
+    else:
+        fw_status = "missing"
+        fw_msg = (
+            "Firmware PRX hash mismatch (expected official PS3 4.91/4.92 libsre & libspurs_jq)"
+            if fw_mismatch
+            else "Not found - install PS3 firmware in RPCS3 or browse to dev_flash/"
+        )
+
+    # 4. Optional DLC .rap and RPCS3 save
+    dlc_rap = None
+    rpcs3_save = None
+    rap_cands: list[Path] = [
+        data_dir / "gamedata" / "exdata" / DLC_RAP_NAME,
+        src_root / "gamedata" / "exdata" / DLC_RAP_NAME,
+    ]
+    for rd in rpcs3_dirs:
+        rap_cands.append(rd / "dev_hdd0" / "home" / "00000001" / "exdata" / DLC_RAP_NAME)
+        sv = rd / "dev_hdd0" / "home" / "00000001" / "savedata" / SAVE_DIR_NAME
+        if not rpcs3_save and (sv / "GPROG.DAT").is_file():
+            rpcs3_save = str(sv.resolve())
+    for c in rap_cands:
+        if c.is_file() and c.stat().st_size == 16:
+            dlc_rap = str(c.resolve())
+            break
+
+    # 5. Compiler (clang + lld)
+    comp = find_compiler(data_dir, explicit_clang=clang_path)
+    comp_ok = bool(comp["clang"] and comp["lld"])
+    comp_msg = (
+        f"Ready ({Path(comp['clang']).name} + {Path(comp['lld']).name})"
+        if comp_ok
+        else "Missing clang or lld - install clang & lld (e.g. apt/pacman/LLVM)"
+    )
+
+    # 6. Existing compiled game module status
+    mod_name = "overedv_game.dll" if os.name == "nt" else "overedv_game.so"
+    mod_path = data_dir / mod_name
+    manifest_path = data_dir / "build_manifest.json"
+    already_built = False
+    if mod_path.is_file() and manifest_path.is_file():
+        try:
+            mf = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if mf.get("abi") == OVEREDV_SPLIT_ABI and mf.get("version") == OVEREDV_MANIFEST_VERSION:
+                already_built = True
+        except Exception:
+            pass
+
+    needs_decrypt = (eboot_status == "encrypted") or (fw_status == "encrypted")
+    decrypt_ok = (not needs_decrypt) or bool(rpcs3_exe)
+    can_build = bool(
+        disc_ok
+        and eboot_status in ("decrypted", "encrypted")
+        and fw_status in ("decrypted", "encrypted")
+        and decrypt_ok
+        and comp_ok
+    )
+
+    return {
+        "data_dir": str(data_dir),
+        "disc": {"ok": disc_ok, "path": found_disc, "message": disc_msg},
+        "eboot": {
+            "ok": eboot_status in ("decrypted", "encrypted"),
+            "status": eboot_status,
+            "elf_path": found_eboot_elf,
+            "bin_path": found_eboot_bin,
+            "patch_game_dir": patch_game_dir,
+            "message": eboot_msg,
+        },
+        "firmware": {
+            "ok": fw_status in ("decrypted", "encrypted"),
+            "status": fw_status,
+            "libsre_prx": fw_found["libsre"]["prx"],
+            "libsre_sprx": fw_found["libsre"]["sprx"],
+            "libspurs_jq_prx": fw_found["libspurs_jq"]["prx"],
+            "libspurs_jq_sprx": fw_found["libspurs_jq"]["sprx"],
+            "dev_flash": dev_flash_dir,
+            "message": fw_msg,
+        },
+        "rpcs3": {
+            "needed": needs_decrypt,
+            "ok": decrypt_ok,
+            "binary": rpcs3_exe,
+            "dirs": [str(d) for d in rpcs3_dirs],
+            "message": (
+                "Not needed (files already decrypted)"
+                if not needs_decrypt
+                else (f"Found ({rpcs3_exe})" if rpcs3_exe else "Install RPCS3 to auto-decrypt files")
+            ),
+        },
+        "compiler": {
+            "ok": comp_ok,
+            "clang": comp["clang"],
+            "lld": comp["lld"],
+            "message": comp_msg,
+        },
+        "extras": {
+            "dlc_rap": dlc_rap,
+            "rpcs3_save": rpcs3_save,
+        },
+        "already_built": already_built,
+        "game_module": str(mod_path) if already_built else None,
+        "can_build": can_build,
+    }
+
+
+def decrypt_with_rpcs3(
+    rpcs3_bin: str,
+    files: list[Path],
+    unlock_dir: Path,
+    em: Emitter,
+) -> dict[Path, Path]:
+    """Run the player's own RPCS3 --decrypt on isolated copies inside a unique temp subdir."""
+    unlock_dir.mkdir(parents=True, exist_ok=True)
+    in_dir = Path(tempfile.mkdtemp(prefix=f"in_{os.getpid()}_", dir=str(unlock_dir)))
+    cfg_dir = unlock_dir / f"rpcs3_cfg_{os.getpid()}"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    copies: list[tuple[Path, Path, Path]] = []
+    cmd_args: list[str] = []
+    for src in files:
+        dst = in_dir / src.name
+        shutil.copy2(src, dst)
+        if src.name.upper() == "EBOOT.BIN":
+            expected_out = in_dir / "EBOOT.elf"
+        elif src.suffix.lower() == ".sprx":
+            expected_out = dst.with_suffix(".prx")
+        else:
+            expected_out = dst.with_suffix(".dec")
+        copies.append((src, dst, expected_out))
+        cmd_args.extend(["--decrypt", str(dst)])
+
+    if rpcs3_bin.startswith("flatpak:"):
+        app_id = rpcs3_bin.split(":", 1)[1]
+        cmd = ["flatpak", "run", f"--filesystem={unlock_dir}", app_id, *cmd_args]
+    else:
+        cmd = [rpcs3_bin, *cmd_args]
+
+    env = os.environ.copy()
+    env["QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES"] = "1"
+    env["RPCS3_CONFIG_DIR"] = str(cfg_dir)
+    env["XDG_CONFIG_HOME"] = str(cfg_dir)
+    env["QT_QPA_PLATFORM"] = env.get("QT_QPA_PLATFORM", "offscreen")
+
+    em.emit("log", line=f"Running RPCS3 decrypt on {len(copies)} file(s)...")
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("RPCS3 decryption timed out after 120 seconds")
+
+    results: dict[Path, Path] = {}
+    missing: list[str] = []
+    for src, _dst, exp in copies:
+        # RPCS3 may write EBOOT.elf or EBOOT.ELF depending on platform/version
+        hit = None
+        if exp.is_file() and is_elf_file(exp):
+            hit = exp
+        else:
+            for cand in in_dir.iterdir():
+                if cand.name.lower() == exp.name.lower() and is_elf_file(cand):
+                    hit = cand
+                    break
+        if hit:
+            results[src] = hit
+        else:
+            missing.append(src.name)
+
+    if missing:
+        tail = (proc.stderr or proc.stdout or "")[-600:].strip()
+        raise RuntimeError(
+            f"RPCS3 did not produce decrypted output for: {', '.join(missing)}"
+            + (f"\n{tail}" if tail else "")
+        )
+    return results
+
+
+def _run_logged(cmd: list[str], cwd: Path, em: Emitter, label: str = "") -> None:
+    if label:
+        em.emit("log", line=label)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    tail: list[str] = []
+    assert proc.stdout is not None
+    for raw in proc.stdout:
+        line = raw.rstrip("\r\n")
+        if line:
+            tail.append(line)
+            if len(tail) > 40:
+                tail.pop(0)
+            em.emit("log", line=line)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(
+            f"Command failed (exit {rc}): {' '.join(cmd[:4])}\n" + "\n".join(tail[-15:])
+        )
+
+
+def _strip_constructor(src_path: Path, dst_path: Path) -> Path:
+    text = src_path.read_text(encoding="utf-8")
+    cleaned = re.sub(
+        r"__attribute__\(\(constructor\)\)\s*static\s+void\s+\w+\s*\([^)]*\)\s*\{[^}]*\}",
+        "/* constructor disabled for split game module; called by overedv_game_init */",
+        text,
+    )
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    if not dst_path.is_file() or dst_path.read_text(encoding="utf-8") != cleaned:
+        dst_path.write_text(cleaned, encoding="utf-8")
+    return dst_path
+
+
+def compile_freestanding_game_module(
+    data_dir: Path,
+    src_root: Path,
+    ps3recomp_dir: Path,
+    clang_bin: str,
+    lld_bin: str,
+    jobs: int,
+    em: Emitter,
+    step_index: int,
+    total_steps: int,
+) -> Path:
+    """Compile all lifted PPU, SPU, PRX, and hook sources into freestanding
+    overedv_game.so (Linux) or overedv_game.dll (Windows) with per-object resume."""
+    is_win = os.name == "nt"
+    work = data_dir / "work"
+    obj_dir = work / "obj_split"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+
+    recomp_dir = work / "recomp"
+    spu_dir = work / "spu-lifted"
+    game_libc_inc = ps3recomp_dir / "include" / "ps3emu" / "game_libc"
+    freestanding_h = ps3recomp_dir / "include" / "ps3emu" / "game_freestanding.h"
+    use_fma = host_has_fma()
+
+    if is_win:
+        common = [
+            "-DDS_NO_SHADOW_STACK",
+            "-DPS3_GAME_FREESTANDING",
+            f"-I{game_libc_inc}",
+            f"-I{ps3recomp_dir / 'include'}",
+            f"-I{ps3recomp_dir / 'runtime' / 'ppu'}",
+            f"-I{src_root / 'port'}",
+            "/X",
+            "/GS-",
+            "/w",
+            f"/FI{freestanding_h}",
+        ]
+        cpp_flags = [*common, "/std:c++20", "/EHs-c-", "/GR-", "/bigobj",
+                     "/clang:-O1", "/clang:-msse4.1", "/clang:-fwrapv",
+                     "/clang:-fno-strict-aliasing", "/clang:-ffp-contract=off"]
+        c_flags = [*common, "/std:c17", "/clang:-O2", "/clang:-msse4.1",
+                   "/clang:-fwrapv", "/clang:-fno-strict-aliasing", "/clang:-ffp-contract=off"]
+        spu_extra = [
+            f"-I{ps3recomp_dir / 'runtime' / 'spu'}",
+            "-DSPU_USE_DISPATCH_MT",
+            "-DSPU_MXCSR_DAZ_FTZ",
+            "/clang:-O3",
+            "/clang:-msse4.1",
+            "/clang:-fdenormal-fp-math=positive-zero",
+        ]
+        if use_fma:
+            spu_extra.extend(["/clang:-mfma", "/clang:-mprefer-vector-width=128"])
+    else:
+        common = [
+            "-DDS_NO_SHADOW_STACK",
+            "-DPS3_GAME_FREESTANDING",
+            "-D_GNU_SOURCE",
+            f"-I{game_libc_inc}",
+            f"-I{ps3recomp_dir / 'include'}",
+            f"-I{ps3recomp_dir / 'runtime' / 'ppu'}",
+            f"-I{src_root / 'port'}",
+            "-fPIC",
+            "-fwrapv",
+            "-msse4.1",
+            "-fno-strict-aliasing",
+            "-ffp-contract=off",
+            "-w",
+            "-nostdlibinc",
+            "-fvisibility=hidden",
+            "-ftls-model=initial-exec",
+            "-fno-stack-protector",
+            f"-include{freestanding_h}",
+        ]
+        cpp_flags = [*common, "-std=gnu++20", "-O1", "-fno-rtti", "-fno-exceptions"]
+        c_flags = [*common, "-std=gnu17", "-O2"]
+        spu_extra = [
+            f"-I{ps3recomp_dir / 'runtime' / 'spu'}",
+            "-DSPU_USE_DISPATCH_MT",
+            "-DSPU_MXCSR_DAZ_FTZ",
+            "-O3",
+            "-msse4.1",
+            "-fdenormal-fp-math=positive-zero",
+        ]
+        if use_fma:
+            spu_extra.extend(["-mfma", "-mprefer-vector-width=128"])
+
+    # Gather every TU for the freestanding game module
+    tasks: list[tuple[str, Path, list[str]]] = []
+
+    # 1. Lifted PPU chunks
+    ppu_files = sorted(recomp_dir.glob("*.cpp")) + sorted(recomp_dir.glob("*.c"))
+    if not ppu_files:
+        raise RuntimeError(f"No lifted PPU sources found in {recomp_dir}")
+    for f in ppu_files:
+        flags = [*cpp_flags, f"-I{recomp_dir}"] if f.suffix == ".cpp" else [*c_flags, f"-I{recomp_dir}"]
+        tasks.append((f"ppu_{f.stem}", f, flags))
+
+    # 2. Lifted firmware PRXs (libsre + libspurs_jq) + prx_glue.c
+    for mod in ("libsre", "libspurs_jq"):
+        for f in sorted((work / mod / "lifted").glob("*.cpp")):
+            tasks.append((f"prx_{mod}_{f.stem}", f, [*cpp_flags, f"-I{work / mod / 'lifted'}"]))
+    prx_glue = work / "gen" / "prx_glue.c"
+    if not prx_glue.is_file():
+        raise RuntimeError(f"Missing generated PRX glue: {prx_glue}")
+    tasks.append(("prx_glue", prx_glue, [*c_flags, f"-I{ps3recomp_dir / 'runtime' / 'prx'}"]))
+
+    # 3. Lifted SPU images + overlays + jobs
+    spu_files = sorted(spu_dir.glob("*/spu_recomp.c"))
+    if not spu_files:
+        raise RuntimeError(f"No lifted SPU sources found in {spu_dir}")
+    for f in spu_files:
+        tasks.append((f"spu_{f.parent.name}", f, [*c_flags, *spu_extra]))
+
+    # 4. SPU workload & job registries (with constructors stripped/disabled)
+    sw_src = _strip_constructor(spu_dir / "spu_workloads.c", obj_dir / "spu_workloads_split.c")
+    tasks.append(("spu_workloads", sw_src, [*c_flags, "-DPS3_GAME_MODULE", f"-I{ps3recomp_dir / 'runtime' / 'spu'}"]))
+    jm_src = _strip_constructor(spu_dir / "jobmods_register.c", obj_dir / "jobmods_register_split.c")
+    tasks.append(("jobmods_register", jm_src, [*c_flags, "-DPS3_GAME_MODULE", f"-I{ps3recomp_dir / 'runtime' / 'spu'}"]))
+
+    # 5. Native ACV SPU & EdgeGeometry SIMD hooks
+    tasks.append((
+        "acv_spu_hooks",
+        src_root / "port" / "acv_spu_hooks.c",
+        [*c_flags, f"-I{ps3recomp_dir / 'runtime' / 'spu'}", "-O3" if not is_win else "/clang:-O3"],
+    ))
+    edge_flags = [*c_flags, f"-I{ps3recomp_dir / 'runtime' / 'spu'}", "-O3" if not is_win else "/clang:-O3"]
+    if use_fma:
+        edge_flags.extend(["-mfma", "-mprefer-vector-width=128"] if not is_win else ["/clang:-mfma", "/clang:-mprefer-vector-width=128"])
+    tasks.append(("acv_edge_hooks", src_root / "port" / "acv_edge_hooks.c", edge_flags))
+
+    # 6. Freestanding module glue (game_module.c, game_libc.c, acv_game_module.cpp)
+    tasks.append((
+        "game_module",
+        ps3recomp_dir / "runtime" / "ppu" / "game_module.c",
+        [*c_flags, "-DPS3_GAME_MODULE"],
+    ))
+    tasks.append((
+        "game_libc",
+        ps3recomp_dir / "runtime" / "ppu" / "game_libc.c",
+        [*c_flags],
+    ))
+    tasks.append((
+        "acv_game_module",
+        src_root / "port" / "acv_game_module.cpp",
+        [*cpp_flags, "-DPS3_GAME_MODULE"],
+    ))
+
+    # Sort largest sources first so tail workers finish together
+    tasks.sort(key=lambda t: t[1].stat().st_size if t[1].is_file() else 0, reverse=True)
+
+    em.emit(
+        "step",
+        index=step_index,
+        total=total_steps,
+        name="Compiling Game Module",
+        detail=f"{len(tasks)} translation units ({jobs} parallel workers, FMA={'ON' if use_fma else 'OFF'})",
+    )
+
+    obj_paths: list[Path] = []
+    t_start = time.monotonic()
+    completed = 0
+    total_bytes = sum(t[1].stat().st_size for t in tasks if t[1].is_file()) or 1
+    done_bytes = 0
+    cancel_ev = threading.Event()
+    err_box: list[str] = []
+
+    toolkit_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, clang_bin)
+
+    def compile_one(item: tuple[str, Path, list[str]]) -> tuple[Path, int]:
+        name, src, flags = item
+        if cancel_ev.is_set():
+            return obj_dir / f"{name}.o", 0
+        ext = ".obj" if is_win else ".o"
+        out_o = obj_dir / f"{name}{ext}"
+        stamp = obj_dir / f"{name}.stamp"
+        src_size = src.stat().st_size
+        key_h = hashlib.sha256()
+        key_h.update(f"{toolkit_fp}\0{clang_bin}\0{OVEREDV_SPLIT_ABI}\0".encode())
+        key_h.update("\0".join(flags).encode())
+        key_h.update(f"\0{src_size}\0{int(src.stat().st_mtime_ns)}".encode())
+        key = key_h.hexdigest()
+        if out_o.is_file() and stamp.is_file() and stamp.read_text().strip() == key:
+            return out_o, src_size
+
+        tmp_o = obj_dir / f"{name}.tmp.{os.getpid()}{ext}"
+        if is_win:
+            cmd = [clang_bin, "/nologo", *flags, "/c", str(src), f"/Fo{tmp_o}"]
+        else:
+            cmd = [clang_bin, *flags, "-c", str(src), "-o", str(tmp_o)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            cancel_ev.set()
+            try:
+                tmp_o.unlink(missing_ok=True)
+            except OSError:
+                pass
+            msg = (r.stderr or r.stdout or "")[-1500:].strip()
+            raise RuntimeError(f"Failed compiling {src.name} (exit {r.returncode}):\n{msg}")
+        os.replace(tmp_o, out_o)
+        stamp.write_text(key, encoding="utf-8")
+        return out_o, src_size
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = {pool.submit(compile_one, item): item for item in tasks}
+        for fut in concurrent.futures.as_completed(futs):
+            item = futs[fut]
+            try:
+                out_o, sz = fut.result()
+                obj_paths.append(out_o)
+                completed += 1
+                done_bytes += sz
+                elapsed = max(0.01, time.monotonic() - t_start)
+                frac = min(1.0, done_bytes / total_bytes)
+                eta = (elapsed / frac - elapsed) if frac > 0.02 else None
+                em.emit(
+                    "progress",
+                    fraction=frac,
+                    done=completed,
+                    total=len(tasks),
+                    eta_s=eta,
+                    label=f"Compiled {completed}/{len(tasks)} ({item[1].name})",
+                )
+            except Exception as e:
+                err_box.append(str(e))
+                cancel_ev.set()
+
+    if err_box:
+        raise RuntimeError(err_box[0])
+
+    # Link freestanding shared module
+    em.emit(
+        "step",
+        index=step_index + 1,
+        total=total_steps,
+        name="Linking Game Module",
+        detail="Linking freestanding overedv_game shared library...",
+    )
+    mod_name = "overedv_game.dll" if is_win else "overedv_game.so"
+    out_mod = data_dir / mod_name
+    tmp_mod = data_dir / f"{mod_name}.tmp.{os.getpid()}"
+    rsp = obj_dir / f"link_objects.{os.getpid()}.rsp"
+    obj_paths.sort(key=lambda p: p.name)
+    rsp.write_text("\n".join(f'"{p}"' for p in obj_paths) + "\n", encoding="utf-8")
+
+    try:
+        if is_win:
+            k32_def = ps3recomp_dir / "runtime" / "ppu" / "game_libc_kernel32.def"
+            if not k32_def.is_file():
+                raise RuntimeError(f"Missing Windows import definition: {k32_def}")
+            k32_lib = obj_dir / f"kernel32_min.{os.getpid()}.lib"
+            _run_logged(
+                [lld_bin, "/lib", "/machine:x64", f"/def:{k32_def}", f"/out:{k32_lib}"],
+                data_dir, em, label="Generating minimal kernel32 import library...",
+            )
+            link_cmd = [
+                lld_bin, "/dll", "/nodefaultlib", "/noentry", "/opt:ref",
+                f"/out:{tmp_mod}", f"@{rsp}", str(k32_lib),
+            ]
+        else:
+            link_cmd = [
+                clang_bin,
+                "-fPIC",
+                "-nostdlib",
+                f"-fuse-ld={lld_bin}",
+                "-Wl,-z,defs",
+                "-Wl,-z,now",
+                "-shared",
+                f"-Wl,-soname,{mod_name}",
+                "-o", str(tmp_mod),
+                f"@{rsp}",
+            ]
+        _run_logged(link_cmd, data_dir, em, label=f"Linking {mod_name} ({len(obj_paths)} objects)...")
+        os.replace(tmp_mod, out_mod)
+    finally:
+        rsp.unlink(missing_ok=True)
+        tmp_mod.unlink(missing_ok=True)
+    em.emit("progress", fraction=1.0, done=1, total=1, label=f"Linked {mod_name}")
+    return out_mod
+
+
+def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
+    data_dir = Path(args.data_dir).resolve()
+    src_root = Path(args.src_root).resolve() if args.src_root else ROOT
+    ps3recomp_dir = Path(args.ps3recomp).resolve() if args.ps3recomp else (src_root / "ps3recomp")
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    info = scan_environment(
+        data_dir,
+        src_root,
+        vfs_root=args.vfs_root,
+        eboot_path=args.eboot,
+        firmware_dir=args.firmware,
+        rpcs3_bin=args.rpcs3,
+        clang_path=args.clang,
+    )
+
+    if not info["disc"]["ok"]:
+        em.emit("error", message="Armored Core V (BLUS30516) disc folder not found", detail=info["disc"]["message"])
+        return 1
+    if not info["eboot"]["ok"]:
+        em.emit("error", message="BLUS30516 v01.03 EBOOT not found", detail=info["eboot"]["message"])
+        return 1
+    if not info["firmware"]["ok"]:
+        em.emit("error", message="PS3 firmware modules (libsre + libspurs_jq) not found", detail=info["firmware"]["message"])
+        return 1
+    if not info["rpcs3"]["ok"]:
+        em.emit("error", message="RPCS3 is required to decrypt your encrypted PS3 files", detail=info["rpcs3"]["message"])
+        return 1
+    if not info["compiler"]["ok"]:
+        em.emit("error", message="Compiler (clang + lld) not found", detail=info["compiler"]["message"])
+        return 1
+
+    total_steps = 7
+    work = data_dir / "work"
+    (work / "game").mkdir(parents=True, exist_ok=True)
+    (work / "firmware").mkdir(parents=True, exist_ok=True)
+    (data_dir / "gamedata" / "dev_hdd0").mkdir(parents=True, exist_ok=True)
+    (data_dir / "gamedata" / "dev_hdd1").mkdir(parents=True, exist_ok=True)
+    (data_dir / "gamedata" / "savedata").mkdir(parents=True, exist_ok=True)
+
+    # Step 0: Decrypt / Stage inputs
+    em.emit("step", index=0, total=total_steps, name="Preparing Game Files",
+            detail="Staging and verifying BLUS30516 v01.03 + PS3 firmware...")
+    to_decrypt: list[Path] = []
+    if info["eboot"]["status"] == "encrypted" and info["eboot"]["bin_path"]:
+        to_decrypt.append(Path(info["eboot"]["bin_path"]))
+    if not info["firmware"]["libsre_prx"] and info["firmware"]["libsre_sprx"]:
+        to_decrypt.append(Path(info["firmware"]["libsre_sprx"]))
+    if not info["firmware"]["libspurs_jq_prx"] and info["firmware"]["libspurs_jq_sprx"]:
+        to_decrypt.append(Path(info["firmware"]["libspurs_jq_sprx"]))
+
+    decrypted_map: dict[Path, Path] = {}
+    if to_decrypt:
+        decrypted_map = decrypt_with_rpcs3(
+            info["rpcs3"]["binary"],
+            to_decrypt,
+            data_dir / "setup" / "unlock",
+            em,
+        )
+
+    def stage_file(src: Path, dst: Path) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.resolve() == dst.resolve():
+            return
+        if dst.is_file() and dst.stat().st_size == src.stat().st_size and sha256_file(dst) == sha256_file(src):
+            return
+        shutil.copy2(src, dst)
+
+    eboot_elf_src = (
+        Path(info["eboot"]["elf_path"])
+        if info["eboot"]["elf_path"]
+        else decrypted_map[Path(info["eboot"]["bin_path"])]
+    )
+    libsre_src = (
+        Path(info["firmware"]["libsre_prx"])
+        if info["firmware"]["libsre_prx"]
+        else decrypted_map[Path(info["firmware"]["libsre_sprx"])]
+    )
+    libspurs_jq_src = (
+        Path(info["firmware"]["libspurs_jq_prx"])
+        if info["firmware"]["libspurs_jq_prx"]
+        else decrypted_map[Path(info["firmware"]["libspurs_jq_sprx"])]
+    )
+
+    eboot_elf = work / "game" / "EBOOT.elf"
+    libsre_prx = work / "firmware" / "libsre.prx"
+    libspurs_jq_prx = work / "firmware" / "libspurs_jq.prx"
+    stage_file(eboot_elf_src, eboot_elf)
+    stage_file(libsre_src, libsre_prx)
+    stage_file(libspurs_jq_src, libspurs_jq_prx)
+
+    # Verify exact SHA-256 of EBOOT.elf and firmware PRXs before lifting or offset extraction
+    table = load_spu_table(src_root)
+    exp_elf = table["inputs"]["eboot_elf"]
+    got_sha = sha256_file(eboot_elf)
+    if eboot_elf.stat().st_size != exp_elf["size"] or got_sha != exp_elf["sha256"].lower():
+        raise RuntimeError(
+            f"Decrypted EBOOT.elf hash mismatch!\n"
+            f"Expected: {exp_elf['sha256']} ({exp_elf['size']} bytes)\n"
+            f"Got:      {got_sha} ({eboot_elf.stat().st_size} bytes)\n"
+            f"Make sure you are using US BLUS30516 Update 01.03."
+        )
+    for fw_label, fw_path, exp_key in (
+        ("libsre.prx", libsre_prx, "libsre_prx"),
+        ("libspurs_jq.prx", libspurs_jq_prx, "libspurs_jq_prx"),
+    ):
+        exp_fw = table["inputs"].get(exp_key)
+        if exp_fw:
+            got_fw_sha = sha256_file(fw_path)
+            if fw_path.stat().st_size != exp_fw["size"] or got_fw_sha != exp_fw["sha256"].lower():
+                raise RuntimeError(
+                    f"Decrypted {fw_label} hash mismatch!\n"
+                    f"Expected: {exp_fw['sha256']} ({exp_fw['size']} bytes)\n"
+                    f"Got:      {got_fw_sha} ({fw_path.stat().st_size} bytes)\n"
+                    f"Make sure you are using official PS3 firmware (4.91/4.92)."
+                )
+
+    # Stage v01.03 patch data (dev_hdd0/game/BLUS30516) if found in RPCS3 and not already in data_dir
+    patch_dst = data_dir / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID
+    if info["eboot"]["patch_game_dir"]:
+        patch_src = Path(info["eboot"]["patch_game_dir"])
+        if patch_src.resolve() != patch_dst.resolve() and not (patch_dst / "USRDIR" / "bind" / "patch.bnd").is_file():
+            em.emit("log", line=f"Staging v01.03 patch data from {patch_src}...")
+            patch_dst.parent.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                shutil.copytree(patch_src, patch_dst, dirs_exist_ok=True)
+            else:
+                if patch_dst.is_symlink():
+                    patch_dst.unlink()
+                if not patch_dst.exists():
+                    os.symlink(patch_src, patch_dst)
+                else:
+                    # Incomplete pre-existing directory: populate cleanly in place
+                    shutil.copytree(patch_src, patch_dst, dirs_exist_ok=True)
+
+    # Stage optional DLC .rap
+    if info["extras"]["dlc_rap"]:
+        rap_dst = data_dir / "gamedata" / "exdata" / DLC_RAP_NAME
+        stage_file(Path(info["extras"]["dlc_rap"]), rap_dst)
+
+    # Optionally import RPCS3 save (never overwrites existing OveredV save!)
+    if args.import_save and info["extras"]["rpcs3_save"]:
+        sv_src = Path(info["extras"]["rpcs3_save"])
+        sv_dst = data_dir / "gamedata" / "savedata" / SAVE_DIR_NAME
+        if not (sv_dst / "GPROG.DAT").is_file():
+            em.emit("log", line=f"Importing RPCS3 save from {sv_src}...")
+            shutil.copytree(sv_src, sv_dst, dirs_exist_ok=True)
+
+    em.emit("progress", fraction=1.0, done=1, total=1, label="Inputs verified")
+
+    # Step 1: Analyze & Lift PPU
+    tools = ps3recomp_dir / "tools"
+    jobs = recommended_jobs(args.jobs)
+    lift_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, mode="lift")
+    loader_dir = work / "loader"
+    recomp_dir = work / "recomp"
+    loader_dir.mkdir(parents=True, exist_ok=True)
+    recomp_dir.mkdir(parents=True, exist_ok=True)
+
+    em.emit("step", index=1, total=total_steps, name="Lifting PPU Code",
+            detail="Analyzing ELF and lifting PowerPC functions to C++...")
+    ppu_stamp = work / ".lift_ppu.stamp"
+    ppu_key = f"{got_sha}:{lift_fp}"
+    if not (recomp_dir / "ppu_recomp.h").is_file() or not ppu_stamp.is_file() or ppu_stamp.read_text().strip() != ppu_key:
+        _run_logged(
+            [sys.executable, "-B", str(tools / "ppu_loader.py"), str(eboot_elf), "-o", str(loader_dir)],
+            data_dir, em, label="Running ppu_loader.py...",
+        )
+        em.emit("progress", fraction=0.2, done=1, total=5, label="Analyzing functions...")
+        _run_logged(
+            [
+                sys.executable, "-B", str(tools / "ppu_lifter.py"),
+                str(eboot_elf),
+                "--functions", str(loader_dir / "EBOOT.functions.json"),
+                "--hle-stubs", str(loader_dir / "EBOOT.imports.json"),
+                "--shadow-stack",
+                "--chunk-lines", "150000",
+                "--output", str(recomp_dir),
+                "-j", str(jobs),
+            ],
+            data_dir, em, label="Running ppu_lifter.py...",
+        )
+        ppu_stamp.write_text(ppu_key, encoding="utf-8")
+    else:
+        em.emit("log", line="PPU lift cache up to date; skipping.")
+    em.emit("progress", fraction=1.0, done=1, total=1, label="PPU lift complete")
+
+    # Step 2: Lift firmware PRXs (libsre & libspurs_jq — needed before jq_pm extraction)
+    em.emit("step", index=2, total=total_steps, name="Lifting Firmware Modules",
+            detail="Lifting libsre.prx and libspurs_jq.prx...")
+    prx_stamp = work / ".lift_prx.stamp"
+    prx_key = f"{sha256_file(libsre_prx)}:{sha256_file(libspurs_jq_prx)}:{lift_fp}"
+    if (
+        not (work / "gen" / "prx_glue.c").is_file()
+        or not (work / "libsre" / "libsre_image.bin").is_file()
+        or not (work / "libspurs_jq" / "libspurs_jq_image.bin").is_file()
+        or not prx_stamp.is_file()
+        or prx_stamp.read_text().strip() != prx_key
+    ):
+        for idx_m, (mod, prx_p, base) in enumerate((
+            ("libsre", libsre_prx, "0x30000000"),
+            ("libspurs_jq", libspurs_jq_prx, "0x30200000"),
+        )):
+            mod_dir = work / mod
+            (mod_dir / "lifted").mkdir(parents=True, exist_ok=True)
+            _run_logged(
+                [sys.executable, "-B", str(tools / "lift_prx.py"), str(prx_p), "--base", base, "-o", str(mod_dir)],
+                data_dir, em, label=f"Extracting {mod}...",
+            )
+            toc = str(json.loads((mod_dir / f"{mod}_exports.json").read_text(encoding="utf-8"))["toc"])
+            _run_logged(
+                [
+                    sys.executable, "-B", str(tools / "ppu_lifter.py"),
+                    str(mod_dir / f"{mod}_image.bin"),
+                    "--raw", "--base", base,
+                    "--functions", str(mod_dir / f"{mod}_functions.json"),
+                    "--symbol-prefix", f"{mod}_",
+                    "--output", str(mod_dir / "lifted"),
+                    "--toc", toc,
+                ],
+                data_dir, em, label=f"Lifting {mod}...",
+            )
+            em.emit("progress", fraction=0.4 * (idx_m + 1), done=idx_m + 1, total=3, label=f"Lifted {mod}")
+        (work / "gen").mkdir(parents=True, exist_ok=True)
+        _run_logged(
+            [
+                sys.executable, "-B", str(src_root / "scripts" / "gen_prx_glue.py"),
+                "--out", str(work / "gen" / "prx_glue.c"),
+                f"libsre={work / 'libsre'}:0x30040000",
+                f"libspurs_jq={work / 'libspurs_jq'}:0x30220000",
+            ],
+            data_dir, em, label="Generating prx_glue.c...",
+        )
+        prx_stamp.write_text(prx_key, encoding="utf-8")
+    else:
+        em.emit("log", line="Firmware PRX lift cache up to date; skipping.")
+    em.emit("progress", fraction=1.0, done=1, total=1, label="Firmware lift complete")
+
+    # Step 3: Lift SPU images, native hooks, and JobQueue/FMOD overlays
+    em.emit("step", index=3, total=total_steps, name="Lifting SPU Programs",
+            detail="Extracting and lifting SPU images, hooks, and JobQueue overlays...")
+    spu_raw_dir = work / "spu"
+    spu_lifted_dir = work / "spu-lifted"
+    spu_jobs_dir = work / "spu-jobs"
+    spu_raw_dir.mkdir(parents=True, exist_ok=True)
+    spu_lifted_dir.mkdir(parents=True, exist_ok=True)
+    spu_jobs_dir.mkdir(parents=True, exist_ok=True)
+
+    spu_stamp = work / ".lift_spu.stamp"
+    spu_key = f"{got_sha}:{prx_key}"
+    if (
+        not (spu_lifted_dir / "spu_workloads.c").is_file()
+        or not (spu_lifted_dir / "jobmods_register.c").is_file()
+        or not spu_stamp.is_file()
+        or spu_stamp.read_text().strip() != spu_key
+    ):
+        _run_logged(
+            [sys.executable, "-B", str(tools / "extract_spu_images.py"), str(eboot_elf), "-o", str(spu_raw_dir)],
+            data_dir, em, label="Extracting SPU images from EBOOT.elf...",
+        )
+        em.emit("progress", fraction=0.2, done=1, total=5, label="Computing FMOD SPU return targets...")
+        spu3_dis = subprocess.check_output(
+            [sys.executable, "-B", str(tools / "spu_disasm.py"), str(spu_raw_dir / "spu_0003_at_01AA1200.elf")],
+            text=True,
+        )
+        spu3_rets = sorted({
+            int(m.group(1), 16) + 0x2F04
+            for ln in spu3_dis.splitlines()
+            for m in [re.match(r"^([0-9A-F]{8}):\s+[0-9A-F]{8}\s+(bisl|brsl|brasl|bisled)\b", ln, re.I)]
+            if m
+        })
+        spu3_addrs = ",".join(f"0x{a:05X}" for a in spu3_rets)
+
+        em.emit("progress", fraction=0.35, done=2, total=5, label="Lifting SPU workloads...")
+        _run_logged(
+            [
+                sys.executable, "-B", str(tools / "build_spu_workloads.py"),
+                "--images", str(spu_raw_dir),
+                "--lifted", str(spu_lifted_dir),
+                "--out", str(spu_lifted_dir / "spu_workloads.c"),
+                "--register-fn", "acv_spu_register_all",
+                "--constructor",
+                "--title", "acv",
+                "--extra-funcs", f"spu_0003_at_01AA1200={spu3_addrs}",
+                "--relift",
+            ],
+            data_dir, em, label="Lifting SPU workloads...",
+        )
+
+        em.emit("progress", fraction=0.55, done=3, total=5, label="Applying native inflate & dispatcher SPU hooks...")
+        _run_logged(
+            [
+                sys.executable, "-B", str(tools / "spu_lifter.py"),
+                "--auto-functions",
+                str(spu_raw_dir / "spu_0000_at_01A06C00.elf"),
+                "--symbol-prefix", "spu_0000_at_01A06C00_",
+                "--native-hook", "0x8768=spu_hook_inflate_ls",
+                "-o", str(spu_lifted_dir / "spu_0000_at_01A06C00"),
+            ],
+            data_dir, em, label="Applying zlib inflate SPU hook...",
+        )
+        _run_logged(
+            [
+                sys.executable, "-B", str(tools / "spu_lifter.py"),
+                "--auto-functions",
+                str(spu_raw_dir / "spu_0001_at_01A20380.elf"),
+                "--regions",
+                "--symbol-prefix", "spu_0001_at_01A20380_",
+                "--bi-switch", "0x5548=0x554C:43",
+                "--bi-switch", "0x9230=0x9234:16",
+                "--bi-switch", "0x11958=0x1195C:4",
+                "--bi-switch", "0x12500=0x12504:4",
+                "--native-hook", "0xA580=spu_hook_put_wait",
+                "--native-hook", "0xA6F0=acv_hook_get_wait",
+                "--native-hook", "0x12F90=acv_hook_jq_push",
+                "--native-hook", "0x131E0=acv_hook_jq_trysync",
+                "--native-block", "0x5420-0x5524=acv_hook_ring_fetch",
+                "--native-block", "0x56E8-0x56F8=acv_hook_ring_post",
+                "-o", str(spu_lifted_dir / "spu_0001_at_01A20380"),
+            ],
+            data_dir, em, label="Applying ACV graphics dispatcher SPU hooks...",
+        )
+
+        # Extract jq_pm.bin from relocated libspurs_jq_image.bin + lift JobQueue/FMOD overlays
+        jq_img = (work / "libspurs_jq" / "libspurs_jq_image.bin").read_bytes()
+        jq_pm = jq_img[29184:29184 + 31488]
+        if len(jq_pm) != 31488:
+            raise RuntimeError(f"Short JobQueue policy module in libspurs_jq_image.bin ({len(jq_pm)} bytes)")
+        (spu_jobs_dir / "jq_pm.bin").write_bytes(jq_pm)
+        (spu_jobs_dir / "jobs.json").write_text(
+            '{"jq_pm":{"base":"0xA00","entry":"0xA00","fp_bytes":16384}}\n',
+            encoding="utf-8",
+        )
+
+        em.emit("progress", fraction=0.75, done=4, total=5, label="Lifting JobQueue & FMOD overlays...")
+        _run_logged(
+            [
+                sys.executable, "-B", str(src_root / "scripts" / "build_spu_jobs.py"),
+                "--jobs", str(spu_jobs_dir),
+                "--lifted", str(spu_lifted_dir),
+                "--ps3recomp", str(ps3recomp_dir),
+                "--eboot", str(eboot_elf),
+            ],
+            data_dir, em, label="Running build_spu_jobs.py...",
+        )
+        spu_stamp.write_text(spu_key, encoding="utf-8")
+    else:
+        em.emit("log", line="SPU lift cache up to date; skipping.")
+    em.emit("progress", fraction=1.0, done=1, total=1, label="SPU lift complete")
+
+    # Steps 4 & 5: Compile & Link freestanding game module
+    game_mod = compile_freestanding_game_module(
+        data_dir,
+        src_root,
+        ps3recomp_dir,
+        info["compiler"]["clang"],
+        info["compiler"]["lld"],
+        jobs,
+        em,
+        step_index=4,
+        total_steps=total_steps,
+    )
+
+    # Step 6: Save manifest & local paths config
+    em.emit("step", index=6, total=total_steps, name="Finalizing Setup",
+            detail="Writing local configuration and manifest...")
+    env_kv = {
+        "PS3_VFS_ROOT": info["disc"]["path"] or "",
+        "ACV_EBOOT": str(eboot_elf),
+        "PS3_GAME_MODULE": str(game_mod),
+        "PS3_LIBSRE_IMAGE": str(work / "libsre" / "libsre_image.bin"),
+        "PS3_LIBSPURS_JQ_IMAGE": str(work / "libspurs_jq" / "libspurs_jq_image.bin"),
+    }
+    if info["firmware"]["dev_flash"]:
+        env_kv["PS3_DEV_FLASH"] = info["firmware"]["dev_flash"]
+    if info["rpcs3"]["dirs"]:
+        env_kv["RPCS3_DIR"] = info["rpcs3"]["dirs"][0]
+    write_env_file(data_dir / "gamedata" / "acv_paths.env", env_kv)
+
+    manifest = {
+        "version": OVEREDV_MANIFEST_VERSION,
+        "abi": OVEREDV_SPLIT_ABI,
+        "title_id": EXPECTED_TITLE_ID,
+        "game_module": str(game_mod),
+        "game_module_sha256": sha256_file(game_mod),
+        "eboot_elf": str(eboot_elf),
+        "vfs_root": info["disc"]["path"],
+        "built_at": int(time.time()),
+    }
+    mf_path = data_dir / "build_manifest.json"
+    mf_tmp = mf_path.with_suffix(".json.tmp")
+    mf_tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    os.replace(mf_tmp, mf_path)
+
+    em.emit("progress", fraction=1.0, done=1, total=1, label="OveredV is ready to play!")
+    em.emit(
+        "done",
+        game_module=str(game_mod),
+        data_dir=str(data_dir),
+        eboot_elf=str(eboot_elf),
+        vfs_root=info["disc"]["path"],
+    )
+    return 0
+
+
+def default_data_dir() -> Path:
+    if os.environ.get("OVEREDV_DATA_DIR"):
+        return Path(os.environ["OVEREDV_DATA_DIR"])
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        return Path(base) / "OveredV"
+    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(xdg) / "OveredV"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="OveredV automated setup & freestanding builder")
+    ap.add_argument("--scan", action="store_true", help="auto-detect inputs and print status")
+    ap.add_argument("--build", action="store_true", help="decrypt (if needed), lift, and compile overedv_game")
+    ap.add_argument("--compile-only", action="store_true",
+                    help="compile freestanding overedv_game from existing work/ lift in --data-dir")
+    ap.add_argument("--json", action="store_true", help="emit structured JSON-lines progress for GUI")
+    ap.add_argument("--data-dir", default=str(default_data_dir()), help="persistent OveredV data directory")
+    ap.add_argument("--src-root", default=str(ROOT), help="OveredV source/scripts root")
+    ap.add_argument("--ps3recomp", default=None, help="path to ps3recomp SDK headers & tools")
+    ap.add_argument("--vfs-root", default=None, help="explicit path to BLUS30516 disc dump (parent of PS3_GAME)")
+    ap.add_argument("--eboot", default=None, help="explicit path to v01.03 EBOOT.BIN or EBOOT.elf")
+    ap.add_argument("--firmware", default=None, help="explicit path to PS3 dev_flash or folder with libsre/libspurs_jq")
+    ap.add_argument("--rpcs3", default=None, help="explicit path to RPCS3 executable or AppImage")
+    ap.add_argument("--clang", default=None, help="explicit path to clang / clang-cl")
+    ap.add_argument("--jobs", type=int, default=0, help="parallel compile jobs (0 = auto RAM-aware)")
+    ap.add_argument("--import-save", action="store_true", help="import RPCS3 ACV save if present")
+    args = ap.parse_args(argv)
+
+    em = Emitter(json_mode=args.json)
+    data_dir = Path(args.data_dir).resolve()
+    src_root = Path(args.src_root).resolve()
+    ps3recomp_dir = Path(args.ps3recomp).resolve() if args.ps3recomp else (src_root / "ps3recomp")
+
+    try:
+        if args.compile_only:
+            comp = find_compiler(data_dir, explicit_clang=args.clang)
+            if not comp["clang"] or not comp["lld"]:
+                em.emit("error", message="Compiler (clang + lld) not found")
+                return 1
+            with DataDirLock(data_dir):
+                mod = compile_freestanding_game_module(
+                    data_dir, src_root, ps3recomp_dir, comp["clang"], comp["lld"],
+                    recommended_jobs(args.jobs), em, step_index=0, total_steps=2,
+                )
+            em.emit("done", game_module=str(mod), data_dir=str(data_dir))
+            return 0
+
+        if args.build:
+            with DataDirLock(data_dir):
+                return run_full_build(args, em)
+
+        # Default: --scan
+        info = scan_environment(
+            data_dir, src_root,
+            vfs_root=args.vfs_root,
+            eboot_path=args.eboot,
+            firmware_dir=args.firmware,
+            rpcs3_bin=args.rpcs3,
+            clang_path=args.clang,
+        )
+        if args.json:
+            sys.stdout.write(json.dumps({"type": "scan", **info}, ensure_ascii=True) + "\n")
+            sys.stdout.flush()
+        else:
+            print(json.dumps(info, indent=2))
+        return 0
+    except Exception as e:
+        em.emit("error", message=str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

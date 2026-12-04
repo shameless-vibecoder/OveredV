@@ -1673,7 +1673,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 {
     const char* default_help =
         (g_menu.tab == Tab::Profiles)   ? "Select or manage isolated save profiles. Default preserves gamedata/savedata untouched."
-      : (g_menu.tab == Tab::Server)     ? "Configure offline play or connect to a custom psnr matching server."
+      : (g_menu.tab == Tab::Server)     ? "Offline solo play, or experimental online play via a custom psnr server."
       : (g_menu.tab == Tab::Settings)   ? "Configure display, anti-aliasing, FSR/CAS upscaler, 60 FPS SP test, and audio (live via F1)."
       : (g_menu.tab == Tab::Controls)   ? "Configure Keyboard & Mouse preset, in-game menu mouse, and button glyphs."
       : "Tune Chase Reticle elasticity, optics color/opacity, micro-aim deadzone compensation & response curve (live via F1).";
@@ -1683,7 +1683,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 
     /* Left Workshop-style sidebar (5 sections) */
     static const char* kTabLabels[5] = {
-        "Save Profiles", "Network & Pilot", "Display & Audio", "Controls (KB+M)", "Aim & Reticle"
+        "Save Profiles", "Online (Exp.)", "Display & Audio", "Controls (KB+M)", "Aim & Reticle"
     };
     for (int i = 0; i < 5; i++) {
         const float ty = 92.0f + static_cast<float>(i) * 39.0f;
@@ -1702,7 +1702,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     int sidx = std::clamp(g_menu.cfg.active_server_idx, 0,
                           std::max(0, static_cast<int>(g_menu.cfg.servers.size()) - 1));
     std::string sstr = (sidx == 0) ? "Offline"
-        : (g_menu.cfg.custom_server_host + ":" + std::to_string(g_menu.cfg.custom_server_port));
+        : (g_menu.cfg.custom_server_host + ":" + std::to_string(g_menu.cfg.custom_server_port) + " (Exp.)");
     std::string dstr = std::string(acv::rsx_scale_label(g_menu.cfg.rsx_scale));
     if (g_menu.cfg.rsx_aa > 0) dstr += std::string(" ") + acv::rsx_aa_label(g_menu.cfg.rsx_aa);
     if (acv::effective_sp_60fps(g_menu.cfg)) dstr += " 60FPS*";
@@ -1779,7 +1779,8 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     } else if (g_menu.tab == Tab::Server) {
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
         d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
-        d.text(rx + 14, 101, 1.05f, kColTitleOrange, "NETWORK & PILOT ENDPOINT");
+        d.text(rx + 14, 101, 1.05f, kColTitleOrange, "NETWORK & ONLINE (EXPERIMENTAL)");
+        d.text(rx + 372, 102, 0.88f, kColTextDim, "Experimental: requires a private psnr server (no public server yet)");
 
         d.acv_bracket_group(rx, 134, rw, 174);
         for (size_t i = 0; i < g_menu.cfg.servers.size() && i < 2; i++) {
@@ -2011,7 +2012,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     int sidx = std::clamp(g_menu.cfg.active_server_idx, 0,
                           std::max(0, static_cast<int>(g_menu.cfg.servers.size()) - 1));
     std::string sstr = (sidx == 0) ? "Offline"
-        : (g_menu.cfg.custom_server_host + ":" + std::to_string(g_menu.cfg.custom_server_port));
+        : (g_menu.cfg.custom_server_host + ":" + std::to_string(g_menu.cfg.custom_server_port) + " (Exp.)");
     const float live_fps = acv::fps_get_measured_fps();
     char fps_chip[32];
     if (live_fps >= 1.0f) std::snprintf(fps_chip, sizeof(fps_chip), "%.1f FPS", live_fps);

@@ -8,11 +8,11 @@
 
 #ifndef ACV_WELCOME_UNIT_TEST
 #  include "ps3emu/ppu_lift.h"
+#  include "acv_game_calls.h"
 extern "C" {
 extern uint8_t* vm_base;
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 }
-void func_00825E48(ppu_context* ctx); /* WelcomeTips::Init (loads welcometips.fmg) */
 #endif
 
 namespace acv {

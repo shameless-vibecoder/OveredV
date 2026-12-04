@@ -96,7 +96,14 @@ def emit(mods, out):
         a(f"static int load_{n}(void)")
         a("{")
         a(f'    const char* path = getenv("PS3_{N}_IMAGE");')
-        a(f'    if (!path || !path[0]) path = "{m["image"]}";')
+        c_img = (
+            m["image"]
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
+        a(f'    if (!path || !path[0]) path = "{c_img}";')
         a("    uint32_t sz = 0;")
         a("    uint8_t* img = prx_image_load_file(path, &sz);")
         a(f'    if (!img) {{ fprintf(stderr, "[{n}] LIBSRE_LLE set but %s could not be read -- staying on HLE%c", path, 10); return 0; }}')

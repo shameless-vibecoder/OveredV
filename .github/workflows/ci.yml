@@ -12,10 +12,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Clang toolchain
+      - name: Install Clang and SDL2 toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang libsdl2-dev
 
       - name: Repo hygiene check (no workstation paths, author emails in patches, or game binaries)
         run: |
@@ -28,7 +28,7 @@ jobs:
             echo "ERROR: Personal author email header found in patches/" >&2
             exit 1
           fi
-          if git ls-files | grep -E "(^(work|build|gamedata|AppDir)/|\.AppImage$)"; then
+          if git ls-files | grep -E "(^(work|build|gamedata|AppDir)/|\.(AppImage|so|dll)$|overedv_game\.|build_manifest\.json$)"; then
             echo "ERROR: Generated, packaged AppImage, or game-derived files tracked in git" >&2
             exit 1
           fi
@@ -73,11 +73,13 @@ jobs:
           /tmp/test_acv_osk
           clang++ $FLAGS port/tests/test_acv_welcome.cpp -o /tmp/test_acv_welcome
           /tmp/test_acv_welcome
+          clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
+          /tmp/overedv-setup --help >/dev/null 2>&1 || true
 
       - name: Run Python test suites
         run: |
           set -euo pipefail
-          python3 -B -m unittest -v scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py
+          python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py
 
       - name: Verify ps3recomp patch series (0001..0048) applies cleanly at pinned commit
         run: |
@@ -132,5 +134,5 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          python -B -m unittest -v scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py
+          python -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -30,6 +30,8 @@ endif()
 #         -DPS3RECOMP_DIR=/path/to/ps3recomp \
 #         -DRECOMP_DIR=/path/to/my_game/recompiled
 #
+option(OVEREDV_SPLIT "Build clean-room OveredV host (loads overedv_game.so/.dll at runtime; needs zero game files)" OFF)
+
 if(NOT DEFINED PS3RECOMP_DIR)
     # Default: this project is still sitting inside ps3recomp/templates/project/
     get_filename_component(PS3RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../" ABSOLUTE)
@@ -41,30 +43,36 @@ set(RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../work/recomp" CACHE PATH
 get_filename_component(RECOMP_DIR "${RECOMP_DIR}" ABSOLUTE)
 
 message(STATUS "ps3recomp SDK:   ${PS3RECOMP_DIR}")
-message(STATUS "Lifted output:   ${RECOMP_DIR}")
+if(OVEREDV_SPLIT)
+    message(STATUS "Build mode:      SPLIT HOST (clean-room; loads overedv_game at runtime)")
+    set(PS3RECOMP_GAME_SPLIT ON CACHE BOOL "Build ps3recomp runtime for split host" FORCE)
+    set(RECOMP_SOURCES "")
+else()
+    set(PS3RECOMP_GAME_SPLIT OFF CACHE BOOL "Build ps3recomp runtime for monolithic executable" FORCE)
+    message(STATUS "Lifted output:   ${RECOMP_DIR}")
+    if(NOT EXISTS "${RECOMP_DIR}/ppu_recomp.h")
+        message(FATAL_ERROR
+            "No ppu_recomp.h in ${RECOMP_DIR}.\n"
+            "That header and the lifted sources beside it are what "
+            "tools/ppu_lifter.py writes. Run the lifter, drop its output there, "
+            "or point -DRECOMP_DIR= at wherever it already is (or pass -DOVEREDV_SPLIT=ON for a clean-room host build).")
+    endif()
 
-if(NOT EXISTS "${RECOMP_DIR}/ppu_recomp.h")
-    message(FATAL_ERROR
-        "No ppu_recomp.h in ${RECOMP_DIR}.\n"
-        "That header and the lifted sources beside it are what "
-        "tools/ppu_lifter.py writes. Run the lifter, drop its output there, "
-        "or point -DRECOMP_DIR= at wherever it already is.")
+    # The lifted translation units. A game's lift is hundreds of generated files,
+    # so they are globbed rather than listed; re-run CMake after a fresh lift.
+    file(GLOB RECOMP_SOURCES CONFIGURE_DEPENDS
+        "${RECOMP_DIR}/*.c"
+        "${RECOMP_DIR}/*.cpp"
+    )
+    if(NOT RECOMP_SOURCES)
+        message(FATAL_ERROR
+            "${RECOMP_DIR} has a ppu_recomp.h but no .c or .cpp beside it. The "
+            "lifted functions and the function table live in those; without them "
+            "there is nothing to run.")
+    endif()
+    list(LENGTH RECOMP_SOURCES RECOMP_SOURCE_COUNT)
+    message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 endif()
-
-# The lifted translation units. A game's lift is hundreds of generated files,
-# so they are globbed rather than listed; re-run CMake after a fresh lift.
-file(GLOB RECOMP_SOURCES CONFIGURE_DEPENDS
-    "${RECOMP_DIR}/*.c"
-    "${RECOMP_DIR}/*.cpp"
-)
-if(NOT RECOMP_SOURCES)
-    message(FATAL_ERROR
-        "${RECOMP_DIR} has a ppu_recomp.h but no .c or .cpp beside it. The "
-        "lifted functions and the function table live in those; without them "
-        "there is nothing to run.")
-endif()
-list(LENGTH RECOMP_SOURCES RECOMP_SOURCE_COUNT)
-message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 
 # ---------------------------------------------------------------------------
 # ps3recomp runtime library
@@ -132,56 +140,67 @@ set(SPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted" CACHE PATH
 option(PORT_ENABLE_SPU "Compile and register the title's lifted SPU images" ON)
 
 set(SPU_SOURCES "")
-if(PORT_ENABLE_SPU)
-    file(GLOB SPU_LIFTED CONFIGURE_DEPENDS "${SPU_DIR}/*/spu_recomp.c")
-    if(SPU_LIFTED)
-        list(LENGTH SPU_LIFTED SPU_IMAGE_COUNT)
-        message(STATUS "Lifted SPU:      ${SPU_IMAGE_COUNT} image(s)")
-        # The musttail indirect-branch fast path. Excluded from the runtime
-        # library on purpose (see the SDK root CMakeLists): it must be built
-        # here, by clang, or the tail call degrades to a plain call and a guest
-        # loop that branches indirectly walks the thread stack off its guard
-        # page a few thousand iterations in.
-        list(APPEND SPU_SOURCES ${SPU_LIFTED}
-             "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
-        # Generated beside the lift; each is present only once its generator
-        # has been run, so each is included only if it is actually here.
-        foreach(gen IN ITEMS spu_workloads.c jobmods_register.c taskset_policy_bytes.c)
-            if(EXISTS "${SPU_DIR}/${gen}")
-                list(APPEND SPU_SOURCES "${SPU_DIR}/${gen}")
-            else()
-                message(STATUS "  (no ${gen} -- not registered)")
-            endif()
-        endforeach()
-    else()
-        message(STATUS "Lifted SPU:      none found in ${SPU_DIR}")
-    endif()
-endif()
-
-# Lifted firmware modules (optional, firmware-derived, in work/): libsre (SPURS kernel) and
-# libspurs_jq (JobQueue), lifted by lift_prx.py + ppu_lifter.py --raw, plus the glue
-# scripts/gen_prx_glue.py writes. Loaded at run time only with LIBSRE_LLE=1.
 set(PRX_SOURCES "")
-foreach(mod IN ITEMS libsre libspurs_jq)
-    file(GLOB PRX_LIFTED CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../work/${mod}/lifted/*.cpp")
-    list(APPEND PRX_SOURCES ${PRX_LIFTED})
-endforeach()
-if(PRX_SOURCES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/gen/prx_glue.c")
-    list(APPEND PRX_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../work/gen/prx_glue.c")
-    message(STATUS "Firmware LLE:    ${PRX_SOURCES}")
-else()
-    set(PRX_SOURCES "")
-    message(STATUS "Firmware LLE:    none (no work/<module>/lifted + work/gen/prx_glue.c)")
-endif()
-
 set(ACV_SPU_HOOK_SOURCES "")
-if(PORT_ENABLE_SPU AND SPU_SOURCES)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/spu_0001_at_01A20380/spu_recomp.c")
-        list(APPEND ACV_SPU_HOOK_SOURCES acv_spu_hooks.c)
+set(ACV_SPLIT_HOST_SOURCES "")
+
+if(OVEREDV_SPLIT)
+    list(APPEND ACV_SPLIT_HOST_SOURCES
+        "${PS3RECOMP_DIR}/runtime/ppu/game_host.c"
+        "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c"
+        acv_game_host.cpp
+        acv_game_title.c
+    )
+else()
+    if(PORT_ENABLE_SPU)
+        file(GLOB SPU_LIFTED CONFIGURE_DEPENDS "${SPU_DIR}/*/spu_recomp.c")
+        if(SPU_LIFTED)
+            list(LENGTH SPU_LIFTED SPU_IMAGE_COUNT)
+            message(STATUS "Lifted SPU:      ${SPU_IMAGE_COUNT} image(s)")
+            # The musttail indirect-branch fast path. Excluded from the runtime
+            # library on purpose (see the SDK root CMakeLists): it must be built
+            # here, by clang, or the tail call degrades to a plain call and a guest
+            # loop that branches indirectly walks the thread stack off its guard
+            # page a few thousand iterations in.
+            list(APPEND SPU_SOURCES ${SPU_LIFTED}
+                 "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
+            # Generated beside the lift; each is present only once its generator
+            # has been run, so each is included only if it is actually here.
+            foreach(gen IN ITEMS spu_workloads.c jobmods_register.c taskset_policy_bytes.c)
+                if(EXISTS "${SPU_DIR}/${gen}")
+                    list(APPEND SPU_SOURCES "${SPU_DIR}/${gen}")
+                else()
+                    message(STATUS "  (no ${gen} -- not registered)")
+                endif()
+            endforeach()
+        else()
+            message(STATUS "Lifted SPU:      none found in ${SPU_DIR}")
+        endif()
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/jq_edgegeom_a/spu_recomp.c" AND
-       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/jq_edgegeom_b/spu_recomp.c")
-        list(APPEND ACV_SPU_HOOK_SOURCES acv_edge_hooks.c)
+
+    # Lifted firmware modules (optional, firmware-derived, in work/): libsre (SPURS kernel) and
+    # libspurs_jq (JobQueue), lifted by lift_prx.py + ppu_lifter.py --raw, plus the glue
+    # scripts/gen_prx_glue.py writes. Loaded at run time only with LIBSRE_LLE=1.
+    foreach(mod IN ITEMS libsre libspurs_jq)
+        file(GLOB PRX_LIFTED CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../work/${mod}/lifted/*.cpp")
+        list(APPEND PRX_SOURCES ${PRX_LIFTED})
+    endforeach()
+    if(PRX_SOURCES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/gen/prx_glue.c")
+        list(APPEND PRX_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../work/gen/prx_glue.c")
+        message(STATUS "Firmware LLE:    ${PRX_SOURCES}")
+    else()
+        set(PRX_SOURCES "")
+        message(STATUS "Firmware LLE:    none (no work/<module>/lifted + work/gen/prx_glue.c)")
+    endif()
+
+    if(PORT_ENABLE_SPU AND SPU_SOURCES)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/spu_0001_at_01A20380/spu_recomp.c")
+            list(APPEND ACV_SPU_HOOK_SOURCES acv_spu_hooks.c)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/jq_edgegeom_a/spu_recomp.c" AND
+           EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/jq_edgegeom_b/spu_recomp.c")
+            list(APPEND ACV_SPU_HOOK_SOURCES acv_edge_hooks.c)
+        endif()
     endif()
 endif()
 
@@ -197,12 +216,48 @@ add_executable(${PROJECT_NAME}
     acv_welcome.cpp
     acv_menu.cpp
     acv_overlay_d3d12.c
+    ${ACV_SPLIT_HOST_SOURCES}
     ${ACV_SPU_HOOK_SOURCES}
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
 )
+
+if(OVEREDV_SPLIT)
+    if(WIN32)
+        set(_acv_game_mod "overedv_game.dll")
+    else()
+        set(_acv_game_mod "overedv_game.so")
+    endif()
+    target_compile_definitions(${PROJECT_NAME} PRIVATE
+        PS3_GAME_SPLIT
+        DS_NO_SHADOW_STACK
+        PS3_GAME_MODULE_NAME="${_acv_game_mod}"
+        PS3_GAME_MODULE_INIT="overedv_game_init"
+    )
+    if(MSVC)
+        target_compile_options(${PROJECT_NAME} PRIVATE
+            "/FI${PS3RECOMP_DIR}/include/ps3emu/game_split.h"
+        )
+    else()
+        target_compile_options(${PROJECT_NAME} PRIVATE
+            -include "${PS3RECOMP_DIR}/include/ps3emu/game_split.h"
+        )
+    endif()
+    if(NOT WIN32)
+        target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+    if(MSVC)
+        set_source_files_properties("${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c" PROPERTIES
+            COMPILE_OPTIONS "/O2"
+        )
+    else()
+        set_source_files_properties("${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c" PROPERTIES
+            COMPILE_OPTIONS "-O2"
+        )
+    endif()
+endif()
 
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include
 # directory (and their flags) to those TUs alone: adding it to the whole target
@@ -301,8 +356,10 @@ set_source_files_properties(acv_menu.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/misc"
 )
 
+if(NOT OVEREDV_SPLIT)
+    target_include_directories(${PROJECT_NAME} PRIVATE "${RECOMP_DIR}")
+endif()
 target_include_directories(${PROJECT_NAME} PRIVATE
-    "${RECOMP_DIR}"                            # the generated ppu_recomp.h
     "${PS3RECOMP_DIR}/include"
     "${PS3RECOMP_DIR}/runtime/ppu"
     "${PS3RECOMP_DIR}/runtime/spu"
@@ -385,6 +442,34 @@ if(MSVC)
 else()
     set_source_files_properties(${RECOMP_SOURCES} ${PRX_SOURCES} PROPERTIES
         COMPILE_OPTIONS "-w;-ffp-contract=off;-O1;-msse4.1;-fwrapv;-fno-strict-aliasing")
+endif()
+
+# ---------------------------------------------------------------------------
+# Graphical First-Run Setup Wizard (overedv-setup)
+# Clean-room SDL2 GUI using port/acv_font.h (zero game files required).
+# ---------------------------------------------------------------------------
+if(OVEREDV_SPLIT OR NOT WIN32)
+    find_package(SDL2 QUIET)
+    if(SDL2_FOUND)
+        add_executable(overedv-setup overedv_setup_gui.cpp)
+        target_include_directories(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        if(TARGET SDL2::SDL2)
+            target_link_libraries(overedv-setup PRIVATE SDL2::SDL2)
+        else()
+            target_include_directories(overedv-setup PRIVATE ${SDL2_INCLUDE_DIRS})
+            target_link_libraries(overedv-setup PRIVATE ${SDL2_LIBRARIES})
+        endif()
+        if(WIN32)
+            target_link_libraries(overedv-setup PRIVATE comdlg32 shell32 ole32)
+        else()
+            target_link_libraries(overedv-setup PRIVATE pthread m)
+        endif()
+        if(MSVC)
+            target_compile_options(overedv-setup PRIVATE /W3 /wd4100)
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+            target_compile_options(overedv-setup PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        endif()
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------

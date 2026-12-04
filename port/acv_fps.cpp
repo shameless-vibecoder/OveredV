@@ -7,14 +7,11 @@
 
 #ifndef ACV_FPS_UNIT_TEST
 #  include "ps3emu/ppu_lift.h"
+#  include "acv_game_calls.h"
 extern "C" {
 extern uint8_t* vm_base;
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 }
-void func_0117ABE0(ppu_context* ctx); /* DLDefaultFlipController_Ps3Gcm::Flip */
-void func_0117AE68(ppu_context* ctx); /* DLDefaultFlipController_Ps3Gcm::SetFlipMode */
-void func_011ABD60(ppu_context* ctx); /* DLFrameSkipFlipController_Ps3Gcm::Flip */
-void func_011AC518(ppu_context* ctx); /* DLFrameSkipFlipController_Ps3Gcm::SetFlipMode */
 #endif
 
 namespace acv {

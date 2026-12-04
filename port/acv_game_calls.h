@@ -1,0 +1,91 @@
+/* acv_game_calls.h: boundary table between the clean-room OveredV host executable
+ * and the player-compiled freestanding game module (overedv_game.so / overedv_game.dll).
+ *
+ * In monolithic builds (OVEREDV_SPLIT=OFF): ACV_LIFTED_FN(HEX) resolves directly
+ * to func_<HEX> in the lifted PPU translation units.
+ *
+ * In split builds (PS3_GAME_SPLIT): each lifted function becomes a host-side
+ * forwarder in acv_game_calls::f_<HEX> whose target pointer is resolved from
+ * the game module's function_table at load time (acv_game_host.cpp). */
+#pragma once
+
+/* All 112 CMenuDialog::Update (vt[+0x20]) virtuals in BLUS30516 v01.03 */
+#define ACV_CMENUDIALOG_UPDATES(X) \
+    X(004876A0) X(004B86D8) X(004B8724) X(004C8188) X(004C8CD8) X(004C92F4) X(004CAD0C) X(004CAD80) \
+    X(004CADF4) X(004D0004) X(004D1698) X(004D2FE4) X(004D6618) X(004DC144) X(004E3310) X(004E46C8) \
+    X(004E7320) X(004E7374) X(004E73C8) X(004E7A4C) X(004E7BA8) X(004E8B9C) X(004E9430) X(004EE3E8) \
+    X(004F1F88) X(004F2BF8) X(004F2EB4) X(004F4D28) X(004F6F78) X(004F8970) X(004F92F0) X(004FC948) \
+    X(004FF384) X(004FFFF0) X(00503C94) X(00516CEC) X(00516D40) X(0051747C) X(0051AE58) X(0051AEAC) \
+    X(00522D58) X(00526A34) X(0052A76C) X(0052BD48) X(0052C490) X(0052E584) X(0052F668) X(0052F7BC) \
+    X(00532470) X(005335C4) X(0053C748) X(00543388) X(00543CAC) X(00543E98) X(00546EE0) X(00547FA8) \
+    X(00549D2C) X(0054A494) X(0054C03C) X(00550680) X(00551C34) X(00552630) X(00554828) X(00554BD8) \
+    X(0055AB98) X(0055E298) X(0055E5E0) X(0055F494) X(005650A0) X(0056BCEC) X(0056D708) X(0056F9E8) \
+    X(00575674) X(0057C9B4) X(0057E9E0) X(00581CFC) X(00582B50) X(0058463C) X(005877CC) X(0058B1A8) \
+    X(0058EA64) X(00592D6C) X(0059B548) X(0059B738) X(0059FD60) X(005A354C) X(005A5190) X(005A7728) \
+    X(005A863C) X(005AAAA0) X(005AE280) X(005AFDB8) X(005B25A0) X(005EFF38) X(005F8B48) X(005F9D98) \
+    X(005FB0D0) X(0060E5E0) X(0060E9A8) X(0060F1E8) X(00625FAC) X(006265B8) X(00651200) X(007063F4) \
+    X(007169A0) X(00780174) X(00780F24) X(007FC1F0) X(0081A324) X(0092EA68) X(009745CC) X(00CBE8B0)
+
+/* All 32 CMenuDlgObj::Update (vt[+0x20]) virtuals in BLUS30516 v01.03 */
+#define ACV_CMENUDLGOBJ_UPDATES(X) \
+    X(00495000) X(004985AC) X(0049897C) X(00499824) X(0049C9F0) X(004A48A0) X(004A4E90) X(004C90F0) \
+    X(004E4960) X(004E7D40) X(004E7F20) X(004F4FF8) X(0051B5F0) X(0051B6DC) X(005265A8) X(0052BF0C) \
+    X(0052F0BC) X(0054A6F8) X(0054C33C) X(005503E4) X(00551D0C) X(00553FCC) X(0055FA98) X(00598640) \
+    X(0059B9A4) X(005AE388) X(005B02A0) X(00659424) X(00715414) X(0071FA84) X(008EF8D0) X(009659FC)
+
+/* Direct lifted PPU functions hooked or called by port/ */
+#define ACV_DIRECT_GAME_CALLS(X) \
+    X(004987A0) /* CMenuSliderCtrl::SetPos */ \
+    X(00825E48) /* WelcomeTips::Init */ \
+    X(00CF16D0) /* CLockSightManager::Update */ \
+    X(0117ABE0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \
+    X(0117AE68) /* DLDefaultFlipController_Ps3Gcm::SetFlipMode */ \
+    X(011ABD60) /* DLFrameSkipFlipController_Ps3Gcm::Flip */ \
+    X(011AC518) /* DLFrameSkipFlipController_Ps3Gcm::SetFlipMode */ \
+    X(011C6BC4) /* CMenuManager::Update per-frame virtual */
+
+#define ACV_ALL_GAME_CALLS(X) \
+    ACV_DIRECT_GAME_CALLS(X) \
+    ACV_CMENUDIALOG_UPDATES(X) \
+    ACV_CMENUDLGOBJ_UPDATES(X)
+
+/* Extra runtime/host functions that overedv_game.so/.dll resolves by name via
+ * ps3_host_api::title_fn (keeping ps3recomp's PS3_GAME_ABI=4 completely unchanged). */
+#define ACV_GAME_TITLE_FUNCS(X) \
+    X(spu_overlay_register_region_at) \
+    X(spu_overlay_register_sig_region_at) \
+    X(spu_coh_is_reserved) \
+    X(spu_wrch_word) \
+    X(spu_wrch_xfer_wait) \
+    X(spu_llar_noop_commit) \
+    X(spu_interp_run_until) \
+    X(spu_indirect_branch_mt) \
+    X(spu_call_invoke) \
+    X(spu_depth_sample) \
+    X(acv_host_yield) \
+    X(acv_host_mono_ms) \
+    X(acv_host_malloc)
+
+#if defined(__cplusplus) && !defined(PS3_GAME_MODULE)
+#ifndef PS3_GAME_SPLIT
+#define ACV_LIFTED_FN(HEX) func_##HEX
+#define ACV_GAME_CALL_DECL_(HEX) void func_##HEX(ppu_context* ctx);
+ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
+#undef ACV_GAME_CALL_DECL_
+#else
+namespace acv_game_calls {
+#define ACV_GAME_CALL_DECL_(HEX) void f_##HEX(ppu_context* ctx);
+ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
+#undef ACV_GAME_CALL_DECL_
+}
+#define ACV_LIFTED_FN(HEX) acv_game_calls::f_##HEX
+#define func_004987A0 acv_game_calls::f_004987A0
+#define func_00825E48 acv_game_calls::f_00825E48
+#define func_00CF16D0 acv_game_calls::f_00CF16D0
+#define func_0117ABE0 acv_game_calls::f_0117ABE0
+#define func_0117AE68 acv_game_calls::f_0117AE68
+#define func_011ABD60 acv_game_calls::f_011ABD60
+#define func_011AC518 acv_game_calls::f_011AC518
+#define func_011C6BC4 acv_game_calls::f_011C6BC4
+#endif /* PS3_GAME_SPLIT */
+#endif /* __cplusplus */

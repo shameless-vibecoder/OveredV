@@ -31,16 +31,53 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef PS3_GAME_FREESTANDING
 #include <time.h>
 #ifndef _WIN32
 #include <sched.h>
 #else
 #include <windows.h>
 #endif
+#define ACV_HOOK_MALLOC(sz) malloc(sz)
+#else
+void acv_host_yield(void);
+uint64_t acv_host_mono_ms(void);
+void* acv_host_malloc(size_t sz);
+#define ACV_HOOK_MALLOC(sz) acv_host_malloc(sz)
+#endif
 #include "ps3emu/ps3_knob.h"
 #include "spu_context.h"
 #include "spu_helpers.h"
 #include "spu_coherency.h"
+
+/* Per-thread hook state. Under PS3_GAME_FREESTANDING, each struct is kept
+ * behind an 8-byte SPU_THREAD_LOCAL pointer lazily allocated via host malloc
+ * so overedv_game.so's PT_TLS stays tiny (< 512 B) with zero shared mutable state. */
+#if defined(__GNUC__) || defined(__clang__)
+#define ACV_MAYBE_UNUSED __attribute__((unused))
+#else
+#define ACV_MAYBE_UNUSED
+#endif
+#ifdef PS3_GAME_FREESTANDING
+#define ACV_DEF_TLS(type, var, getter)                                  \
+    static SPU_THREAD_LOCAL type* s_ptr_##var = 0;                      \
+    static ACV_NOINLINE type* getter##_alloc(void) {                    \
+        type* p = (type*)ACV_HOOK_MALLOC(sizeof(type));                 \
+        if (p) memset(p, 0, sizeof(type));                              \
+        s_ptr_##var = p;                                                \
+        return p;                                                       \
+    }                                                                   \
+    static ACV_MAYBE_UNUSED inline type* getter##_peek(void) { return s_ptr_##var; } \
+    static ACV_MAYBE_UNUSED inline type* getter(void) {                 \
+        type* p = s_ptr_##var;                                          \
+        return p ? p : getter##_alloc();                                \
+    }
+#else
+#define ACV_DEF_TLS(type, var, getter)                                  \
+    static SPU_THREAD_LOCAL type var;                                   \
+    static ACV_MAYBE_UNUSED inline type* getter##_peek(void) { return &var; } \
+    static ACV_MAYBE_UNUSED inline type* getter(void) { return &var; }
+#endif
 
 extern uint8_t* vm_base;
 extern int g_spu_ch_diag;
@@ -83,7 +120,9 @@ int  spu_llar_noop_commit(spu_context* ctx, uint32_t lsa, uint32_t ea);
 #define ACV_PAUSE() ((void)0)
 #endif
 
-#ifdef _WIN32
+#ifdef PS3_GAME_FREESTANDING
+#define ACV_YIELD() acv_host_yield()
+#elif defined(_WIN32)
 #define ACV_YIELD() SwitchToThread()
 #else
 #define ACV_YIELD() sched_yield()
@@ -298,12 +337,12 @@ typedef struct acv_post_rec {
 } acv_post_rec;
 
 static volatile int g_acv_post_checking = 0;
-static SPU_THREAD_LOCAL acv_post_rec t_acv_post;
+ACV_DEF_TLS(acv_post_rec, t_acv_post, acv_post_tls)
 
 ACV_NOINLINE void acv_ring_post_check(spu_context* ctx)
 {
-    acv_post_rec* p = &t_acv_post;
-    if (!p->pending) return;
+    acv_post_rec* p = acv_post_tls_peek();
+    if (!p || !p->pending) return;
     p->pending = 0;
     if ((uint32_t)(ctx->pc & SPU_LS_MASK) != ACV_POST_END) return;
     const u128* r = ctx->gpr;
@@ -367,7 +406,8 @@ ACV_INLINE void acv_ring_post_apply(spu_context* ctx, uint32_t sp, u128 d, u128 
 int acv_hook_ring_post(spu_context* ctx)
 {
     const int mode = acv_native_post_mode();
-    if (!mode || t_acv_post.bad) return 0;
+    acv_post_rec* post_peek = acv_post_tls_peek();
+    if (!mode || (post_peek && post_peek->bad)) return 0;
     if (g_spu_ls_dbg) return 0;
     u128* r = ctx->gpr;
     const uint32_t sp = r[1]._u32[0];
@@ -383,7 +423,8 @@ int acv_hook_ring_post(spu_context* ctx)
 
     if (__builtin_expect(mode == 2, 0)) {
         g_acv_post_checking = 1;
-        acv_post_rec* p = &t_acv_post;
+        acv_post_rec* p = acv_post_tls();
+        if (!p) return 0;
         const u128 r2 = spu_rotqbyi(d, 4);
         const u128 r6 = spu_rotqbyi(d, 8);
         p->sp = sp;
@@ -454,13 +495,15 @@ typedef struct acv_get_memo {
     u128 q[8];
     unsigned long long n, skipped;
 } acv_get_memo;
-static SPU_THREAD_LOCAL acv_get_memo t_acv_get;
+ACV_DEF_TLS(acv_get_memo, t_acv_get, acv_get_tls)
 
 ACV_NOINLINE void acv_get_stats(const spu_context* ctx)
 {
+    acv_get_memo* m = acv_get_tls_peek();
+    if (!m || !m->n) return;
     fprintf(stderr, "[acv-ring-get] spu=%u %llu fetches, %llu GETs skipped (%.1f%%)\n",
-            ctx->spu_id, t_acv_get.n, t_acv_get.skipped,
-            100.0 * (double)t_acv_get.skipped / (double)t_acv_get.n);
+            ctx->spu_id, m->n, m->skipped,
+            100.0 * (double)m->skipped / (double)m->n);
     fflush(stderr);
 }
 
@@ -486,10 +529,13 @@ typedef struct acv_hist_state {
     uint64_t t0_ms, interval, cmds, fallbacks;
     uint32_t cmd[256];
 } acv_hist_state;
-static SPU_THREAD_LOCAL acv_hist_state t_acv_hist;
+ACV_DEF_TLS(acv_hist_state, t_acv_hist, acv_hist_tls)
 
 static uint64_t acv_ms(void)
 {
+#ifdef PS3_GAME_FREESTANDING
+    return acv_host_mono_ms();
+#else
     struct timespec ts;
 #ifdef _WIN32
     timespec_get(&ts, TIME_UTC);
@@ -497,6 +543,7 @@ static uint64_t acv_ms(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
 #endif
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
 }
 
 ACV_NOINLINE void acv_ring_hist_count(spu_context* ctx, int took)
@@ -504,7 +551,8 @@ ACV_NOINLINE void acv_ring_hist_count(spu_context* ctx, int took)
     if (g_acv_ring_hist_gen != ps3_env_gen) acv_ring_hist_load();
     const int n = g_acv_ring_hist;
     if (!n) return;
-    acv_hist_state* t = &t_acv_hist;
+    acv_hist_state* t = acv_hist_tls();
+    if (!t) return;
     if (t->epoch != g_acv_ring_hist_epoch) {
         memset(t, 0, sizeof *t);
         t->epoch = g_acv_ring_hist_epoch;
@@ -520,15 +568,14 @@ ACV_NOINLINE void acv_ring_hist_count(spu_context* ctx, int took)
         const uint64_t now = acv_ms(), ms = now - t->t0_ms;
         const unsigned long long iv = (unsigned long long)++t->interval;
         const double per_s = ms ? (double)(t->cmds + t->fallbacks) * 1000.0 / (double)ms : 0.0;
-        char line[4096];
-        int p = snprintf(line, sizeof line, "[acv-ring-hist] spu=%u #%llu cmd", ctx->spu_id, iv);
-        for (int c = 0; c < 256; c++) {
-            if (t->cmd[c] && p < (int)sizeof line)
-                p += snprintf(line + p, sizeof line - (size_t)p, " %d:%u", c, t->cmd[c]);
-        }
-        fprintf(stderr, "[acv-ring-hist] spu=%u #%llu: %llu taken + %llu fallbacks in %llu ms (%.0f/s)\n%s\n",
+        fprintf(stderr, "[acv-ring-hist] spu=%u #%llu: %llu taken + %llu fallbacks in %llu ms (%.0f/s)\n"
+                        "[acv-ring-hist] spu=%u #%llu cmd",
                 ctx->spu_id, iv, (unsigned long long)t->cmds, (unsigned long long)t->fallbacks,
-                (unsigned long long)ms, per_s, line);
+                (unsigned long long)ms, per_s, ctx->spu_id, iv);
+        for (int c = 0; c < 256; c++) {
+            if (t->cmd[c]) fprintf(stderr, " %d:%u", c, t->cmd[c]);
+        }
+        fputc('\n', stderr);
         fflush(stderr);
         t->cmds = t->fallbacks = 0;
         memset(t->cmd, 0, sizeof t->cmd);
@@ -689,11 +736,11 @@ ACV_INLINE int acv_ring_fetch_take(spu_context* ctx, acv_fetched* f, int lazy, a
     ctx->mfc_tag = 0;
     {
         const int skip_mode = acv_ring_get_skip_mode();
-        acv_get_memo* m = &t_acv_get;
+        acv_get_memo* m = acv_get_tls();
         int skip = 0;
         /* Allow skipping even when an inline-payload cmd advanced get past last_get+16,
          * as long as get stays forward inside the same cached 128B block <= m->put. */
-        if (skip_mode && m->ctx == ctx && m->ea == blk && m->lsa == lsa &&
+        if (m && skip_mode && m->ctx == ctx && m->ea == blk && m->lsa == lsa &&
             m->last_get >= blk && get > m->last_get && get + 16u <= m->put) {
             skip = memcmp(ctx->ls + lsa + (get & 112u), &m->q[(get & 112u) >> 4], 16) == 0;
         }
@@ -706,18 +753,20 @@ ACV_INLINE int acv_ring_fetch_take(spu_context* ctx, acv_fetched* f, int lazy, a
             if (!skip) spu_wrch_word(ctx, MFC_Cmd, 64u);
             spu_wrch_word(ctx, MFC_WrTagUpdate, 2u);
         }
-        if (!skip) {
-            if (skip_mode && !(lsa & 15u) && lsa + 128u <= SPU_LS_SIZE) {
-                m->ctx = ctx; m->ea = blk; m->lsa = lsa; m->put = line._u32[0];
-                memcpy(m->q, ctx->ls + lsa, 128);
-            } else {
-                m->ctx = NULL;
+        if (m) {
+            if (!skip) {
+                if (skip_mode && !(lsa & 15u) && lsa + 128u <= SPU_LS_SIZE) {
+                    m->ctx = ctx; m->ea = blk; m->lsa = lsa; m->put = line._u32[0];
+                    memcpy(m->q, ctx->ls + lsa, 128);
+                } else {
+                    m->ctx = NULL;
+                }
             }
-        }
-        m->last_get = get;
-        if (__builtin_expect(skip_mode == 2, 0)) {
-            m->skipped += (unsigned)skip;
-            if ((++m->n & ((1ull << 22) - 1)) == 0) acv_get_stats(ctx);
+            m->last_get = get;
+            if (__builtin_expect(skip_mode == 2, 0)) {
+                m->skipped += (unsigned)skip;
+                if ((++m->n & ((1ull << 22) - 1)) == 0) acv_get_stats(ctx);
+            }
         }
     }
 
@@ -984,12 +1033,13 @@ typedef struct acv_loop_check {
     uint8_t* ls;
     unsigned long long count, n, miss, skip, prints;
 } acv_loop_check;
-static SPU_THREAD_LOCAL acv_loop_check t_acv_loop;
+ACV_DEF_TLS(acv_loop_check, t_acv_loop, acv_loop_tls)
 
 ACV_NOINLINE void acv_loop_check_start(spu_context* ctx, const acv_loop_plan* p, uint32_t sp)
 {
-    acv_loop_check* k = &t_acv_loop;
-    if (!k->ls && !(k->ls = (uint8_t*)malloc(SPU_LS_SIZE))) return;
+    acv_loop_check* k = acv_loop_tls();
+    if (!k) return;
+    if (!k->ls && !(k->ls = (uint8_t*)ACV_HOOK_MALLOC(SPU_LS_SIZE))) return;
     memcpy(k->ls, ctx->ls, SPU_LS_SIZE);
     if (p->has_get) {
         memcpy(k->ls + (p->get_lsa & SPU_LS_MASK), vm_base + p->get_eal, p->get_size);
@@ -1002,7 +1052,8 @@ ACV_NOINLINE void acv_loop_check_start(spu_context* ctx, const acv_loop_plan* p,
 
 ACV_NOINLINE void acv_loop_check_end(spu_context* ctx)
 {
-    acv_loop_check* k = &t_acv_loop;
+    acv_loop_check* k = acv_loop_tls_peek();
+    if (!k) return;
     k->pending = 0;
     if ((uint32_t)(ctx->pc & SPU_LS_MASK) != ACV_POST_END) { k->skip++; return; }
     const uint32_t lo = k->sp - 0x1F0u, hi = k->sp + 0x20u;
@@ -1039,7 +1090,8 @@ ACV_NOINLINE int acv_ring_loop(spu_context* ctx, acv_fetched* f0, acv_state_pend
 {
     const unsigned gen = ps3_env_gen;
     const uint32_t sp = ctx->gpr[1]._u32[0];
-    if (t_acv_loop.bad || acv_loop_yield(ctx, gen) || acv_native_post_mode() != 1) {
+    acv_loop_check* loop_peek = acv_loop_tls_peek();
+    if ((loop_peek && loop_peek->bad) || acv_loop_yield(ctx, gen) || acv_native_post_mode() != 1) {
         acv_state_put_flush(ctx, pend);
         acv_ring_fetch_regs(ctx, f0);
         return 1;
@@ -1072,7 +1124,8 @@ ACV_NOINLINE int acv_ring_loop(spu_context* ctx, acv_fetched* f0, acv_state_pend
     if (__builtin_expect(mode == 2, 0)) {
         acv_state_put_flush(ctx, pend);
         acv_ring_fetch_regs(ctx, f0);
-        if (++t_acv_loop.count % acv_native_loop_every() == 0u)
+        acv_loop_check* lk = acv_loop_tls();
+        if (lk && ++lk->count % acv_native_loop_every() == 0u)
             acv_loop_check_start(ctx, &p, sp);
         return 1;
     }
@@ -1136,7 +1189,8 @@ ACV_NOINLINE int acv_ring_loop(spu_context* ctx, acv_fetched* f0, acv_state_pend
 int acv_hook_ring_fetch(spu_context* ctx)
 {
     if (__builtin_expect(g_acv_post_checking, 0)) acv_ring_post_check(ctx);
-    if (__builtin_expect(t_acv_loop.pending, 0)) acv_loop_check_end(ctx);
+    acv_loop_check* loop_peek = acv_loop_tls_peek();
+    if (__builtin_expect(loop_peek && loop_peek->pending, 0)) acv_loop_check_end(ctx);
 
     const int lmode = acv_native_loop_mode();
     acv_fetched f;

@@ -273,7 +273,9 @@ def main(argv=None):
         L.append(f"    spu_begin_image({iid}); {vname}_spu_recomp_register();")
         L.append(f"    spu_overlay_register_region_at(0x{ea:08X}u, 0x{lsa:05X}u, {sz}u, {iid});   /* {vname} */")
     L += ["    spu_begin_image(0);", "}", "",
-          "__attribute__((constructor)) static void acv_spu_jobs_autoreg(void) { acv_spu_jobs_register_all(); }", ""]
+          "#ifndef PS3_GAME_MODULE",
+          "__attribute__((constructor)) static void acv_spu_jobs_autoreg(void) { acv_spu_jobs_register_all(); }",
+          "#endif", ""]
     open(os.path.join(a.lifted, "jobmods_register.c"), "w").write("\n".join(L))
     for name, fp, ent, n in regs:
         print(f"  {name}: fp=0x{fp:016X} entry=0x{ent:X} ({n} bytes)")
