@@ -1,0 +1,608 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index d4759e67..4c8b698e 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1884,6 +1884,157 @@ static int of_ready(void)
+     return 1;
+ }
+ 
++/* RSX_OUTFILTER=2: 2-pass FSR 1.0 (12-tap EASU edge-adaptive upscale + 5-tap RCAS sharpen).
++ * RSX_OUTFILTER=3: 2-pass CAS (Area/Catmull-Rom scale + 5-tap RCAS contrast-adaptive sharpen). */
++#include "rsx_fsr1.h"
++static struct {
++    ID3D12RootSignature*  rs;
++    ID3D12PipelineState*  pso_easu;
++    ID3D12PipelineState*  pso_rcas;
++    ID3D12DescriptorHeap* rtv_heap;
++    ID3D12DescriptorHeap* srv_heap;
++    ID3D12Resource*       tmp[FRAME_COUNT];
++    u32                   tmp_w[FRAME_COUNT];
++    u32                   tmp_h[FRAME_COUNT];
++    int                   failed;
++} s_fsr1;
++
++static int fsr1_ready(u32 fi, u32 tw, u32 th)
++{
++    if (fi >= FRAME_COUNT || tw == 0 || th == 0 || !s_d3d.device || s_fsr1.failed) return 0;
++    if (!s_fsr1.pso_easu || !s_fsr1.pso_rcas || !s_fsr1.rtv_heap || !s_fsr1.srv_heap) {
++        s_fsr1.failed = 1;
++        ID3DBlob *vb = NULL, *pb1 = NULL, *pb2 = NULL, *rsb = NULL, *err = NULL;
++        HRESULT hr = D3DCompile(rsx_fsr1_vs, sizeof rsx_fsr1_vs - 1, "rsx_fsr1_vs", NULL, NULL,
++                                "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vb, &err);
++        if (SUCCEEDED(hr))
++            hr = D3DCompile(rsx_fsr1_easu_ps, sizeof rsx_fsr1_easu_ps - 1, "rsx_fsr1_easu_ps", NULL, NULL,
++                            "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pb1, &err);
++        if (SUCCEEDED(hr))
++            hr = D3DCompile(rsx_fsr1_rcas_ps, sizeof rsx_fsr1_rcas_ps - 1, "rsx_fsr1_rcas_ps", NULL, NULL,
++                            "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pb2, &err);
++        if (FAILED(hr))
++            printf("[D3D12] RSX_OUTFILTER FSR1 shader compile failed: %s\n",
++                   err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?");
++        if (SUCCEEDED(hr)) {
++            D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0,
++                                            D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
++            D3D12_ROOT_PARAMETER rp[2] = {0};
++            rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++            rp[0].DescriptorTable.NumDescriptorRanges = 1;
++            rp[0].DescriptorTable.pDescriptorRanges = &range;
++            rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++            rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++            rp[1].Constants.Num32BitValues = 8;
++            rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++            D3D12_ROOT_SIGNATURE_DESC rsd = {2, rp, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_NONE};
++            hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err);
++            if (SUCCEEDED(hr))
++                hr = s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0,
++                    rsb->lpVtbl->GetBufferPointer(rsb), rsb->lpVtbl->GetBufferSize(rsb),
++                    &IID_ID3D12RootSignature, (void**)&s_fsr1.rs);
++        }
++        if (SUCCEEDED(hr)) {
++            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
++            pd.pRootSignature = s_fsr1.rs;
++            pd.VS.pShaderBytecode = vb->lpVtbl->GetBufferPointer(vb);
++            pd.VS.BytecodeLength  = vb->lpVtbl->GetBufferSize(vb);
++            pd.PS.pShaderBytecode = pb1->lpVtbl->GetBufferPointer(pb1);
++            pd.PS.BytecodeLength  = pb1->lpVtbl->GetBufferSize(pb1);
++            pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++            pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++            pd.RasterizerState.DepthClipEnable = TRUE;
++            pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
++            pd.SampleMask = UINT_MAX;
++            pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++            pd.NumRenderTargets = 1;
++            pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++            pd.SampleDesc.Count = 1;
++            hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(s_d3d.device, &pd,
++                &IID_ID3D12PipelineState, (void**)&s_fsr1.pso_easu);
++            if (SUCCEEDED(hr)) {
++                pd.PS.pShaderBytecode = pb2->lpVtbl->GetBufferPointer(pb2);
++                pd.PS.BytecodeLength  = pb2->lpVtbl->GetBufferSize(pb2);
++                hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(s_d3d.device, &pd,
++                    &IID_ID3D12PipelineState, (void**)&s_fsr1.pso_rcas);
++            }
++        }
++        if (SUCCEEDED(hr)) {
++            D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
++            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
++            hd.NumDescriptors = FRAME_COUNT;
++            hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd,
++                &IID_ID3D12DescriptorHeap, (void**)&s_fsr1.rtv_heap);
++        }
++        if (SUCCEEDED(hr)) {
++            D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
++            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++            hd.NumDescriptors = FRAME_COUNT;
++            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
++            hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd,
++                &IID_ID3D12DescriptorHeap, (void**)&s_fsr1.srv_heap);
++        }
++        if (vb) vb->lpVtbl->Release(vb);
++        if (pb1) pb1->lpVtbl->Release(pb1);
++        if (pb2) pb2->lpVtbl->Release(pb2);
++        if (rsb) rsb->lpVtbl->Release(rsb);
++        if (err) err->lpVtbl->Release(err);
++        if (FAILED(hr) || !s_fsr1.pso_easu || !s_fsr1.pso_rcas || !s_fsr1.rtv_heap || !s_fsr1.srv_heap) {
++            if (s_fsr1.srv_heap) { s_fsr1.srv_heap->lpVtbl->Release(s_fsr1.srv_heap); s_fsr1.srv_heap = NULL; }
++            if (s_fsr1.rtv_heap) { s_fsr1.rtv_heap->lpVtbl->Release(s_fsr1.rtv_heap); s_fsr1.rtv_heap = NULL; }
++            if (s_fsr1.pso_rcas) { s_fsr1.pso_rcas->lpVtbl->Release(s_fsr1.pso_rcas); s_fsr1.pso_rcas = NULL; }
++            if (s_fsr1.pso_easu) { s_fsr1.pso_easu->lpVtbl->Release(s_fsr1.pso_easu); s_fsr1.pso_easu = NULL; }
++            if (s_fsr1.rs)       { s_fsr1.rs->lpVtbl->Release(s_fsr1.rs);             s_fsr1.rs = NULL; }
++            printf("[D3D12] RSX_OUTFILTER FSR1 pipeline failed (0x%08lX): falling back\n", (long)hr);
++            return 0;
++        }
++        s_fsr1.failed = 0;
++        printf("[D3D12] RSX_OUTFILTER FSR 1.0 (EASU+RCAS) ready\n");
++    }
++
++    if (s_fsr1.tmp[fi] && (s_fsr1.tmp_w[fi] != tw || s_fsr1.tmp_h[fi] != th)) {
++        s_fsr1.tmp[fi]->lpVtbl->Release(s_fsr1.tmp[fi]);
++        s_fsr1.tmp[fi] = NULL;
++        s_fsr1.tmp_w[fi] = 0;
++        s_fsr1.tmp_h[fi] = 0;
++    }
++    if (!s_fsr1.tmp[fi]) {
++        D3D12_HEAP_PROPERTIES hp = {0};
++        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++        D3D12_RESOURCE_DESC rd = {0};
++        rd.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++        rd.Width            = tw;
++        rd.Height           = th;
++        rd.DepthOrArraySize = 1;
++        rd.MipLevels        = 1;
++        rd.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
++        rd.SampleDesc.Count = 1;
++        rd.Flags            = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
++                s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
++                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL,
++                &IID_ID3D12Resource, (void**)&s_fsr1.tmp[fi]))) {
++            s_fsr1.tmp[fi] = NULL;
++            return 0;
++        }
++        s_fsr1.tmp_w[fi] = tw;
++        s_fsr1.tmp_h[fi] = th;
++
++        D3D12_CPU_DESCRIPTOR_HANDLE rh;
++        s_fsr1.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_fsr1.rtv_heap, &rh);
++        rh.ptr += (u64)fi * s_d3d.rtv_descriptor_size;
++        s_d3d.device->lpVtbl->CreateRenderTargetView(s_d3d.device, s_fsr1.tmp[fi], NULL, rh);
++
++        const u32 sinc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
++            s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++        D3D12_CPU_DESCRIPTOR_HANDLE sh;
++        s_fsr1.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_fsr1.srv_heap, &sh);
++        sh.ptr += (u64)fi * sinc;
++        s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_fsr1.tmp[fi], NULL, sh);
++    }
++    return 1;
++}
++
+ /* The scale pass: a full-screen triangle sampling the game's frame with
+  * linear filtering, into a viewport that keeps its aspect ratio. */
+ static void blit_srvs_write(void);
+@@ -2130,59 +2281,113 @@ static void blit_to_window(u32 fi)
+         cl->lpVtbl->ClearRenderTargetView(cl, rtv, black, 0, NULL);
+     }
+     D3D12_RECT sc = {0, 0, (LONG)s_d3d.win_w, (LONG)s_d3d.win_h};
+-    /* RSX_OUTFILTER=1: the area / bicubic pass instead of the bilinear tap.
++    /* RSX_OUTFILTER: 0=bilinear, 1=area/bicubic, 2=FSR 1.0 (EASU+RCAS), 3=CAS sharpen.
+      * With HDR on (the swap chain is FP16), the HDR pipelines (hdr_blit_ready). */
+     const int hdr = s_hdr.active;
+-    const int sharp = knob_outfilter() == 1 && vw >= 1.0f && vh >= 1.0f && (hdr || of_ready());
+-    if (hdr) {
+-        cl->lpVtbl->SetGraphicsRootSignature(cl, s_hdr_blit.rs);
+-        cl->lpVtbl->SetPipelineState(cl, s_hdr_blit.pso[sharp]);
+-    } else {
+-        cl->lpVtbl->SetGraphicsRootSignature(cl, sharp ? s_of.rs : s_d3d.blit_rs);
+-        cl->lpVtbl->SetPipelineState(cl, sharp ? s_of.pso : s_d3d.blit_pso);
+-    }
++    const int of_mode = knob_outfilter();
+     const u32 inc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
+         s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-    int use_t = 0;
+-    if (hdr) {   /* T's highlights at 2 fi + 1, for this frame only */
+-        D3D12_CPU_DESCRIPTOR_HANDLE h;
+-        s_d3d.blit_srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.blit_srv_heap, &h);
+-        h.ptr += (SIZE_T)(2 * fi + 1) * inc;
+-        const int t = s_hdr.frame_t;
+-        if (t >= 0 && s_d3d.off_rt[t].res && s_d3d.off_rt[t].dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+-            off_rt_transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+-            s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_d3d.off_rt[t].res, NULL, h);
+-            use_t = 1;
++    const int use_fsr1 = (!hdr && (of_mode == 2 || of_mode == 3) && vw >= 1.0f && vh >= 1.0f &&
++                          fsr1_ready(fi, (u32)vw, (u32)vh));
++    if (use_fsr1) {
++        D3D12_RESOURCE_BARRIER tb = {0};
++        tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        tb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        tb.Transition.pResource   = s_fsr1.tmp[fi];
++        tb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++        tb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        cl->lpVtbl->ResourceBarrier(cl, 1, &tb);
++
++        /* Pass 1: EASU (mode 2 upscale) or Area/Bicubic -> s_fsr1.tmp[fi] (vw x vh) */
++        D3D12_CPU_DESCRIPTOR_HANDLE tmp_rtv;
++        s_fsr1.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_fsr1.rtv_heap, &tmp_rtv);
++        tmp_rtv.ptr += (u64)fi * s_d3d.rtv_descriptor_size;
++        cl->lpVtbl->OMSetRenderTargets(cl, 1, &tmp_rtv, FALSE, NULL);
++        cl->lpVtbl->SetGraphicsRootSignature(cl, s_fsr1.rs);
++        cl->lpVtbl->SetPipelineState(cl, s_fsr1.pso_easu);
++        cl->lpVtbl->SetDescriptorHeaps(cl, 1, &s_d3d.blit_srv_heap);
++        D3D12_GPU_DESCRIPTOR_HANDLE src_g;
++        s_d3d.blit_srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.blit_srv_heap, &src_g);
++        src_g.ptr += (u64)(2 * fi) * inc;
++        cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, src_g);
++        const float p1[8] = {0.0f, 0.0f, (float)s_d3d.host_w / vw, (float)s_d3d.host_h / vh,
++                             (float)s_d3d.host_w, (float)s_d3d.host_h, (float)of_mode, 0.80f};
++        cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 8, p1, 0);
++        D3D12_VIEWPORT tvp = {0.0f, 0.0f, vw, vh, 0.0f, 1.0f};
++        D3D12_RECT tsc = {0, 0, (LONG)vw, (LONG)vh};
++        cl->lpVtbl->RSSetViewports(cl, 1, &tvp);
++        cl->lpVtbl->RSSetScissorRects(cl, 1, &tsc);
++        cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
++
++        tb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        tb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++        cl->lpVtbl->ResourceBarrier(cl, 1, &tb);
++
++        /* Pass 2: RCAS contrast-adaptive sharpening -> swap chain back buffer */
++        cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
++        cl->lpVtbl->SetPipelineState(cl, s_fsr1.pso_rcas);
++        cl->lpVtbl->SetDescriptorHeaps(cl, 1, &s_fsr1.srv_heap);
++        D3D12_GPU_DESCRIPTOR_HANDLE tmp_g;
++        s_fsr1.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_fsr1.srv_heap, &tmp_g);
++        tmp_g.ptr += (u64)fi * inc;
++        cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, tmp_g);
++        const float p2[8] = {vp.TopLeftX, vp.TopLeftY, 1.0f, 1.0f,
++                             vw, vh, (float)of_mode, 0.80f};
++        cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 8, p2, 0);
++        cl->lpVtbl->RSSetViewports(cl, 1, &vp);
++        cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
++        cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
++    } else {
++        const int sharp = of_mode >= 1 && vw >= 1.0f && vh >= 1.0f && (hdr || of_ready());
++        if (hdr) {
++            cl->lpVtbl->SetGraphicsRootSignature(cl, s_hdr_blit.rs);
++            cl->lpVtbl->SetPipelineState(cl, s_hdr_blit.pso[sharp]);
+         } else {
+-            D3D12_SHADER_RESOURCE_VIEW_DESC none = {0};
+-            none.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+-            none.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+-            none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+-            none.Texture2D.MipLevels = 1;
+-            s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, NULL, &none, h);
++            cl->lpVtbl->SetGraphicsRootSignature(cl, sharp ? s_of.rs : s_d3d.blit_rs);
++            cl->lpVtbl->SetPipelineState(cl, sharp ? s_of.pso : s_d3d.blit_pso);
+         }
++        int use_t = 0;
++        if (hdr) {   /* T's highlights at 2 fi + 1, for this frame only */
++            D3D12_CPU_DESCRIPTOR_HANDLE h;
++            s_d3d.blit_srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.blit_srv_heap, &h);
++            h.ptr += (SIZE_T)(2 * fi + 1) * inc;
++            const int t = s_hdr.frame_t;
++            if (t >= 0 && s_d3d.off_rt[t].res && s_d3d.off_rt[t].dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT) {
++                off_rt_transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++                s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_d3d.off_rt[t].res, NULL, h);
++                use_t = 1;
++            } else {
++                D3D12_SHADER_RESOURCE_VIEW_DESC none = {0};
++                none.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
++                none.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++                none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++                none.Texture2D.MipLevels = 1;
++                s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, NULL, &none, h);
++            }
++        }
++        cl->lpVtbl->SetDescriptorHeaps(cl, 1, &s_d3d.blit_srv_heap);
++        D3D12_GPU_DESCRIPTOR_HANDLE g;
++        s_d3d.blit_srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.blit_srv_heap, &g);
++        g.ptr += (u64)(2 * fi) * inc;
++        cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, g);
++        if (sharp) {   /* viewport origin, frame texels per window pixel, frame size */
++            const float of[8] = {vp.TopLeftX, vp.TopLeftY, (float)s_d3d.host_w / vw, (float)s_d3d.host_h / vh,
++                                 (float)s_d3d.host_w, (float)s_d3d.host_h, 0.0f, 0.0f};
++            cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 8, of, 0);
++        }
++        if (hdr) {   /* paper white in scRGB units, peak / paper white, the knee, the curve, T */
++            const float white = hdr_white_nits(), ratio = hdr_peak_nits() / white;
++            const float knee = ratio <= 1.25f ? 0.8f * ratio : (0.6f * ratio > 1.0f ? 0.6f * ratio : 1.0f);
++            const float hc[8] = {white / 80.0f, ratio, knee, knob_hdr_gamma() ? 1.0f : 0.0f,
++                                 (float)use_t, 0.0f, 0.0f, 0.0f};
++            cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 2, 8, hc, 0);
++        }
++        cl->lpVtbl->RSSetViewports(cl, 1, &vp);
++        cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
++        cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+     }
+-    cl->lpVtbl->SetDescriptorHeaps(cl, 1, &s_d3d.blit_srv_heap);
+-    D3D12_GPU_DESCRIPTOR_HANDLE g;
+-    s_d3d.blit_srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.blit_srv_heap, &g);
+-    g.ptr += (u64)(2 * fi) * inc;
+-    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, g);
+-    if (sharp) {   /* viewport origin, frame texels per window pixel, frame size */
+-        const float of[8] = {vp.TopLeftX, vp.TopLeftY, (float)s_d3d.host_w / vw, (float)s_d3d.host_h / vh,
+-                             (float)s_d3d.host_w, (float)s_d3d.host_h, 0.0f, 0.0f};
+-        cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 8, of, 0);
+-    }
+-    if (hdr) {   /* paper white in scRGB units, peak / paper white, the knee, the curve, T */
+-        const float white = hdr_white_nits(), ratio = hdr_peak_nits() / white;
+-        const float knee = ratio <= 1.25f ? 0.8f * ratio : (0.6f * ratio > 1.0f ? 0.6f * ratio : 1.0f);
+-        const float hc[8] = {white / 80.0f, ratio, knee, knob_hdr_gamma() ? 1.0f : 0.0f,
+-                             (float)use_t, 0.0f, 0.0f, 0.0f};
+-        cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 2, 8, hc, 0);
+-    }
+-    cl->lpVtbl->RSSetViewports(cl, 1, &vp);
+-    cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
+-    cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+-    cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+ 
+     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+     b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
+@@ -18141,6 +18346,15 @@ void rsx_d3d12_backend_shutdown(void)
+     if (s_of.pso) s_of.pso->lpVtbl->Release(s_of.pso);
+     if (s_of.rs) s_of.rs->lpVtbl->Release(s_of.rs);
+     memset(&s_of, 0, sizeof s_of);
++    for (u32 i = 0; i < FRAME_COUNT; i++) {
++        if (s_fsr1.tmp[i]) s_fsr1.tmp[i]->lpVtbl->Release(s_fsr1.tmp[i]);
++    }
++    if (s_fsr1.srv_heap) s_fsr1.srv_heap->lpVtbl->Release(s_fsr1.srv_heap);
++    if (s_fsr1.rtv_heap) s_fsr1.rtv_heap->lpVtbl->Release(s_fsr1.rtv_heap);
++    if (s_fsr1.pso_rcas) s_fsr1.pso_rcas->lpVtbl->Release(s_fsr1.pso_rcas);
++    if (s_fsr1.pso_easu) s_fsr1.pso_easu->lpVtbl->Release(s_fsr1.pso_easu);
++    if (s_fsr1.rs) s_fsr1.rs->lpVtbl->Release(s_fsr1.rs);
++    memset(&s_fsr1, 0, sizeof s_fsr1);
+     if (s_d3d.blit_srv_heap) s_d3d.blit_srv_heap->lpVtbl->Release(s_d3d.blit_srv_heap);
+     if (s_d3d.blit_pso) s_d3d.blit_pso->lpVtbl->Release(s_d3d.blit_pso);
+     if (s_d3d.blit_rs) s_d3d.blit_rs->lpVtbl->Release(s_d3d.blit_rs);
+diff --git a/libs/video/rsx_fsr1.h b/libs/video/rsx_fsr1.h
+new file mode 100644
+index 00000000..bf2dc2d8
+--- /dev/null
++++ b/libs/video/rsx_fsr1.h
+@@ -0,0 +1,264 @@
++/*
++ * ps3recomp - 2-pass spatial upscaling & sharpening output filters for the
++ * D3D12 backend (RSX_OUTFILTER=2: FSR 1.0 EASU+RCAS; RSX_OUTFILTER=3: CAS).
++ *
++ * Clean, self-contained MIT implementation of the published FidelityFX Super
++ * Resolution 1.0 spatial algorithms (12-tap edge-adaptive directional Lanczos2
++ * EASU with anti-ringing + 5-tap Robust Contrast-Adaptive Sharpening RCAS).
++ * No proprietary SDK files are used.
++ *
++ * Pass 1 (rsx_fsr1_easu_ps):
++ *   Reads t0 (the game's frame, src_size) with Load (no sampler) into an
++ *   intermediate viewport-sized target (vw x vh).
++ *   - mode == 2 and upscaling (scale.x < 1 || scale.y < 1): 12-tap directional
++ *     EASU (gradient + anisotropy estimation -> rotated elliptical Lanczos2
++ *     approximation -> 2x2 neighborhood min/max anti-ringing clamp).
++ *   - downscaling or mode == 3 (CAS): exact area box filter when shrinking,
++ *     Catmull-Rom bicubic when growing (identical to rsx_outfilter.h).
++ *
++ * Pass 2 (rsx_fsr1_rcas_ps):
++ *   Reads t0 (the intermediate viewport target, dst_size) with Load into the
++ *   swap chain back buffer at viewport origin vp_org, applying 5-tap contrast-
++ *   adaptive sharpening with lobe clamping and low-contrast noise gating.
++ */
++#pragma once
++
++static const char rsx_fsr1_vs[] =
++    "float4 main(uint id : SV_VertexID) : SV_Position\n"
++    "{\n"
++    "    const float2 t = float2((id << 1) & 2, id & 2);\n"
++    "    return float4(t * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
++    "}\n";
++
++static const char rsx_fsr1_easu_ps[] =
++    "Texture2D<float4> src : register(t0);\n"
++    "cbuffer FSR1 : register(b0) {\n"
++    "    float2 vp_org;     // unused in pass 1 (target origin is 0,0)\n"
++    "    float2 scale;      // src texels per output pixel (src_size / dst_size)\n"
++    "    float2 src_size;   // source frame dimensions in texels\n"
++    "    float  mode;       // 2.0 = FSR1 EASU, 3.0 = Area/Bicubic (for CAS)\n"
++    "    float  sharpness;  // unused in pass 1\n"
++    "};\n"
++    "\n"
++    "float3 fetch_clamped(int2 p, int2 last)\n"
++    "{\n"
++    "    return src.Load(int3(clamp(p, int2(0, 0), last), 0)).rgb;\n"
++    "}\n"
++    "\n"
++    "float luma_fast(float3 c)\n"
++    "{\n"
++    "    return 0.5 * c.g + 0.25 * (c.r + c.b);\n"
++    "}\n"
++    "\n"
++    "// Estimate edge direction & anisotropy for one 3x3 cross inside the 12-tap footprint.\n"
++    "void easu_set(inout float2 dir, inout float len, float w,\n"
++    "              float lC, float lL, float lR, float lT, float lB)\n"
++    "{\n"
++    "    float dc = lR - lL;\n"
++    "    float ax = max(abs(lR - lC), abs(lC - lL));\n"
++    "    float lenX = saturate(abs(dc) / max(ax, 1e-5));\n"
++    "    lenX *= lenX;\n"
++    "    dir.x += dc * w;\n"
++    "\n"
++    "    float dv = lB - lT;\n"
++    "    float ay = max(abs(lB - lC), abs(lC - lT));\n"
++    "    float lenY = saturate(abs(dv) / max(ay, 1e-5));\n"
++    "    lenY *= lenY;\n"
++    "    dir.y += dv * w;\n"
++    "\n"
++    "    len += (lenX + lenY) * 0.5 * w;\n"
++    "}\n"
++    "\n"
++    "// Rotate & stretch tap offset into edge frame and evaluate negative-lobe Lanczos2.\n"
++    "void easu_tap(inout float3 acc, inout float wsum, float2 off,\n"
++    "              float2 dir, float2 inv_len, float lob, float clp, float3 col)\n"
++    "{\n"
++    "    float2 v;\n"
++    "    v.x = (off.x * dir.x) + (off.y * dir.y);\n"
++    "    v.y = (off.x * (-dir.y)) + (off.y * dir.x);\n"
++    "    v *= inv_len;\n"
++    "    float d2 = min(dot(v, v), clp);\n"
++    "    float wB = 0.4 * d2 - 1.0;\n"
++    "    float wA = lob * d2 - 1.0;\n"
++    "    wB *= wB;\n"
++    "    wA *= wA;\n"
++    "    wB = (25.0 / 16.0) * wB - (9.0 / 16.0);\n"
++    "    float w = wB * wA;\n"
++    "    acc += col * w;\n"
++    "    wsum += w;\n"
++    "}\n"
++    "\n"
++    "// Area/Catmull-Rom fallback used for downscaling or CAS mode.\n"
++    "#define MAXT 12\n"
++    "struct Axis { float lo, hi, s; int i0, n; bool box; };\n"
++    "Axis axis_of(float q, float sc)\n"
++    "{\n"
++    "    Axis a;\n"
++    "    const float c = q * sc;\n"
++    "    if (sc >= 1.0) {\n"
++    "        const float h = 0.5 * min(sc, (float)(MAXT - 1));\n"
++    "        a.lo = c - h; a.hi = c + h;\n"
++    "        a.i0 = (int)floor(a.lo);\n"
++    "        a.n  = min((int)ceil(a.hi) - a.i0, MAXT);\n"
++    "        a.s  = 0.0; a.box = true;\n"
++    "    } else {\n"
++    "        a.s  = c - 0.5;\n"
++    "        a.i0 = (int)floor(a.s) - 1;\n"
++    "        a.n  = 4;\n"
++    "        a.lo = a.hi = 0.0; a.box = false;\n"
++    "    }\n"
++    "    return a;\n"
++    "}\n"
++    "float axis_weight(Axis a, int i)\n"
++    "{\n"
++    "    if (a.box) return max(0.0, min((float)i + 1.0, a.hi) - max((float)i, a.lo));\n"
++    "    const float x = abs((float)i - a.s);\n"
++    "    if (x < 1.0) return 1.0 + x * x * (1.5 * x - 2.5);\n"
++    "    if (x < 2.0) return -0.5 * (x - 1.0) * (x - 2.0) * (x - 2.0);\n"
++    "    return 0.0;\n"
++    "}\n"
++    "\n"
++    "float4 main(float4 pos : SV_Position) : SV_Target\n"
++    "{\n"
++    "    const int2 last = max(int2(src_size) - 1, int2(0, 0));\n"
++    "    const bool do_easu = (mode < 2.5) && (scale.x < 0.999 || scale.y < 0.999);\n"
++    "    if (!do_easu) {\n"
++    "        const Axis ax = axis_of(pos.x, scale.x);\n"
++    "        const Axis ay = axis_of(pos.y, scale.y);\n"
++    "        float3 acc = 0.0; float wsum = 0.0;\n"
++    "        [loop] for (int j = 0; j < ay.n; j++) {\n"
++    "            const int y = ay.i0 + j;\n"
++    "            const float wy = axis_weight(ay, y);\n"
++    "            if (wy == 0.0) continue;\n"
++    "            [loop] for (int i = 0; i < ax.n; i++) {\n"
++    "                const int x = ax.i0 + i;\n"
++    "                const float w = axis_weight(ax, x) * wy;\n"
++    "                acc += w * fetch_clamped(int2(x, y), last);\n"
++    "                wsum += w;\n"
++    "            }\n"
++    "        }\n"
++    "        return float4(saturate(acc / max(wsum, 1e-6)), 1.0);\n"
++    "    }\n"
++    "\n"
++    "    // 12-tap EASU cross footprint around source texel center:\n"
++    "    //     b c\n"
++    "    //   e f g h\n"
++    "    //   i j k l\n"
++    "    //     n o\n"
++    "    const float2 pp_full = pos.xy * scale - 0.5;\n"
++    "    const float2 fp = floor(pp_full);\n"
++    "    const float2 pp = pp_full - fp;\n"
++    "    const int2 p0 = int2(fp);\n"
++    "\n"
++    "    const float3 cb = fetch_clamped(p0 + int2( 0, -1), last);\n"
++    "    const float3 cc = fetch_clamped(p0 + int2( 1, -1), last);\n"
++    "    const float3 ce = fetch_clamped(p0 + int2(-1,  0), last);\n"
++    "    const float3 cf = fetch_clamped(p0 + int2( 0,  0), last);\n"
++    "    const float3 cg = fetch_clamped(p0 + int2( 1,  0), last);\n"
++    "    const float3 ch = fetch_clamped(p0 + int2( 2,  0), last);\n"
++    "    const float3 ci = fetch_clamped(p0 + int2(-1,  1), last);\n"
++    "    const float3 cj = fetch_clamped(p0 + int2( 0,  1), last);\n"
++    "    const float3 ck = fetch_clamped(p0 + int2( 1,  1), last);\n"
++    "    const float3 cl = fetch_clamped(p0 + int2( 2,  1), last);\n"
++    "    const float3 cn = fetch_clamped(p0 + int2( 0,  2), last);\n"
++    "    const float3 co = fetch_clamped(p0 + int2( 1,  2), last);\n"
++    "\n"
++    "    const float lb = luma_fast(cb), lc = luma_fast(cc);\n"
++    "    const float le = luma_fast(ce), lf = luma_fast(cf), lg = luma_fast(cg), lh = luma_fast(ch);\n"
++    "    const float li = luma_fast(ci), lj = luma_fast(cj), lk = luma_fast(ck), ll = luma_fast(cl);\n"
++    "    const float ln = luma_fast(cn), lo = luma_fast(co);\n"
++    "\n"
++    "    float2 dir = float2(0.0, 0.0);\n"
++    "    float  len = 0.0;\n"
++    "    easu_set(dir, len, (1.0 - pp.x) * (1.0 - pp.y), lf, le, lg, lb, lj);\n"
++    "    easu_set(dir, len, (      pp.x) * (1.0 - pp.y), lg, lf, lh, lc, lk);\n"
++    "    easu_set(dir, len, (1.0 - pp.x) * (      pp.y), lj, li, lk, lf, ln);\n"
++    "    easu_set(dir, len, (      pp.x) * (      pp.y), lk, lj, ll, lg, lo);\n"
++    "\n"
++    "    float dirR = dot(dir, dir);\n"
++    "    if (dirR < (1.0 / 32768.0)) {\n"
++    "        dir = float2(1.0, 0.0);\n"
++    "    } else {\n"
++    "        dir *= rsqrt(dirR);\n"
++    "    }\n"
++    "    len = saturate(len);\n"
++    "    len *= len;\n"
++    "\n"
++    "    const float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));\n"
++    "    const float2 inv_len = float2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
++    "    const float lob = 0.5 - 0.29 * len;\n"
++    "    const float clp = 1.0 / lob;\n"
++    "\n"
++    "    float3 acc = 0.0;\n"
++    "    float wsum = 0.0;\n"
++    "    easu_tap(acc, wsum, float2( 0.0, -1.0) - pp, dir, inv_len, lob, clp, cb);\n"
++    "    easu_tap(acc, wsum, float2( 1.0, -1.0) - pp, dir, inv_len, lob, clp, cc);\n"
++    "    easu_tap(acc, wsum, float2(-1.0,  0.0) - pp, dir, inv_len, lob, clp, ce);\n"
++    "    easu_tap(acc, wsum, float2( 0.0,  0.0) - pp, dir, inv_len, lob, clp, cf);\n"
++    "    easu_tap(acc, wsum, float2( 1.0,  0.0) - pp, dir, inv_len, lob, clp, cg);\n"
++    "    easu_tap(acc, wsum, float2( 2.0,  0.0) - pp, dir, inv_len, lob, clp, ch);\n"
++    "    easu_tap(acc, wsum, float2(-1.0,  1.0) - pp, dir, inv_len, lob, clp, ci);\n"
++    "    easu_tap(acc, wsum, float2( 0.0,  1.0) - pp, dir, inv_len, lob, clp, cj);\n"
++    "    easu_tap(acc, wsum, float2( 1.0,  1.0) - pp, dir, inv_len, lob, clp, ck);\n"
++    "    easu_tap(acc, wsum, float2( 2.0,  1.0) - pp, dir, inv_len, lob, clp, cl);\n"
++    "    easu_tap(acc, wsum, float2( 0.0,  2.0) - pp, dir, inv_len, lob, clp, cn);\n"
++    "    easu_tap(acc, wsum, float2( 1.0,  2.0) - pp, dir, inv_len, lob, clp, co);\n"
++    "\n"
++    "    const float3 mn4 = min(min(cf, cg), min(cj, ck));\n"
++    "    const float3 mx4 = max(max(cf, cg), max(cj, ck));\n"
++    "    const float3 out_rgb = clamp(acc / max(wsum, 1e-6), mn4, mx4);\n"
++    "    return float4(saturate(out_rgb), 1.0);\n"
++    "}\n";
++
++static const char rsx_fsr1_rcas_ps[] =
++    "Texture2D<float4> src : register(t0);\n"
++    "cbuffer RCAS : register(b0) {\n"
++    "    float2 vp_org;     // viewport top-left origin in swapchain pixels\n"
++    "    float2 scale;      // unused in pass 2\n"
++    "    float2 src_size;   // intermediate viewport dimensions (vw, vh)\n"
++    "    float  mode;       // 2.0 = FSR1 RCAS, 3.0 = CAS\n"
++    "    float  sharpness;  // linear sharpness factor (~0.80 = crisp, natural)\n"
++    "};\n"
++    "\n"
++    "float3 fetch_c(int2 p, int2 last)\n"
++    "{\n"
++    "    return src.Load(int3(clamp(p, int2(0, 0), last), 0)).rgb;\n"
++    "}\n"
++    "\n"
++    "float4 main(float4 pos : SV_Position) : SV_Target\n"
++    "{\n"
++    "    const int2 last = max(int2(src_size) - 1, int2(0, 0));\n"
++    "    const int2 sp = int2(floor(pos.xy - vp_org));\n"
++    "    const float3 b = fetch_c(sp + int2( 0, -1), last);\n"
++    "    const float3 d = fetch_c(sp + int2(-1,  0), last);\n"
++    "    const float3 e = fetch_c(sp,                last);\n"
++    "    const float3 f = fetch_c(sp + int2( 1,  0), last);\n"
++    "    const float3 h = fetch_c(sp + int2( 0,  1), last);\n"
++    "\n"
++    "    const float bL = 0.5 * b.g + 0.25 * (b.r + b.b);\n"
++    "    const float dL = 0.5 * d.g + 0.25 * (d.r + d.b);\n"
++    "    const float eL = 0.5 * e.g + 0.25 * (e.r + e.b);\n"
++    "    const float fL = 0.5 * f.g + 0.25 * (f.r + f.b);\n"
++    "    const float hL = 0.5 * h.g + 0.25 * (h.r + h.b);\n"
++    "\n"
++    "    // Suppress sharpening on very flat / noisy regions.\n"
++    "    const float mnL = min(min(bL, dL), min(fL, hL));\n"
++    "    const float mxL = max(max(bL, dL), max(fL, hL));\n"
++    "    const float nz  = saturate(abs(0.25 * (bL + dL + fL + hL) - eL) / max(mxL - mnL, 1e-4));\n"
++    "    const float noise_att = 1.0 - 0.5 * nz;\n"
++    "\n"
++    "    // Per-channel safe negative-lobe bounds (prevents dark/bright halos).\n"
++    "    const float3 mn4 = min(min(b, d), min(f, h));\n"
++    "    const float3 mx4 = max(max(b, d), max(f, h));\n"
++    "    const float3 mn5 = min(mn4, e);\n"
++    "    const float3 mx5 = max(mx4, e);\n"
++    "    const float3 hitMin = mn5 / max(4.0 * mx4, 1e-5);\n"
++    "    const float3 hitMax = (1.0 - mx5) / min(4.0 * mn4 - 4.0, -1e-5);\n"
++    "    const float3 lobeRGB = max(-hitMin, hitMax);\n"
++    "    const float  lobeRaw = max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b));\n"
++    "    const float  limit   = 0.1875; // published FSR1 RCAS limit (3/16)\n"
++    "    const float  w       = clamp(lobeRaw, -limit, 0.0) * sharpness * noise_att;\n"
++    "\n"
++    "    const float3 out_rgb = (w * (b + d + f + h) + e) / (4.0 * w + 1.0);\n"
++    "    return float4(saturate(out_rgb), 1.0);\n"
++    "}\n";

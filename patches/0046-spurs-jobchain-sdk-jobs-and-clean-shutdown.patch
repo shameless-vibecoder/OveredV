@@ -1,0 +1,532 @@
+Subject: [PATCH 46/46] cellSpurs: HLE Sony SDK JobChain system jobs and clean condvar shutdown
+
+Handle Sony SDK built-in libspurs job binaries cellSpursJobSetEventFlag
+(FNV-1a-64 0xF84E88CD8759A4CC, 2192 B) and cellSpursJobShutdown
+(0xD3A6F3259D493223, 912 B) directly in jc_run_one_job(), replace jg_wait()'s
+20-second busy-sleep timeout with a mutex+condvar wait woken immediately on
+JobGuardNotify/ShutdownJobChain, add slot generation tracking and full locking
+across JobChain lifecycle transitions, validate descriptor/EA bounds before
+guest reads, and signal completion before clearing running on walker exit.
+
+Fixes infinite NOW LOADING hangs on maps (e.g. Desert Canyon m2100) whose
+CellSpursJobChain signals PPU EventFlags via cellSpursJobSetEventFlag, and
+prevents zombie JobChain walker leaks across mission transitions.
+
+---
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index b2ab2414..d4b1d33d 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -3172,8 +3172,47 @@ static struct {
+     u16 size_desc;
+     u16 max_grab;
+     int run_count;
+-    volatile long running;   /* 1 while a host thread walks this chain */
++    int running;      /* 1 while a host thread walks this chain (guarded by s_jg_lock) */
++    int shutdown;     /* 1 once cellSpursShutdownJobChain() requested stop (guarded by s_jg_lock) */
++    uint64_t gen;     /* monotonically increasing slot generation (guarded by s_jg_lock) */
+ } s_jobchains[MAX_JOBCHAINS];
++static uint64_t s_jc_next_gen = 1;
++
++#ifdef _WIN32
++static SRWLOCK            s_jg_lock = SRWLOCK_INIT;
++static CONDITION_VARIABLE s_jg_cv   = CONDITION_VARIABLE_INIT;
++#define JG_LOCK()      AcquireSRWLockExclusive(&s_jg_lock)
++#define JG_UNLOCK()    ReleaseSRWLockExclusive(&s_jg_lock)
++#define JG_BROADCAST() WakeAllConditionVariable(&s_jg_cv)
++#else
++static pthread_mutex_t s_jg_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t  s_jg_cv   = PTHREAD_COND_INITIALIZER;
++#define JG_LOCK()      pthread_mutex_lock(&s_jg_lock)
++#define JG_UNLOCK()    pthread_mutex_unlock(&s_jg_lock)
++#define JG_BROADCAST() pthread_cond_broadcast(&s_jg_cv)
++#endif
++
++static void jg_cond_timedwait_ms(unsigned ms)
++{
++#ifdef _WIN32
++    SleepConditionVariableSRW(&s_jg_cv, &s_jg_lock, ms, 0);
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_REALTIME, &ts);
++    ts.tv_sec  += (time_t)(ms / 1000u);
++    ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
++    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
++    pthread_cond_timedwait(&s_jg_cv, &s_jg_lock, &ts);
++#endif
++}
++
++static int jc_is_shutdown(int slot, uint64_t gen)
++{
++    JG_LOCK();
++    int stop = (s_jobchains[slot].gen != gen || s_jobchains[slot].shutdown);
++    JG_UNLOCK();
++    return stop;
++}
+ 
+ static void jc_dump_commands(const char* tag, u32 ea, int max_words)
+ {
+@@ -3232,18 +3271,44 @@ s32 cellSpursJobChainAttributeSetName(u64 attr_ea, u64 name_ea)
+ static s32 jc_register(u32 jc_ea, u32 entry_ea, u16 size_desc, u16 max_grab,
+                        const char* who)
+ {
+-    for (int i = 0; i < MAX_JOBCHAINS; i++) {
+-        if (!s_jobchains[i].jc_ea || s_jobchains[i].jc_ea == jc_ea) {
+-            s_jobchains[i].jc_ea     = jc_ea;
+-            s_jobchains[i].entry_ea  = entry_ea;
+-            s_jobchains[i].size_desc = size_desc;
+-            s_jobchains[i].max_grab  = max_grab;
+-            s_jobchains[i].run_count = 0;
++    JG_LOCK();
++    for (;;) {
++        int slot = -1;
++        for (int i = 0; i < MAX_JOBCHAINS; i++) {
++            if (s_jobchains[i].jc_ea == jc_ea) { slot = i; break; }
++        }
++        if (slot < 0) {
++            for (int i = 0; i < MAX_JOBCHAINS; i++) {
++                if (!s_jobchains[i].jc_ea && !s_jobchains[i].running) { slot = i; break; }
++            }
++        }
++        if (slot < 0) {
++            JG_UNLOCK();
++            printf("[cellSpurs] %s: registry full\n", who);
+             return CELL_OK;
+         }
++        /* If a previous walker on this EA is still alive, request shutdown and
++         * wait for it to drain before reusing the slot. Re-scan afterwards in
++         * case JoinJobChain/CreateJobChain freed or reassigned the slot. */
++        if (s_jobchains[slot].running) {
++            uint64_t drain_gen = s_jobchains[slot].gen;
++            s_jobchains[slot].shutdown = 1;
++            JG_BROADCAST();
++            while (s_jobchains[slot].running && s_jobchains[slot].gen == drain_gen) {
++                jg_cond_timedwait_ms(10);
++            }
++            continue;
++        }
++        s_jobchains[slot].jc_ea     = jc_ea;
++        s_jobchains[slot].entry_ea  = entry_ea;
++        s_jobchains[slot].size_desc = size_desc;
++        s_jobchains[slot].max_grab  = max_grab;
++        s_jobchains[slot].run_count = 0;
++        s_jobchains[slot].shutdown  = 0;
++        s_jobchains[slot].gen       = s_jc_next_gen++;
++        JG_UNLOCK();
++        return CELL_OK;
+     }
+-    printf("[cellSpurs] %s: registry full\n", who);
+-    return CELL_OK;
+ }
+ 
+ s32 cellSpursCreateJobChainWithAttribute(u64 spurs_ea, u64 jc_ea, u64 attr_ea)
+@@ -3336,8 +3401,11 @@ enum {                              /* CellSpursJobHeader (48 B) */
+     JH_SIZE          = 0x30,
+ };
+ 
++s32 cellSpursShutdownJobChain(u64 jc_ea);
++
+ static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
+ {
++    if (job_ea < 0x10000u || job_ea > 0xFFFFFFFFu - JH_SIZE) return;
+     u64 ea_bin_raw = vm_read64(job_ea + JH_EA_BINARY);
+     u32 ea_bin     = (u32)(ea_bin_raw & ~7ull);          /* low 3 bits = flags */
+     u32 size_bin   = ((vm_read32(job_ea + JH_SIZE_BINARY) >> 16) & 0xFFFFu) << 4;
+@@ -3355,13 +3423,49 @@ static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
+       }
+       if (_n < 8) _n++; }
+ 
+-    if (!ea_bin || !size_bin || ea_bin >= 0x10000000u) {
++    if (ea_bin < 0x10000u || !size_bin || size_bin > 0x40000u || ea_bin > 0x10000000u - size_bin) {
+         static int _b = 0;
+         if (_b < 4 && ++_b)
+             printf("[cellSpurs]   job[%d]: implausible binary (ea=0x%08X size=%u) -- skipped\n",
+                    idx, ea_bin, size_bin);
+         return;
+     }
++    /* Built-in Sony SDK libspurs system jobs: these access Sony's SPURS kernel
++     * resident context at LS 0x080..0x200 (which spurs_job.c does not populate
++     * when staging a job binary at LS 0) and signal PPU-visible HLE primitives
++     * directly. Handle them in HLE so EventFlagSync / JobChain shutdown stay
++     * coherent across both guest memory and host condvars. */
++    {
++        uint64_t fp = spu_workload_fingerprint(vm_base + ea_bin, size_bin);
++        u32 dsz = size_desc ? size_desc : 256u;
++        if (fp == 0xF84E88CD8759A4CCULL && size_bin == 2192u) {
++            /* cellSpursJobSetEventFlag: userData[0]=u64 eaEventFlag, userData[1] low u16=bits */
++            if (dsz < 0x40u || job_ea > 0xFFFFFFFFu - 0x40u) return;
++            u64 ef_ea64 = vm_read64(job_ea + 0x30);
++            u16 bits    = vm_read16(job_ea + 0x3E);
++            static int _n = 0;
++            if (_n < 8 && ++_n)
++                printf("[cellSpurs]   job[%d]: SDK cellSpursJobSetEventFlag(ef=0x%08X bits=0x%04X)\n",
++                       idx, (u32)ef_ea64, (unsigned)bits);
++            if (ef_ea64 >= 0x10000ull && ef_ea64 <= (0x100000000ULL - 128ull) &&
++                ((ef_ea64 & 127ull) == 0) && ef_sync_get((u32)ef_ea64) != NULL)
++                cellSpursEventFlagSet((CellSpursEventFlag*)(uintptr_t)(u32)ef_ea64, bits);
++            return;
++        }
++        if (fp == 0xD3A6F3259D493223ULL && size_bin == 912u) {
++            /* cellSpursJobShutdown: userData[0]=u64 eaJobChain */
++            if (dsz < 0x38u || job_ea > 0xFFFFFFFFu - 0x38u) return;
++            u64 target_jc = vm_read64(job_ea + 0x30);
++            static int _n = 0;
++            if (_n < 8 && ++_n)
++                printf("[cellSpurs]   job[%d]: SDK cellSpursJobShutdown(jc=0x%08X)\n",
++                       idx, (u32)target_jc);
++            if (target_jc >= 0x10000ull && target_jc <= (0x100000000ULL - 128ull) &&
++                ((target_jc & 127ull) == 0))
++                cellSpursShutdownJobChain(target_jc);
++            return;
++        }
++    }
+     /* A jobchain job is NOT a SPURS task: Sony's jm2 stages the whole working
+      * set in local store and enters the job's CRT with r3 = CellSpursJobContext2*
+      * and r4 = the job descriptor, both LS pointers. Dispatching it on the task
+@@ -3398,6 +3502,7 @@ static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
+ #define MAX_JOBGUARDS 32
+ static struct {
+     u32 ea;          /* guest CellSpursJobGuard address (128-byte aligned) */
++    u32 chain_ea;    /* owning CellSpursJobChain EA */
+     u32 count;       /* notifications still outstanding                    */
+     u32 reset;       /* value to restore when autoReset is set             */
+     u32 pending;     /* notifications received, not yet consumed        */
+@@ -3405,7 +3510,7 @@ static struct {
+     int active;
+ } s_jobguards[MAX_JOBGUARDS];
+ 
+-static int jg_find(u32 ea)
++static int jg_find_locked(u32 ea)
+ {
+     for (int i = 0; i < MAX_JOBGUARDS; i++)
+         if (s_jobguards[i].active && s_jobguards[i].ea == ea) return i;
+@@ -3421,16 +3526,21 @@ static int jg_find(u32 ea)
+ s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
+                                 u32 request_spu_count, u32 auto_reset)
+ {
+-    (void)jc_ea; (void)request_spu_count;
++    (void)request_spu_count;
+     u32 ea = (u32)guard_ea;
+     if (!ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+ 
+-    int i = jg_find(ea);
++    JG_LOCK();
++    int i = jg_find_locked(ea);
+     if (i < 0)
+         for (i = 0; i < MAX_JOBGUARDS; i++) if (!s_jobguards[i].active) break;
+-    if (i >= MAX_JOBGUARDS) return CELL_SPURS_TASK_ERROR_AGAIN;
++    if (i >= MAX_JOBGUARDS) {
++        JG_UNLOCK();
++        return CELL_SPURS_TASK_ERROR_AGAIN;
++    }
+ 
+     s_jobguards[i].ea         = ea;
++    s_jobguards[i].chain_ea   = (u32)jc_ea;
+     s_jobguards[i].count      = notify_count;
+     s_jobguards[i].reset      = notify_count;
+     s_jobguards[i].pending    = 0;
+@@ -3441,6 +3551,8 @@ s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
+      * hardware; keeping the two consistent costs nothing and makes a guest-side
+      * peek meaningful. */
+     vm_write32(ea, notify_count);
++    JG_BROADCAST();
++    JG_UNLOCK();
+ 
+     printf("[cellSpurs] JobGuardInitialize(guard=0x%08X chain=0x%08X notify=%u "
+            "autoReset=%u)\n", ea, (u32)jc_ea, notify_count, auto_reset);
+@@ -3451,8 +3563,10 @@ s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
+ s32 cellSpursJobGuardNotify(u64 guard_ea)
+ {
+     u32 ea = (u32)guard_ea;
+-    int i = jg_find(ea);
++    JG_LOCK();
++    int i = jg_find_locked(ea);
+     if (i < 0) {
++        JG_UNLOCK();
+         printf("[cellSpurs] JobGuardNotify(0x%08X) -- unknown guard\n", ea);
+         return CELL_SPURS_TASK_ERROR_INVAL;
+     }
+@@ -3462,14 +3576,16 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
+      * was still running -- the title notified 6 times and the chain completed
+      * 2 laps, so the thread waiting on the other 4 completions never woke. */
+     s_jobguards[i].pending++;
+-    { u32 remaining = (s_jobguards[i].pending >= s_jobguards[i].reset)
+-                    ? 0u : s_jobguards[i].reset - s_jobguards[i].pending;
+-      s_jobguards[i].count = remaining;
+-      vm_write32(ea, remaining); }
++    u32 remaining = (s_jobguards[i].pending >= s_jobguards[i].reset)
++                  ? 0u : s_jobguards[i].reset - s_jobguards[i].pending;
++    s_jobguards[i].count = remaining;
++    vm_write32(ea, remaining);
++    JG_BROADCAST();
++    JG_UNLOCK();
+     { static int _n = 0;
+       if (_n < 8 && ++_n)
+           printf("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
+-                 ea, s_jobguards[i].count); }
++                 ea, remaining); }
+     return CELL_OK;
+ }
+ 
+@@ -3477,22 +3593,33 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
+ s32 cellSpursJobGuardReset(u64 guard_ea)
+ {
+     u32 ea = (u32)guard_ea;
+-    int i = jg_find(ea);
+-    if (i < 0) return CELL_SPURS_TASK_ERROR_INVAL;
++    JG_LOCK();
++    int i = jg_find_locked(ea);
++    if (i < 0) {
++        JG_UNLOCK();
++        return CELL_SPURS_TASK_ERROR_INVAL;
++    }
+     s_jobguards[i].count = s_jobguards[i].reset;
+     vm_write32(ea, s_jobguards[i].count);
++    JG_UNLOCK();
+     return CELL_OK;
+ }
+ 
+-/* Wait for a guard to be released. Returns 1 if it opened, 0 on timeout (the
+- * chain then gives up this pass rather than spinning the walker thread
+- * forever). An unknown guard opens immediately -- a chain guarded by something
+- * we never saw initialised must not deadlock the walker. */
+-static int jg_wait(u32 ea)
++/* Wait for a guard to be released. Returns 1 if it opened, 0 if the owning
++ * chain shut down or the guard was deactivated. An unknown guard opens
++ * immediately -- a chain guarded by something we never saw initialised must
++ * not deadlock the walker. */
++static int jg_wait(int slot, uint64_t gen, u32 ea)
+ {
+-    int i = jg_find(ea);
+-    if (i < 0) return 1;
+-    for (int spin = 0; spin < 20000; spin++) {     /* ~20 s at 1 ms */
++    JG_LOCK();
++    int i = jg_find_locked(ea);
++    if (i < 0) { JG_UNLOCK(); return 1; }
++    for (;;) {
++        if (s_jobchains[slot].gen != gen || s_jobchains[slot].shutdown ||
++            !s_jobguards[i].active || s_jobguards[i].ea != ea) {
++            JG_UNLOCK();
++            return 0;
++        }
+         if (s_jobguards[i].pending >= s_jobguards[i].reset) {
+             /* Consume exactly one release worth of credits, so notifies that
+              * arrived during the previous lap still count. */
+@@ -3500,16 +3627,11 @@ static int jg_wait(u32 ea)
+             if (!s_jobguards[i].auto_reset) s_jobguards[i].reset = 0;
+             s_jobguards[i].count = s_jobguards[i].reset;
+             vm_write32(ea, s_jobguards[i].count);
++            JG_UNLOCK();
+             return 1;
+         }
+-#ifdef _WIN32
+-        Sleep(1);
+-#else
+-        usleep(1000);
+-#endif
++        jg_cond_timedwait_ms(50);
+     }
+-    printf("[cellSpurs] guard 0x%08X still closed after 20 s -- chain gives up\n", ea);
+-    return 0;
+ }
+ 
+ /* Tell the application a lap of chain work is done.
+@@ -3597,7 +3719,7 @@ static void jc_signal_done(u32 jc_ea, int job_index)
+     }
+ }
+ 
+-static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
++static void jc_execute(int slot, uint64_t gen, u32 entry_ea, u32 jc_ea, u32 size_desc)
+ {
+     u32 pc = entry_ea, ret_pc = 0;
+     int jobs = 0;
+@@ -3610,6 +3732,7 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
+      * count that instead and reset it whenever real work happens. */
+     int idle = 0;
+     for (;; idle++) {
++        if (jc_is_shutdown(slot, gen)) return;
+         if (idle > 4096) break;
+         u64 cmd = vm_read64(pc);
+         u32 op  = (u32)(cmd & 7);
+@@ -3648,7 +3771,7 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
+         }
+         if (op == 7 && ext == (7 | (1 << 3))) {           /* GUARD */
+             u32 g_ea = (u32)(cmd & ~127ull);
+-            if (!jg_wait(g_ea)) return;                  /* still closed */
++            if (!jg_wait(slot, gen, g_ea)) return;        /* chain shut down */
+             pc += 8; continue;
+         }
+         if (op == 6) {                                    /* JOBLIST */
+@@ -3694,6 +3817,8 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
+ static DWORD WINAPI jc_thread(LPVOID p)
+ {
+     int slot = (int)(intptr_t)p;
++    u32 entry_ea = 0, jc_ea = 0, size_desc = 0;
++    uint64_t my_gen = 0;
+     /* TIMING PROBE (SPURS_JC_DELAY=ms): the real jm2 chain walker is async and
+      * picks up jobs as the PPU appends them + fills their descriptors. Our walk
+      * is one-shot; if it reads descriptors before the PPU populates the I/O
+@@ -3701,12 +3826,29 @@ static DWORD WINAPI jc_thread(LPVOID p)
+      * Confirms timing-vs-never before committing to the async rewrite. */
+     { const char* d = getenv("SPURS_JC_DELAY");
+       if (d && *d) Sleep((unsigned)atoi(d)); }
+-    jc_execute(s_jobchains[slot].entry_ea, s_jobchains[slot].jc_ea,
+-               s_jobchains[slot].size_desc);
+-    s_jobchains[slot].running = 0;
+-    /* Tell the application the chain is done. Without this the walk finishes
+-     * in silence and a thread waiting on the attached queue never runs again. */
+-    jc_signal_done(s_jobchains[slot].jc_ea, -1);
++    JG_LOCK();
++    if (!s_jobchains[slot].running) {
++        JG_UNLOCK();
++        return 0;
++    }
++    entry_ea  = s_jobchains[slot].entry_ea;
++    jc_ea     = s_jobchains[slot].jc_ea;
++    size_desc = s_jobchains[slot].size_desc;
++    my_gen    = s_jobchains[slot].gen;
++    JG_UNLOCK();
++
++    jc_execute(slot, my_gen, entry_ea, jc_ea, size_desc);
++    /* Tell the application the chain is done BEFORE marking running=0 so
++     * JoinJobChain / re-registration cannot return while this walker can
++     * still push a stale completion event. */
++    jc_signal_done(jc_ea, -1);
++
++    JG_LOCK();
++    if (s_jobchains[slot].gen == my_gen) {
++        s_jobchains[slot].running = 0;
++        JG_BROADCAST();
++    }
++    JG_UNLOCK();
+     return 0;
+ }
+ 
+@@ -3728,25 +3870,57 @@ static s32 jc_start(u64 jc_ea, const char* who)
+     static int s_off = -1;
+     PS3_KNOB(s_off, getenv("PS3_NO_JOBCHAIN") ? 1 : 0);
+ 
++    int slot = -1;
++    u32 entry_ea = 0;
++    int run_count = 0;
++    int do_dump = 0;
++    int spawned = 0;
++    uint64_t my_gen = 0;
++
++    JG_LOCK();
+     for (int i = 0; i < MAX_JOBCHAINS; i++) {
+         if (s_jobchains[i].jc_ea != (u32)jc_ea) continue;
++        slot = i;
+         s_jobchains[i].run_count++;
+-        static int s_dumped = 0;   /* chains are recreated per use: cap globally too */
+-        if (s_jobchains[i].run_count <= 3 && (ps3_log_verbose() || (s_dumped < 6 && ++s_dumped))) {
+-            printf("[cellSpurs] %s(jc=0x%08X) run#%d entry=0x%08X\n",
+-                   who, (u32)jc_ea, s_jobchains[i].run_count, s_jobchains[i].entry_ea);
+-            jc_dump_commands(who, s_jobchains[i].entry_ea, 16);
++        run_count = s_jobchains[i].run_count;
++        entry_ea  = s_jobchains[i].entry_ea;
++        {
++            static int s_dumped = 0;   /* chains are recreated per use: cap globally too */
++            if (run_count <= 3 && (ps3_log_verbose() || (s_dumped < 6 && ++s_dumped)))
++                do_dump = 1;
+         }
+-        if (s_off || !s_jobchains[i].entry_ea) return CELL_OK;
+         /* Coalesce: a chain already being walked must not start twice. */
+-        if (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) == 0) {
+-            HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)i, 0, NULL);
+-            if (th) CloseHandle(th);
+-            else s_jobchains[i].running = 0;
++        if (!s_off && entry_ea && !s_jobchains[i].running) {
++            s_jobchains[i].shutdown = 0;
++            s_jobchains[i].running  = 1;
++            my_gen = s_jobchains[i].gen;
++            spawned = 1;
+         }
++        break;
++    }
++    JG_UNLOCK();
++
++    if (slot < 0) {
++        printf("[cellSpurs] %s(jc=0x%08X) -- UNKNOWN chain (no Create seen)\n", who, (u32)jc_ea);
+         return CELL_OK;
+     }
+-    printf("[cellSpurs] %s(jc=0x%08X) -- UNKNOWN chain (no Create seen)\n", who, (u32)jc_ea);
++    if (do_dump) {
++        printf("[cellSpurs] %s(jc=0x%08X) run#%d entry=0x%08X\n",
++               who, (u32)jc_ea, run_count, entry_ea);
++        jc_dump_commands(who, entry_ea, 16);
++    }
++    if (spawned) {
++        HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)slot, 0, NULL);
++        if (th) CloseHandle(th);
++        else {
++            JG_LOCK();
++            if (s_jobchains[slot].gen == my_gen) {
++                s_jobchains[slot].running = 0;
++                JG_BROADCAST();
++            }
++            JG_UNLOCK();
++        }
++    }
+     return CELL_OK;
+ }
+ 
+@@ -3772,12 +3946,16 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
+ {
+     static int _n = 0;
+     if (_n < 8 && ++_n) printf("[cellSpurs] ShutdownJobChain(jc=0x%08X)\n", (u32)jc_ea);
++    JG_LOCK();
+     for (int i = 0; i < MAX_JOBCHAINS; i++) {
+         if (s_jobchains[i].jc_ea == (u32)jc_ea) {
+-            s_jobchains[i].running = 0;   /* stop the walker; Join can now succeed */
++            s_jobchains[i].shutdown = 1;  /* wake jg_wait; jc_thread clears running on exit */
++            JG_BROADCAST();
++            JG_UNLOCK();
+             return CELL_OK;
+         }
+     }
++    JG_UNLOCK();
+     /* Not one of ours: still CELL_OK -- the chain is, trivially, not running. */
+     return CELL_OK;
+ }
+@@ -3787,24 +3965,26 @@ s32 cellSpursJoinJobChain(u64 jc_ea)
+ {
+     static int _n = 0;
+     if (_n < 8 && ++_n) printf("[cellSpurs] JoinJobChain(jc=0x%08X)\n", (u32)jc_ea);
+-    /* Run/Kick walk the chain on a host thread, so Join has to wait for it.
+-     * Returning at once told the title its jobs were done while they were
+-     * still running. The Simpsons Arcade Game runs and joins a chain every
+-     * frame, and those jobs DMA the fragment programs and vertices of draws
+-     * already queued in the FIFO: the RSX drain then reached the draws first
+-     * (black frames, glyph quads built from half-written vertices), and the
+-     * next frame's Run was coalesced away while this walker was still busy,
+-     * so that frame's data was never written at all. */
++    JG_LOCK();
+     for (int i = 0; i < MAX_JOBCHAINS; i++) {
+         if (s_jobchains[i].jc_ea != (u32)jc_ea) continue;
+-        while (s_jobchains[i].running) {
+-#ifdef _WIN32
+-            Sleep(0);
+-#else
+-            usleep(0);
+-#endif
++        uint64_t my_gen = s_jobchains[i].gen;
++        while (s_jobchains[i].gen == my_gen && s_jobchains[i].running) {
++            jg_cond_timedwait_ms(10);
++        }
++        if (s_jobchains[i].gen == my_gen && s_jobchains[i].shutdown) {
++            s_jobchains[i].jc_ea = 0;
++            s_jobchains[i].shutdown = 0;
++            s_jobchains[i].gen = s_jc_next_gen++;
++            for (int g = 0; g < MAX_JOBGUARDS; g++) {
++                if (s_jobguards[g].active && s_jobguards[g].chain_ea == (u32)jc_ea)
++                    s_jobguards[g].active = 0;
++            }
++            JG_BROADCAST();
+         }
++        break;
+     }
++    JG_UNLOCK();
+     return CELL_OK;
+ }
+ 

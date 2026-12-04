@@ -1,0 +1,155 @@
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2382,22 +2382,27 @@
+ }
+ 
+ #include "spu_live_stubs.h"
+-/* Immutable snapshots are published under this lock and retained for process
+- * lifetime. The hot comparison never races with publication or destruction. */
++/* Immutable snapshots are published once under live_lock, then read lock-free
++ * via live_by_id[] (release/acquire) so SPU hot paths never contend on a spinlock. */
+ static atomic_flag live_lock = ATOMIC_FLAG_INIT;
+ static struct { int image; uint8_t bytes[SPU_LS_SIZE]; } live_images[128];
+ static unsigned live_count;
+-static void live_acquire(void) { while (atomic_flag_test_and_set(&live_lock)) {} }
+-static void live_release(void) { atomic_flag_clear(&live_lock); }
++static _Atomic(const uint8_t*) live_by_id[256];
++static void live_acquire(void) { while (atomic_flag_test_and_set_explicit(&live_lock, memory_order_acquire)) {} }
++static void live_release(void) { atomic_flag_clear_explicit(&live_lock, memory_order_release); }
+ void spu_live_capture(int image, const uint8_t* ls)
+ {
+     if (image <= 0) return;
++    if (image < 256 && atomic_load_explicit(&live_by_id[image], memory_order_acquire)) return;
+     live_acquire();
+     for (unsigned i = 0; i < live_count; ++i)
+         if (live_images[i].image == image) { live_release(); return; }
+     if (live_count < 128) {
+-        live_images[live_count].image = image;
+-        memcpy(live_images[live_count++].bytes, ls, SPU_LS_SIZE);
++        unsigned slot = live_count++;
++        live_images[slot].image = image;
++        memcpy(live_images[slot].bytes, ls, SPU_LS_SIZE);
++        if (image < 256)
++            atomic_store_explicit(&live_by_id[image], live_images[slot].bytes, memory_order_release);
+     }
+     live_release();
+ }
+@@ -2412,31 +2417,46 @@
+     live_seen[kind][i].image = image; live_seen[kind][i].pc = pc;
+     return 1;
+ }
++static int spu_live_stub_match(int image, uint32_t pc)
++{
++    /* spu_live_stubs[] is generated sorted by (image, pc). */
++    size_t lo = 0, hi = sizeof(spu_live_stubs) / sizeof(spu_live_stubs[0]);
++    while (lo < hi) {
++        size_t mid = lo + ((hi - lo) >> 1);
++        int mi = spu_live_stubs[mid].image;
++        uint32_t mp = spu_live_stubs[mid].pc;
++        if (mi < image || (mi == image && mp < pc)) lo = mid + 1;
++        else if (mi > image || mp > pc) hi = mid;
++        else return spu_live_stubs[mid].stop ? 2 : 1;
++    }
++    return 0;
++}
+ int spu_live_code(const spu_context* ctx, uint32_t pc)
+ {
+     if (!ctx) return 0;
+     /* Image 100 belongs exclusively to the original JobQueue policy. Neither
+      * generic snapshots/stubs nor SPU_LIVE_CODE may override its decision. */
+     if (ctx->image_id == 100) return spu_jq_live_code(ctx, pc);
+-    const char* e = getenv("SPU_LIVE_CODE");
+-    if ((e && !strcmp(e, "0")) || pc > SPU_LS_SIZE - 16) return 0;
+-    unsigned diff = 0;
+-    int known = 0, stub = 0;
+-    live_acquire();
+-    for (unsigned i = 0; i < live_count; ++i) {
+-        if (live_images[i].image != ctx->image_id) continue;
+-        known = 1;
+-        for (unsigned b = 0; b < 16; ++b)
+-            diff += ctx->ls[pc+b] != live_images[i].bytes[pc+b];
+-        break;
++    static atomic_int s_live_en = -1;
++    int en = atomic_load_explicit(&s_live_en, memory_order_relaxed);
++    if (en < 0) {
++        const char* e = getenv("SPU_LIVE_CODE");
++        en = !(e && !strcmp(e, "0"));
++        atomic_store_explicit(&s_live_en, en, memory_order_relaxed);
+     }
+-    if (known) for (unsigned i = 0; i < sizeof(spu_live_stubs)/sizeof(spu_live_stubs[0]); ++i)
+-        if (spu_live_stubs[i].image == ctx->image_id && spu_live_stubs[i].pc == pc) {
+-            stub = spu_live_stubs[i].stop ? 2 : 1; break;
+-        }
+-    int live = known && (diff || stub);
+-    live_release();
+-    return live;
++    if (!en || pc > SPU_LS_SIZE - 16 || ctx->image_id <= 0) return 0;
++    const uint8_t* snap = NULL;
++    if (ctx->image_id < 256) {
++        snap = atomic_load_explicit(&live_by_id[ctx->image_id], memory_order_acquire);
++    } else {
++        live_acquire();
++        for (unsigned i = 0; i < live_count; ++i)
++            if (live_images[i].image == ctx->image_id) { snap = live_images[i].bytes; break; }
++        live_release();
++    }
++    if (!snap) return 0;
++    if (memcmp(ctx->ls + pc, snap + pc, 16) != 0) return 1;
++    return spu_live_stub_match(ctx->image_id, pc) != 0;
+ }
+ void spu_live_entry(const spu_context* ctx, uint32_t pc)
+ {
+@@ -2462,12 +2482,14 @@
+ 
+ /* The pure interpreter's fast-path "is this LSA already lifted?" probe
+  * (spu_interp.c, rejoin path). It IS the registry lookup, so overlay eviction and
+- * self-modifying-code invalidation are honored automatically. Lived in
+- * spu_fn_registry.c before the registry was consolidated into this TU. */
++ * self-modifying-code invalidation are honored automatically. Check the O(1) hash
++ * table first: non-entry PCs (99.9% of interpreter steps) skip spu_live_code. */
+ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+ {
++    spu_lifted_fn fn = (spu_lifted_fn)spu_lookup(lsa, ctx ? ctx->image_id : 0);
++    if (!fn) return NULL;
+     if (spu_live_code(ctx, lsa)) return NULL;
+-    return (spu_lifted_fn)spu_lookup(lsa, ctx ? ctx->image_id : 0);
++    return fn;
+ }
+ 
+ /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -276,16 +276,15 @@
+     case SPU_mpys:  DST = spu_mpys(A,B); break;
+     case SPU_mpyhh: DST = spu_mpyhh(A,B); break;
+     case SPU_mpyhhu:DST = spu_mpyhhu(A,B); break;
+-    case SPU_mpyhha:DSTC = spu_mpyhha(A,B,T); break;  /* RRR */
++    case SPU_mpyhha:  DST = spu_mpyhha(A,B,T); break;    /* RR: high-half multiply-accumulate into RT */
++    case SPU_mpyhhau: DST = spu_mpyhhau(A,B,T); break;   /* RR: unsigned high-half multiply-accumulate into RT */
++    case SPU_mpyui:   DST = spu_mpyui(A,I); break;
++    case SPU_bgx:     DST = spu_bgx(A,B,DST); break;
++    case SPU_dftsv:   DST = spu_dftsv(A,I); break;
+     /* rotate / shift extras */
+     case SPU_rothm:    DST = spu_rothm(A,B); break;
+-    case SPU_rothmi:   DST = spu_rothmi(A,I); break;     /* ACV: Edge geometry JobQueue job code */
+-    /* ACV: every remaining op with a helper, added at once (the JobQueue jobs hit them one by one) */
+-    case SPU_rotmah: { u128 r; for (int i = 0; i < 8; i++) { int sh = (0 - (int)B._u16[i]) & 0x1F;
+-                       r._s16[i] = (sh > 15) ? (int16_t)(A._s16[i] >> 15) : (int16_t)(A._s16[i] >> sh); } DST = r; break; }
+-    case SPU_mpyui:  { u128 r; for (int i = 0; i < 4; i++) r._u32[i] = (uint32_t)A._u16[i*2] * (uint32_t)(uint16_t)I; DST = r; break; }
+-    case SPU_mpyhhau:{ u128 r; for (int i = 0; i < 4; i++) r._u32[i] = T._u32[i] + (uint32_t)A._u16[2*i+1] * (uint32_t)B._u16[2*i+1]; DSTC = r; break; }
+-
++    case SPU_rothmi:   DST = spu_rothmi(A,I); break;
++    case SPU_rotmah:   DST = spu_rothma(A,B); break;
+     case SPU_rotmahi:  DST = spu_rotmahi(A,I); break;
+     case SPU_rotqmbi:  DST = spu_rotqmbi(A,B); break;
+     case SPU_rotqmbii: DST = spu_rotqmbii(A,(int)I); break;
+@@ -413,8 +412,7 @@
+          * another image's functions that happen to share an LS address. */
+         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
+         if ((stop_lsa && ctx->pc == stop_lsa) ||
+-            (ctx->image_id >= 0 && !spu_live_code(ctx, ctx->pc) &&
+-             spu_lifted_lookup(ctx, ctx->pc))) {
++            (ctx->image_id >= 0 && spu_lifted_lookup(ctx, ctx->pc))) {
+             if (!(stop_lsa && ctx->pc == stop_lsa))
+                 spu_live_rejoin(ctx, ctx->pc, steps);
+             g_spu_interp_steps = steps;

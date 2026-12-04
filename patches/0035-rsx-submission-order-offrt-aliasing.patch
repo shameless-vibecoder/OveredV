@@ -1,0 +1,121 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 76b84bf5..0fe7e6e6 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -3783,21 +3783,23 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+                         r->cc[0], r->cc[1], r->cc[2], r->cc[3],
+                         r->clr_flags, r->clr_z, r->ctgt, r->zeta);
+             else {
+-                fprintf(mf, "op%03u DRAW  rt=0x%08X mrt=0x%X/0x%X/0x%X vp=%u,%u,%ux%u fp=0x%08X vs=%d "
++                fprintf(mf, "op%03u DRAW  rt=0x%08X mrt=0x%X/0x%X/0x%X rtsz=%ux%u rtfmt=0x%X rtp=%u rts=%d vp=%u,%u,%ux%u fp=0x%08X vs=%d "
+                             "n=%u cmask=%X blend=%d bk=0x%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X "
+                             "ct=0x%X z=0x%08X zf=%u depth=0x%X cull=%u\n",
+                         d, r->rt_off, r->rt_mrt[0], r->rt_mrt[1], r->rt_mrt[2],
++                        r->rt_w, r->rt_h, r->rt_fmt, r->rt_pitch[0], r->rt_slot,
+                         r->vp_x, r->vp_y, r->vp_w, r->vp_h,
+                         r->fp_addr, r->vs_idx, r->vertex_count, r->cmask, r->blend, r->blend_key,
+                         r->tex[0].raw, r->tex[1].raw, r->tex[2].raw, r->tex[3].raw,
+                         r->ctgt, r->zeta, r->zfmt, r->depth, r->cull);
+                 for (int u = 0; u < RSX_FP_UNITS; u++)
+                     if (r->tex[u].set)
+-                        fprintf(mf, "      t%d off=0x%08X fmt=0x%02X (%s%s) %ux%u remap=0x%04X\n", u,
++                        fprintf(mf, "      t%d off=0x%08X fmt=0x%02X (%s%s) %ux%u remap=0x%04X trt=%d tz=%d\n", u,
+                                 r->tex[u].off, r->tex[u].fmt,
+                                 (r->tex[u].fmt & 0x20) ? "LN" : "SZ",
+                                 (r->tex[u].fmt & 0x40) ? ",NR" : "",
+-                                r->tex[u].w, r->tex[u].h, r->tex[u].ctrl1 & 0xFFFF);
++                                r->tex[u].w, r->tex[u].h, r->tex[u].ctrl1 & 0xFFFF,
++                                r->tex_rt[u], r->tex_z[u]);
+             }
+         }
+         /* Per-draw VP constant banks for the first few offscreen-RT geometry
+@@ -11962,9 +11964,38 @@ rtt_dump_done:;
+     tcj_dispatch();
+     s_psj_defer = psj_threads() > 0;
+     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
++    /* Track the most recently written OffRT slot per guest VRAM offset in
++     * submission order across this frame. When a title renders a narrower
++     * linear pass into an offset (e.g. ACV 1024x720 at 0xA30000) and then
++     * samples that offset as 1280x720 with uv.x in [0, 0.8] before a later
++     * 1280x720 pass reuses the same offset, submission-order tracking binds
++     * this frame's freshly written 1024x720 RT (scaled via rsx_texscale)
++     * instead of the previous frame's stale 1280x720 RT. */
++    u32 _lw_off[MAX_OFF_RTS];
++    int _lw_slot[MAX_OFF_RTS];
++    int _lw_n = 0;
++#define LW_RECORD_SLOT(slot_idx) do {                                   \
++    int _ls = (slot_idx);                                               \
++    if (_ls >= 0 && _ls < MAX_OFF_RTS && s_d3d.off_rt[_ls].res) {       \
++        u32 _lo = s_d3d.off_rt[_ls].off;                                \
++        int _k = 0;                                                     \
++        for (; _k < _lw_n && _lw_off[_k] != _lo; _k++) {}               \
++        if (_k < MAX_OFF_RTS) {                                         \
++            _lw_off[_k] = _lo; _lw_slot[_k] = _ls;                      \
++            if (_k == _lw_n) _lw_n++;                                   \
++        }                                                               \
++    }                                                                   \
++} while (0)
+     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+         D3D12DrawRecord* dr = &s_d3d.draws[_d];
+-        if (!dr->is_vp || dr->is_clear) continue;
++        if (!dr->is_vp) continue;
++        if (dr->is_clear) {
++            if ((dr->is_clear == 1 && dr->ctgt && (dr->clr_flags & 0xF0u)) || dr->is_clear == 2) {
++                LW_RECORD_SLOT(dr->rt_slot);
++                for (int _m = 0; _m < 3; _m++) LW_RECORD_SLOT(dr->rt_mrt_slot[_m]);
++            }
++            continue;
++        }
+         /* Debug: RTT_VIEWRT=<hex raw offset> makes display draws sample that
+          * offscreen RT at t0 (the composite blit then shows it fullscreen). */
+         { static const char* vr = (const char*)1;     /* hoisted: this runs per DRAW */
+@@ -12178,14 +12209,32 @@ rtt_dump_done:;
+                 }
+             }
+             if (dr->tex[_u].set) {
+-                int rt = off_rt_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h, dr->tex[_u].fmt);
++                int rt = -1;
++                if (dr->tex[_u].raw && _lw_n > 0) {
++                    DXGI_FORMAT _want = rsx_tex_to_rt_dxgi(dr->tex[_u].fmt);
++                    for (int _k = 0; _k < _lw_n; _k++) {
++                        if (_lw_off[_k] == dr->tex[_u].raw) {
++                            int _s = _lw_slot[_k];
++                            OffRT* _r = (_s >= 0 && _s < MAX_OFF_RTS) ? &s_d3d.off_rt[_s] : NULL;
++                            if (_r && _r->res &&
++                                (_r->gdxgi == (u32)_want || _r->dxgi == (u32)_want) &&
++                                _r->h == dr->tex[_u].h) {
++                                rt = _s;
++                            }
++                            break;
++                        }
++                    }
++                }
++                if (rt < 0)
++                    rt = off_rt_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h, dr->tex[_u].fmt);
+                 if (rt >= 0) {
+                     dr->tex_rt[_u] = rt;
+                     OffRT* _ort = &s_d3d.off_rt[rt];
+                     if (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS &&
+                         dr->tex[_u].w && dr->tex[_u].h &&
+                         (_ort->w != dr->tex[_u].w || _ort->h != dr->tex[_u].h) &&
+-                        dr->tex[_u].w <= _ort->w && dr->tex[_u].h <= _ort->h) {
++                        (_ort->h == dr->tex[_u].h ||
++                         (dr->tex[_u].w <= _ort->w && dr->tex[_u].h <= _ort->h))) {
+                         float* _ts = (float*)((char*)s_d3d.vp_fpcb_mapped
+                             + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->cb_slot) * VP_FPCB_STRIDE);
+                         if (dr->tex[_u].fmt & 0x40) {
+@@ -12261,9 +12310,14 @@ rtt_dump_done:;
+                 s_psj_fix_n++;
+             }
+         }
++        if (dr->ctgt && dr->cmask) {
++            LW_RECORD_SLOT(dr->rt_slot);
++            for (int _m = 0; _m < 3; _m++) LW_RECORD_SLOT(dr->rt_mrt_slot[_m]);
++        }
+         if (perf_on()) { const double _pt = perf_now() - _ps0; s_perf_pso += _pt;
+                          if (s_perf_pso_miss != _pm0) s_perf_pmiss += _pt; }
+     }
++#undef LW_RECORD_SLOT
+     s_psj_defer = 0;
+     psj_finish();
+     drawprint_batch();

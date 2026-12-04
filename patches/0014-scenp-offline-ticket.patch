@@ -1,0 +1,45 @@
+diff --git a/libs/network/sceNp.c b/libs/network/sceNp.c
+--- a/libs/network/sceNp.c
++++ b/libs/network/sceNp.c
+@@ -361,3 +361,41 @@ s32 sceNpBasicGetMatchingInvitationEntryCount(u32* count)
+     if (count) vm_write32((u32)(uintptr_t)count, 0);
+     return CELL_OK;
+ }
++
++/* ---- Offline ticket / entitlement path (Armored Core V) ----------------------
++ * ACV's "DLCCheck" boot thread calls sceNpManagerRequestTicket2 and then waits
++ * for the ticket event that a signed-in NP manager would deliver through the
++ * registered callback. The unresolved-import fake (CELL_OK) made that thread wait
++ * forever on the "MAIN SYSTEM ENGAGED" loading screen. A signed-out PS3 answers
++ * SCE_NP_ERROR_OFFLINE at once, and the title goes on without its DLC check, so
++ * that is what these report. The entitlement queries are the same situation. */
++s32 sceNpManagerRequestTicket2(const void* npId, const void* cookie, u32 cookieSize,
++                               const char* entitlementId, u32 consumedCount,
++                               const void* cookie2, u32 cookie2Size)
++{
++    (void)npId; (void)cookie; (void)cookieSize; (void)entitlementId; (void)consumedCount;
++    (void)cookie2; (void)cookie2Size;
++    printf("[sceNp] ManagerRequestTicket2() -> SCE_NP_ERROR_OFFLINE (signed out)\n");
++    return SCE_NP_ERROR_OFFLINE;
++}
++
++s32 sceNpManagerGetTicket(void* buffer, u32* bufferSize)
++{
++    (void)buffer; (void)bufferSize;
++    printf("[sceNp] ManagerGetTicket() -> SCE_NP_ERROR_INVALID_STATE (no ticket)\n");
++    return SCE_NP_ERROR_INVALID_STATE;
++}
++
++s32 sceNpManagerGetEntitlementIdList(void* entIdList, u32 entIdListNum)
++{
++    (void)entIdList; (void)entIdListNum;
++    printf("[sceNp] ManagerGetEntitlementIdList(n=%u) -> SCE_NP_ERROR_OFFLINE\n", (unsigned)entIdListNum);
++    return SCE_NP_ERROR_OFFLINE;
++}
++
++s32 sceNpManagerGetEntitlementById(const char* entId, void* ent)
++{
++    (void)entId; (void)ent;
++    printf("[sceNp] ManagerGetEntitlementById() -> SCE_NP_ERROR_OFFLINE\n");
++    return SCE_NP_ERROR_OFFLINE;
++}

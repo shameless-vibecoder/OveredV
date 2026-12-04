@@ -1,0 +1,135 @@
+# OveredV — Armored Core V (`BLUS30516` v01.03) End-User Setup & Build Guide
+
+This repository contains **zero game assets, keys, or Sony firmware bytes**. To build and run the static recompilation, supply your own legally dumped PlayStation 3 disc files, v01.03 update, and PS3 firmware modules.
+
+## 1. Prerequisites
+
+- **Linux (x86-64, Vulkan GPU with `vkd3d-proton` / D3D12 support)** or **Windows (x86-64, native D3D12 with `clang-cl` + Ninja)**
+- **Host toolchain:** `python3` / `python`, `clang` + `clang++` (Linux) or `clang-cl` (Windows), `cmake`, `ninja`, `git`
+- **Pinned runtime:** `ps3recomp/` checked out at commit `9ff4bd239f6c22ec03efc3fc0de52993ded21fbc` (can be cloned automatically via `python3 scripts/acv_setup.py --clone-ps3recomp`)
+- **User-supplied game & firmware files:**
+  1. **Base disc dump (`BLUS30516`):** `PS3_GAME/` (mounted read-only as `PS3_VFS_ROOT`)
+  2. **Update `01.03`:** Installed under `gamedata/dev_hdd0/game/BLUS30516/USRDIR/` and decrypted `EBOOT.BIN` -> `work/game/EBOOT.elf`
+  3. **PS3 firmware PRXs (decrypted):**
+     - `work/firmware/libsre.prx` (from `dev_flash/sys/external/libsre.sprx`)
+     - `work/firmware/libspurs_jq.prx` (from `dev_flash/sys/external/libspurs_jq.sprx`)
+  4. **Optional DLC license (`.rap`):** `UP0700-BLUS30516_00-ACVDLC0000010000.rap` (converted locally at launch by `scripts/rap2rifkey.py` into `PS3_RIF_KEY` so the 01.03 update's `.edat` parameter files open)
+
+Expected SHA-256 digests, SPU workload FNV-1a-64 fingerprints, and overlay offsets are listed in [`scripts/spu_table.json`](../scripts/spu_table.json).
+
+## 2. Verify Inputs & Toolchain
+
+Stage your decrypted files (or pass `--eboot-elf`, `--libsre-prx`, `--libspurs-jq-prx`) and run the pre-flight check:
+
+```bash
+python3 scripts/acv_setup.py --check
+```
+
+To verify all 24 extracted SPU ELF images, raw policy modules, JobChain workers, and 35 streamed JobQueue/FMOD overlays (100% of `EBOOT.elf`'s 28 `JOBCRT Ver13` binaries) after extraction:
+
+```bash
+python3 scripts/acv_setup.py --check --verify-spu
+```
+
+Preview the exact build pipeline without running it:
+
+```bash
+python3 scripts/acv_setup.py --dry-run --apply-patches
+```
+
+## 3. Patch, Lift, and Build
+
+Run the complete pipeline (applies `patches/0001..0048` to `ps3recomp/`, lifts PPU + SPU + firmware PRXs + JobQueue/FMOD overlays + JobChain workers, configures CMake/Ninja, and compiles `build/OveredV`):
+
+```bash
+python3 scripts/acv_setup.py --run --apply-patches --jobs 8
+```
+
+Optional: build a self-contained Linux AppImage (`OveredV-x86_64.AppImage`) that bundles `build/OveredV`, `rap2rifkey.py`, icon, and non-base runtime libraries (`vkd3d`/`glslang`/`SPIRV-Tools`/`SDL2`/`SDL3`) so you can run or double-click a single file without `run.sh` (the resulting AppImage requires a host glibc matching or newer than the build machine; build on an older baseline distro/container to move a single AppImage to an older glibc host):
+
+```bash
+./scripts/build_appimage.sh
+```
+
+Subsequent incremental builds only re-lift changed stages:
+
+```bash
+./scripts/rebuild.sh
+```
+
+## 4. Launch & Configuration
+
+Launch with the built-in D3D12 pre-boot menu (`Save Profiles`, `Network & Pilot`, `Display & Audio`, `Controls (KB+M)`, `Aim & Reticle`):
+
+```bash
+# Linux AppImage (after ./scripts/build_appimage.sh)
+./OveredV-x86_64.AppImage
+
+# Linux direct launcher (set PS3_VFS_ROOT once, place PS3_GAME/ under ./gamedata/PS3_GAME/, or save paths in gamedata/acv_paths.env)
+PS3_VFS_ROOT="/path/to/Armored Core V" ./run.sh
+```
+
+```bat
+rem Windows (or save paths in gamedata\acv_paths.bat)
+set PS3_VFS_ROOT=C:\path\to\Armored Core V
+run.bat
+```
+
+- Press **`F1`** in-game to toggle the 2-page ACV-themed live HUD overlay (`[ DISPLAY, FPS & CONTROLS ]` | `[ AIM & RETICLE CALIBRATION ]`, switchable by click or `Tab`). All video/filter/FPS/input knobs apply **live on the next frame with no restart**: Internal Resolution `720p` / `1080p` / `1440p` / `4K`, Anti-Aliasing `OFF` / `FXAA` / `SMAA`, Upscale / Output Filter `Bilinear` / `Sharp (Bicubic)` / `FSR 1.0` / `CAS Sharpen`, Anisotropic Filtering `Auto` / `4x` / `8x` / `16x`, **Frame Rate (Offline SP Test)** `30 FPS (Native)` / `60 FPS (SP Test)` (default OFF; hard-locked OFF whenever Online / Custom `psnr` Server mode is active), Borderless Fullscreen, Audio Lag Blocks, SPU Multi-Core Boost, live FPS readout, and full KB+M / Aim & Reticle calibration controls (click `◄` or `►` to step backward/forward).
+- **Keyboard + Mouse Controls, Dedicated `Aim & Reticle` Page, Unified Tier-1.5 Mouse Menus, Continuous Workshop Orbit Drag, Hardware Orange Chevron Cursor, & 4-Family Dynamic Button Glyphs (Controller-Free Play):**
+  - Enabled by default (`Controls (KB+M)` & `Aim & Reticle` tabs, persisted in `gamedata/acv_launcher.ini`; an explicit `PAD_KEYS` env var always overrides the built-in preset). Both launcher and in-game menus use a procedural ACV **orange chevron/caret hardware cursor** (Linux SDL2 & Windows Win32).
+  - **Dedicated `Aim & Reticle` Calibration Page (Live Optics Preview):** Available as the 5th pre-boot tab and 2nd `F1` live overlay page with a live FCS crosshair & elasticity-ring preview. Tune **`Mouse Aim Mode`** (**`Chase Reticle`** default coupled to ACV's live `CLockSightManager` targeting reticle + camera yaw/pitch, or **`Direct Stick`** fixed velocity integrator), **`Reticle Color`** (`Cyan` / `Blue` / `Green` / `Orange` / `White`), **`Reticle Opacity`** (`25%..100%`), **`Mouse Sensitivity`** (`50%..300%`), **`Mouse Vertical (Y) Scale`** (`50%..200%`), **`Chase Elasticity`** (`25%..200%`: lower = tighter/snappier pull band, higher = wider/looser elastic band), **`Stick Deadzone Comp.`** (`15%..45%` with convex monotonic soft-axial lift + `140 ms` slow 1-count micro-aim accumulation eliminating fine-aim stalls), **`Aim Response Curve`** (`0.45..1.00`), and **`Invert Mouse Y`**, plus one-click **`Reset Aim & Reticle Defaults`**. In **Scan Mode**, the crosshair + center pip remain visible at rest in both Chase and Direct modes.
+  - **In-Game Mouse Menus (`mouse_menus=1`) & Continuous Workshop Drag-to-Rotate:** Unified closed-loop `ListNav` navigation drives **all** `CMenuListCtrl` lists/grids (both Lua Assembly/Shop/Paint lists and C++ Workshop Cust./Emblem Settings/AC Data/Mission lists) via ACV's native D-Pad `OnInput` with `disp_cur`-aligned hitboxes, `circular_x`/`circular_y` shortest-path stepping, and sub-dialog focus tracking (`focus_dlg_va`). Fixed/non-scrolling grids (e.g. Emblem Settings, Paint swatches, and non-shifting rows) highlight smoothly on hover; center-anchored scrolling lists (`Workshop Cust.`, `Paint`, `Assembly`, `Shop`) stay steady on hover (preventing runaway auto-scroll), scroll cleanly via **Scroll Wheel**, and **LMB** on any visible row walks ACV's native highlight bar straight to that exact row before confirming `Cross`. Also supports Paint RGB/Material live-drag sliders, Options/Screen Settings `◄ ►` steppers, **RMB** back (`Circle`), and **continuous hold-and-drag 3D AC camera orbit** (hold LMB on empty space or MMB anywhere in Workshop/Assembly/Shop/Paint/View Mode). Mouse capture is strictly gated to active 3D AC piloting (never captures on FromSoft logo, Welcome Tips, loading screens, or garage menus) and automatically hands off when opening/closing the in-game Pause Menu. Set `ACV_UI_MOUSE_DEBUG=1` to draw a debug hitbox outline around the hovered widget/cell.
+  - **Dynamic In-Game Button Glyphs (`button_glyphs=auto|kbm|ps3|xbox360|steamdeck`):** In `Auto` mode, ACV's in-game button prompts hot-swap seamlessly between original procedural **KB+M**, **Xbox 360**, **Steam Deck**, and original **PlayStation** icons depending on whether you touch keyboard/mouse or a connected gamepad (auto-detecting Steam Deck / Xbox / PlayStation controllers by device name); any of the 4 icon families can also be forced live in `F1` or `Controls`.
+  - Click inside the game window (during 3D AC piloting) or press **`F2`** to capture the mouse for right-stick camera look; press **`Esc`** (or **`F2`** / **`F1`**) to release the cursor.
+  - Default Type-A layout: `W/A/S/D` move (`LAlt` walk), Mouse (`I/J/K/L` fallback) camera, `LMB`/`RMB` right/left arm weapons (`R2`/`L2`), `Q`/`E` (`Mouse4`/`Mouse3`/`Mouse5`) shoulders (`L1`/`R1`), `Space`/`Enter` Jump/Confirm (`Cross`), `LShift`/`F` High Boost (`Square`), `C`/`Backspace` Scan/Back (`Circle`), `R`/`1` Bay Switch (`Triangle`), `LCtrl`/`X` Glide Boost (`L3`), `V`/`G` Recon (`R3`), `Tab` Mission Pause Menu (`Select`), `P`/`F4` Freeze Pause / Button Guide (`Start`), Arrow keys (D-pad).
+- Save profiles are isolated under `gamedata/profiles/<name>/` (your `Default` save in `gamedata/savedata/` is never overwritten by custom profiles).
+- **Custom Server (`psnr`):** Select `Custom Server (psnr / Private)` in the launcher menu (default server port `36100`, configurable `P2P UDP Port` default `3658` — set distinct P2P ports such as `36581` / `36582` when running multiple clients on the same machine/LAN) or pass `--psnr host[:port] --username Callsign` (or `PS3_NET_ONLINE=1 PSNR_SERVER=host:36100 PS3_NET_P2P_PORT=36581 PS3_NP_ONLINE_ID=Callsign`).
+- **In-Window Keyboard Text Input (`cellOskDialog`):** Prompts such as `Name AC`, `Pilot Name`, and `Save AC Data` open a native D3D12 text-input dialog inside the game window on both Linux and Windows (`Enter` confirm, `Del`/`CLEAR` clear, `Esc` cancel). Set `PS3_OSK_TEXT="<value>"` for scripted input or `ACV_OSK_OVERLAY=0` to disable the native overlay (automatically disabled under `PS3_NO_USER_INPUT=1`, `PAD_FILE`, or `ACV_AUTOPAD=1`).
+- Set `ACV_SKIP_MENU=1` to bypass the pre-boot launcher menu.
+
+## 5. Runtime Diagnostic Knobs (Optional)
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `ACV_NATIVE_LOOP` | `1` | Native `SPU_0001` GCM ring command fast loop (`0`=lifted, `2`=shadow self-check) |
+| `ACV_NATIVE_POST` | `1` | Native `SPU_0001` ring post-advance fast path (`0`/`1`/`2`) |
+| `ACV_JQ_BACKOFF` | `1` | Read-only JobQueue contention peek + backoff on `SPU_0001` |
+| `ACV_EDGE_NORM` | `1` | SSE `edgeGeomNormalizeUniformTable` hook (`0`/`1`/`2`) |
+| `ACV_EDGE_XFORM` | `1` | SSE `edgeGeomTransformVertexesForCull` hook (`0`/`1`/`2`) |
+| `ACV_EDGE_SKIN` | `1` | SSE/FMA `edgeGeomSkinVertexes` hook (`0`/`1`/`2`) |
+| `ACV_EDGE_CULL` | `1` | SSE/FMA `edgeGeomCullOccludedTriangles` hook (`0`/`1`/`2`) |
+| `ACV_EDGE_DECOMP` | `1` | SSE/FMA ACV `0xFE` `edgeGeomDecompressVertexes` hook (`0`/`1`/`2`) |
+| `AUDIO_LAG_BLOCKS` | `2` | Audio ring headroom (`2` = zero-gap 187.5 blocks/s) |
+| `SPURS_BOOST_MULTI_SPUS` | `4` | Multi-SPU EdgeGeometry worker promotion (`4` SPUs) |
+| `SPURS_ROUND_NOTIFY_SKIP` | `40459180,01D7A980,01D7AA00` | Prevents synthetic round-notify on SPU-owned DCX / FMOD mix / FMOD MP3-decode flags |
+| `RSX_ZPASS_LABEL_SYNC` | `1` | ZPASS occlusion-query label deferral (`0`=off, `1`=ZPASS-scoped auto-learn, `2`=legacy defer-all) |
+| `ACV_SP_60FPS` | `0` | Preliminary offline-only 60 FPS test mode (`1`=60 FPS in Offline SP; hard-locked `0` in Online/`psnr`) |
+| `ACV_FPS_TRACE` | `0` | Log `SetFlipMode` remaps and rolling 1 s measured flip FPS (`1`=enabled) |
+| `ACV_WELCOME_STOCK` | `0` | Set `1` to keep the stock v01.03 online-termination notice on the Welcome Screen instead of the v0.1 recomp notice |
+
+## 6. Save Data Editor & Multiplayer Prep (`scripts/acv_save_edit.py`)
+
+A zero-dependency Python CLI (`scripts/acv_save_edit.py`) inspects, validates, edits, and clones `GPROG.DAT` save files without touching your default save (`gamedata/savedata/`). It auto-discovers `param/*.bin` from your local disc dump (`--param-dir`, `--bdvd`, `PS3_VFS_ROOT`, or `run.sh`) so no game data is stored in this repository.
+
+**Create an isolated multiplayer-ready profile** (keeps your default save untouched; unlocks `99,999,999 Au`, Offline Team Level 50 / full Shop, all 338 shop parts + 5 playable Overed Weapons in your garage, all 93 Story + Order missions cleared, all 543 emblem pieces, and all workshop themes/props):
+
+```bash
+python3 scripts/acv_save_edit.py clone-profile --name MP_Ready --mp-ready
+```
+
+Then launch `./run.sh`, open the **Save Profiles** tab in the pre-boot menu, and select `MP_Ready`.
+
+Other common commands:
+
+```bash
+# Inspect a save file (read-only; add --json for machine-readable output)
+python3 scripts/acv_save_edit.py inspect gamedata/savedata/BLUS30516GAMEDAT0C8/GPROG.DAT
+
+# Validate GPROG.DAT structural integrity (size, bounds, WORG header, UTF-16BE, EXP curve)
+python3 scripts/acv_save_edit.py verify gamedata/profiles/MP_Ready/BLUS30516GAMEDAT0C8/GPROG.DAT
+
+# Targeted edit to a new file (or --in-place, which writes an atomic .bak.<ts> backup first)
+python3 scripts/acv_save_edit.py edit gamedata/profiles/MP_Ready/BLUS30516GAMEDAT0C8/GPROG.DAT \
+  --in-place --money 50000000 --team-level 50 --pilot-name "Raven" --own-all-parts --own-overed-weapons
+```

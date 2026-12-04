@@ -1,0 +1,22 @@
+diff --git a/libs/network/sceNp.c b/libs/network/sceNp.c
+index 60487b6f..0c32c23c 100644
+--- a/libs/network/sceNp.c
++++ b/libs/network/sceNp.c
+@@ -282,6 +282,17 @@ s32 sceNpManagerRegisterCallback(SceNpManagerCallback callback, void* arg)
+     /* Online: tell the title it is signed in, as the console does once the
+      * manager reaches ONLINE. Delivered on its next cellSysutilCheckCallback,
+      * and the getters then fire no second (stale) status. */
++    /* Offline too: the console delivers the initial status event either way, and
++     * a title that only advances on it (Armored Core V's sign-in/clock flow:
++     * black screen after the offline dialogs, no NP getter ever polled) stalls
++     * without one. NP_NO_FIRE_CB keeps the old behaviour. */
++    if (callback && !np_psnr_signed_in() && !getenv("NP_NO_FIRE_CB")) {
++        const u64 args[8] = { (u64)(u32)SCE_NP_MANAGER_STATUS_OFFLINE, 0,
++                              (u64)(u32)(uintptr_t)arg, 0, 0, 0, 0, 0 };
++        cellSysutilQueueGuestCallbackArgs((u32)(uintptr_t)callback, args);
++        s_npmgr_cb_fired = 1;
++        printf("[sceNp] queued the initial manager status event: OFFLINE\n");
++    }
+     if (np_psnr_signed_in() && callback) {
+         const u64 args[8] = { (u64)(u32)SCE_NP_MANAGER_STATUS_ONLINE, 0,
+                               (u64)(u32)(uintptr_t)arg, 0, 0, 0, 0, 0 };

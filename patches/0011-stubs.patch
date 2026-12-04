@@ -1,0 +1,48 @@
+diff --git a/libs/spurs/cellFiber.c b/libs/spurs/cellFiber.c
+--- a/libs/spurs/cellFiber.c
++++ b/libs/spurs/cellFiber.c
+@@ -415,3 +415,16 @@
+     s_fibers[idx].state = CELL_FIBER_STATE_INITIALIZED; /* ready to run */
+     return CELL_OK;
+ }
++
++/* Offline compatibility stubs for titles that probe PPU fiber support. */
++s32 cellFiberPpuSelf(void)
++{
++    printf("[cellFiber] cellFiberPpuSelf() -> 0 (stub)\n");
++    return 0;
++}
++
++s32 cellFiberPpuWaitSignal(void)
++{
++    printf("[cellFiber] cellFiberPpuWaitSignal() (stub)\n");
++    return CELL_OK;
++}
+diff --git a/libs/network/sceNp.c b/libs/network/sceNp.c
+--- a/libs/network/sceNp.c
++++ b/libs/network/sceNp.c
+@@ -353,3 +353,11 @@
+     s_score_initialized = 0;
+     return CELL_OK;
+ }
++
++/* No matching invitations are available in the offline model. */
++s32 sceNpBasicGetMatchingInvitationEntryCount(u32* count)
++{
++    printf("[sceNp] sceNpBasicGetMatchingInvitationEntryCount() (stub)\n");
++    if (count) vm_write32((u32)(uintptr_t)count, 0);
++    return CELL_OK;
++}
+diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
+--- a/libs/network/sysNet.c
++++ b/libs/network/sysNet.c
+@@ -1374,3 +1374,9 @@
+     printf("[sys_net] PS3_NET_ONLINE: host sockets registered (%u exports)\n",
+            (unsigned)(sizeof(tab) / sizeof(tab[0])));
+ }
++
++int32_t sys_net_free_thread_context(void)
++{
++    printf("[sys_net] sys_net_free_thread_context() (stub)\n");
++    return CELL_OK;
++}

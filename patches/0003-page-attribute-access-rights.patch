@@ -1,0 +1,18 @@
+diff --git a/runtime/syscalls/sys_memory.c b/runtime/syscalls/sys_memory.c
+index f9921239..383308c7 100644
+--- a/runtime/syscalls/sys_memory.c
++++ b/runtime/syscalls/sys_memory.c
+@@ -210,7 +210,12 @@ int64_t sys_memory_get_page_attribute(ppu_context* ctx)
+         write_be32(attr_out + 0x00, 0);          /* attribute    (hi) */
+         write_be32(attr_out + 0x04, 0x00040000); /* attribute    (lo) PROT_READ_WRITE-ish */
+         write_be32(attr_out + 0x08, 0);          /* access_right (hi) */
+-        write_be32(attr_out + 0x0C, 0x00000008); /* access_right (lo) PPU_THREAD-ish */
++        /* access_right (lo): SYS_MEMORY_ACCESS_RIGHT_ANY (0xF = PPU_THR|HANDLER|SPU_THR|RAW_SPU),
++         * what lv2 reports for a main-memory allocation. libspurs_jq's
++         * _cellSpursCreateJobQueue queries the queue's page and returns
++         * CELL_SPURS_JOB_ERROR_INVAL unless the SPU_THR bit (0x2) is set; the old
++         * PPU-only 0x8 failed it (Armored Core V). */
++        write_be32(attr_out + 0x0C, 0x0000000F);
+         write_be32(attr_out + 0x10, page_size);  /* page_size */
+         write_be32(attr_out + 0x14, 0);          /* pad */
+     }

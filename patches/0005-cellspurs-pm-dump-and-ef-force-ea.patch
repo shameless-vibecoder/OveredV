@@ -1,0 +1,57 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 85dde40c..017fb451 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -1773,9 +1773,23 @@ static WklPm* spurs_resolve_pm(u32 wid)
+     if (r->fn)
+         printf("[cellSpurs] wid=%u PM resolved (fp=0x%016llX image=%d)\n",
+                wid, (unsigned long long)fp, r->image_id);
+-    else
++    else {
+         printf("[cellSpurs] wid=%u PM NOT LIFTED (fp=0x%016llX size=%u) -- workload will not run\n",
+                wid, (unsigned long long)fp, w->sizePm);
++        /* SPU_DUMP_MISS=<dir>: write the policy module exactly as it sits in guest
++         * memory, so it can be lifted and registered (the same knob the job
++         * dispatch honours). A PM inside a lifted firmware PRX is not the bytes
++         * of the relocated image file: libspurs_jq patches its PM before it
++         * adds the workload, so only this copy fingerprints right. */
++        const char* dir = getenv("SPU_DUMP_MISS");
++        if (dir && *dir) {
++            char path[1024];
++            snprintf(path, sizeof path, "%s/pm_%016llx_%u.bin", dir, (unsigned long long)fp, w->sizePm);
++            FILE* f = fopen(path, "wb");
++            if (f) { fwrite(vm_base + (uint32_t)(uintptr_t)w->pm, 1, w->sizePm, f); fclose(f);
++                     printf("[cellSpurs] wid=%u PM written to %s\n", wid, path); }
++        }
++    }
+     return r->fn ? r : NULL;
+ }
+ 
+@@ -2243,6 +2257,18 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
+      * SPURS_EF_FORCE=1 restores the old fake for A/B comparison only. */
+     static int s_force = -1;
+     PS3_KNOB(s_force, getenv("SPURS_EF_FORCE") ? 1 : 0);
++    /* SPURS_EF_FORCE_EA=<hex ea>[,<hex ea>...]: the same fake for ONE flag (or a
++     * few), every other wait stays real. Armored Core V's FMOD mixer task dies
++     * in the runtime and its audio thread then waits on the mixer's flag at
++     * 0x01D7A980 forever, holding a lwmutex the main thread needs; faking that
++     * flag alone lets the game go on without sound while the mixer is worked on. */
++    static int s_fea_n = -1; static uint32_t s_fea[8];
++    if (s_fea_n < 0) { int n = 0; const char* e = getenv("SPURS_EF_FORCE_EA");
++        for (const char* q = e; q && *q && n < 8; ) { char* end; unsigned long v = strtoul(q, &end, 16);
++            if (end == q) { q++; continue; } s_fea[n++] = (uint32_t)v; q = end; }
++        s_fea_n = n; }
++    int force_this = s_force;
++    for (int i = 0; i < s_fea_n && !force_this; i++) if (s_fea[i] == (uint32_t)ea) force_this = 1;
+     unsigned waits = 0;
+     u16 current;
+     __atomic_add_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
+@@ -2273,7 +2299,7 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
+                     fflush(stderr);
+                 }
+             }
+-            if (s_force && waits >= 1000) {
++            if (force_this && waits >= 1000) {
+                 fprintf(stderr, "[cellSpurs] EventFlagWait: SPURS_EF_FORCE -- faking pattern "
+                                 "0x%04X (NOT real; A/B only)\n", pattern);
+                 vm_write16(ea + EF_EVENTS, (u16)(current | pattern));

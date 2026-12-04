@@ -1,0 +1,42 @@
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 55759307..9c14b067 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -139,7 +139,18 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     KBE32(0x1C8, spu_num);              /* spuNum (virtual SPU / lane row) */
+     KBE32(0x1CC, 8);                    /* dmaTagId (kernel's tag)  */
+     KBE32(0x1D0, 0);                    /* wklCurrentAddr hi32 (u64 ptr) */
+-    KBE32(0x1D4, 0xA00);                /* wklCurrentAddr lo32 = PM load base */
++    /* SPURS_PM_SONY_ABI=1: what the real kernel does, for Sony's own policy
++     * modules (libspurs_jq's JobQueue PM in Armored Core V): wklCurrentAddr is
++     * the PM's MAIN-MEMORY address (the PM fetches its own second half from
++     * wklCurrentAddr + 0x4000 when its argument's high word, the module's full
++     * size, exceeds 16 KB), and r4 is a big-endian u64 in the preferred slot
++     * (word 0 = high, word 1 = low). The default stays the layout verified
++     * against the wwsjob PM below. */
++    static int s_sony = -1;
++    PS3_KNOB(s_sony, getenv("SPURS_PM_SONY_ABI") ? 1 : 0);
++    { extern uint8_t* vm_base;
++      uint32_t pm_ea = (s_sony && vm_base && pm_host >= vm_base) ? (uint32_t)(pm_host - vm_base) : 0xA00u;
++      KBE32(0x1D4, pm_ea);              /* wklCurrentAddr lo32: PM load base (LS) or its guest EA */ }
+     KBE32(0x1D8, wid);                  /* wklCurrentUniqueId       */
+     KBE32(0x1DC, wid);                  /* wklCurrentId             */
+     KBE32(0x1E0, SPURS_PM_EXIT_TO_KERNEL_LS);
+@@ -162,10 +173,17 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+      * 0x13F0, via func_3038 -> 2418), i.e. r4's SECOND word. Both word 0
+      * (attach) and word 1 (claim) must carry the 32-bit EA; the hi half
+      * rides in words 2-3. */
++    if (s_sony) {
++        ctx->gpr[4]._u32[0] = (uint32_t)(wkl_data >> 32);  /* be u64 in the preferred slot */
++        ctx->gpr[4]._u32[1] = (uint32_t)wkl_data;
++        ctx->gpr[4]._u32[2] = 0;
++        ctx->gpr[4]._u32[3] = 0;
++    } else {
+     ctx->gpr[4]._u32[0] = (uint32_t)wkl_data;          /* attach reads word0  */
+     ctx->gpr[4]._u32[1] = (uint32_t)wkl_data;          /* claim reads word1   */
+     ctx->gpr[4]._u32[2] = (uint32_t)(wkl_data >> 32);
+     ctx->gpr[4]._u32[3] = (uint32_t)(wkl_data >> 32);
++    }
+     ctx->gpr[5]._u32[0] = 0;                           /* poll status */
+ 
+     g_spurs_pm_polls  = 0;

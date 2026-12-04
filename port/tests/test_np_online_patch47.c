@@ -1,0 +1,538 @@
+/*
+ * Standalone unit tests for Patch 0047 online/leaderboard/voice HLE fixes
+ * and all Codex audit regression checks:
+ *   - sceNpScore: exact PS3 SDK SceNpScoreRankData (128 B) / PlayerRankData (136 B) /
+ *     NpIdPcId (44 B) ABI layout assertions, undersized-buffer/canary/wrap guards,
+ *     GAME_RANKING_NOT_FOUND (0x8002A412) on empty replies, BAD_RESPONSE (0x8002A10B)
+ *     on truncated replies, timestamp overflow clamp, nonzero pcId explicit rejection,
+ *     4-arg CensorCommentAsync & 3-arg CensorComment validation + busy preservation
+ *   - sceNpMatching2: official 0x800223xx error codes, 1-arg GetMemoryInfo,
+ *     ClearEventData freeing ring slot, post-termination NOT_INITIALIZED, GrantRoomOwner
+ *   - sceNp: ManagerGetAvatarUrl zeroing 128-byte guest buffer, sceNpDrmIsAvailable
+ *   - cellVoice: official 0x803108xx error codes, LV2 key validation, FIFO repeated
+ *     key+source registration/removal, and concurrent Init/End/Queue thread safety
+ */
+#include "ps3emu/ps3types.h"
+#include "ps3emu/error_codes.h"
+#include "ps3emu/nid.h"
+#include "../../ps3recomp/runtime/ppu/ppu_context.h"
+#include "../../ps3recomp/runtime/ppu/ppu_memory.h"
+#include "../../ps3recomp/libs/network/sceNp.h"
+#include "../../ps3recomp/libs/network/sceNpMatching2.h"
+#include "../../ps3recomp/libs/network/np_psnr.h"
+#include "../../ps3recomp/libs/audio/cellVoice.h"
+
+#include <assert.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- Independent PS3 SDK ABI layout verification ---- */
+typedef struct {
+    SceNpId npId;            /* 0x00 (36 B) */
+    char    onlineName[52];  /* 0x24 (48 data + term + 3 pad) */
+    s32     pcId;            /* 0x58 */
+    u32     serialRank;      /* 0x5C */
+    u32     rank;            /* 0x60 */
+    u32     highestRank;     /* 0x64 */
+    s32     hasGameData;     /* 0x68 */
+    u8      pad[4];          /* 0x6C */
+    s64     scoreValue;      /* 0x70 */
+    u64     recordDate;      /* 0x78 */
+} SdkScoreRankData;
+
+typedef struct {
+    s32              hasData;
+    u8               pad[4];
+    SdkScoreRankData rankData;
+} SdkScorePlayerRankData;
+
+typedef struct {
+    SceNpId npId;
+    s32     pcId;
+    u8      pad[4];
+} SdkScoreNpIdPcId;
+
+_Static_assert(sizeof(SdkScoreRankData) == 128, "SceNpScoreRankData must be 128 bytes");
+_Static_assert(offsetof(SdkScoreRankData, pcId) == 0x58, "pcId offset");
+_Static_assert(offsetof(SdkScoreRankData, serialRank) == 0x5C, "serialRank offset");
+_Static_assert(offsetof(SdkScoreRankData, rank) == 0x60, "rank offset");
+_Static_assert(offsetof(SdkScoreRankData, highestRank) == 0x64, "highestRank offset");
+_Static_assert(offsetof(SdkScoreRankData, hasGameData) == 0x68, "hasGameData offset");
+_Static_assert(offsetof(SdkScoreRankData, scoreValue) == 0x70, "scoreValue offset");
+_Static_assert(offsetof(SdkScoreRankData, recordDate) == 0x78, "recordDate offset");
+_Static_assert(sizeof(SdkScorePlayerRankData) == 136, "SceNpScorePlayerRankData must be 136 bytes");
+_Static_assert(offsetof(SdkScorePlayerRankData, rankData) == 8, "rankData offset");
+_Static_assert(sizeof(SdkScoreNpIdPcId) == 44, "SceNpScoreNpIdPcId must be 44 bytes");
+_Static_assert(offsetof(SdkScoreNpIdPcId, pcId) == 36, "NpIdPcId.pcId offset");
+
+/* ---- Runtime / memory stubs ---- */
+uint8_t* vm_base = NULL;
+int g_resv_store_active = 0;
+uint32_t g_ww_lo = 0, g_ww_hi = 0;
+void ppu_resv_break_store(uint64_t ea) { (void)ea; }
+int  spu_coh_is_reserved(uint32_t addr) { (void)addr; return 0; }
+void spu_lockline_lock(void) {}
+void spu_lockline_unlock(void) {}
+void spu_lockline_lock_ea(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
+void spu_lockline_unlock_ea(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
+void spu_coh_notify_write(uint32_t addr) { (void)addr; }
+void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width) { (void)addr; (void)val; (void)width; }
+int  ps3_log_verbose(void) { return 0; }
+uint64_t ppu_guest_call(uint32_t opd, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{ (void)opd; (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+
+/* ---- LV2 event queue mock (thread-safe) ---- */
+static pthread_mutex_t s_evq_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t s_evq_next_id = 10;
+static uint64_t s_evq_keys[512];
+static uint32_t s_evq_ids[512];
+static int      s_evq_n = 0;
+
+uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size)
+{
+    (void)size;
+    pthread_mutex_lock(&s_evq_mu);
+    uint32_t qid = s_evq_next_id++;
+    if (s_evq_n < 512) {
+        s_evq_keys[s_evq_n] = key;
+        s_evq_ids[s_evq_n] = qid;
+        s_evq_n++;
+    }
+    pthread_mutex_unlock(&s_evq_mu);
+    return qid;
+}
+
+uint32_t sys_event_find_queue_by_key(uint64_t key)
+{
+    uint32_t out = 0;
+    pthread_mutex_lock(&s_evq_mu);
+    for (int i = 0; i < s_evq_n; i++) {
+        if (s_evq_keys[i] == key) { out = s_evq_ids[i]; break; }
+    }
+    pthread_mutex_unlock(&s_evq_mu);
+    return out;
+}
+
+/* ---- HLE ctx handler registry capture ---- */
+typedef void (*ctx_fn_t)(ppu_context*);
+static struct { uint32_t nid; const char* name; ctx_fn_t fn; } s_ctx_reg[16];
+static int s_ctx_reg_n = 0;
+void ps3_hle_register_ctx(uint32_t nid, const char* name, ctx_fn_t fn)
+{
+    assert(s_ctx_reg_n < 16);
+    s_ctx_reg[s_ctx_reg_n].nid = nid;
+    s_ctx_reg[s_ctx_reg_n].name = name;
+    s_ctx_reg[s_ctx_reg_n].fn = fn;
+    s_ctx_reg_n++;
+}
+static ctx_fn_t find_ctx_fn(const char* name)
+{
+    uint32_t nid = ps3_compute_nid(name);
+    for (int i = 0; i < s_ctx_reg_n; i++) {
+        if (s_ctx_reg[i].nid == nid) return s_ctx_reg[i].fn;
+    }
+    return NULL;
+}
+
+/* ---- psnr mock capture ---- */
+static uint8_t s_req_type = 0;
+static uint8_t s_req_body[4096];
+static uint32_t s_req_len = 0;
+static np_psnr_reply_fn s_reply_fn = NULL;
+static void* s_reply_user = NULL;
+
+int np_psnr_enabled(void) { return 1; }
+int np_psnr_signed_in(void) { return 1; }
+int np_psnr_connect(const char* comm_id) { (void)comm_id; return 0; }
+int np_psnr_connected(void) { return 1; }
+const char* np_psnr_online_id(void) { return "TestRaven"; }
+void np_psnr_pump(void) {}
+void np_psnr_on_push(void (*fn)(const psnr_msg*)) { (void)fn; }
+void np_psnr_on_tick(void (*fn)(void)) { (void)fn; }
+void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port) { (void)user; (void)ip; (void)port; }
+void np_psnr_peer_left(uint32_t user) { (void)user; }
+uint32_t np_psnr_request(uint8_t type, const void* body, uint32_t len, np_psnr_reply_fn fn, void* user)
+{
+    s_req_type = type;
+    s_req_len = len < sizeof(s_req_body) ? len : (uint32_t)sizeof(s_req_body);
+    if (body && s_req_len) memcpy(s_req_body, body, s_req_len);
+    s_reply_fn = fn;
+    s_reply_user = user;
+    return 1;
+}
+
+static void deliver_reply(uint8_t type, const uint8_t* data, uint32_t len)
+{
+    psnr_msg m = { type, 1, (uint8_t*)data, len };
+    assert(s_reply_fn != NULL);
+    np_psnr_reply_fn fn = s_reply_fn;
+    void* u = s_reply_user;
+    s_reply_fn = NULL;
+    fn(u, &m);
+}
+
+/* ---- cellSysutil callback capture ---- */
+static uint32_t s_cb_opd = 0;
+static uint64_t s_cb_args[8];
+s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8])
+{
+    s_cb_opd = opd;
+    memcpy(s_cb_args, args, sizeof(s_cb_args));
+    return CELL_OK;
+}
+
+/* Forward declarations for sceNpScore functions */
+extern void np_score_register_ctx(void);
+extern s32 sceNpScoreCreateTitleCtx(u32 commId, u32 passphrase, u32 selfNpId);
+extern s32 sceNpScoreDestroyTitleCtx(s32 titleCtxId);
+extern s32 sceNpScoreCreateTransactionCtx(s32 titleCtxId);
+extern s32 sceNpScoreDestroyTransactionCtx(s32 transId);
+extern s32 sceNpScorePollAsync(s32 transId, u32 result);
+extern s32 sceNpScoreCensorComment(s32 transId, u32 comment, u32 option);
+extern s32 sceNpScoreCensorCommentAsync(s32 transId, u32 comment, s32 prio, u32 option);
+
+static uint8_t* append_rank_entry(uint8_t* p, uint32_t rank, const char* oid, int64_t score,
+                                  const char* comment, uint64_t when)
+{
+    p = psnr_put32(p, rank);
+    memset(p, 0, 16);
+    size_t ol = strlen(oid);
+    if (ol > 16) ol = 16;
+    memcpy(p, oid, ol);
+    p += 16;
+    p = psnr_put64(p, (uint64_t)score);
+    size_t cl = comment ? strlen(comment) : 0;
+    p = psnr_put16(p, (uint16_t)cl);
+    if (cl) { memcpy(p, comment, cl); p += cl; }
+    p = psnr_put64(p, when);
+    return p;
+}
+
+static void test_np_score(void)
+{
+    np_score_register_ctx();
+    ctx_fn_t by_range_async = find_ctx_fn("sceNpScoreGetRankingByRangeAsync");
+    ctx_fn_t by_npid_pcid_async = find_ctx_fn("sceNpScoreGetRankingByNpIdPcIdAsync");
+    assert(by_range_async != NULL);
+    assert(by_npid_pcid_async != NULL);
+    assert(find_ctx_fn("sceNpScoreGetRankingByNpIdPcId") != NULL);
+
+    u32 comm_ea = 0x1000;
+    memcpy(vm_base + comm_ea, "NPWR03050", 9);
+    s32 title = sceNpScoreCreateTitleCtx(comm_ea, 0, 0);
+    assert(title > 0);
+    s32 trans = sceNpScoreCreateTransactionCtx(title);
+    assert(trans > 0);
+
+    ppu_context ctx;
+    u32 sp = 0x2000;
+    u32 rank_ea = 0x10000;
+    u32 comment_ea = 0x14000;
+    u32 last_sort_ea = 0x18000;
+    u32 total_ea = 0x18010;
+    u32 res_ea = 0x18020;
+
+    /* 1. Buffer bounds, canary, count > 100, and 32-bit wrap validation (Finding #1) */
+    memset(vm_base + rank_ea, 0xA5, 3 * 128);
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.gpr[1] = sp;
+    ctx.gpr[3] = (u64)trans;
+    ctx.gpr[4] = 1;
+    ctx.gpr[5] = 1;
+    ctx.gpr[6] = rank_ea;
+    ctx.gpr[7] = 128; /* too small for arrayNum=2 (needs 256) */
+    ctx.gpr[8] = comment_ea;
+    ctx.gpr[9] = 2 * 64;
+    vm_write64(sp + 112 + 8 * (10 - 9), 2);
+    vm_write64(sp + 112 + 8 * (11 - 9), last_sort_ea);
+    vm_write64(sp + 112 + 8 * (12 - 9), total_ea);
+    by_range_async(&ctx);
+    assert((u32)ctx.gpr[3] == 0x8002A1A7u); /* INSUFFICIENT_BUFFER */
+    assert(vm_base[rank_ea] == 0xA5 && vm_base[rank_ea + 256] == 0xA5);
+
+    /* Undersized commentArray */
+    ctx.gpr[3] = (u64)trans;
+    ctx.gpr[7] = 2 * 128;
+    ctx.gpr[9] = 64; /* needs 128 */
+    by_range_async(&ctx);
+    assert((u32)ctx.gpr[3] == 0x8002A1A7u);
+
+    /* 32-bit guest wrap boundary */
+    ctx.gpr[3] = (u64)trans;
+    ctx.gpr[6] = 0xFFFFFF80u; /* +256 wraps 32-bit guest EA */
+    ctx.gpr[9] = 2 * 64;
+    by_range_async(&ctx);
+    assert((u32)ctx.gpr[3] == 0x8002A104u); /* INVALID_ARGUMENT */
+
+    /* arrayNum > 100 rejected */
+    ctx.gpr[3] = (u64)trans;
+    ctx.gpr[6] = rank_ea;
+    ctx.gpr[7] = 101 * 128;
+    ctx.gpr[8] = 0;
+    ctx.gpr[9] = 0;
+    vm_write64(sp + 112 + 8 * (10 - 9), 101);
+    by_range_async(&ctx);
+    assert((u32)ctx.gpr[3] == 0x8002A1AEu); /* TOO_LARGE_RANGE */
+
+    /* 2. Empty board returns GAME_RANKING_NOT_FOUND (0x8002A412) & leaves canary intact */
+    memset(vm_base + rank_ea, 0xCC, 2 * 128);
+    memset(vm_base + rank_ea + 2 * 128, 0x5A, 64); /* canary immediately past 2 entries */
+    ctx.gpr[3] = (u64)trans;
+    ctx.gpr[6] = rank_ea;
+    ctx.gpr[7] = 2 * 128;
+    ctx.gpr[8] = comment_ea;
+    ctx.gpr[9] = 2 * 64;
+    vm_write64(sp + 112 + 8 * (10 - 9), 2);
+    by_range_async(&ctx);
+    assert((s32)ctx.gpr[3] == 0);
+    assert(s_req_type == PSNR_GET_RANKING);
+    uint8_t empty_msg[6];
+    psnr_put32(empty_msg, 0);
+    psnr_put16(empty_msg + 4, 0);
+    deliver_reply(PSNR_RANKING, empty_msg, sizeof(empty_msg));
+
+    assert(sceNpScorePollAsync(trans, res_ea) == 0);
+    assert(vm_read32(res_ea) == 0x8002A412u);
+    assert(vm_read32(rank_ea) == 0);
+    for (int i = 0; i < 64; i++) assert(vm_base[rank_ea + 2 * 128 + i] == 0x5A);
+
+    /* 3. Truncated reply returns BAD_RESPONSE (0x8002A10B), NOT empty/partial (Finding #4) */
+    memset(vm_base + rank_ea, 0xEE, 2 * 128);
+    ctx.gpr[3] = (u64)trans;
+    by_range_async(&ctx);
+    assert((s32)ctx.gpr[3] == 0);
+    uint8_t trunc_msg[20];
+    psnr_put32(trunc_msg, 1);
+    psnr_put16(trunc_msg + 4, 1); /* advertises 1 entry, only 14 bytes follow */
+    memset(trunc_msg + 6, 0, 14);
+    deliver_reply(PSNR_RANKING, trunc_msg, sizeof(trunc_msg));
+    assert(sceNpScorePollAsync(trans, res_ea) == 0);
+    assert(vm_read32(res_ea) == 0x8002A10Bu); /* BAD_RESPONSE */
+    assert(vm_base[rank_ea] == 0xEE);        /* untouched */
+
+    /* 4. Populated ByRange: exact SDK offsets & timestamp overflow clamp (Findings #2 & #4) */
+    ctx.gpr[3] = (u64)trans;
+    by_range_async(&ctx);
+    assert((s32)ctx.gpr[3] == 0);
+    uint8_t pop_msg[256];
+    uint8_t* p = psnr_put32(pop_msg, 2);
+    p = psnr_put16(p, 2);
+    p = append_rank_entry(p, 1, "ChiefMerc", 98500, "Top", 1700000000ULL);
+    p = append_rank_entry(p, 2, "TestRaven", 42000, "ACV", UINT64_MAX); /* overflow timestamp */
+    deliver_reply(PSNR_RANKING, pop_msg, (uint32_t)(p - pop_msg));
+
+    assert(sceNpScorePollAsync(trans, res_ea) == 0);
+    assert(vm_read32(res_ea) == 2u);
+    assert(vm_read32(total_ea) == 2u);
+    assert(strcmp((const char*)(vm_base + rank_ea + 0x24), "ChiefMerc") == 0);
+    assert(vm_read32(rank_ea + 0x58) == 0u);          /* pcId */
+    assert(vm_read32(rank_ea + 0x5C) == 1u);          /* serialRank */
+    assert(vm_read32(rank_ea + 0x60) == 1u);          /* rank */
+    assert(vm_read32(rank_ea + 0x64) == 1u);          /* highestRank */
+    assert(vm_read32(rank_ea + 0x68) == 0u);          /* hasGameData */
+    assert(vm_read64(rank_ea + 0x70) == 98500ULL);    /* scoreValue */
+    assert(vm_read64(rank_ea + 0x78) == (1700000000ULL + 62135596800ULL) * 1000000ULL);
+    assert(vm_read64(rank_ea + 128 + 0x70) == 42000ULL);
+    assert(vm_read64(rank_ea + 128 + 0x78) == 0ULL);  /* clamped safely */
+    for (int i = 0; i < 64; i++) assert(vm_base[rank_ea + 2 * 128 + i] == 0x5A);
+
+    /* 5. GetRankingByNpIdPcId: 44-byte stride, nonzero pcId rejection (Finding #3) */
+    u32 id_arr_ea = 0x20000;
+    u32 pr_ea = 0x22000;
+    memset(vm_base + id_arr_ea, 0, 2 * 44);
+    memcpy(vm_base + id_arr_ea + 0 * 44, "ChiefMerc", 9);
+    vm_write32(id_arr_ea + 0 * 44 + 36, 0);
+    memcpy(vm_base + id_arr_ea + 1 * 44, "ChiefMerc", 9);
+    vm_write32(id_arr_ea + 1 * 44 + 36, 1); /* distinct nonzero pcId */
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.gpr[1] = sp;
+    ctx.gpr[3] = (u64)trans;
+    ctx.gpr[4] = 1;
+    ctx.gpr[5] = id_arr_ea;
+    ctx.gpr[6] = 2 * 44;
+    ctx.gpr[7] = pr_ea;
+    ctx.gpr[8] = 2 * 136;
+    ctx.gpr[9] = 0;
+    ctx.gpr[10] = 0;
+    vm_write64(sp + 112 + 8 * (11 - 9), 2);
+    vm_write64(sp + 112 + 8 * (12 - 9), last_sort_ea);
+    vm_write64(sp + 112 + 8 * (13 - 9), total_ea);
+
+    /* Nonzero pcId must be explicitly rejected rather than aliasing pcId 0 */
+    by_npid_pcid_async(&ctx);
+    assert((u32)ctx.gpr[3] == 0x8002A104u);
+
+    /* Undersized idArray must be rejected */
+    vm_write32(id_arr_ea + 1 * 44 + 36, 0);
+    memcpy(vm_base + id_arr_ea + 1 * 44, "TestRaven", 9);
+    ctx.gpr[3] = (u64)trans;
+    ctx.gpr[6] = 44; /* needs 88 */
+    by_npid_pcid_async(&ctx);
+    assert((u32)ctx.gpr[3] == 0x8002A1A7u);
+
+    /* Valid 44-byte stride with pcId=0 */
+    ctx.gpr[3] = (u64)trans;
+    ctx.gpr[6] = 2 * 44;
+    by_npid_pcid_async(&ctx);
+    assert((s32)ctx.gpr[3] == 0);
+    assert(s_req_type == PSNR_GET_RANKING_BY_ID && s_req_len == 6 + 32);
+    assert(memcmp(s_req_body + 6, "ChiefMerc\0\0\0\0\0\0\0", 16) == 0);
+    assert(memcmp(s_req_body + 22, "TestRaven\0\0\0\0\0\0\0", 16) == 0);
+
+    /* 6. CensorCommentAsync while transaction is PENDING must return BUSY & NOT clobber reply (Finding #5) */
+    u32 cmt_ea = 0x25000;
+    strcpy((char*)(vm_base + cmt_ea), "Good match");
+    assert((u32)sceNpScoreCensorCommentAsync(trans, cmt_ea, 0, 0) == 0x8002A1ABu);
+
+    /* Complete the pending ByNpIdPcId reply cleanly */
+    p = psnr_put32(pop_msg, 2);
+    p = psnr_put16(p, 2);
+    p = append_rank_entry(p, 1, "ChiefMerc", 98500, "", 1700000000ULL);
+    p = append_rank_entry(p, 0, "TestRaven", 0, "", 0);
+    deliver_reply(PSNR_RANKING, pop_msg, (uint32_t)(p - pop_msg));
+    assert(sceNpScorePollAsync(trans, res_ea) == 0);
+    assert(vm_read32(res_ea) == 2u);
+    assert(vm_read32(pr_ea + 0) == 1u);
+    assert(vm_read32(pr_ea + 8 + 0x60) == 1u);
+    assert(vm_read64(pr_ea + 8 + 0x70) == 98500ULL);
+    assert(vm_read32(pr_ea + 136 + 0) == 0u);
+
+    /* CensorComment validation: invalid id, NULL, bad option, unterminated, valid */
+    assert((u32)sceNpScoreCensorComment(999, cmt_ea, 0) == 0x8002A1A3u);
+    assert((u32)sceNpScoreCensorComment(trans, 0, 0) == 0x8002A104u);
+    assert((u32)sceNpScoreCensorComment(trans, cmt_ea, 1) == 0x8002A104u);
+    memset(vm_base + cmt_ea + 128, 'A', 64); /* unterminated 64 bytes */
+    assert((u32)sceNpScoreCensorComment(trans, cmt_ea + 128, 0) == 0x8002A104u);
+    assert(sceNpScoreCensorCommentAsync(trans, cmt_ea, 0, 0) == CELL_OK);
+    assert(sceNpScorePollAsync(trans, res_ea) == 0 && vm_read32(res_ea) == 0u);
+    assert(sceNpScoreCensorComment(trans, cmt_ea, 0) == CELL_OK);
+
+    assert(sceNpScoreDestroyTransactionCtx(trans) == CELL_OK);
+    assert(sceNpScoreDestroyTitleCtx(title) == CELL_OK);
+    printf("  [PASS] test_np_score\n");
+}
+
+static void test_np_matching2_and_np(void)
+{
+    assert(sceNpInit(65536, NULL) == CELL_OK);
+    u32 av_ea = 0x30000;
+    memset(vm_base + av_ea, 0xAA, sizeof(SceNpAvatarUrl));
+    assert((u32)sceNpManagerGetAvatarUrl(NULL) == 0x8002AA03u);
+    assert(sceNpManagerGetAvatarUrl((SceNpAvatarUrl*)(uintptr_t)av_ea) == CELL_OK);
+    for (size_t i = 0; i < sizeof(SceNpAvatarUrl); i++) assert(vm_base[av_ea + i] == 0);
+    assert((u32)sceNpDrmIsAvailable(NULL, NULL) == 0x8002AA03u);
+    assert(sceNpDrmIsAvailable(NULL, (const char*)(uintptr_t)av_ea) == CELL_OK);
+
+    u32 mem_ea = 0x31000;
+    assert((u32)sceNpMatching2GetMemoryInfo(mem_ea) == 0x80022303u); /* NOT_INITIALIZED */
+    assert(sceNpMatching2Init2(0, 0, 0) == CELL_OK);
+    assert((u32)sceNpMatching2GetMemoryInfo(0) == 0x8002230Au);      /* INVALID_ARGUMENT */
+    assert((u32)sceNpMatching2GetMemoryInfo(0xFFFFFFFCu) == 0x8002230Au); /* wrap guard */
+    assert(sceNpMatching2GetMemoryInfo(mem_ea) == CELL_OK);
+    assert(vm_read32(mem_ea + 0) == 131072u);
+    assert(vm_read32(mem_ea + 4) == 4096u);
+    assert(vm_read32(mem_ea + 8) == 8192u);
+
+    u32 comm_ea = 0x31100, ctx_ea = 0x31120, opt_ea = 0x31130, reqid_ea = 0x31140, buf_ea = 0x32000;
+    memcpy(vm_base + comm_ea, "NPWR03050", 9);
+    assert(sceNpMatching2CreateContext(0, comm_ea, 0, ctx_ea, 0) == CELL_OK);
+    u16 ctx = vm_read16(ctx_ea);
+    vm_write32(opt_ea, 0xCAFE);
+    assert(sceNpMatching2ContextStartAsync(ctx, 0) == CELL_OK);
+
+    assert((u32)sceNpMatching2GrantRoomOwner(ctx, 0, opt_ea, reqid_ea) == 0x8002232Du);
+
+    assert(sceNpMatching2GetWorldInfoList(ctx, 0, opt_ea, reqid_ea) == CELL_OK);
+    assert(s_cb_opd == 0xCAFEu);
+    u32 ev_key = (u32)s_cb_args[3];
+    u32 ev_sz  = (u32)s_cb_args[5];
+    assert(ev_key != 0 && ev_sz > 0);
+    assert(sceNpMatching2GetEventData(ctx, ev_key, buf_ea, 4096) == (s32)ev_sz);
+    assert(sceNpMatching2ClearEventData(ctx, ev_key) == CELL_OK);
+    assert((u32)sceNpMatching2GetEventData(ctx, ev_key, buf_ea, 4096) == 0x80022339u);
+    assert(sceNpMatching2ClearEventData(ctx, ev_key) == CELL_OK);
+
+    /* Post-termination MUST return NOT_INITIALIZED even without DestroyContext (Finding #8) */
+    assert(sceNpMatching2Term2() == CELL_OK);
+    assert((u32)sceNpMatching2ClearEventData(ctx, ev_key) == 0x80022303u);
+    assert((u32)sceNpMatching2GetMemoryInfo(mem_ea) == 0x80022303u);
+    assert((u32)sceNpMatching2Term2() == 0x80022303u);
+    assert(sceNpTerm() == CELL_OK);
+    printf("  [PASS] test_np_matching2_and_np\n");
+}
+
+static void* voice_race_worker(void* arg)
+{
+    int idx = *(int*)arg;
+    u32 id_ea  = 0x42000u + (u32)idx * 16u;
+    u32 key_ea = id_ea + 8u;
+    for (int i = 0; i < 40; i++) {
+        (void)cellVoiceInit(NULL);
+        if (cellVoiceCreateNotifyEventQueue((u32*)(uintptr_t)id_ea, (u64*)(uintptr_t)key_ea) == CELL_OK) {
+            u64 k = vm_read64(key_ea);
+            (void)cellVoiceSetNotifyEventQueue(k, (u64)i);
+            (void)cellVoiceRemoveNotifyEventQueue(k);
+        }
+        if ((i & 3) == 3) (void)cellVoiceEnd();
+    }
+    return NULL;
+}
+
+static void test_cell_voice_queues(void)
+{
+    u32 id_ea = 0x40000, key_ea = 0x40008;
+    assert((u32)cellVoiceCreateNotifyEventQueue((u32*)(uintptr_t)id_ea, (u64*)(uintptr_t)key_ea) == 0x80310801u);
+    assert((u32)cellVoiceSetNotifyEventQueue(0, 0) == 0x80310801u);
+    assert(cellVoiceInit(NULL) == CELL_OK);
+    assert((u32)cellVoiceInit(NULL) == 0x80310802u);
+    assert((u32)cellVoiceCreateNotifyEventQueue(NULL, (u64*)(uintptr_t)key_ea) == 0x80310805u);
+
+    /* Nonexistent and zero keys MUST fail with CELL_VOICE_ERROR_EVENT_QUEUE (0x8031080F) (Finding #9) */
+    assert((u32)cellVoiceSetNotifyEventQueue(0, 0x2694) == 0x8031080Fu);
+    assert((u32)cellVoiceSetNotifyEventQueue(0xDEADBEEF12345678ULL, 0x2694) == 0x8031080Fu);
+
+    assert(cellVoiceCreateNotifyEventQueue((u32*)(uintptr_t)id_ea, (u64*)(uintptr_t)key_ea) == CELL_OK);
+    u32 q1 = vm_read32(id_ea);
+    u64 k1 = vm_read64(key_ea);
+    assert(q1 == 10u && k1 == 0x8000564F00000001ULL);
+
+    /* FIFO registration preserves repeated keys with distinct sources; Remove removes them */
+    assert(cellVoiceSetNotifyEventQueue(k1, 0x2694) == CELL_OK);
+    assert(cellVoiceSetNotifyEventQueue(k1, 0x9999) == CELL_OK);
+    assert(cellVoiceRemoveNotifyEventQueue(k1) == CELL_OK);
+    assert((u32)cellVoiceRemoveNotifyEventQueue(k1) == 0x8031080Fu);
+    assert(cellVoiceEnd() == CELL_OK);
+
+    /* Re-init continues monotonic keys */
+    assert(cellVoiceInit(NULL) == CELL_OK);
+    assert(cellVoiceCreateNotifyEventQueue((u32*)(uintptr_t)id_ea, (u64*)(uintptr_t)key_ea) == CELL_OK);
+    u64 k2 = vm_read64(key_ea);
+    assert(k2 == 0x8000564F00000002ULL && k2 != k1);
+    assert(cellVoiceEnd() == CELL_OK);
+
+    /* Concurrent Init/End/Create/Set/Remove stress test (Finding #7) */
+    pthread_t th[4];
+    int tids[4] = { 0, 1, 2, 3 };
+    for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], NULL, voice_race_worker, &tids[i]) == 0);
+    for (int i = 0; i < 4; i++) assert(pthread_join(th[i], NULL) == 0);
+    (void)cellVoiceEnd();
+    printf("  [PASS] test_cell_voice_queues\n");
+}
+
+int main(void)
+{
+    vm_base = (uint8_t*)calloc(1, 1u << 20);
+    assert(vm_base != NULL);
+    printf("Running Patch 0047 online/score/voice unit tests...\n");
+    test_np_score();
+    test_np_matching2_and_np();
+    test_cell_voice_queues();
+    free(vm_base);
+    printf("ALL PATCH 0047 ONLINE/VOICE TESTS PASSED!\n");
+    return 0;
+}

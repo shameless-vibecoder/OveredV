@@ -1,0 +1,668 @@
+{
+ "about": [
+  "Armored Core V (BLUS30516, version 01.03) static recompilation manifest.",
+  "Contains ONLY addresses, sizes, FNV-1a-64 workload fingerprints, SHA-256 digests, and lifter hook specs.",
+  "Zero game bytes, keys, or copyrighted assets are included."
+ ],
+ "title": {
+  "title_id": "BLUS30516",
+  "version": "01.03",
+  "ps3recomp_commit": "9ff4bd239f6c22ec03efc3fc0de52993ded21fbc",
+  "dlc_content_id": "UP0700-BLUS30516_00-ACVDLC0000010000"
+ },
+ "inputs": {
+  "eboot_elf": {
+   "path": "work/game/EBOOT.elf",
+   "size": 30608792,
+   "sha256": "6adc2112efb2fde0bdf630802388cd24bd0c3465e994bfb54d37481b9fa3d801",
+   "note": "Decrypted BLUS30516 v01.03 EBOOT.BIN -> EBOOT.elf"
+  },
+  "eboot_bin": {
+   "path": "work/game/EBOOT.BIN",
+   "size": 11760256,
+   "sha256": "ed6aa18af59d601483adb19c372b969102724cc6c54e8b25832fc3094c5e7cd4",
+   "optional": true,
+   "note": "Encrypted BLUS30516 v01.03 SELF (for reference/decryption)"
+  },
+  "param_sfo": {
+   "path": "work/game/PARAM.SFO",
+   "size": 736,
+   "sha256": "db6d856399752f2f2f57fef9019c7e681f5e1dfae8a3780fbef1ce5e7fa9ee00",
+   "optional": true
+  },
+  "libsre_prx": {
+   "path": "work/firmware/libsre.prx",
+   "size": 239344,
+   "sha256": "91808849b19c87090d1f015b38bdb4f56973ed4d726e5144f0d3a48981e8852f",
+   "note": "Decrypted PS3 firmware sys/external/libsre.sprx (SPURS/LFQueue LLE)"
+  },
+  "libspurs_jq_prx": {
+   "path": "work/firmware/libspurs_jq.prx",
+   "size": 74864,
+   "sha256": "01eedfdd0ba8177929e1e4d3c3e6d33f3a91bb1c3fc5f14e89866e08733d8318",
+   "note": "Decrypted PS3 firmware sys/external/libspurs_jq.sprx (JobQueue LLE + jq_pm)"
+  }
+ },
+ "images": {
+  "spu_0000_at_01A06C00": {
+   "file_size": 45792,
+   "img_size": 45792,
+   "fnv": "0x78F06EB00CE65D13",
+   "sha256": "c6e7f0e4e4832027c2ac0925acc785afb8f608c875282cfac0ea3592e7e5100a",
+   "role": "Edge zlib 1.2.3 DCX decompressor",
+   "native_hooks": [
+    "0x8768=spu_hook_inflate_ls"
+   ]
+  },
+  "spu_0001_at_01A20380": {
+   "file_size": 79716,
+   "img_size": 79716,
+   "fnv": "0x12ABAE224507909A",
+   "sha256": "c3189e7aac8454fa86e73ac8ff69dc89e25fc9405239cba7877d0b410eb2d59a",
+   "role": "Dantelion2 HighGraphics GCM command ring dispatcher",
+   "regions": true,
+   "bi_switch": [
+    "0x5548=0x554C:43",
+    "0x9230=0x9234:16",
+    "0x11958=0x1195C:4",
+    "0x12500=0x12504:4"
+   ],
+   "native_hooks": [
+    "0xA580=spu_hook_put_wait",
+    "0xA6F0=acv_hook_get_wait",
+    "0x12F90=acv_hook_jq_push",
+    "0x131E0=acv_hook_jq_trysync"
+   ],
+   "native_blocks": [
+    "0x5420-0x5524=acv_hook_ring_fetch",
+    "0x56E8-0x56F8=acv_hook_ring_post"
+   ]
+  },
+  "spu_0002_at_01A33B80": {
+   "file_size": 4436,
+   "img_size": 4436,
+   "fnv": "0x20077316E9A855D4",
+   "sha256": "91897a135569c63cf6cfe502d537b5d152b8d4e9b894482d8c4cfb8a9e9c8a49"
+  },
+  "spu_0003_at_01AA1200": {
+   "file_size": 76104,
+   "img_size": 76104,
+   "fnv": "0x282AFCE5EA4F7FA9",
+   "sha256": "76b3cce5adbd0d0dc6f765ffa75526c2565147622b1709f9e64c7b9bae161359",
+   "role": "FMOD Ex SPURS master mixer (relifted with call-return extra_funcs)"
+  },
+  "spu_0004_at_01AB3B80": {
+   "file_size": 43648,
+   "img_size": 43648,
+   "fnv": "0xEE5B929263675A9F",
+   "sha256": "25febb889e0697b9ffdb03d17dc25d8eb761236bea7a74ad4f1a371f6d0c923e"
+  },
+  "spu_0005_at_01ABE600": {
+   "file_size": 28496,
+   "img_size": 28496,
+   "fnv": "0xF7AD587A843252B4",
+   "sha256": "205a7e3993a67e88c865d5be4709ae4b54e8c5d78817458b2aac7ecaa06cb307"
+  },
+  "spu_0006_at_01AC5580": {
+   "file_size": 13948,
+   "img_size": 13948,
+   "fnv": "0x2CDDCA77AC2F8438",
+   "sha256": "64ad154e4419d297d6a44456007c809f597421c9c6b88dec425bc0f88b07d968"
+  },
+  "spu_0007_at_01AC8C00": {
+   "file_size": 12100,
+   "img_size": 12100,
+   "fnv": "0xA0EA6007EE8CC155",
+   "sha256": "544e0b297a9362f6676e554a0fd8c1a9fe32ff7d9c1b881680dd8ef7be72d008"
+  },
+  "spu_0008_at_01ACBB80": {
+   "file_size": 3216,
+   "img_size": 3216,
+   "fnv": "0x83E81D70945824E4",
+   "sha256": "960abc94161e9c162cd0fdfaee733c2242efdbce097838df29707ecdf99b10b0"
+  },
+  "spu_0009_at_01ACC880": {
+   "file_size": 15888,
+   "img_size": 15888,
+   "fnv": "0xF26D1F4CC3A76742",
+   "sha256": "4ab4a859ade7a2efb1614c60878ef53c5c685d1012c62101554c72f9a7032e39"
+  },
+  "spu_0010_at_01AD0700": {
+   "file_size": 2960,
+   "img_size": 2960,
+   "fnv": "0x799160247B512129",
+   "sha256": "e1a14e63e90db193a47dbedfbaa58bdb51c52f13d449a657f3d429aa5e71ef39"
+  },
+  "spu_0011_at_01AD1300": {
+   "file_size": 6212,
+   "img_size": 6212,
+   "fnv": "0xA9B43B5CFD9E2213",
+   "sha256": "a49870c6a6fe83eaf4d5d381c508b6d3cc610b5db2c8f8fd8c22580a764b73a1"
+  },
+  "spu_0012_at_01AD2B80": {
+   "file_size": 3088,
+   "img_size": 3088,
+   "fnv": "0x549164B06F566A48",
+   "sha256": "a30684181a2153c2feac248a74dd89bba1a4c9a005d4a26abe65fa5036bbecd0"
+  },
+  "spu_0013_at_01AD3800": {
+   "file_size": 7372,
+   "img_size": 7372,
+   "fnv": "0x5866CA55E801E112",
+   "sha256": "86762417f89086445eb6a33b9bdbf46c12b82f4a6502445ef8390e916c2a4e5b"
+  },
+  "spu_0014_at_01AD5500": {
+   "file_size": 5080,
+   "img_size": 5080,
+   "fnv": "0xD0B6CDAB536BA13E",
+   "sha256": "4cc55cbbac6973209cbb5d164ce7bacea551cb62b95d71073c0ffaae50d2c323"
+  },
+  "spu_0015_at_01AD6900": {
+   "file_size": 6092,
+   "img_size": 6092,
+   "fnv": "0xD7E97A5632BD3CFB",
+   "sha256": "447781d3d3e5ac3c9cef63899ddd594c14cd56494bb89e1d7def8cdd83ae0711"
+  },
+  "spu_0016_at_01AD8100": {
+   "file_size": 11228,
+   "img_size": 11228,
+   "fnv": "0x017A6497EDAEF1AB",
+   "sha256": "8daa494df424b6ee4757b23280e42ee1dd66ce206d318935160999f6ef1c4020"
+  },
+  "spu_0017_at_01ADAD00": {
+   "file_size": 5544,
+   "img_size": 5544,
+   "fnv": "0x858A37CB07983766",
+   "sha256": "ae8d572c29fa697570dc9b711319f4f54a38621f9015c412b1f63b32ff38b8f1"
+  },
+  "spu_0018_at_01ADC300": {
+   "file_size": 2448,
+   "img_size": 2448,
+   "fnv": "0x3502FF13417BFDED",
+   "sha256": "4f06221ea15f4b462c8a95b821dafc064c86e81618ae44eb4f321712003d5a14"
+  },
+  "spu_0019_at_01ADCD00": {
+   "file_size": 2952,
+   "img_size": 2952,
+   "fnv": "0xF5EBA98D97A1C035",
+   "sha256": "f900c77ea09591a07d881a84bceac540a5ca0da32d362b697b23051cc8df2118"
+  },
+  "spu_0020_at_01ADD900": {
+   "file_size": 6220,
+   "img_size": 6220,
+   "fnv": "0x3FF97CB5AAA7B177",
+   "sha256": "56c00a26a2f1d4dc98017c2f4a03fe2275db1c79074b88d102bfcf1d8f3ed225"
+  },
+  "spu_0021_at_01ADF180": {
+   "file_size": 14480,
+   "img_size": 14480,
+   "fnv": "0x30BF21064578008A",
+   "sha256": "df0f68184ec7153298760bbbfd1c4d746ca4ae58e65dd847096a60c6972dd12d"
+  },
+  "spu_0022_at_01AE2A80": {
+   "file_size": 13040,
+   "img_size": 13040,
+   "fnv": "0x5EEE3D39D752B882",
+   "sha256": "fc05b7141f4236117b6d69a061d7a783b59e42d571e307b7a69eeb8470520d61"
+  },
+  "spu_0023_at_01AE5D80": {
+   "file_size": 8680,
+   "img_size": 8680,
+   "fnv": "0x16191609AC8333EF",
+   "sha256": "4065352c1dfa0dba43c2ce866fac281d26d33786df3de4768a03020ec1615ca2"
+  }
+ },
+ "jobs": {
+  "jq_pm": {
+   "source": "work/libspurs_jq/libspurs_jq_image.bin",
+   "source_offset": 29184,
+   "base": "0xA00",
+   "entry": "0xA00",
+   "fp_bytes": 16384,
+   "extra_funcs": "0x5000,0x5838",
+   "size": 31488,
+   "fnv": "0x176499270D9C012A",
+   "sha256": "7d87fcdfd3f627b7df5b304ea6a4ad615eed32455ece10cdcb48e6b357ce89c8"
+  },
+  "fmod_msmp3": {
+   "optional": true,
+   "base": "0x19AF0",
+   "entry": "0x20F10",
+   "code_end": "0x248B0",
+   "overlay_sig": true,
+   "size": 66432,
+   "fnv": "0x3AAF264145BDE663",
+   "sha256": "699a5b48d09aba622dd62d4a78d5f7b035984da572ec97576a7edc76e8f8aa12",
+   "note": "Optional lifted MP3 stream decoder overlay (falls back cleanly to SPU_INTERP_UNLIFTED=1 if absent)"
+  }
+ },
+ "overlays": [
+  {
+   "name": "jq_edgegeom",
+   "ea": "0x01A25580",
+   "size": 44064,
+   "lsas": [
+    "0x07C00",
+    "0x34380"
+   ],
+   "native_hooks": {
+    "0x0B60": "acv_hook_edge_norm_{slot}",
+    "0x45E0": "acv_hook_edge_xform_{slot}",
+    "0x49C0": "acv_hook_edge_cull_{slot}",
+    "0x7388": "acv_hook_edge_decomp_v_{slot}",
+    "0x8060": "acv_hook_edge_skin_{slot}"
+   },
+   "fnv": "0xF78892CDA94E44F0",
+   "sha256": "4d9bcf174b5828d851166ec60c190669b333e65b39ab64f677027478763b9ddc"
+  },
+  {
+   "name": "jq_01A45A80",
+   "ea": "0x01A45A80",
+   "size": 11632,
+   "lsas": [
+    "0x07C00",
+    "0x3C280"
+   ],
+   "fnv": "0x72E05840ECE8A35C",
+   "sha256": "28411bbb70c10dad45c1624a0b1e0654501525283c274d142cc1a038adbf4953"
+  },
+  {
+   "name": "jq_01A48800",
+   "ea": "0x01A48800",
+   "size": 10608,
+   "lsas": [
+    "0x07C00",
+    "0x3C680"
+   ],
+   "fnv": "0x29DA4A713568CA14",
+   "sha256": "32fac4159a95987725dc44069504e5ab27cc90d151dc9721cd2f9ad445509cfc"
+  },
+  {
+   "name": "jq_01A4B180",
+   "ea": "0x01A4B180",
+   "size": 11376,
+   "lsas": [
+    "0x07C00",
+    "0x3C380"
+   ],
+   "fnv": "0x524AF7223446077F",
+   "sha256": "522ad52e72bd6414367c3e29bd3b879492ea238b004ed3605e5480f224eed2f5"
+  },
+  {
+   "name": "jq_01A4DE00",
+   "ea": "0x01A4DE00",
+   "size": 13680,
+   "lsas": [
+    "0x07C00",
+    "0x3BA80"
+   ],
+   "fnv": "0xA473B7FB62AF791E",
+   "sha256": "11d7f0c826fe147598f889b8f9cdb09bedfa6f95e41bc9f750496136e4e44159"
+  },
+  {
+   "name": "jq_01A51380",
+   "ea": "0x01A51380",
+   "size": 10864,
+   "lsas": [
+    "0x07C00",
+    "0x3C580"
+   ],
+   "fnv": "0xA038E57E9F6488C9",
+   "sha256": "5c9bf8012d7ac8e48a4454d1adac43c8df205681d1b7a5b3eb4984449aec2bdb"
+  },
+  {
+   "name": "jq_01A53E00",
+   "ea": "0x01A53E00",
+   "size": 10736,
+   "lsas": [
+    "0x07C00",
+    "0x3C600"
+   ],
+   "fnv": "0x7EAB523176F251F2",
+   "sha256": "47ea717892ed032c79996cd2815cb1e4af63add692c7b1c5d093633e7c46bd77"
+  },
+  {
+   "name": "jq_01A56800",
+   "ea": "0x01A56800",
+   "size": 21360,
+   "lsas": [
+    "0x07C00",
+    "0x39C80"
+   ],
+   "fnv": "0xF2EAE5D4BD764499",
+   "sha256": "b27d3af34e4afb86be4e2c8c9afb48f1afa73f987e3be8fc9201ee882719a19d"
+  },
+  {
+   "name": "jq_01A5BB80",
+   "ea": "0x01A5BB80",
+   "size": 13040,
+   "lsas": [
+    "0x07C00",
+    "0x3BD00"
+   ],
+   "fnv": "0xE2B8F0F4D0B8C14F",
+   "sha256": "ac7054aa2b2c20e5dd2b3b4e8e22a7f5d9d6311b9a9f97cde14a60645ada468a"
+  },
+  {
+   "name": "jq_01A5EE80",
+   "ea": "0x01A5EE80",
+   "size": 15472,
+   "lsas": [
+    "0x07C00",
+    "0x3B380"
+   ],
+   "fnv": "0xBBA8148534C86CD6",
+   "sha256": "a5084bdacd830d051b3ab2c5973fba140be5782247e6f781b8861f4a53c9e333"
+  },
+  {
+   "name": "jq_01A62B00",
+   "ea": "0x01A62B00",
+   "size": 28048,
+   "lsas": [
+    "0x07C00",
+    "0x38200"
+   ],
+   "fnv": "0x4ED651F35E7FCB50",
+   "sha256": "c4f021e73c7b31f636089163c931ec278a3558b705c403b39ab5fb0a8a3f17ff"
+  },
+  {
+   "name": "jq_01A69900",
+   "ea": "0x01A69900",
+   "size": 26768,
+   "lsas": [
+    "0x07C00",
+    "0x38700"
+   ],
+   "fnv": "0x95E1C8CC73C4AF3D",
+   "sha256": "f8a088077045134c85d6f05a3ebfb77de9b25dde2ee17d892d8096c094132fde"
+  },
+  {
+   "name": "jq_01A70200",
+   "ea": "0x01A70200",
+   "size": 27888,
+   "lsas": [
+    "0x07C00",
+    "0x38300"
+   ],
+   "fnv": "0x45EF86C6149C929C",
+   "sha256": "21f05db316dc595f24f49d090eff058a345cf5135a4bd0877b0d372d07763f8f"
+  },
+  {
+   "name": "jq_01A76F00",
+   "ea": "0x01A76F00",
+   "size": 18416,
+   "lsas": [
+    "0x07C00",
+    "0x3A800"
+   ],
+   "fnv": "0x0F82FA06CFABBEDD",
+   "sha256": "41e809164a8d4e793ae29314e5b3c02751409d24a168a89af90a2d832d5d477c"
+  },
+  {
+   "name": "jq_01A7B700",
+   "ea": "0x01A7B700",
+   "size": 14448,
+   "lsas": [
+    "0x07C00",
+    "0x3B780"
+   ],
+   "fnv": "0xD04AF8FB5DFED25E",
+   "sha256": "57c93e51c1cee391d78835ed8856ea00f01d2c4b69a3e01a482274aa10133e30"
+  },
+  {
+   "name": "jq_01A7EF80",
+   "ea": "0x01A7EF80",
+   "size": 12912,
+   "lsas": [
+    "0x07C00",
+    "0x3BD80"
+   ],
+   "fnv": "0x1160AD68AD5FD259",
+   "sha256": "22314b52df0f17cc8ec4f097f2257a52bf59cf6e24aa93d0066338ad5d947097"
+  },
+  {
+   "name": "jq_01A82200",
+   "ea": "0x01A82200",
+   "size": 13040,
+   "lsas": [
+    "0x07C00",
+    "0x3BD00"
+   ],
+   "fnv": "0x901F3A78D4B28719",
+   "sha256": "7d743e244cdda336ef014f344f1cd03946ceddbf01836bebceb7153c208dc4a3"
+  },
+  {
+   "name": "jq_01A85500",
+   "ea": "0x01A85500",
+   "size": 22128,
+   "lsas": [
+    "0x07C00",
+    "0x39980"
+   ],
+   "fnv": "0x5A8821FA390D1EE3",
+   "sha256": "c18e1c97dbf8846e3042bae33d9d6e9ca4641b41af643ef1ccd0e5503d54ffb2"
+  },
+  {
+   "name": "jq_01A8AB80",
+   "ea": "0x01A8AB80",
+   "size": 13920,
+   "lsas": [
+    "0x07C00",
+    "0x3B980"
+   ],
+   "fnv": "0x0982C3F2359B4239",
+   "sha256": "5035180d4016cfa3bcd78555f1a1364f0f0f40bd01b8380d9ba17d89a8868ddb"
+  },
+  {
+   "name": "jq_01A8E200",
+   "ea": "0x01A8E200",
+   "size": 13280,
+   "lsas": [
+    "0x07C00",
+    "0x3BC00"
+   ],
+   "fnv": "0x612BD7FE4961140F",
+   "sha256": "d7ef34976fac10a02b056bae82d437564a173633faec3cfcf4d48275b1e7b30e"
+  },
+  {
+   "name": "jq_01A91600",
+   "ea": "0x01A91600",
+   "size": 16496,
+   "lsas": [
+    "0x07C00",
+    "0x3AF80"
+   ],
+   "fnv": "0x83F3C04BAA2EA060",
+   "sha256": "bcee162c104e825eb0e4cc543089b8c5459f80a6dbba11c3b228a33f00566c5e"
+  },
+  {
+   "name": "jq_01A95680",
+   "ea": "0x01A95680",
+   "size": 30704,
+   "lsas": [
+    "0x07C00",
+    "0x37800"
+   ],
+   "fnv": "0x1017587B75819381",
+   "sha256": "7aae0e08700ae3031eeb1602f9921d011618070059465d29837dd7b25af21cf4"
+  },
+  {
+   "name": "jq_01A9CE80",
+   "ea": "0x01A9CE80",
+   "size": 15456,
+   "lsas": [
+    "0x07C00",
+    "0x3B380"
+   ],
+   "fnv": "0xD38AA97702B38D6F",
+   "sha256": "f50be60dc8a9e7161e2795cfcc9c7c34189376b90198861867502932d8036110"
+  },
+  {
+   "name": "jq_01AA0B00",
+   "ea": "0x01AA0B00",
+   "size": 12000,
+   "lsas": [
+    "0x07C00",
+    "0x3C100"
+   ],
+   "fnv": "0xEC3469E2D6F633D6",
+   "sha256": "26569b63145a758c51f4349f68d70d94ea8364b589324689c874e5d143c20fea"
+  },
+  {
+   "name": "jq_01AA3A00",
+   "ea": "0x01AA3A00",
+   "size": 13536,
+   "lsas": [
+    "0x07C00",
+    "0x3BB00"
+   ],
+   "fnv": "0x8B9567821525D0D8",
+   "sha256": "486da3a3389b9102b7aa69d6f01ad96656d82431c62207ed51af513611da9777"
+  },
+  {
+   "name": "jq_01AA6F00",
+   "ea": "0x01AA6F00",
+   "size": 12000,
+   "lsas": [
+    "0x07C00",
+    "0x3C100"
+   ],
+   "fnv": "0x113141CA62E7B85B",
+   "sha256": "d2f63860d0b14f48518beccf36836920f73fd7efb889694d7804c58b9d8a08a9"
+  },
+  {
+   "name": "jq_01AA9E00",
+   "ea": "0x01AA9E00",
+   "size": 29680,
+   "lsas": [
+    "0x07C00",
+    "0x37C00"
+   ],
+   "fnv": "0xA3AAACEC7F997FDB",
+   "sha256": "9730a49e5fd342897c618903f01ae4b3da41ec064b15452f3bc9b73af2c136fb"
+  },
+  {
+   "name": "fmod_codec_raw",
+   "ea": "0x01AD5680",
+   "size": 11728,
+   "lsas": [
+    "0x19380"
+   ],
+   "entry_off": "0x1C8",
+   "extra_offs": [
+    "0x380",
+    "0x440"
+   ],
+   "fnv": "0x3A83E59260A96998",
+   "sha256": "7f763bd5691cc2030f6fb0590844abd5a28f7ecf3ed2942f8cf799f979e8b1d4"
+  },
+  {
+   "name": "fmod_dsp_compressor",
+   "ea": "0x01ADBC80",
+   "size": 2144,
+   "lsas": [
+    "0x14800"
+   ],
+   "entry_off": "0x48",
+   "extra_offs": [
+    "0x718"
+   ],
+   "fnv": "0xDFF8D9C37D531A1B",
+   "sha256": "b60a40beeb5155148df42b97d476f8a6e7af892e8dfe75da2b1ad825e0542e0f"
+  },
+  {
+   "name": "fmod_dsp_distortion",
+   "ea": "0x01AE0800",
+   "size": 1920,
+   "lsas": [
+    "0x147A0"
+   ],
+   "entry_off": "0x48",
+   "extra_offs": [
+    "0x640"
+   ],
+   "fnv": "0x4B986E2765A1E966",
+   "sha256": "09515c97ec00e11ba61a86584d3d112bc16947d9173df7d3521e83ae2b390377"
+  },
+  {
+   "name": "fmod_dsp_echo",
+   "ea": "0x01AE1400",
+   "size": 5120,
+   "lsas": [
+    "0x148A0"
+   ],
+   "entry_off": "0x48",
+   "extra_offs": [
+    "0x1240"
+   ],
+   "fnv": "0xA2F9D17519437F96",
+   "sha256": "2b3674711766b499aacaaf85df0154e431b5c17b6c8a96c5d464fab34534e47b"
+  },
+  {
+   "name": "fmod_dsp_flange",
+   "ea": "0x01AE2C80",
+   "size": 1968,
+   "lsas": [
+    "0x1C410"
+   ],
+   "entry_off": "0x48",
+   "extra_offs": [
+    "0x670"
+   ],
+   "fnv": "0x94ADEF1B3D8958BE",
+   "sha256": "81f22a0cb03669897f9837efa18bf85afeae46445421e143e592eba51a574667"
+  },
+  {
+   "name": "fmod_dsp_highpass",
+   "ea": "0x01AE3900",
+   "size": 6304,
+   "lsas": [
+    "0x14940"
+   ],
+   "entry_off": "0x48",
+   "extra_offs": [
+    "0x1748"
+   ],
+   "fnv": "0x2BC01C53294B2CC1",
+   "sha256": "a054b684c11b1cb93372515b7b95dc6db1a0dfc1cfbb9ce61e9cc36bc59cd031"
+  },
+  {
+   "name": "fmod_dsp_lowpass_s",
+   "ea": "0x01AEAE00",
+   "size": 4416,
+   "lsas": [
+    "0x14820"
+   ],
+   "entry_off": "0x48",
+   "extra_offs": [
+    "0xF68"
+   ],
+   "fnv": "0xAF26AC16A6C8F00E",
+   "sha256": "40581fc66fd2ef65cc0ac058c76b6bab39a9597ed0e589204d441795b5b14e59"
+  },
+  {
+   "name": "fmod_dsp_parameq",
+   "ea": "0x01AEDA00",
+   "size": 5152,
+   "lsas": [
+    "0x148C0"
+   ],
+   "entry_off": "0x48",
+   "extra_offs": [
+    "0x1270"
+   ],
+   "fnv": "0xC2CE33AF5D19377F",
+   "sha256": "49e58c0a92cd425e3220a1f56228b1241f2231bd2ea4106092cc2ed5723dfba0"
+  }
+ ],
+ "jc_jobs": [
+  {
+   "name": "jc_01A21F00",
+   "ea": "0x01A21F00",
+   "size": 13920,
+   "base": "0x00000",
+   "fnv": "0x255C47805001274E",
+   "sha256": "289bfa78fda7678c94c9268308172b9bbb17a2114357581441942b40a9d0c05a"
+  }
+ ]
+}

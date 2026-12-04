@@ -1,0 +1,47 @@
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index 38d5999..5c716d7 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -214,12 +214,33 @@ static int fd_alloc_dir(DIR* d)
+ }
+ 
+ /* ---- handlers ---- */
++/* PS3_FS_HIDE=<substring>[,<substring>...]: paths containing one of these report
++ * ENOENT from cellFsOpen and cellFsStat, as if the file were not on the disc.
++ * Armored Core V's DLC check loads sound/acv_dlc_stationary.fev through FMOD,
++ * whose SPU mixer does not run in this runtime; the loader then waits for the
++ * mixer forever behind FMOD's lock and the boot never leaves its loading screen.
++ * Hiding that one bank lets the title skip it and reach its menus. */
++static int fs_hidden(const char* gpath)
++{
++    static int n = -1; static char pat[8][128];
++    if (n < 0) { n = 0; const char* e = getenv("PS3_FS_HIDE");
++        while (e && *e && n < 8) { const char* c = strchr(e, ','); size_t len = c ? (size_t)(c - e) : strlen(e);
++            if (len && len < sizeof pat[0]) { memcpy(pat[n], e, len); pat[n][len] = 0; n++; }
++            e = c ? c + 1 : e + len; } }
++    for (int i = 0; i < n; i++) if (strstr(gpath, pat[i])) return 1;
++    return 0;
++}
++
+ static void cellFsOpen(ppu_context* ctx)
+ {
+     char gpath[1024], hpath[1100];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     uint32_t flags  = (uint32_t)ctx->gpr[4];
+     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
++    if (fs_hidden(gpath)) {
++        fprintf(stderr, "[fs] open '%s' -> ENOENT (PS3_FS_HIDE)\n", gpath);
++        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
++    }
+     host_path(hpath, sizeof hpath, gpath);
+ 
+     /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
+@@ -639,7 +660,7 @@ static void cellFsStat(ppu_context* ctx)
+     uint32_t sb = (uint32_t)ctx->gpr[4];
+     host_path(hpath, sizeof hpath, gpath);
+     struct stat st;
+-    if (stat(hpath, &st) != 0) {
++    if (fs_hidden(gpath) || stat(hpath, &st) != 0) {
+         if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
+         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
+     }

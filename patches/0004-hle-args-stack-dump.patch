@@ -1,0 +1,15 @@
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index 612fd7bf..ad674617 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -519,6 +519,10 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+                   nid, (uint32_t)ctx->gpr[2], (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5],
+                   (uint32_t)ctx->gpr[6], (uint32_t)ctx->gpr[7], (uint32_t)ctx->gpr[8],
+                   (uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[10], (uint32_t)ctx->lr);
++          { extern uint8_t* vm_base; uint32_t sp=(uint32_t)ctx->gpr[1];
++            fprintf(stderr, "[hle-args]   stack args (sp=0x%08X) +0x70..+0x9C:", sp);
++            for (uint32_t o=0x70; o<0xA0; o+=4) fprintf(stderr, " %02X%02X%02X%02X", vm_base[sp+o],vm_base[sp+o+1],vm_base[sp+o+2],vm_base[sp+o+3]);
++            fprintf(stderr, "\n"); }
+       } }
+ 
+     /* sys_process_exit (abort path): dump the guest back-chain so we see WHO aborted.

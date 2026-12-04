@@ -1,0 +1,434 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 06da3bf..62aae36 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -1933,9 +1933,21 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+     int shadow_primed = 0;
+     int watch = getenv("SPURS_KERN_WATCH") ? 1 : 0;
+     int changes_logged = 0;
++    int prof = getenv("SPURS_PROF") ? 1 : 0;
++    uint64_t prof_us[16] = {0};
++    uint64_t prof_cnt[16] = {0};
++    uint64_t prof_sleeps = 0;
++    uint64_t prof_t0 = 0;
++    if (prof) {
++#ifndef _WIN32
++        struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
++        prof_t0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++#endif
++    }
+ 
+     for (;;) {
+         Sleep(1);
++        if (prof) prof_sleeps++;
+         u32 ea = si->ea;
+         if (!ea || s_pm_off) continue;
+ 
+@@ -2077,6 +2089,13 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+               if (s_fs > 0) maxcont = (u8)(s_fs > 6 ? 6 : s_fs); }
+             *(vm_base + ea + SPURS_WKL_CURCONT + wid) = maxcont;
+             {
++                uint64_t _dt0 = 0;
++                if (prof) {
++#ifndef _WIN32
++                    struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
++                    _dt0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++#endif
++                }
+                 const uint8_t* pm = (const uint8_t*)vm_base + (uint32_t)(uintptr_t)s_workloads[wid].pm;
+                 uint32_t sz = s_workloads[wid].sizePm;
+                 if (maxcont <= 1) {
+@@ -2101,6 +2120,14 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                         for (unsigned k = 0; k < nth; k++) CloseHandle(th[k]);
+                     }
+                 }
++                if (prof) {
++#ifndef _WIN32
++                    struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
++                    uint64_t _dt1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++                    prof_us[wid] += (_dt1 - _dt0);
++                    prof_cnt[wid]++;
++#endif
++                }
+             }
+             *(vm_base + ea + SPURS_WKL_CURCONT + wid) = 0;
+             /* "Found work" heuristic: a module that did something polls the
+@@ -2111,6 +2138,30 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+             else s_idle[wid] = 0;
+             }
+         }
++        if (prof) {
++#ifndef _WIN32
++            struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
++            uint64_t _now = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++            if (_now - prof_t0 >= 2000000ull) {
++                uint64_t tot_us = 0;
++                for (u32 w = 0; w < 16; w++) tot_us += prof_us[w];
++                fprintf(stderr, "[SPURS-PROF] \"%s\" win=%.1fms sleeps=%llu busy=%.1fms |",
++                        si->prefix, (double)(_now - prof_t0) / 1000.0,
++                        (unsigned long long)prof_sleeps, (double)tot_us / 1000.0);
++                for (u32 w = 0; w < 16; w++) {
++                    if (prof_cnt[w]) {
++                        fprintf(stderr, " w%u:%llu/%.1fms", w,
++                                (unsigned long long)prof_cnt[w], (double)prof_us[w] / 1000.0);
++                    }
++                    prof_us[w] = 0; prof_cnt[w] = 0;
++                }
++                fprintf(stderr, "\n");
++                fflush(stderr);
++                prof_sleeps = 0;
++                prof_t0 = _now;
++            }
++#endif
++        }
+     }
+ }
+ 
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 0c956f3..5acc24c 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2491,6 +2491,17 @@ void spu_live_rejoin(const spu_context* ctx, uint32_t pc, uint64_t steps)
+  * table first: non-entry PCs (99.9% of interpreter steps) skip spu_live_code. */
+ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+ {
++    if (ctx) {
++        for (unsigned slot = 0; slot < 4; ++slot) {
++            if (ctx->resident_code[slot].image_id &&
++                lsa >= ctx->resident_code[slot].lsa &&
++                lsa - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
++                spu_lifted_fn rfn = (spu_lifted_fn)spu_lookup(lsa, ctx->resident_code[slot].image_id);
++                if (rfn) return rfn;
++                break;
++            }
++        }
++    }
+     spu_lifted_fn fn = (spu_lifted_fn)spu_lookup(lsa, ctx ? ctx->image_id : 0);
+     if (!fn) return NULL;
+     if (spu_live_code(ctx, lsa)) return NULL;
+@@ -2502,7 +2513,7 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+  * the image id its lifted functions were registered under. The MFC GET path
+  * marks that overlay resident in the streaming context; dispatch retries a
+  * primary-image miss against the resident overlay's registry. */
+-typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; uint32_t span; } spu_ovl_src;
++typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; uint32_t span; uint32_t req_lsa; } spu_ovl_src;
+ /* 6 FMOD codec/DSP overlays + up to 89 WWS job-code modules (all stream into
+  * the same job code buffer at LS 0x4000, dispatched by content signature). */
+ #define SPU_OVL_SRC_MAX 128
+@@ -2531,6 +2542,18 @@ void spu_overlay_register_region(uint32_t content_ea, uint32_t span, int image_i
+     if (!span || span > SPU_LS_SIZE || s_ovl_src_count >= SPU_OVL_SRC_MAX) return;
+     spu_overlay_register_source(content_ea, image_id);
+     s_ovl_src[s_ovl_src_count - 1].span = span;
++    s_ovl_src[s_ovl_src_count - 1].req_lsa = 0;
++}
++
++/* Same as spu_overlay_register_region, but only binds when the job/overlay is
++ * DMA'd to the exact local-store base `lsa` (libspurs_jq double-buffers the
++ * same job EA into Slot A at 0x7C00 and Slot B at 0x3F000 - size). */
++void spu_overlay_register_region_at(uint32_t content_ea, uint32_t lsa, uint32_t span, int image_id)
++{
++    if (!span || lsa + span > SPU_LS_SIZE || s_ovl_src_count >= SPU_OVL_SRC_MAX) return;
++    spu_overlay_register_source(content_ea, image_id);
++    s_ovl_src[s_ovl_src_count - 1].span = span;
++    s_ovl_src[s_ovl_src_count - 1].req_lsa = lsa;
+ }
+ 
+ /* Register one-way runtime entries that replace the guest call stack.
+@@ -2714,6 +2737,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+     }
+     for (int i = 0; i < s_ovl_src_count; i++) {
+         const spu_ovl_src* o = &s_ovl_src[i];
++        if (o->req_lsa && o->req_lsa != lsa) continue;
+         int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
+                              : (o->src_ea == ea);
+         if (hit) {
+@@ -3145,8 +3169,15 @@ static int spu_smc_microstep(spu_context* ctx)
+         ctx->pc = pc;
+         /* Stop at the drain's return point too: it sits mid-function, so it is
+          * no lifted entry, and a job's return would otherwise run on through
+-         * the caller's code (GH3's song-freeze; see drain_ret_pc). */
+-        return spu_interp_run_until(ctx, pc, ctx->drain_ret_pc) ? 1 : 0;
++         * the caller's code (GH3's song-freeze; see drain_ret_pc). Like the
++         * spu_live_code fallback in spu_indirect_branch, queue the lifted
++         * rejoin target so a top-level SPU_DRAIN (depth 0) continues running
++         * instead of ending the policy run while still RUNNING. */
++        uint32_t ret = spu_interp_run_until(ctx, pc, ctx->drain_ret_pc);
++        if (ctx->status == SPU_STATUS_RUNNING &&
++            !(ctx->drain_ret_pc && ctx->pc == ctx->drain_ret_pc))
++            g_spu_trampoline_fn = spu_lifted_lookup(ctx, ctx->pc);
++        return (ret || ctx->status != SPU_STATUS_RUNNING) ? 1 : 0;
+     }
+     { static int _n = 0; if (_n < 4 && ++_n)
+         fprintf(stderr, "[spu-smc] microstep img=%d runaway (4096 steps from 0x%05X)\n",
+@@ -3369,10 +3400,25 @@ void spu_indirect_branch(spu_context* ctx)
+         if (!ti && !ctx->resident_task) ti = spu_taskset_task_image(ctx->pc);
+         if (ti) ctx->resident_task = ti;
+     }
+-    /* Do this before ANY registry hit: the raw PM lift includes zero-filled
+-     * job staging space. Interpret in-place, preserving LS, registers and LR
+-     * (notably the PM's 0x5838 return). The drain resumes ctx->pc on rejoin. */
+-    if (spu_live_code(ctx, ctx->pc)) {
++    /* Check registered resident streamed-code spans (e.g. lifted libspurs_jq
++     * job binaries) BEFORE falling back to spu_live_code interpretation. Only
++     * when the target matches a lifted entry in the owning span do we bypass
++     * the interpreter; an unseeded mid-function PC safely interprets and
++     * rejoins at the next lifted entry via spu_lifted_lookup(). */
++    spu_fn fn = NULL;
++    int code_owner = 0;
++    for (unsigned slot = 0; slot < 4; ++slot) {
++        if (ctx->resident_code[slot].image_id && ctx->pc >= ctx->resident_code[slot].lsa &&
++            ctx->pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
++            code_owner = ctx->resident_code[slot].image_id;
++            fn = spu_lookup(ctx->pc, code_owner);
++            break;
++        }
++    }
++    /* Do this before ANY base-image registry hit: the raw PM lift includes
++     * zero-filled job staging space. Interpret in-place, preserving LS,
++     * registers and LR (notably the PM's 0x5838 return). */
++    if (!(code_owner && fn) && spu_live_code(ctx, ctx->pc)) {
+         if (ctx->image_id == 4) {
+             if (spu_interp_call(ctx)) return;
+             /* Route unmatched rejoins through the return-aware drain first. */
+@@ -3393,16 +3439,6 @@ void spu_indirect_branch(spu_context* ctx)
+     /* The launched task owns the shared task-code region: resolve it there FIRST
+      * so a co-resident task at the same LS base cannot shadow it. (resident_task
+      * is 0 outside the region, so this only ever fires for genuine task code.) */
+-    spu_fn fn = NULL;
+-    int code_owner = 0;
+-    for (unsigned slot = 0; slot < 4; ++slot) {
+-        if (ctx->resident_code[slot].image_id && ctx->pc >= ctx->resident_code[slot].lsa &&
+-            ctx->pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
+-            code_owner = ctx->resident_code[slot].image_id;
+-            fn = spu_lookup(ctx->pc, code_owner);
+-            break;
+-        }
+-    }
+     if (!code_owner && ctx->resident_task)
+         fn = spu_lookup(ctx->pc, ctx->resident_task);
+     /* Resident overlay next: streamed code overwrote that LS range, so its lift
+diff --git a/runtime/spu/spu_dispatch_mt.c b/runtime/spu/spu_dispatch_mt.c
+index 02e4369..1696d1d 100644
+--- a/runtime/spu/spu_dispatch_mt.c
++++ b/runtime/spu/spu_dispatch_mt.c
+@@ -56,11 +56,22 @@ void spu_indirect_branch_mt(spu_context* ctx)
+                   || pc == SPURS_TASKSET_PM_SYSCALL_LS
+                   || ctx->image_id == SPU_RESOLVER_ONLY_IMAGE_ID;
+     if (!special) {
+-        /* Resident overlay first (mirrors the full resolver): streamed plugin
+-         * code owns its LS range; base-image entries at the same address are
+-         * stale bytes and must lose. */
+-        spu_dispatch_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
+-        if (!fn) fn = spu_lookup(pc, ctx->image_id);
++        /* Resident code spans first, then overlay, then base image. */
++        spu_dispatch_fn fn = 0;
++        int owned = 0;
++        for (unsigned slot = 0; slot < 4; ++slot) {
++            if (ctx->resident_code[slot].image_id &&
++                pc >= ctx->resident_code[slot].lsa &&
++                pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
++                owned = 1;
++                fn = spu_lookup(pc, ctx->resident_code[slot].image_id);
++                break;
++            }
++        }
++        if (!owned && !spu_jq_live_code(ctx, pc)) {
++            if (ctx->resident_ovl) fn = spu_lookup(pc, ctx->resident_ovl);
++            if (!fn) fn = spu_lookup(pc, ctx->image_id);
++        }
+         if (fn) {
+             ctx->pc = pc;
+             __attribute__((musttail)) return fn(ctx);
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 50da0b1..07f2ca0 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -644,9 +644,22 @@ static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t ret
+         }
+         {
+             uint32_t pc = ctx->pc & SPU_LS_MASK;
+-            spu_drain_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
+-            if (!fn) fn = spu_lookup(pc, ctx->image_id);
+-            if (spu_live_code(ctx, pc)) fn = 0;
++            spu_drain_fn fn = 0;
++            int owned = 0;
++            for (unsigned slot = 0; slot < 4; ++slot) {
++                if (ctx->resident_code[slot].image_id &&
++                    pc >= ctx->resident_code[slot].lsa &&
++                    pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
++                    owned = 1;
++                    fn = spu_lookup(pc, ctx->resident_code[slot].image_id);
++                    break;
++                }
++            }
++            if (!owned) {
++                if (ctx->resident_ovl) fn = spu_lookup(pc, ctx->resident_ovl);
++                if (!fn) fn = spu_lookup(pc, ctx->image_id);
++                if (spu_live_code(ctx, pc)) fn = 0;
++            }
+             /* A `stop` the SPU does not resume from (spu_lifter.py: anything but
+              * a serviced lv2 code) ends its lifted function with a plain return:
+              * nothing queued, the pc left where the function began. At the top
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index 6df4f7d..7230bfd 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -9,6 +9,9 @@
+ #include "spu_helpers.h"
+ #include <stdio.h>
+ #include <stdlib.h>
++#ifndef _WIN32
++#include <time.h>
++#endif
+ 
+ /* Channel ABI (runtime/spu/spu_channels.c); the lifter emits these same protos
+  * into each generated spu_recomp.h — declared here to stay header-independent. */
+@@ -351,7 +354,7 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa) {
+     return spu_interp_run_until(ctx, start_lsa, 0);
+ }
+ 
+-uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
++static uint32_t spu_interp_run_until_impl(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa, uint64_t* steps_out) {
+     if (!__atomic_load_n(&s_op11_ready, __ATOMIC_ACQUIRE))
+         spu_init_op11_table();
+     ctx->pc = start_lsa & 0x3FFFC;
+@@ -395,7 +398,10 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+             if (ctx->policy_mode && (pc == 0x9C0u || pc == 0x9D0u)) {
+                 extern int spu_pm_kernel_service(spu_context*);
+                 if (spu_pm_kernel_service(ctx)) {
+-                    if (ctx->status != SPU_STATUS_RUNNING) return ctx->pc;
++                    if (ctx->status != SPU_STATUS_RUNNING) {
++                        if (steps_out) *steps_out = steps;
++                        return ctx->pc;
++                    }
+                     branched = 1;
+                     continue;
+                 }
+@@ -415,6 +421,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+                 spu_live_rejoin(ctx, pc, steps);
+             g_spu_interp_steps = steps;
+             g_spu_interp_last_pc = pc;
++            if (steps_out) *steps_out = steps;
+             return pc;
+         }
+ 
+@@ -467,11 +474,93 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+                     ctx->stop_code, ctx->pc, (unsigned long long)steps, rn);
+                 for(int k=rn;k>0;k--) fprintf(stderr," %05X", ring[(rc-k)&63]);
+                 fprintf(stderr,"\n"); fflush(stderr); _tr--; }
++            if (steps_out) *steps_out = steps;
+             return ctx->stop_code;
+         }
+     }
+ }
+ 
++uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
++    static int s_prof = -1;
++    if (s_prof < 0) s_prof = getenv("SPURS_PROF") ? 1 : 0;
++    if (!s_prof) return spu_interp_run_until_impl(ctx, start_lsa, stop_lsa, NULL);
++#ifndef _WIN32
++    uint32_t job_pc = start_lsa & 0x3FFFCu;
++    uint32_t job_sig = 0;
++    if (ctx->image_id == 100 && job_pc == 0x5A50u) {
++        job_pc = ctx->gpr[80]._u32[0] & 0x3FFFCu;
++        const uint8_t* jb = ctx->ls + job_pc;
++        uint32_t h = 2166136261u;
++        for (int k = 0; k < 64 && job_pc + (uint32_t)k < SPU_LS_SIZE; k++) {
++            h ^= jb[k]; h *= 16777619u;
++        }
++        job_sig = h;
++    }
++    struct timespec t0, t1;
++    clock_gettime(CLOCK_MONOTONIC, &t0);
++    uint64_t steps = 0;
++    uint32_t ret = spu_interp_run_until_impl(ctx, start_lsa, stop_lsa, &steps);
++    clock_gettime(CLOCK_MONOTONIC, &t1);
++    uint64_t now_us = (uint64_t)t1.tv_sec * 1000000ull + (uint64_t)t1.tv_nsec / 1000ull;
++    uint64_t dt_us = now_us - ((uint64_t)t0.tv_sec * 1000000ull + (uint64_t)t0.tv_nsec / 1000ull);
++    enum { PROF_SLOTS = 64 };
++    static struct { int img; uint32_t pc, sig; uint64_t calls, steps, us; int logged; } s_p[PROF_SLOTS];
++    static volatile int s_lock = 0;
++    static uint64_t s_win0 = 0;
++    while (__atomic_test_and_set(&s_lock, __ATOMIC_ACQUIRE)) {}
++    if (!s_win0) s_win0 = now_us;
++    int img = ctx->image_id;
++    uint32_t pc = job_pc;
++    int slot = -1;
++    for (int i = 0; i < PROF_SLOTS; i++) {
++        if (s_p[i].calls && s_p[i].img == img && s_p[i].pc == pc && s_p[i].sig == job_sig) { slot = i; break; }
++        if (!s_p[i].calls && slot < 0) slot = i;
++    }
++    if (slot < 0) slot = PROF_SLOTS - 1;
++    if (!s_p[slot].calls) {
++        s_p[slot].img = img; s_p[slot].pc = pc; s_p[slot].sig = job_sig;
++        if (img == 100 && !s_p[slot].logged) {
++            s_p[slot].logged = 1;
++            const uint8_t* jb = ctx->ls + pc;
++            fprintf(stderr, "[JQ-JOB] entry=0x%05X sig=%08X bytes=%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X\n",
++                    pc, job_sig,
++                    jb[0],jb[1],jb[2],jb[3],jb[4],jb[5],jb[6],jb[7],
++                    jb[8],jb[9],jb[10],jb[11],jb[12],jb[13],jb[14],jb[15]);
++            fflush(stderr);
++        }
++    }
++    s_p[slot].calls++;
++    s_p[slot].steps += steps;
++    s_p[slot].us += dt_us;
++    if (now_us - s_win0 >= 2000000ull) {
++        uint64_t tot_s = 0, tot_u = 0, tot_c = 0;
++        for (int i = 0; i < PROF_SLOTS; i++) {
++            tot_c += s_p[i].calls; tot_s += s_p[i].steps; tot_u += s_p[i].us;
++        }
++        fprintf(stderr, "[SPU-INTERP-PROF] win=%.1fms total=%llu calls, %.2fM steps, %.1fms |",
++                (double)(now_us - s_win0) / 1000.0,
++                (unsigned long long)tot_c, (double)tot_s / 1e6, (double)tot_u / 1000.0);
++        for (int i = 0; i < PROF_SLOTS; i++) {
++            if (s_p[i].us >= 10000ull || s_p[i].steps >= 200000ull) {
++                fprintf(stderr, " img=%d@0x%X#%08X:%llu/%.2fM/%.1fms",
++                        s_p[i].img, s_p[i].pc, s_p[i].sig,
++                        (unsigned long long)s_p[i].calls,
++                        (double)s_p[i].steps / 1e6,
++                        (double)s_p[i].us / 1000.0);
++            }
++            s_p[i].calls = s_p[i].steps = s_p[i].us = 0;
++        }
++        fprintf(stderr, "\n");
++        fflush(stderr);
++        s_win0 = now_us;
++    }
++    __atomic_clear(&s_lock, __ATOMIC_RELEASE);
++    return ret;
++#else
++    return spu_interp_run_until_impl(ctx, start_lsa, stop_lsa, NULL);
++#endif
++}
++
+ void spu_dispatch(spu_context* ctx, uint32_t target) {
+     for (;;) {
+         target &= 0x3FFFC;
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index bc5ac4d..8309996 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -118,8 +118,19 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     if (first && image_id == 100) {
+         const char* e = getenv("SPURS_JQ_INTERP_JOBS");
+         ctx->jq_interp_jobs = !e || strcmp(e, "0") != 0;
+-        ctx->jq_pm_size = pm_size < sizeof(ctx->jq_pm_original)
+-                        ? pm_size : sizeof(ctx->jq_pm_original);
++        /* Sony's libspurs_jq passes only the first 16 KB in AddWorkload
++         * (pm_size=0x4000) and stores the full PM size (e.g. 0x7B00 = 31488)
++         * in wkl_data >> 32, then DMAs its own second half from pm_ea+0x4000
++         * to LS 0x4A00. Snapshot the full PM so its lifted second half
++         * (0x4A00..0x7BFC, incl. job trampolines 0x5670/0x5A50) runs natively
++         * instead of dropping into the interpreter on every job dispatch. */
++        uint32_t snap_sz = pm_size;
++        uint32_t full_sz = (uint32_t)(wkl_data >> 32);
++        if (getenv("SPURS_PM_SONY_ABI") && full_sz > snap_sz &&
++            full_sz <= sizeof(ctx->jq_pm_original))
++            snap_sz = full_sz;
++        ctx->jq_pm_size = snap_sz < sizeof(ctx->jq_pm_original)
++                        ? snap_sz : sizeof(ctx->jq_pm_original);
+         memcpy(ctx->jq_pm_original, pm_host, ctx->jq_pm_size);
+     }
+ 

@@ -1,0 +1,466 @@
+diff --git a/runtime/spu/gen_live_stubs.py b/runtime/spu/gen_live_stubs.py
+new file mode 100644
+index 00000000..d2127abc
+--- /dev/null
++++ b/runtime/spu/gen_live_stubs.py
+@@ -0,0 +1,20 @@
++#!/usr/bin/env python3
++"""Refresh empty/stop-only lift metadata; reads lifts, writes only the output header.
++Usage: python3 gen_live_stubs.py LIFT_DIRECTORY OUTPUT_HEADER
++"""
++from pathlib import Path
++import re
++import sys
++lifts=Path(sys.argv[1])
++output=Path(sys.argv[2])
++# Map function prefixes to ids from generated registries, without modifying them.
++ids={}
++for p in lifts.glob('*.c'):
++ for i,prefix in re.findall(r'spu_begin_image\((\d+)\);\s*(\w+)_spu_recomp_register\(',p.read_text()): ids[prefix]=int(i)
++entries=[]
++for p in lifts.glob('*/spu_recomp.c'):
++ for name,body in re.findall(r'void (\w+_spu_func_[0-9A-Fa-f]+)\(spu_context\* ctx\) \{(.*?)\n\}',p.read_text(),re.S):
++  prefix,pc=name.rsplit('_spu_func_',1)
++  if prefix not in ids: continue
++  if not body.strip() or re.fullmatch(r'\s*ctx->stop_code = .*?; ctx->status = SPU_STATUS_STOPPED_BY_STOP; spu_stop\(ctx\); return;\s*',body): entries.append((ids[prefix],int(pc,16),bool(body.strip())))
++output.write_text('/* Generated from this title\'s lifted function bodies. Empty / stop-only.\n * Regenerate when replacing the lifted images; no guest data is embedded. */\nstatic const struct { int image; uint32_t pc; int stop; } spu_live_stubs[] = {\n'+''.join(f'    {{{i}, 0x{pc:05X}, {int(stop)}}},\n' for i,pc,stop in sorted(set(entries)))+'};\n')
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index c582652d..eed00ffe 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1,3 +1,4 @@
++#include <stdatomic.h>
+ /*
+  * ps3recomp - SPU channel + indirect-branch runtime glue
+  *
+@@ -2349,13 +2350,92 @@ int spu_have_function(uint32_t addr)
+     return spu_image_of_function(addr) >= 0;
+ }
+ 
++#include "spu_live_stubs.h"
++/* Immutable snapshots are published under this lock and retained for process
++ * lifetime. The hot comparison never races with publication or destruction. */
++static atomic_flag live_lock = ATOMIC_FLAG_INIT;
++static struct { int image; uint8_t bytes[SPU_LS_SIZE]; } live_images[128];
++static unsigned live_count;
++static void live_acquire(void) { while (atomic_flag_test_and_set(&live_lock)) {} }
++static void live_release(void) { atomic_flag_clear(&live_lock); }
++void spu_live_capture(int image, const uint8_t* ls)
++{
++    if (image <= 0) return;
++    live_acquire();
++    for (unsigned i = 0; i < live_count; ++i)
++        if (live_images[i].image == image) { live_release(); return; }
++    if (live_count < 128) {
++        live_images[live_count].image = image;
++        memcpy(live_images[live_count++].bytes, ls, SPU_LS_SIZE);
++    }
++    live_release();
++}
++static struct { int image; uint32_t pc; } live_seen[2][64];
++static unsigned live_seen_count[2];
++static int live_report(int kind, int image, uint32_t pc)
++{
++    for (unsigned i = 0; i < live_seen_count[kind]; ++i)
++        if (live_seen[kind][i].image == image && live_seen[kind][i].pc == pc) return 0;
++    if (live_seen_count[kind] == 64) return 0;
++    unsigned i = live_seen_count[kind]++;
++    live_seen[kind][i].image = image; live_seen[kind][i].pc = pc;
++    return 1;
++}
++int spu_live_code(const spu_context* ctx, uint32_t pc)
++{
++    if (!ctx) return 0;
++    /* Image 100 belongs exclusively to the original JobQueue policy. Neither
++     * generic snapshots/stubs nor SPU_LIVE_CODE may override its decision. */
++    if (ctx->image_id == 100) return spu_jq_live_code(ctx, pc);
++    const char* e = getenv("SPU_LIVE_CODE");
++    if ((e && !strcmp(e, "0")) || pc > SPU_LS_SIZE - 16) return 0;
++    unsigned diff = 0;
++    int known = 0, stub = 0;
++    live_acquire();
++    for (unsigned i = 0; i < live_count; ++i) {
++        if (live_images[i].image != ctx->image_id) continue;
++        known = 1;
++        for (unsigned b = 0; b < 16; ++b)
++            diff += ctx->ls[pc+b] != live_images[i].bytes[pc+b];
++        break;
++    }
++    if (known) for (unsigned i = 0; i < sizeof(spu_live_stubs)/sizeof(spu_live_stubs[0]); ++i)
++        if (spu_live_stubs[i].image == ctx->image_id && spu_live_stubs[i].pc == pc) {
++            stub = spu_live_stubs[i].stop ? 2 : 1; break;
++        }
++    int live = known && (diff || stub);
++    live_release();
++    return live;
++}
++void spu_live_entry(const spu_context* ctx, uint32_t pc)
++{
++    live_acquire();
++    if (live_report(0, ctx->image_id, pc)) {
++        if (ctx->image_id == 100)
++            fprintf(stderr, "[spu] img=100 interpreting runtime-loaded job code at 0x%05X (%u bytes differ)\n",
++                    pc, spu_jq_job_diff(ctx, pc));
++        else
++            fprintf(stderr, "[spu] img=%d interpreting runtime-loaded code at 0x%05X\n",
++                    ctx->image_id, pc);
++    }
++    live_release();
++}
++void spu_live_rejoin(const spu_context* ctx, uint32_t pc, uint64_t steps)
++{
++    live_acquire();
++    if (live_report(1, ctx->image_id, pc))
++        fprintf(stderr, "[spu] img=%d rejoin lifted code at 0x%05X after %llu steps\n",
++                ctx->image_id, pc, (unsigned long long)steps);
++    live_release();
++}
++
+ /* The pure interpreter's fast-path "is this LSA already lifted?" probe
+  * (spu_interp.c, rejoin path). It IS the registry lookup, so overlay eviction and
+  * self-modifying-code invalidation are honored automatically. Lived in
+  * spu_fn_registry.c before the registry was consolidated into this TU. */
+ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+ {
+-    if (spu_jq_live_code(ctx, lsa)) return NULL;
++    if (spu_live_code(ctx, lsa)) return NULL;
+     return (spu_lifted_fn)spu_lookup(lsa, ctx ? ctx->image_id : 0);
+ }
+ 
+@@ -3232,11 +3312,15 @@ void spu_indirect_branch(spu_context* ctx)
+     /* Do this before ANY registry hit: the raw PM lift includes zero-filled
+      * job staging space. Interpret in-place, preserving LS, registers and LR
+      * (notably the PM's 0x5838 return). The drain resumes ctx->pc on rejoin. */
+-    if (spu_jq_live_code(ctx, ctx->pc)) {
+-        fprintf(stderr, "[spu] img=100 interpreting runtime-loaded job code at "
+-                        "0x%05X (%u bytes differ)\n",
+-                ctx->pc, spu_jq_job_diff(ctx, ctx->pc));
+-        spu_interp_run(ctx, ctx->pc);
++    if (spu_live_code(ctx, ctx->pc)) {
++        spu_interp_run_until(ctx, ctx->pc, ctx->drain_ret_pc);
++        /* Interpretation returns at an exact lifted entry, but does not queue
++         * it. A top-level SPU_DRAIN only consumes queued transfers: without
++         * this handoff the policy run ends here while still RUNNING. Nested
++         * drains must instead return to their caller at drain_ret_pc. */
++        if (ctx->status == SPU_STATUS_RUNNING &&
++            !(ctx->drain_ret_pc && ctx->pc == ctx->drain_ret_pc))
++            g_spu_trampoline_fn = spu_lifted_lookup(ctx, ctx->pc);
+         return;
+     }
+     /* The launched task owns the shared task-code region: resolve it there FIRST
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index b382b353..0cf64b2a 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -446,6 +446,12 @@ static inline int spu_jq_live_code(const spu_context* ctx, uint32_t pc)
+     return !(original[0] | original[1] | original[2] | original[3]);
+ }
+ 
++/* Capture only pristine loader output, before task ABI writes or DMA. */
++void spu_live_capture(int image, const uint8_t* ls);
++int spu_live_code(const spu_context* ctx, uint32_t pc);
++void spu_live_entry(const spu_context* ctx, uint32_t pc);
++void spu_live_rejoin(const spu_context* ctx, uint32_t pc, uint64_t steps);
++
+ /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
+  * base) that the HLE kernel plants as exitToKernelAddr / selectWorkloadAddr in
+  * the SpursKernelContext. A policy module branching to them is performing a
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 39aad4f2..7f47be75 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -534,6 +534,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+             uint32_t pc = ctx->pc & SPU_LS_MASK;
+             spu_drain_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
+             if (!fn) fn = spu_lookup(pc, ctx->image_id);
++            if (spu_live_code(ctx, pc)) fn = 0;
+             /* A `stop` the SPU does not resume from (spu_lifter.py: anything but
+              * a serviced lv2 code) ends its lifted function with a plain return:
+              * nothing queued, the pc left where the function began. At the top
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index 8517c558..23484980 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -368,6 +368,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+     ctx->pc = start_lsa & 0x3FFFC;
+     ctx->status = SPU_STATUS_RUNNING;
+     uint64_t steps = 0;
++    if (spu_live_code(ctx, ctx->pc)) spu_live_entry(ctx, ctx->pc);
+     /* YDKJ_SPU_TRACE=N: log the last N PCs into a ring buffer and dump them when the
+      * interp halts -- shows the path to a branch-to-0 (the cri task/policy wall). */
+     static int _tr=-1; if(_tr<0){const char*e=getenv("YDKJ_SPU_TRACE");_tr=e?atoi(e):0;}
+@@ -410,7 +411,16 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
+          * another image's functions that happen to share an LS address. */
+         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
+-        if (ctx->image_id >= 0 && !spu_jq_live_code(ctx, ctx->pc) && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
++        if ((stop_lsa && ctx->pc == stop_lsa) ||
++            (ctx->image_id >= 0 && !spu_live_code(ctx, ctx->pc) &&
++             spu_lifted_lookup(ctx, ctx->pc))) {
++            if (!(stop_lsa && ctx->pc == stop_lsa))
++                spu_live_rejoin(ctx, ctx->pc, steps);
++            g_spu_interp_steps = steps;
++            g_spu_interp_last_pc = ctx->pc;
++            return ctx->pc;
++        }
++
+         g_spu_interp_last_pc = ctx->pc;
+         if (_g1>0) {
+             int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
+diff --git a/runtime/spu/spu_live_stubs.h b/runtime/spu/spu_live_stubs.h
+new file mode 100644
+index 00000000..3cc8b6ba
+--- /dev/null
++++ b/runtime/spu/spu_live_stubs.h
+@@ -0,0 +1,231 @@
++/* Generated from this title's lifted function bodies. Empty / stop-only.
++ * Regenerate when replacing the lifted images; no guest data is embedded. */
++static const struct { int image; uint32_t pc; int stop; } spu_live_stubs[] = {
++    {1, 0x04710, 1},
++    {1, 0x0574C, 1},
++    {1, 0x0585C, 1},
++    {1, 0x0C108, 1},
++    {1, 0x0C660, 1},
++    {1, 0x0C70C, 1},
++    {1, 0x0C860, 1},
++    {1, 0x0C890, 1},
++    {1, 0x0C910, 1},
++    {1, 0x0D19C, 1},
++    {1, 0x0D4B0, 1},
++    {1, 0x0D4F0, 1},
++    {1, 0x0D5E0, 1},
++    {2, 0x0554C, 1},
++    {2, 0x09234, 1},
++    {2, 0x1195C, 1},
++    {2, 0x12504, 1},
++    {2, 0x16490, 1},
++    {4, 0x030E4, 1},
++    {4, 0x05354, 1},
++    {4, 0x0535C, 1},
++    {4, 0x05494, 1},
++    {4, 0x0B6F4, 1},
++    {4, 0x0FC34, 1},
++    {4, 0x1022C, 1},
++    {4, 0x14078, 1},
++    {4, 0x14088, 1},
++    {4, 0x140C8, 1},
++    {4, 0x140D8, 1},
++    {4, 0x14140, 1},
++    {4, 0x144C8, 0},
++    {4, 0x14518, 0},
++    {4, 0x14520, 0},
++    {4, 0x14554, 0},
++    {4, 0x1456C, 0},
++    {4, 0x145BC, 0},
++    {4, 0x145C4, 0},
++    {4, 0x145F8, 0},
++    {4, 0x14610, 0},
++    {4, 0x14660, 0},
++    {4, 0x14668, 0},
++    {4, 0x1469C, 0},
++    {4, 0x146B4, 0},
++    {4, 0x14704, 0},
++    {4, 0x1470C, 0},
++    {4, 0x14740, 0},
++    {4, 0x14758, 0},
++    {4, 0x147A8, 0},
++    {4, 0x147B0, 0},
++    {4, 0x147E4, 0},
++    {4, 0x147FC, 0},
++    {4, 0x1484C, 0},
++    {4, 0x14854, 0},
++    {4, 0x14888, 0},
++    {4, 0x148A0, 0},
++    {4, 0x148F0, 0},
++    {4, 0x148F8, 0},
++    {4, 0x1492C, 0},
++    {4, 0x14944, 0},
++    {4, 0x14994, 0},
++    {4, 0x1499C, 0},
++    {4, 0x149D0, 0},
++    {4, 0x149E8, 0},
++    {4, 0x14A38, 0},
++    {4, 0x14A40, 0},
++    {4, 0x14A74, 0},
++    {4, 0x14A8C, 0},
++    {4, 0x14ADC, 0},
++    {4, 0x14AE4, 0},
++    {4, 0x14B18, 0},
++    {4, 0x14B30, 0},
++    {4, 0x14B80, 0},
++    {4, 0x14B88, 0},
++    {4, 0x14BD4, 0},
++    {4, 0x14C24, 0},
++    {4, 0x14C2C, 0},
++    {4, 0x14C60, 0},
++    {4, 0x14C78, 0},
++    {4, 0x14CC8, 0},
++    {4, 0x14CD0, 0},
++    {4, 0x14D04, 0},
++    {4, 0x14D1C, 0},
++    {4, 0x14D6C, 0},
++    {4, 0x14D74, 0},
++    {4, 0x14DA8, 0},
++    {4, 0x14DC0, 0},
++    {4, 0x14E10, 0},
++    {4, 0x14E18, 0},
++    {4, 0x14E4C, 0},
++    {4, 0x14E64, 0},
++    {4, 0x14EB4, 0},
++    {4, 0x14EBC, 0},
++    {4, 0x14EF0, 0},
++    {4, 0x14F08, 0},
++    {4, 0x14F58, 0},
++    {4, 0x14F60, 0},
++    {4, 0x14F94, 0},
++    {4, 0x14FAC, 0},
++    {4, 0x14FFC, 0},
++    {4, 0x15004, 0},
++    {4, 0x15038, 0},
++    {4, 0x15050, 0},
++    {4, 0x150A0, 0},
++    {4, 0x150A8, 0},
++    {4, 0x150DC, 0},
++    {4, 0x150F4, 0},
++    {4, 0x15144, 0},
++    {4, 0x1514C, 0},
++    {4, 0x15180, 0},
++    {4, 0x15198, 0},
++    {4, 0x151E8, 0},
++    {4, 0x151F0, 0},
++    {4, 0x15224, 0},
++    {4, 0x1523C, 0},
++    {4, 0x1528C, 0},
++    {4, 0x15294, 0},
++    {4, 0x152C8, 0},
++    {4, 0x152E0, 0},
++    {4, 0x15330, 0},
++    {4, 0x15338, 0},
++    {4, 0x1536C, 0},
++    {4, 0x15384, 0},
++    {4, 0x153B8, 0},
++    {4, 0x153C8, 0},
++    {4, 0x153D8, 0},
++    {4, 0x153E8, 0},
++    {4, 0x153F8, 0},
++    {4, 0x15408, 0},
++    {4, 0x15418, 0},
++    {4, 0x15428, 0},
++    {4, 0x15434, 0},
++    {4, 0x15440, 0},
++    {4, 0x1544C, 0},
++    {4, 0x15458, 0},
++    {4, 0x15464, 0},
++    {4, 0x15470, 0},
++    {4, 0x1547C, 0},
++    {4, 0x15488, 0},
++    {4, 0x15494, 0},
++    {4, 0x154A0, 0},
++    {4, 0x154AC, 0},
++    {4, 0x154B8, 0},
++    {4, 0x154C4, 0},
++    {4, 0x154D0, 0},
++    {4, 0x154DC, 0},
++    {4, 0x154E8, 0},
++    {4, 0x154F4, 0},
++    {4, 0x15500, 0},
++    {4, 0x1550C, 0},
++    {4, 0x15518, 0},
++    {4, 0x15524, 0},
++    {4, 0x15530, 0},
++    {4, 0x1553C, 0},
++    {4, 0x15548, 0},
++    {4, 0x15554, 0},
++    {4, 0x15560, 0},
++    {4, 0x1556C, 0},
++    {4, 0x15578, 0},
++    {4, 0x1558C, 0},
++    {5, 0x06B34, 1},
++    {5, 0x06D9C, 1},
++    {5, 0x0728C, 1},
++    {5, 0x0BC10, 1},
++    {5, 0x0C420, 1},
++    {5, 0x0C440, 1},
++    {5, 0x0C45C, 1},
++    {5, 0x0C460, 1},
++    {5, 0x0C474, 1},
++    {5, 0x0C480, 1},
++    {5, 0x0C488, 1},
++    {5, 0x0C8C4, 1},
++    {5, 0x0C8D8, 1},
++    {5, 0x0C8E8, 1},
++    {5, 0x0C950, 1},
++    {5, 0x0C960, 1},
++    {5, 0x0CAC0, 1},
++    {6, 0x001F0, 1},
++    {6, 0x007C4, 1},
++    {6, 0x0094C, 1},
++    {6, 0x009DC, 1},
++    {6, 0x00AAC, 1},
++    {6, 0x00ACC, 1},
++    {6, 0x00B24, 1},
++    {6, 0x0103C, 1},
++    {6, 0x01E14, 1},
++    {6, 0x01EEC, 1},
++    {6, 0x02024, 1},
++    {6, 0x0253C, 1},
++    {6, 0x02634, 1},
++    {6, 0x02ABC, 1},
++    {6, 0x02BD4, 1},
++    {6, 0x02D1C, 1},
++    {6, 0x032CC, 1},
++    {6, 0x033C4, 1},
++    {6, 0x03824, 1},
++    {6, 0x03954, 1},
++    {6, 0x063C0, 1},
++    {6, 0x064D0, 1},
++    {6, 0x065E0, 1},
++    {7, 0x02C60, 1},
++    {7, 0x02D70, 1},
++    {8, 0x02A50, 1},
++    {9, 0x007B0, 1},
++    {10, 0x03900, 1},
++    {11, 0x006D0, 1},
++    {12, 0x01350, 1},
++    {13, 0x00700, 1},
++    {14, 0x017E0, 1},
++    {15, 0x00D90, 1},
++    {16, 0x01290, 1},
++    {17, 0x026D0, 1},
++    {18, 0x01050, 1},
++    {19, 0x004A0, 1},
++    {20, 0x001AC, 1},
++    {21, 0x01300, 1},
++    {22, 0x033B0, 1},
++    {23, 0x02DA0, 1},
++    {24, 0x01880, 1},
++    {24, 0x01AE0, 1},
++    {100, 0x0230C, 1},
++    {100, 0x0624C, 1},
++    {100, 0x06500, 1},
++    {100, 0x06580, 1},
++    {100, 0x06AB4, 1},
++    {100, 0x07A00, 1},
++    {100, 0x07A10, 1},
++    {100, 0x07C00, 1},
++};
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index 964f0c6f..f9eb0a31 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -319,6 +319,7 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
+         return 0;
+     }
+ 
++    spu_live_capture(image_id, ls);
+     spu_count_run(image_id);
+     fprintf(stderr,
+         "[spu_workload] dispatch HIT fp=0x%016llX entry=0x%05X args=0x%08X image=%d -> running\n",
+@@ -867,6 +868,7 @@ static void spu_async_run(spu_async_job* j)
+         int loaded = (ts_slot && ts_slot->loaded)
+                    ? 1
+                    : (did_load = 1, spu_elf_load_to_ls(j->image, j->image_size, ls, &entry));
++        if (did_load && loaded) spu_live_capture(j->image_id, ls);
+         if (ts_slot && did_load && loaded) ts_slot->loaded = 1;
+         if (!loaded)
+             fprintf(stderr, "[spu_workload] async image=%d ELF LOAD FAILED\n",

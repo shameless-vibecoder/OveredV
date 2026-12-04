@@ -1,0 +1,90 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 50524326..6a2eb421 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -11,6 +11,8 @@
+  */
+ 
+ #include <time.h>
++#include <errno.h>
++#include <limits.h>
+ #include "ps3emu/ps3_knob.h"
+ #include "cellPad.h"
+ #include "pad_stick.h"
+@@ -81,6 +83,10 @@ typedef struct {
+     u8   press_r1;
+ } PadHostState;
+ 
++/* PAD_FILE left-stick hold, consumed only by port 0. */
++static int g_pf_stick = 0;
++static unsigned char g_pf_lx = 128, g_pf_ly = 128;
++
+ static int           s_pad_initialized = 0;
+ static u32           s_max_connect = 0;
+ static u32           s_port_setting[CELL_PAD_MAX_PORT_NUM];
+@@ -1610,6 +1616,8 @@ skip_inject: ;
+      *   echo 0x4000 > pad.txt    # CROSS
+      *   echo 0x0040 4 > pad.txt  # DOWN for 4 polls (menus auto-repeat a
+      *                            # long hold; the default is 40)
++     *   echo 0 20 255 0 > pad.txt # left stick up-right for 20 port-0 polls
++     * Optional MASK HOLD LX LY axes are 0..255 (128 = centre).
+      */
+     { static int s_pf = -1; static char pf_path[512];
+       static unsigned held_mask = 0; static int held_n = 0;
+@@ -1629,16 +1637,37 @@ skip_inject: ;
+               if (f) {
+                   char buf[64]; buf[0] = 0; hb_open++;
+                   if (fgets(buf, sizeof buf, f)) { hb_text++;
+-                      char* rest;
+-                      unsigned m = (unsigned)strtoul(buf, &rest, 0);
+-                      int n = (int)strtol(rest, 0, 0);
+-                      if (m) { held_mask = m; held_n = n > 0 ? n : 40;
+-                               printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
++                      char *rest, *rest2, *rest3, *rest4;
++                      errno = 0;
++                      unsigned long mask = strtoul(buf, &rest, 0);
++                      int valid_mask = rest != buf && !errno && mask <= 0xFFFF;
++                      errno = 0;
++                      long n = strtol(rest, &rest2, 0);
++                      int valid_hold = !errno && n <= INT_MAX;
++                      /* Both optional axes must be present and in 0..255.
++                       * No conversion (including an empty rest) means no stick. */
++                      errno = 0;
++                      long lx = strtol(rest2, &rest3, 0);
++                      int valid_lx = rest3 != rest2 && !errno && lx >= 0 && lx <= 255;
++                      errno = 0;
++                      long ly = strtol(rest3, &rest4, 0);
++                      int has_stick = rest2 != rest && valid_lx && rest4 != rest3 &&
++                                      !errno && ly >= 0 && ly <= 255;
++                      if (valid_mask && valid_hold && (mask || has_stick)) {
++                          held_mask = (unsigned)mask; held_n = n > 0 ? (int)n : 40;
++                          g_pf_stick = has_stick;
++                          g_pf_lx = has_stick ? (unsigned char)lx : 128;
++                          g_pf_ly = has_stick ? (unsigned char)ly : 128;
++                          printf("[cellPad] PAD_FILE press 0x%04X x%d", held_mask, held_n);
++                          if (has_stick) printf(" stick=(%u,%u)", (unsigned)g_pf_lx, (unsigned)g_pf_ly);
++                          printf("\n"); fflush(stdout);
++                      }
+                   }
+                   fclose(f);
+                   if (held_n > 0) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
+               }
+           }
++          if (held_n <= 0) g_pf_stick = 0;
+           if (held_n > 0) { held_n--;
+               data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
+               data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
+@@ -1701,8 +1730,13 @@ skip_inject: ;
+         } } }
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = hs->analog_rx;
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = hs->analog_ry;
++    /* Restore host state after constructing this report, so release does not
++     * retain the injected axes when the host has no fresh sample. */
++    const u8 host_lx = hs->analog_lx, host_ly = hs->analog_ly;
++    if (port_no == 0 && g_pf_stick) { hs->analog_lx = g_pf_lx; hs->analog_ly = g_pf_ly; }
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;
++    hs->analog_lx = host_lx; hs->analog_ly = host_ly;
+     if (port_no == 0) pad_host_overlay(data);
+ 
+     /* Pressure-sensitive buttons (only meaningful if PRESS_ON) */

@@ -1,0 +1,20 @@
+ACV imports: 476
+  also used by Demon's Souls (implemented for sure): 325
+  not used by DeS but a runtime name matches:        89
+  REAL GAP (no evidence of an implementation):        62
+
+  sceNp                     14  sceNpManagerGetTicket, sceNpBasicAbortGui, sceNpManagerRequestTicket2, sceNpManagerGetEntitlementById, sceNpDrmIsAvailable, sceNpManagerGetEntitlementIdList, sceNpBasicSendMessageGui, sceNpSignalingAddExtendedHandler, sceNpBasicRecvMessageAttachmentLoad, sceNpScoreCensorComment, sceNpBasicRecvMessageCustom, sceNpProfileCallGui, sceNpLookupNpIdAsync, sceNpDrmIsAvailable2
+  cellSpursJq               10  cellSpursJobQueueAttributeSetSubmitWithEntryLock, cellSpursJobQueuePortFinalize, cellSpursShutdownJobQueue, cellSpursJoinJobQueue, _cellSpursCreateJobQueueWithJobDescriptorPool, _cellSpursJobQueuePort2PushJobListBody, _cellSpursJobQueuePort2CopyPushJobBody, _cellSpursCreateJobQueue, cellSpursJobQueuePortInitializeWithDescriptorBuffer, cellSpursJobQueuePort2Sync
+  cellJpgEnc                 6  cellJpgEncWaitForInput, cellJpgEncGetStreamInfo, cellJpgEncEncodePicture2, cellJpgEncClose, cellJpgEncWaitForOutput, cellJpgEncOpen
+  cellPngEnc                 6  cellPngEncClose, cellPngEncOpen, cellPngEncGetStreamInfo, cellPngEncEncodePicture, cellPngEncWaitForInput, cellPngEncWaitForOutput
+  cellVoice                  5  cellVoiceCreateNotifyEventQueue, cellVoiceWriteToIPortEx, cellVoiceSetNotifyEventQueue, cellVoiceRemoveNotifyEventQueue, cellVoiceResetPort
+  sceNp2                     4  sceNpMatching2GetLobbyMemberDataInternalList, sceNpMatching2ClearEventData, sceNpMatching2GetLobbyInfoList, sceNpMatching2SetLobbyMemberDataInternal
+  cellSysutilAvconfExt       4  cellAudioInGetAvailableDeviceInfo, cellAudioInSetDeviceMode, cellAudioInRegisterDevice, cellAudioInUnregisterDevice
+  sysPrxForUser              4  sys_prx_load_module, sys_prx_load_module_on_memcontainer_by_fd, sys_prx_load_module_on_memcontainer, sys_prx_load_module_by_fd
+  cellSysutil                2  cellOskDialogAddSupportLanguage, cellSaveDataFixedDelete
+  cellMic                    2  cellMicOpenEx, cellMicSetNotifyEventQueue
+  sys_fs                     1  cellFsSdataOpenByFd
+  sys_net                    1  getpeername
+  cellGame                   1  cellGamePatchCheck
+  sceNpCommerce2             1  sceNpCommerce2ExecuteStoreBrowse
+  cellSysutilAvc2            1  cellSysutilAvc2SetStreamingTarget

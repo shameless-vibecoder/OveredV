@@ -1,0 +1,333 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 89ca074e..9924165a 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -65,6 +65,75 @@ static u64 get_timestamp_ns(void)
+ }
+ #endif
+ 
++#include "rsx_present_stats.h"
++extern int cellGcmOffsetIsDisplay(u32 offset);
++#include <stdatomic.h>
++static atomic_flag s_ps_lock = ATOMIC_FLAG_INIT;
++static void ps_lock(void) { while (atomic_flag_test_and_set_explicit(&s_ps_lock, memory_order_acquire)) {} }
++static void ps_unlock(void) { atomic_flag_clear_explicit(&s_ps_lock, memory_order_release); }
++int rsx_present_stats_enabled(void)
++{
++    static atomic_int enabled = -1;
++    int v = atomic_load(&enabled);
++    if (v < 0) { const char* e = getenv("RSX_PRESENT_STATS");
++        v = e && strcmp(e, "1") == 0; atomic_store(&enabled, v); }
++    return v;
++}
++static uint64_t s_ps_counts[PS_COUNT], s_ps_last;
++static unsigned s_ps_lines;
++/* Exact interval histogram; overflow is reported explicitly. */
++static struct { uint32_t raw; uint64_t count, zero; } s_ps_rt[4096];
++static unsigned s_ps_n;
++static uint64_t s_ps_other;
++void rsx_present_stats_event(unsigned event)
++{
++    if (!rsx_present_stats_enabled() || event >= PS_COUNT) return;
++    ps_lock(); s_ps_counts[event]++; ps_unlock();
++}
++void rsx_present_stats_target(uint32_t raw, int normalized, int display)
++{
++    if (!rsx_present_stats_enabled()) return;
++    ps_lock();
++    unsigned i;
++    for (i = 0; i < s_ps_n && s_ps_rt[i].raw != raw; ++i) {}
++    if (i < 4096) {
++        if (i == s_ps_n) { s_ps_rt[i].raw = raw; s_ps_n++; }
++        s_ps_rt[i].count++; s_ps_rt[i].zero += !!normalized;
++    } else s_ps_other++;
++    s_ps_counts[PS_DISPLAY] += !!display;
++    ps_unlock();
++}
++void rsx_present_stats_poll(uint32_t clear_presents, int present, uint32_t composite, int guest_fb)
++{
++    if (!rsx_present_stats_enabled()) return;
++    ps_lock();
++    uint64_t now = get_timestamp_ns();
++    if (!s_ps_last) s_ps_last = now;
++    if (s_ps_lines >= 2000 || now - s_ps_last < 1000000000ULL) { ps_unlock(); return; }
++    s_ps_last = now; s_ps_lines++;
++    static const char* names[PS_COUNT] = { "d3d12_present", "d3d12_fifo_flip", "clear-boundary",
++        "ticker", "flip_without_display-overflow", "overlay-repaint", "render_frame", "swap_present",
++        "present0-renders", "records", "clears", "VP", "non-VP", "display-draws", "display-blits" };
++    fprintf(stderr, "[present-stats]");
++    for (unsigned i = 0; i < PS_COUNT; ++i) fprintf(stderr, " %s=%llu", names[i], (unsigned long long)s_ps_counts[i]);
++    fprintf(stderr, " s_clear_presents=%u s_present_this_frame=%d composite=0x%X guest_fb=%d raw-top6=count/rt0:",
++            clear_presents, present, composite, guest_fb);
++    for (unsigned k = 0; k < 6; ++k) {
++        unsigned best = s_ps_n;
++        for (unsigned i = 0; i < s_ps_n; ++i)
++            if (s_ps_rt[i].count && (best == s_ps_n || s_ps_rt[i].count > s_ps_rt[best].count)) best = i;
++        if (best == s_ps_n) break;
++        fprintf(stderr, " 0x%08X:%llu/%llu", s_ps_rt[best].raw,
++            (unsigned long long)s_ps_rt[best].count, (unsigned long long)s_ps_rt[best].zero);
++        s_ps_rt[best].count = 0;
++    }
++    fprintf(stderr, " histogram-overflow=%llu\n", (unsigned long long)s_ps_other);
++    memset(s_ps_counts, 0, sizeof s_ps_counts); memset(s_ps_rt, 0, sizeof s_ps_rt);
++    s_ps_n = 0; s_ps_other = 0;
++    ps_unlock();
++}
++
++
+ /* ---------------------------------------------------------------------------
+  * Internal state
+  * -----------------------------------------------------------------------*/
+@@ -1022,6 +1091,12 @@ static void nv3089_blit(void)
+     u32 in_pitch = s_nv3089.in_fmt & 0xFFFF;
+     u32 dst_pitch = s_gcm2d.pitch >> 16;
+     if (!out_w || !out_h || !in_pitch || !dst_pitch) return;
++    if (rsx_present_stats_enabled() && cellGcmOffsetIsDisplay(s_gcm2d.dst_offset)) {
++        static unsigned logged;
++        rsx_present_stats_event(PS_BLIT);
++        if (logged++ < 8) fprintf(stderr, "[present-blit] NV3089 src=0x%08X size=%ux%u dst=0x%08X at=%u,%u\n",
++            s_nv3089.in_off, out_w, out_h, s_gcm2d.dst_offset, out_x, out_y);
++    }
+     /* NV3089_GATE=<file>: log every blit's geometry while <file> exists, so a
+      * capture covers the scene of interest instead of the first N since boot. */
+     { static const char* gate = (const char*)-1; static unsigned poll; static int open_gate;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 42febed1..6466173a 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -40,6 +40,17 @@ static int knob_present(void)   { static int v = -1; PS3_KNOB(v, ps3_env_int("RS
+ #include <string.h>
+ #include <stdlib.h>
+ #include <math.h>
++#include <errno.h>
++#include "rsx_present_stats.h"
++#ifdef _WIN32
++#include <io.h>
++#ifndef F_OK
++#define F_OK 0
++#endif
++#define access _access
++#else
++#include <unistd.h>
++#endif
+ 
+ /* RSX_SCALE=<percent> (default 100, 50-800): render the display buffers and
+  * the offscreen colour and depth targets at that multiple of their guest size
+@@ -2346,6 +2357,7 @@ static void check_device(const char* where)
+ 
+ static void swap_present(int game_frame)
+ {
++    rsx_present_stats_event(PS_SWAP);
+     static int vsync = -1;
+     PS3_KNOB(vsync, ps3_env_int("RSX_VSYNC", 1));
+     if (!vsync && !s_d3d.tearing) {
+@@ -11311,8 +11323,38 @@ static void aa_log(int t, u32 before, int why)
+ }
+ 
+ static int s_vp_topo_strip;   /* the VP pass's topology is TRIANGLESTRIP */
++static void present_stats_entry(unsigned event)
++{
++    if (!rsx_present_stats_enabled()) return;
++    rsx_present_stats_event(event);
++    rsx_present_stats_poll(s_clear_presents, s_present_this_frame, s_composite_src, getenv("GCM_GUEST_FB") != NULL);
++}
++
++static void present_stats_record(const D3D12DrawRecord* dr)
++{
++    if (!rsx_present_stats_enabled()) return;
++    rsx_present_stats_event(PS_RECORD);
++    if (dr->is_clear) { rsx_present_stats_event(PS_CLEARS); return; }
++    rsx_present_stats_event(dr->is_vp ? PS_VP : PS_NONVP);
++    const rsx_state* st = s_d3d.current_rsx_state;
++    u32 raw = st ? st->surface_color_offset[st->color_target == 2 ? 1 : 0] : 0;
++    int display = 0;
++    if (st) {
++        extern int cellGcmOffsetIsDisplay(u32);
++        for (int i = 0; i < 4; ++i) {
++            int active = i == 0 ? st->color_target != 0 && st->color_target != 2 :
++                i == 1 ? st->color_target == 2 || st->color_target >= 0x13 :
++                i == 2 ? st->color_target >= 0x17 : st->color_target >= 0x1F;
++            if (active && cellGcmOffsetIsDisplay(st->surface_color_offset[i])) display = 1;
++        }
++    }
++    rsx_present_stats_target(raw, dr->rt_off == 0, display);
++}
++
+ static void render_frame(void)
+ {
++    present_stats_entry(PS_RENDER);
++    if (!s_present_this_frame) rsx_present_stats_event(PS_NO_PRESENT);
+     vpj_sync();   /* the batch's vertices, before anything reads vp_vb */
+     double _rf0 = perf_on() ? perf_now() : 0.0;
+     { LARGE_INTEGER _q; QueryPerformanceCounter(&_q); s_rf_entry_qpc = _q.QuadPart; }
+@@ -13081,7 +13123,7 @@ skip_dump_consider: ;
+     }
+ 
+     /* rsxcap: snapshot whole frames (backbuffer + every offscreen RT + a draw
+-     * manifest) at RSX_CAP=start[:count[:stride]] frame_counts. Runs before the
++     * manifest) at RSX_CAP=start[:count[:stride]] lifetime render serials. Runs before the
+      * present transition would matter -- the backbuffer is in PRESENT here and
+      * is restored to PRESENT after each readback. */
+     { const char* cap = getenv("RSX_CAP");
+@@ -13103,13 +13145,38 @@ skip_dump_consider: ;
+         }
+         if (s_cap_done < s_cap_count) {
+             u32 target = s_cap_start + s_cap_done * s_cap_stride;
+-            if (s_d3d.frame_count >= target && s_dbg_last_draws > 0) {
++            if (s_rf_serial >= target && s_dbg_last_draws > 0) {
+                 rsx_capture_frame(fi, s_dbg_last_draws, s_cap_done);
+                 s_cap_done++;
+             }
+         }
+       } }
+ 
++    /* RSX_CAP_TRIGGER=<file>: when <file> exists, capture the next checked frame into the
++     * directory named on its first line (RSX_CAP_DIR otherwise), then delete it. Arms a capture
++     * at a chosen moment on hosts where the debug console (PS3_DEBUG) is not available. */
++    { static const char* s_trig = (const char*)1; static u32 s_trig_n = 0; static ULONGLONG s_trig_last; static int s_trig_checked;
++      if (s_trig == (const char*)1) {
++          s_trig = getenv("RSX_CAP_TRIGGER");
++          if (s_trig) fprintf(stderr, "[RSXCAP] trigger armed: %s\n", s_trig);
++      }
++      ULONGLONG trig_now = GetTickCount64();
++      if (s_trig && *s_trig && (!s_trig_checked || trig_now - s_trig_last >= 250)) {
++          s_trig_last = trig_now; s_trig_checked = 1;
++          if (access(s_trig, F_OK) == 0) {
++              fprintf(stderr, "[RSXCAP] trigger found: %s draws=%u serial=%u\n", s_trig, s_dbg_last_draws, s_rf_serial);
++              FILE* tf = fopen(s_trig, "rb");
++              if (tf) {
++                  char dirbuf[300] = {0};
++                  if (fgets(dirbuf, sizeof dirbuf, tf)) { size_t l = strlen(dirbuf);
++                      while (l && (dirbuf[l-1] == '\n' || dirbuf[l-1] == '\r' || dirbuf[l-1] == ' ')) dirbuf[--l] = 0;
++                      if (l) setenv("RSX_CAP_DIR", dirbuf, 1); }
++                  fclose(tf); remove(s_trig);
++                  fprintf(stderr, "[RSXCAP] trigger capture: draws=%u serial=%u\n", s_dbg_last_draws, s_rf_serial);
++                  rsx_capture_frame(fi, s_dbg_last_draws, s_trig_n++);
++              } else fprintf(stderr, "[RSXCAP] trigger fopen failed: %s errno=%d\n", s_trig, errno);
++          }
++      } }
+     { static char last[400];   /* RSX_HDR_SNAP (see HDR output) */
+       const char* e = getenv("RSX_HDR_SNAP");
+       if (e && *e && strcmp(e, last) && s_present_this_frame && s_hdr.active) {
+@@ -13265,6 +13332,7 @@ static void flip_without_display(void)
+       if (n < 20 && ++n)
+           fprintf(stderr, "[D3D12] a batch with no display draw is full (%u draws, %llu of %u vertices):"
+                   " drawn without a present%c", s_d3d.draw_count, (unsigned long long)s_vp_want, s_vp_cap, 10); }
++    present_stats_entry(PS_OVERFLOW);
+     s_present_this_frame = 0;
+     render_frame();
+     s_present_this_frame = 1;
+@@ -13272,6 +13340,7 @@ static void flip_without_display(void)
+ 
+ static void d3d12_present(void* ud, u32 buffer_id)
+ {
++    present_stats_entry(PS_CALLBACK);
+     (void)ud;
+     (void)buffer_id;
+ 
+@@ -13356,6 +13425,7 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
+             dr->clr_flags = flags;
+             dr->clr_z = clear_depth_value(s_d3d.current_rsx_state, depth);
+             dr->clr_s = stencil;
++            present_stats_record(dr);
+         }
+         return;
+     }
+@@ -13371,6 +13441,7 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
+         dr->clr_flags = flags & 3u;
+         dr->clr_z = clear_depth_value(s_d3d.current_rsx_state, depth);
+         dr->clr_s = stencil;
++        present_stats_record(dr);
+     }
+ }
+ 
+@@ -13394,6 +13465,7 @@ static int present_at_flip_on(void)
+ 
+ static void d3d12_fifo_flip(void)
+ {
++    present_stats_entry(PS_FIFO);
+     if (!present_at_flip_on() || !s_d3d.initialized) { s_fifo_flip_present = 0; return; }
+     s_fifo_flip_present = 1;
+     { extern unsigned cellGcm_flip_request_count(void); s_fifo_flip_req = cellGcm_flip_request_count(); }
+@@ -13424,6 +13496,7 @@ static void d3d12_fifo_flip(void)
+ 
+ static void d3d12_clear_display(const float cc[4])
+ {
++    present_stats_entry(PS_CLEAR);
+     memcpy(s_d3d.clear_color, cc, 4 * sizeof(float));
+     /* The flip ends the frame, while the title's flips are in the command
+      * stream. A flip made outside it (an immediate cellGcmSetFlipCommand, or
+@@ -15458,6 +15531,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                 } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
+                 dr->cb_slot = s_d3d.draw_count;
+                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
++                present_stats_record(&s_d3d.draws[s_d3d.draw_count]);
+                 s_d3d.draw_count++;
+             }
+             return;
+@@ -15475,6 +15549,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+             s_d3d.draws[s_d3d.draw_count].is_clear       = 0;
+             s_d3d.draws[s_d3d.draw_count].clr_flags      = 0;
+             s_d3d.draws[s_d3d.draw_count].rt_off         = 0;
++            present_stats_record(&s_d3d.draws[s_d3d.draw_count]);
+             s_d3d.draw_count++;
+         }
+         return;
+@@ -15584,6 +15659,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+             } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
+             dr->cb_slot = s_d3d.draw_count;
+                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
++            present_stats_record(&s_d3d.draws[s_d3d.draw_count]);
+             s_d3d.draw_count++;
+             /* Anchor for merging the next DRAW_ARRAYS batch of this stream. */
+             s_d3d.merge_prev_draw  = (primitive == RSX_PRIMITIVE_TRIANGLES);
+@@ -15622,6 +15698,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+         s_d3d.draws[s_d3d.draw_count].is_clear       = 0;
+         s_d3d.draws[s_d3d.draw_count].clr_flags      = 0;
+         s_d3d.draws[s_d3d.draw_count].rt_off         = 0;
++        present_stats_record(&s_d3d.draws[s_d3d.draw_count]);
+         s_d3d.draw_count++;
+     }
+ }
+@@ -15803,6 +15880,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+         } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
+         dr->cb_slot = s_d3d.draw_count;
+                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
++        present_stats_record(&s_d3d.draws[s_d3d.draw_count]);
+         s_d3d.draw_count++;
+         /* Anchor for merging the next batch of this indexed stream. */
+         s_d3d.merge_prev_draw = (primitive == RSX_PRIMITIVE_TRIANGLES);
+@@ -16385,6 +16463,7 @@ static int present_queued(void)
+ 
+ void rsx_d3d12_overlay_tick(void)
+ {
++    present_stats_entry(PS_REPAINT);
+     /* Woken (rsx_d3d12_overlay_wake) with repaints off: the hold is made here
+      * from the last frame shown, once the game has stopped presenting. */
+     const int wake = s_overlay_wake && !s_overlay_repaint;
+@@ -16538,6 +16617,7 @@ int rsx_d3d12_backend_pump_messages(void)
+ 
+ void rsx_d3d12_backend_present(void)
+ {
++    present_stats_entry(PS_TICKER);
+     if (blink_dbg())
+         printf("[PRESENT] draws=%u clears_since_last=%u clear_presents=%u\n",
+                s_d3d.draw_count, s_dbg_clears_since_present, s_clear_presents);
+diff --git a/libs/video/rsx_present_stats.h b/libs/video/rsx_present_stats.h
+new file mode 100644
+index 00000000..78e97cf1
+--- /dev/null
++++ b/libs/video/rsx_present_stats.h
+@@ -0,0 +1,12 @@
++/* Optional interval diagnostics shared by the FIFO and D3D12 backend. */
++#ifndef RSX_PRESENT_STATS_H
++#define RSX_PRESENT_STATS_H
++#include <stdint.h>
++enum { PS_CALLBACK, PS_FIFO, PS_CLEAR, PS_TICKER, PS_OVERFLOW, PS_REPAINT,
++       PS_RENDER, PS_SWAP, PS_NO_PRESENT, PS_RECORD, PS_CLEARS, PS_VP,
++       PS_NONVP, PS_DISPLAY, PS_BLIT, PS_COUNT };
++int rsx_present_stats_enabled(void);
++void rsx_present_stats_event(unsigned event);
++void rsx_present_stats_target(uint32_t raw, int normalized, int display);
++void rsx_present_stats_poll(uint32_t clear_presents, int present, uint32_t composite, int guest_fb);
++#endif

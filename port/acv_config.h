@@ -1,0 +1,163 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <ctime>
+#include <string>
+#include <vector>
+
+namespace acv {
+
+static constexpr int kMaxCustomServers = 8;
+
+enum class NetMode : int {
+    Offline = 0,
+    Custom  = 1,
+};
+
+enum class MouseAimMode : int {
+    ChaseReticle = 0, // Turn-target cursor that pulls the AC reticle smoothly + auto-centers
+    DirectStick  = 1, // Fixed low-latency velocity-to-stick (no floating cursor)
+};
+
+enum class ButtonGlyphMode : int {
+    Auto        = 0, // Dynamically switch between KB+M and controller icons on input
+    Kbm         = 1, // Force Keyboard & Mouse button prompts
+    PlayStation = 2, // Force original PlayStation button prompts
+    Xbox360     = 3, // Force Xbox 360 button prompts
+    SteamDeck   = 4, // Force Steam Deck button prompts
+};
+
+enum class ReticleColor : int {
+    Cyan   = 0,
+    Blue   = 1,
+    Green  = 2,
+    Orange = 3,
+    White  = 4,
+};
+
+struct SaveProfileInfo {
+    std::string id;            // "default" or sanitized directory name under <gamedata>/profiles/
+    std::string display_name;  // "Default" or id
+    std::string path;          // Full path passed to PS3_SAVEDATA_ROOT
+    bool        is_default = false;
+    bool        has_save = false;
+    uint32_t    file_count = 0;
+    uint64_t    total_bytes = 0;
+    std::time_t mtime = 0;
+    std::string mtime_str;     // "YYYY-MM-DD HH:MM" or "Empty"
+};
+
+struct ServerPreset {
+    std::string name;
+    NetMode     mode = NetMode::Offline;
+    std::string host;
+    int         port = 0;
+    std::string note;
+    bool        builtin = false;
+};
+
+struct LauncherConfig {
+    // Resolved paths (derived from PS3_SAVEDATA_ROOT / exe dir at init)
+    std::string gamedata_root;
+    std::string default_savedata_dir;
+    std::string profiles_root;
+    std::string ini_path;
+
+    // Active selections (persisted in acv_launcher.ini)
+    std::string active_profile = "default";
+    int         active_server_idx = 0;
+    std::string custom_server_host = "127.0.0.1";
+    int         custom_server_port = 36100;
+    int         p2p_port = 3658;
+    std::string online_id = "PS3Player";
+
+    // Display & runtime settings
+    int         rsx_scale = 100;         // 100 (720p), 150 (1080p), 200 (1440p), 300 (4K)
+    int         rsx_aa = 0;              // 0=OFF, 1=FXAA, 2=SMAA
+    int         rsx_outfilter = 0;       // 0=Bilinear, 1=Sharp (Bicubic), 2=FSR 1.0, 3=CAS
+    int         rsx_aniso = 0;           // 0=Auto, 4=4x, 8=8x, 16=16x
+    bool        borderless = false;
+    bool        sp_60fps_test = false;   // Experimental 60 FPS mode (hard-locked OFF in Online/Custom Server)
+    int         audio_lag_blocks = 2;    // 1..4
+    int         spurs_boost = 4;         // 0 or 4
+    bool        skip_menu_on_boot = false;
+    bool        online_without_psnr = false; // runtime-only: preserve PS3_NET_ONLINE=1 without PSNR_SERVER
+
+    // Keyboard & mouse controls (persisted in acv_launcher.ini)
+    bool         kbm_enabled = true;      // apply ACV Type-A PAD_KEYS preset (unless user passed PAD_KEYS)
+    bool         mouse_look = true;       // relative mouse -> right analog stick (click or F2 to capture)
+    MouseAimMode mouse_aim_mode = MouseAimMode::ChaseReticle;
+    ReticleColor reticle_color = ReticleColor::Cyan;
+    int          reticle_opacity = 65;    // 25..100 percent HUD crosshair opacity
+    int          chase_elasticity = 100;  // 25..200 percent Chase Reticle pull band / leash elasticity
+    int          mouse_deadzone = 30;     // 15..45 percent right-stick inner deadzone compensation
+    int          mouse_gamma = 62;        // 40..100 (0.40..1.00) aim response curve exponent
+    bool         mouse_menus = true;      // Tier-1 hover/click/scroll navigation for ACV in-game menus
+    int          mouse_sensitivity = 100; // 25..300 percent
+    int          mouse_y_scale = 100;     // 50..200 percent vertical sensitivity scale
+    bool         mouse_invert_y = false;
+    ButtonGlyphMode button_glyphs = ButtonGlyphMode::Auto;
+    bool         user_pad_keys_override = false; // runtime-only: preserve explicit PAD_KEYS env var
+
+    // Runtime-scanned profiles and presets
+    std::vector<SaveProfileInfo> profiles;
+    std::vector<ServerPreset>    servers;
+};
+
+// Strict validation for custom profile names:
+// 1..32 chars, [A-Za-z0-9_-], cannot start with '-' or '_', cannot be "default"
+// or reserved Windows device names, no path separators or dots.
+bool validate_profile_name(const std::string& name, std::string* err = nullptr);
+
+// Strict validation for online ID: 3..16 chars, [A-Za-z0-9_-].
+bool validate_online_id(const std::string& id, std::string* err = nullptr);
+
+// Strict validation for hostname / IP: 1..128 chars, printable ASCII without whitespace/control chars.
+bool validate_server_host(const std::string& host, std::string* err = nullptr);
+
+// Strict decimal integer port parser: rejects whitespace, signs, trailing junk, and overflow.
+bool parse_port_strict(const std::string& s, int min_port, int max_port, int& out);
+
+// Display label helpers for clean UI rendering.
+const char* rsx_scale_label(int scale);
+const char* rsx_aa_label(int aa);
+const char* rsx_outfilter_label(int filter);
+const char* rsx_aniso_label(int aniso);
+const char* reticle_color_label(ReticleColor c);
+const char* chase_elasticity_desc(int pct);
+const char* mouse_gamma_desc(int gamma_100);
+// Step cleanly to the next sorted preset strictly above (dir > 0) or below (dir < 0) `cur`,
+// wrapping only at the endpoints (handles arbitrary persisted non-preset INI values safely).
+int step_preset_int(int cur, const int* steps, int count, int dir);
+// True ONLY when sp_60fps_test is enabled AND networking is strictly Offline (never Online/psnr).
+bool effective_sp_60fps(const LauncherConfig& cfg);
+
+// Initialize config paths from base_savedata_dir (e.g. getenv("PS3_SAVEDATA_ROOT")).
+// Loads acv_launcher.ini if present and scans save profiles.
+void config_init(LauncherConfig& cfg, const char* base_savedata_dir);
+
+// Re-scan default + custom profiles and ensure active_profile points to a valid entry.
+void profiles_refresh(LauncherConfig& cfg);
+
+// Find active profile index in cfg.profiles (always returns valid index >= 0 if non-empty).
+int active_profile_index(const LauncherConfig& cfg);
+
+// Profile management operations. Return true on success, false with message in *err.
+bool profile_create(LauncherConfig& cfg, const std::string& name, std::string* err = nullptr);
+bool profile_clone(LauncherConfig& cfg, const std::string& src_id, const std::string& dst_name,
+                   std::string* err = nullptr);
+bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err = nullptr);
+
+// Load/save INI atomically (.tmp + rename).
+bool config_load(LauncherConfig& cfg);
+bool config_save(const LauncherConfig& cfg, std::string* err = nullptr);
+
+// Export active profile, server, and runtime knobs into process environment via ps3_setenv.
+void config_apply_env(const LauncherConfig& cfg);
+
+// Helper: should the pre-boot launcher menu be skipped automatically?
+// True if ACV_SKIP_MENU=1, PAD_FILE is non-empty, or cfg.skip_menu_on_boot (unless ACV_SKIP_MENU=0).
+bool should_skip_boot_menu(const LauncherConfig& cfg);
+
+} // namespace acv

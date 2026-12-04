@@ -1,0 +1,275 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 90dd043..16f891e 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -395,11 +395,21 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
+ 
+ /* SPU-side entry (Layer 2): a task's flag Set arriving via the taskset
+  * syscall or a runtime bridge. Same protocol, takes the lock itself. */
++/* ACV diag: SPURS_EF_TRACE=<hex flag EA> logs every Set/Wait/Clear on that one flag. */
++static int ef_trace_ea(uint32_t ea)
++{
++    static uint32_t s_t = 1;
++    if (s_t == 1) { const char* e = getenv("SPURS_EF_TRACE"); s_t = e ? (uint32_t)strtoul(e, 0, 16) : 0; }
++    return s_t && s_t == ea;
++}
++
++
+ void spurs_ef_set_from_spu(uint32_t flag_ea, uint16_t bits)
+ {
+     EventFlagSync* sync = ef_sync_get(flag_ea);
+     if (!sync) return;
+     ef_lock(sync);
++    if (ef_trace_ea(flag_ea)) fprintf(stderr, "[EFTRACE] SetFromSPU flag=0x%08X bits=0x%04X events_before=0x%04X\n", flag_ea, (unsigned)bits, vm_read16(flag_ea + EF_EVENTS));
+     spurs_ef_set_locked(flag_ea, (u16)bits);
+     ef_broadcast(sync);
+     ef_unlock(sync);
+@@ -439,6 +449,18 @@ void spurs_ef_notify_taskset_round(uint32_t taskset_ea)
+         if (vm_read8(ea + EF_DIRECTION) != CELL_SPURS_EVENT_FLAG_SPU2PPU) continue;
+         uint16_t mask = (uint16_t)s_ef_sync[i].ppu_wait_mask;
+         if (!mask) continue;             /* nobody blocked on this flag */
++        /* ACV diag: SPURS_ROUND_NOTIFY_SKIP=<hex ea>[,...] leaves the listed flags to the
++         * SPU code that owns them (Edge zlib sets its flag itself when its work-to-do
++         * counter reaches zero; a round notify from an idle popper fires too early). */
++        { static int s_sn = -1; static uint32_t s_sl[8];
++          if (s_sn < 0) { int n = 0; const char* e = getenv("SPURS_ROUND_NOTIFY_SKIP");
++              for (const char* q = e; q && *q && n < 8; ) { char* end; unsigned long v = strtoul(q, &end, 16);
++                  if (end == q) { q++; continue; } s_sl[n++] = (uint32_t)v; q = end; }
++              s_sn = n; }
++          int skip = 0; for (int k = 0; k < s_sn; k++) if (s_sl[k] == ea) skip = 1;
++          if (ef_trace_ea(ea)) fprintf(stderr, "[EFTRACE] round-notify taskset=0x%08X flag=0x%08X mask=0x%04X events=0x%04X%s\n",
++                                       taskset_ea, ea, (unsigned)mask, vm_read16(ea + EF_EVENTS), skip ? " SKIPPED" : "");
++          if (skip) continue; }
+         { static int _n = 0; if (_n < 12 && ++_n)
+             fprintf(stderr, "[round-notify] taskset 0x%08X round done -> flag 0x%08X "
+                     "bits=0x%04X (waiter mask)\n", taskset_ea, ea, (unsigned)mask); }
+@@ -2199,6 +2221,7 @@ s32 cellSpursEventFlagSet(CellSpursEventFlag* eventFlag, u16 bits)
+                 vm_read16(ea + EF_SPU_PENDING_RECV), vm_read16(ea + EF_SPU_WAIT_MODE)); }
+ 
+     ef_lock(sync);
++    if (ef_trace_ea(ea)) fprintf(stderr, "[EFTRACE] Set flag=0x%08X bits=0x%04X events_before=0x%04X\n", ea, (unsigned)bits, vm_read16(ea + EF_EVENTS));
+     spurs_ef_set_locked(ea, bits);
+     ef_broadcast(sync);
+     ef_unlock(sync);
+@@ -2248,6 +2271,7 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
+ 
+     ef_lock(sync);
+     sync->ppu_wait_mask = (unsigned short)pattern;   /* for the round notify */
++    if (ef_trace_ea(ea)) fprintf(stderr, "[EFTRACE] Wait ENTER flag=0x%08X pattern=0x%04X mode=%u events=0x%04X clearmode=%u\n", ea, (unsigned)pattern, (unsigned)mode, vm_read16(ea + EF_EVENTS), vm_read8(ea + EF_CLEAR_MODE));
+ 
+     /* Block until the requested bit pattern is satisfied in the GUEST struct
+      * (BE events word at +0x00) — set by an SPU task (lifted code / taskset
+@@ -2328,6 +2352,7 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
+         ef_line_end(ea);
+     }
+ 
++    if (ef_trace_ea(ea)) fprintf(stderr, "[EFTRACE] Wait EXIT flag=0x%08X got=0x%04X waits=%u events_after=0x%04X\n", ea, (unsigned)current, waits, vm_read16(ea + EF_EVENTS));
+     sync->ppu_wait_mask = 0;   /* no longer blocked: stop the round notify */
+     ef_unlock(sync);
+ 
+@@ -2388,6 +2413,7 @@ s32 cellSpursEventFlagClear(CellSpursEventFlag* eventFlag, u16 bits)
+         return CELL_SPURS_TASK_ERROR_STAT;
+ 
+     ef_lock(sync);
++    if (ef_trace_ea(ea)) fprintf(stderr, "[EFTRACE] Clear flag=0x%08X bits=0x%04X events_before=0x%04X\n", ea, (unsigned)bits, vm_read16(ea + EF_EVENTS));
+     ef_line_begin(ea);
+     ef_w16(ea + EF_EVENTS, (u16)(ef_r16(ea + EF_EVENTS) & ~bits));
+     ef_line_end(ea);
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index cda86fc..38d5999 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -494,8 +494,8 @@ static void cellFsRead(ppu_context* ctx)
+       if (fd>=0 && fd<64) { per_fd[fd]+=n; cnt_fd[fd]++; }
+       int first_for_fd = (fd>=0 && fd<64 && cnt_fd[fd]==1);
+       if((_n < 50 && ++_n) || first_for_fd || getenv("FS_READ_ALL"))
+-        fprintf(stderr,"[fs] read fd=%d nbytes=%llu -> %zu (magic=%02X%02X%02X%02X, total=%llu)%s\n",
+-                fd,(unsigned long long)nbytes,n,vm_base[buf],vm_base[buf+1],vm_base[buf+2],vm_base[buf+3],
++        fprintf(stderr,"[fs] read fd=%d nbytes=%llu -> %zu buf=0x%08X (magic=%02X%02X%02X%02X, total=%llu)%s\n",
++                fd,(unsigned long long)nbytes,n,(unsigned)buf,vm_base[buf],vm_base[buf+1],vm_base[buf+2],vm_base[buf+3],
+                 (unsigned long long)tot, first_for_fd?"  <= FIRST READ ON THIS FD":"");
+       if (getenv("FS_READ_PATH") && fd>=0 && fd<64 && g_fd_path[fd][0])
+           fprintf(stderr, "        from %s\n", g_fd_path[fd]);
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index ad67461..8714bb1 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -657,6 +657,22 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+             { static int64_t st=-2; if(st==-2){const char*e=getenv("SPURS_TRACE"); st=e?1:0;}
+               if (st) fprintf(stderr, "[SPURSTRACE] nid=0x%08X -> libsre code=0x%08X  r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X lr=0x%08X\n",
+                   nid, code, (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6],(uint32_t)ctx->lr);
++              /* ACV diag: _cellSpursLFQueuePushBody (0x8A85674D) carries a 32-byte job record at r4;
++               * word 0 is the compressed-source EA the SPU GETs. Show both at push time. */
++              if (st && nid == 0x8A85674Du) {
++                  extern uint8_t* vm_base; uint32_t rec = (uint32_t)ctx->gpr[4]; uint32_t w[8];
++                  for (int i = 0; i < 8; i++) w[i] = vm_read32(rec + 4u*i);
++                  fprintf(stderr, "[LFQPUSH] rec=0x%08X: %08X %08X %08X %08X %08X %08X %08X %08X", rec, w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7]);
++                  if (w[0] >= 0x10000u && w[0] < 0x50000000u) {
++                      fprintf(stderr, "  src[%08X]:", w[0]);
++                      for (int i = 0; i < 16; i++) fprintf(stderr, " %02X", vm_base[w[0] + i]);
++                  }
++                  if (w[4] >= 0x10000u && w[4] < 0x50000000u) {
++                      uint32_t c = w[4] & ~0xFu; fprintf(stderr, "  ctr[%08X]:", c);
++                      for (int i = 0; i < 16; i++) fprintf(stderr, " %02X", vm_base[c + i]);
++                  }
++                  fprintf(stderr, "\n");
++              }
+               /* CRI task-arg trace: _cellSpursTaskAttributeInitialize (0xB8474EFF) carries the
+                * CellSpursTaskArgument (16B). Dump all 8 arg regs + the r9/r10 targets so we can
+                * find which game value becomes the task's r3 (wrong vs the RPCS3 dump). */
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index f7555ef..60a7c1c 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1375,6 +1375,22 @@ static SPU_NOINLINE int spu_atom_diag_load(void)
+  * knob set (SPU_ATOM_LEAN_OFF=1 forces it) -- returns 0 for the long way. */
+ static int spu_atomic_lean(spu_context* ctx, uint32_t cmd)
+ {
++    /* ACV diag: SPU_ATOMIC_WATCH=<hex line EA> prints every GETLLAR/PUTLLC/PUTLLUC on that
++     * 128-byte line with the first 16 bytes in memory and in the LS source. */
++    { static int s_wn = -1; static uint32_t s_wl[4];
++      if (s_wn < 0) { int n = 0; const char* e = getenv("SPU_ATOMIC_WATCH");
++          for (const char* q = e; q && *q && n < 4; ) { char* end; unsigned long v = strtoul(q, &end, 16);
++              if (end == q) { q++; continue; } s_wl[n++] = (uint32_t)v & ~127u; q = end; }
++          s_wn = n; }
++      uint32_t s_w = 0; for (int i = 0; i < s_wn; i++) if ((ctx->mfc_eal & ~127u) == s_wl[i]) s_w = s_wl[i];
++      if (s_w) {
++          const uint8_t* m = vm_base + s_w; const uint8_t* l = &ctx->ls[ctx->mfc_lsa & SPU_LS_MASK];
++          fprintf(stderr, "[atomwatch] img=%d cmd=0x%X ea=0x%08X mem:", ctx->image_id, cmd, s_w);
++          for (int i = 0; i < 16; i++) fprintf(stderr, " %02X", m[i]);
++          fprintf(stderr, "  ls:");
++          for (int i = 0; i < 16; i++) fprintf(stderr, " %02X", l[i]);
++          fprintf(stderr, "\n");
++      } }
+     if ((g_spu_atom_diag_gen == ps3_env_gen ? g_spu_atom_diag : spu_atom_diag_load()) ||
+         g_yz_lockstep_on)
+         return 0;
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index a894a22..964f0c6 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -670,9 +670,49 @@ static void ts_guest_state(uint32_t ea, uint32_t task, int state)
+ 
+ static void ts_bitset_trace(uint32_t ea, uint32_t task, const char* transition)
+ {
+-    if (getenv("SPURS_TRACE"))
+-        fprintf(stderr, "[spurs-bitsets] taskset=0x%08X task=%u %s\n",
+-                ea, task, transition);
++    if (!getenv("SPURS_TRACE")) return;
++    fprintf(stderr, "[spurs-bitsets] taskset=0x%08X task=%u %s\n",
++            ea, task, transition);
++    /* SPURS_LFQ_DUMP=<tasksetEA>:<queueEA> : on each traced transition of that
++     * taskset, print Sony's LFQueue header and the first 64 bytes of the
++     * buffer named at Q+0x18. Opt-in; used to see whether a wake consumed a push. */
++    const char* spec = getenv("SPURS_LFQ_DUMP");
++    if (!spec || !ea) return;
++    char* end = 0;
++    unsigned long want = strtoul(spec, &end, 16);
++    if (!end || *end != ':' || (uint32_t)want != ea) return;
++    uint32_t q = (uint32_t)strtoul(end + 1, 0, 16);
++    if (q < 0x10000u) return;
++    extern uint8_t* vm_base;
++    /* Q+0x18 is a big-endian u64. Guest EAs sit in the low half. */
++    uint32_t buf = ((uint32_t)vm_base[q + 0x1C] << 24) | ((uint32_t)vm_base[q + 0x1D] << 16) |
++                   ((uint32_t)vm_base[q + 0x1E] << 8) | (uint32_t)vm_base[q + 0x1F];
++    fprintf(stderr, "[lfq-dump] %s task=%u Q=0x%08X buf=0x%08X\n", transition, task, q, buf);
++    for (uint32_t off = 0; off < 0x80; off += 16) {
++        fprintf(stderr, "[lfq-dump]  Q+%02X", off);
++        for (uint32_t b = 0; b < 16; b += 4) {
++            uint32_t p = q + off + b;
++            uint32_t w = ((uint32_t)vm_base[p] << 24) | ((uint32_t)vm_base[p + 1] << 16) |
++                         ((uint32_t)vm_base[p + 2] << 8) | (uint32_t)vm_base[p + 3];
++            fprintf(stderr, " %08X", w);
++        }
++        fprintf(stderr, "\n");
++    }
++    if (buf >= 0x10000u) {
++        buf &= ~1u;
++        fprintf(stderr, "[lfq-dump]  buffer\n");
++        for (uint32_t off = 0; off < 0x40; off += 16) {
++            fprintf(stderr, "[lfq-dump]  B+%02X", off);
++            for (uint32_t b = 0; b < 16; b += 4) {
++                uint32_t p = buf + off + b;
++                uint32_t w = ((uint32_t)vm_base[p] << 24) | ((uint32_t)vm_base[p + 1] << 16) |
++                             ((uint32_t)vm_base[p + 2] << 8) | (uint32_t)vm_base[p + 3];
++                fprintf(stderr, " %08X", w);
++            }
++            fprintf(stderr, "\n");
++        }
++    }
++    fflush(stderr);
+ }
+ 
+ /* Start task `t` of a taskset from its task_info ELF (ts_lock held). */
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index 1ef550f..b16f6bc 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -1465,9 +1465,9 @@ static int64_t sys_spu_thread_write_spu_mb_handler(ppu_context* ctx)
+          * to its thread; this is the floor until one of those exists. */
+         static int warned = 0;
+         if (warned < 8 && ++warned) {
+-            fprintf(stderr, "[SPU] write_spu_mb: thread 0x%X not found -- "
+-                            "dropping the word and reporting CELL_OK, as the "
+-                            "unimplemented stub did\n", tid);
++            fprintf(stderr, "[SPU] write_spu_mb: thread 0x%X val=0x%08X lr=0x%08X cia=0x%08X "
++                            "not found -- dropping the word and reporting CELL_OK, as the "
++                            "unimplemented stub did\n", tid, val, (uint32_t)ctx->lr, (uint32_t)ctx->cia);
+             fflush(stderr);
+         }
+         ctx->gpr[3] = CELL_OK;
+@@ -1730,6 +1730,54 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
+                 extern void spurs_note_spu_event(uint32_t queue);
+                 spurs_note_spu_event(queue);
+             }
++            /* The PPU side of port 1 (ACV func_01323864) is a printf: it
++             * read_ls's this word as an LS address, then write_spu_mb's an
++             * ack. HLE tasks keep spu_id 0, so that read fails and the text
++             * never surfaces. Print it here, while this context's LS is live. */
++            if (spu->ls && data < 0x40000u) {
++                static int img1_n = 0, other_n = 0;
++                int* slot = (spu->image_id == 1) ? &img1_n : &other_n;
++                int cap = (spu->image_id == 1) ? 6 : 2;
++                if (*slot < cap && ++*slot) {
++                    /* One fprintf: other threads write stderr with no lock, and
++                     * a byte loop comes out spliced into [evt] lines. The block
++                     * at `data` starts with 0x00, so it is not the C string;
++                     * its first u32 is an LS pointer (0xD1A0 and friends) and
++                     * the job words sit at +0x10. Follow that pointer once. */
++                    char line[512];
++                    int n = snprintf(line, sizeof line,
++                                     "[spu-evt-ls] img=%d spu=0x%X port=%u off=0x%05X rc=%d",
++                                     spu->image_id, spu->spu_id, port, data, rc);
++                    uint32_t w0 = 0;
++                    for (int k = 0; k < 4 && data + k < 0x40000u; k++)
++                        w0 = (w0 << 8) | spu->ls[data + k];
++                    if (n > 0 && n < (int)sizeof line)
++                        n += snprintf(line + n, sizeof line - (size_t)n, " w0=0x%08X", w0);
++                    if (n > 0 && n < (int)sizeof line) {
++                        n += snprintf(line + n, sizeof line - (size_t)n, " blk");
++                        for (uint32_t i = 0; i < 32 && data + i < 0x40000u && n < (int)sizeof line - 4; i++)
++                            n += snprintf(line + n, sizeof line - (size_t)n, " %02X", spu->ls[data + i]);
++                    }
++                    if (w0 >= 0x80u && w0 < 0x40000u && n > 0 && n < (int)sizeof line) {
++                        n += snprintf(line + n, sizeof line - (size_t)n, " @%05X \"", w0);
++                        for (uint32_t i = 0; i < 64 && w0 + i < 0x40000u && n < (int)sizeof line - 2; i++) {
++                            unsigned char c = spu->ls[w0 + i];
++                            if (!c) break;
++                            line[n++] = (c >= 32 && c < 127) ? (char)c : '.';
++                        }
++                        if (n < (int)sizeof line) line[n++] = '"';
++                        if (n < (int)sizeof line - 5) {
++                            n += snprintf(line + n, sizeof line - (size_t)n, " hex");
++                            for (uint32_t i = 0; i < 32 && w0 + i < 0x40000u && n < (int)sizeof line - 4; i++)
++                                n += snprintf(line + n, sizeof line - (size_t)n, " %02X", spu->ls[w0 + i]);
++                        }
++                    }
++                    if (n < 0 || n >= (int)sizeof line) n = (int)sizeof line - 1;
++                    line[n] = 0;
++                    fprintf(stderr, "%s\n", line);
++                    fflush(stderr);
++                }
++            }
+         }
+         { static int s_t = -1; PS3_KNOB(s_t, getenv("SPU_EVT_TRACE") ? 1 : 0);
+           if (s_t) fprintf(stderr, "[spu-evt] img=%d grp=0x%X port=%u -> queue=%u data0=0x%06X data1=0x%08X result=0x%08X\n",

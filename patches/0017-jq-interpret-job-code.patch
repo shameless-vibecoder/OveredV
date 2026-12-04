@@ -1,0 +1,106 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 60a7c1c..6eb0ffb 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2355,6 +2355,7 @@ int spu_have_function(uint32_t addr)
+  * spu_fn_registry.c before the registry was consolidated into this TU. */
+ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+ {
++    if (spu_jq_live_code(ctx, lsa)) return NULL;
+     return (spu_lifted_fn)spu_lookup(lsa, ctx ? ctx->image_id : 0);
+ }
+ 
+@@ -3210,6 +3211,16 @@ void spu_indirect_branch(spu_context* ctx)
+         if (!ti && !ctx->resident_task) ti = spu_taskset_task_image(ctx->pc);
+         if (ti) ctx->resident_task = ti;
+     }
++    /* Do this before ANY registry hit: the raw PM lift includes zero-filled
++     * job staging space. Interpret in-place, preserving LS, registers and LR
++     * (notably the PM's 0x5838 return). The drain resumes ctx->pc on rejoin. */
++    if (spu_jq_live_code(ctx, ctx->pc)) {
++        fprintf(stderr, "[spu] img=100 interpreting runtime-loaded job code at "
++                        "0x%05X (%u bytes differ)\n",
++                ctx->pc, spu_jq_job_diff(ctx, ctx->pc));
++        spu_interp_run(ctx, ctx->pc);
++        return;
++    }
+     /* The launched task owns the shared task-code region: resolve it there FIRST
+      * so a co-resident task at the same LS base cannot shadow it. (resident_task
+      * is 0 outside the region, so this only ever fires for genuine task code.) */
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index 45ccd4e..3aebd94 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -393,7 +393,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
+          * another image's functions that happen to share an LS address. */
+         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
+-        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
++        if (ctx->image_id >= 0 && !spu_jq_live_code(ctx, ctx->pc) && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
+         g_spu_interp_last_pc = ctx->pc;
+         if (_g1>0) {
+             int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 83a05b5..2cfad34 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -288,6 +288,12 @@ typedef struct spu_context {
+      * only when this is set. */
+     int policy_mode;
+ 
++    /* Immutable JobQueue PM reference, captured before any LS DMA/writes.
++     * Only the supplied bytes are trusted; an unloaded suffix is unknown. */
++    int jq_interp_jobs;
++    uint32_t jq_pm_size;
++    uint8_t jq_pm_original[31488];
++
+     /* Resident code-overlay image id (0 = none). FMOD's mixer swaps per-DSP
+      * plugin code in and out of ONE LS scratch region (e.g. the Compressor
+      * streams over the Fader plugin's slot), so one static per-image function
+@@ -418,6 +424,27 @@ typedef struct spu_context {
+     uint32_t mfc_slot1;
+ } spu_context;
+ 
++/* A matching zero word is padding/stop, never evidence of genuine PM code.
++ * Unknown addresses also stay interpreted, including jobs beyond the cut. */
++static inline unsigned spu_jq_job_diff(const spu_context* ctx, uint32_t pc)
++{
++    unsigned diff = 0;
++    if (pc < 0xA00 || pc - 0xA00 + 16 > ctx->jq_pm_size)
++        return 16;
++    for (unsigned i = 0; i < 16; ++i)
++        diff += ctx->ls[pc + i] != ctx->jq_pm_original[pc - 0xA00 + i];
++    return diff;
++}
++
++static inline int spu_jq_live_code(const spu_context* ctx, uint32_t pc)
++{
++    if (!ctx || !ctx->policy_mode || ctx->image_id != 100 || !ctx->jq_interp_jobs)
++        return 0;
++    if (spu_jq_job_diff(ctx, pc)) return 1;
++    const uint8_t* original = ctx->jq_pm_original + pc - 0xA00;
++    return !(original[0] | original[1] | original[2] | original[3]);
++}
++
+ /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
+  * base) that the HLE kernel plants as exitToKernelAddr / selectWorkloadAddr in
+  * the SpursKernelContext. A policy module branching to them is performing a
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 9c14b06..bc5ac4d 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -115,6 +115,14 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     ctx->image_id    = image_id;
+     ctx->policy_mode = 1;
+ 
++    if (first && image_id == 100) {
++        const char* e = getenv("SPURS_JQ_INTERP_JOBS");
++        ctx->jq_interp_jobs = !e || strcmp(e, "0") != 0;
++        ctx->jq_pm_size = pm_size < sizeof(ctx->jq_pm_original)
++                        ? pm_size : sizeof(ctx->jq_pm_original);
++        memcpy(ctx->jq_pm_original, pm_host, ctx->jq_pm_size);
++    }
++
+     /* PM image at its load base (first entry only -- LS persists). */
+     if (first)
+         memcpy(ctx->ls + 0xA00, pm_host, pm_size);

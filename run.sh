@@ -1,0 +1,142 @@
+#!/bin/bash
+# Portable launcher for OveredV — Armored Core V (BLUS30516 v01.03) static recompilation.
+# Mounts the user's BLUS30516 disc dump (PS3_GAME) read-only and overlays the 01.03
+# update + save data from ./gamedata/.
+#
+# Optional local overrides:
+#   - Export PS3_VFS_ROOT (parent dir of PS3_GAME), PS3_DEV_FLASH, RPCS3_DIR, or PS3_RIF_KEY
+#   - Or save them once in ./gamedata/acv_paths.env (gitignored).
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [ -r "$DIR/gamedata/acv_paths.env" ]; then
+    # shellcheck disable=SC1091
+    . "$DIR/gamedata/acv_paths.env"
+fi
+
+# Auto-discover an RPCS3 config directory if the caller did not specify RPCS3_DIR.
+if [ -z "${RPCS3_DIR:-}" ]; then
+    for cand in \
+        "$HOME/.config/rpcs3" \
+        "$HOME/.var/app/net.rpcs3.RPCS3/config/rpcs3"; do
+        if [ -d "$cand" ]; then
+            RPCS3_DIR="$cand"
+            break
+        fi
+    done
+fi
+
+# Auto-discover PS3_VFS_ROOT (directory containing PS3_GAME/ -> /dev_bdvd).
+if [ -z "${PS3_VFS_ROOT:-}" ]; then
+    for cand in \
+        "$DIR/gamedata" \
+        "$DIR/game" \
+        "${RPCS3_DIR:+$RPCS3_DIR/games/Armored Core V}" \
+        "${RPCS3_DIR:+$RPCS3_DIR/games/BLUS30516}" \
+        "${RPCS3_DIR:+$RPCS3_DIR/dev_hdd0/disc/BLUS30516}"; do
+        if [ -n "$cand" ] && [ -d "$cand/PS3_GAME" ]; then
+            PS3_VFS_ROOT="$cand"
+            break
+        fi
+    done
+fi
+
+# Auto-discover PS3_DEV_FLASH (read-only PS3 firmware files, optional if already staged).
+if [ -z "${PS3_DEV_FLASH:-}" ]; then
+    for cand in \
+        "$DIR/gamedata/dev_flash" \
+        "${RPCS3_DIR:+$RPCS3_DIR/dev_flash}"; do
+        if [ -n "$cand" ] && [ -d "$cand" ]; then
+            PS3_DEV_FLASH="$cand"
+            break
+        fi
+    done
+fi
+
+if [ ! -x "$DIR/build/OveredV" ]; then
+    echo "ERROR: $DIR/build/OveredV not found." >&2
+    echo "Build first with: python3 scripts/acv_setup.py --run --apply-patches" >&2
+    exit 1
+fi
+if [ ! -r "$DIR/work/game/EBOOT.elf" ]; then
+    echo "ERROR: $DIR/work/game/EBOOT.elf not found." >&2
+    echo "Place your decrypted BLUS30516 v01.03 EBOOT.elf there (see docs/setup-guide.md)." >&2
+    exit 1
+fi
+if [ -z "${PS3_VFS_ROOT:-}" ] || [ ! -d "$PS3_VFS_ROOT/PS3_GAME" ]; then
+    echo "ERROR: Could not locate your BLUS30516 disc dump (PS3_GAME/)." >&2
+    echo "Set PS3_VFS_ROOT=/path/to/parent-of-PS3_GAME, place PS3_GAME/ under ./gamedata/PS3_GAME/," >&2
+    echo "or save RPCS3_DIR=\"/path/to/rpcs3\" in ./gamedata/acv_paths.env." >&2
+    exit 1
+fi
+
+export PS3_VFS_ROOT
+export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$DIR/gamedata/dev_hdd0}"    # /dev_hdd0: game/BLUS30516 = 01.03 update
+export PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$DIR/gamedata/dev_hdd1}"    # /dev_hdd1: game cache
+export PS3_SAVEDATA_ROOT="${PS3_SAVEDATA_ROOT:-$DIR/gamedata/savedata}"
+if [ -n "${PS3_DEV_FLASH:-}" ]; then
+    export PS3_DEV_FLASH
+fi
+export PS3_TITLE="${PS3_TITLE:-OveredV — Armored Core V}"
+
+# Required ACV BLUS30516 v01.03 runtime settings:
+export SPU_INTERP_UNLIFTED=1   # FMOD's SPU master DMAs codec/DSP plugins into local store and calls them
+export AUDIO_LAG_BLOCKS="${AUDIO_LAG_BLOCKS-2}"   # 2 blocks = 16.0 ms headroom for 0 audio gaps
+# Firmware LLE (work/gen/prx_glue.c): libsre + libspurs_jq lifted from the player's firmware.
+export YDKJ_NO_REENTRY_ISO=1   # libspurs_jq reads stack-passed arguments
+export SPURS_PM_SONY_ABI=1     # Sony JobQueue policy module ABI
+export SPURS_PM_YIELD_AFTER=64 # JobQueue PM idle poll yield threshold
+export SPURS_BOOST_MULTI_SPUS="${SPURS_BOOST_MULTI_SPUS-4}"
+export SPURS_ROUND_NOTIFY_SKIP="${SPURS_ROUND_NOTIFY_SKIP-40459180,01D7A980,01D7AA00}"
+export GCM_JUMP_PARK_WAIT_MS="${GCM_JUMP_PARK_WAIT_MS-3000}"
+export LIBSRE_LLE=1
+export LIBSRE_LLE_ONLY=0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F
+
+# Optional DLC license: derive PS3_RIF_KEY from the player's own RAP so the 01.03 update's .edat params open.
+if [ -n "${PS3_RIF_KEY:-}" ]; then
+    export PS3_RIF_KEY
+else
+    RAP=""
+    for cand in \
+        "$DIR/gamedata/exdata/UP0700-BLUS30516_00-ACVDLC0000010000.rap" \
+        "$PS3_HDD0_ROOT/home/00000001/exdata/UP0700-BLUS30516_00-ACVDLC0000010000.rap" \
+        "${RPCS3_DIR:+$RPCS3_DIR/dev_hdd0/home/00000001/exdata/UP0700-BLUS30516_00-ACVDLC0000010000.rap}"; do
+        if [ -n "$cand" ] && [ -r "$cand" ]; then
+            RAP="$cand"
+            break
+        fi
+    done
+    if [ -n "$RAP" ]; then
+        PS3_RIF_KEY="$(python3 -B "$DIR/scripts/rap2rifkey.py" "$RAP" --hex)" && export PS3_RIF_KEY
+    fi
+fi
+
+export PS3_DEBUG="${PS3_DEBUG:-$DIR/work/dbg.txt}"
+mkdir -p "$(dirname "$PS3_DEBUG")" "$PS3_HDD1_ROOT" "$PS3_SAVEDATA_ROOT" "$DIR/work/runs"
+: > "$PS3_DEBUG"
+LOG="$DIR/work/runs/run-$(date +%Y%m%d-%H%M%S).log"
+echo "log: $LOG"
+
+# A real controller is read through SDL; KB+M is enabled by default via the launcher.
+# ACV_AUTOPAD=1 drives the pad from work/pad.txt for automated boot testing.
+if [ "${ACV_AUTOPAD-0}" = "1" ]; then
+    export PAD_FILE="$DIR/work/pad.txt"
+    : > "$PAD_FILE"
+    ( sleep 50; for i in $(seq 1 15); do sleep 4; echo 0x0020 >> "$PAD_FILE"; sleep 4; echo 0x4000 >> "$PAD_FILE"; done ) &
+    AUTOPAD_PID=$!
+    trap 'kill "$AUTOPAD_PID" 2>/dev/null' EXIT
+fi
+
+if [ -n "${ACV_GDB:-}" ]; then
+    if [ -n "${ACV_GDB_SCRIPT:-}" ]; then
+        gdb -q -batch -ex "handle SIGINT stop print" -ex run -x "$ACV_GDB_SCRIPT" \
+             --args "$DIR/build/OveredV" "$DIR/work/game/EBOOT.elf" "$@" 2>&1 | tee "$LOG"
+        exit "${PIPESTATUS[0]}"
+    fi
+    gdb -q -batch -ex "handle SIGINT stop print" -ex run -ex "thread apply all bt 14" -ex continue -ex "thread apply all bt 14" \
+         --args "$DIR/build/OveredV" "$DIR/work/game/EBOOT.elf" "$@" 2>&1 | tee "$LOG"
+    exit "${PIPESTATUS[0]}"
+fi
+
+"$DIR/build/OveredV" "$DIR/work/game/EBOOT.elf" "$@" 2>&1 | tee "$LOG"
+exit "${PIPESTATUS[0]}"

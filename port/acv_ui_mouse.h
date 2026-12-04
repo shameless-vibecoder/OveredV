@@ -1,0 +1,214 @@
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+namespace acv {
+
+/* Kind of ACV CMenuListCtrl (2D grid/list vs 1D vertical list) for row/cell mouse support. */
+enum class ListCtrlKind : uint8_t {
+    None   = 0,
+    List1D = 1, /* vt[+0x44] == 0x0049FC78 (Y-axis at obj+0x30, move via func_004A0CD0) */
+    List2D = 2, /* vt[+0x44] == 0x0049F978 (X-axis at +0x40, Y-axis at +0x68, move via vt[+0x5C]) */
+};
+
+/* Axis descriptor matching ACV's 40-byte list scroll axis struct in guest RAM. */
+struct ListAxisInfo {
+    int32_t cur         = 0;     /* +0x04: currently selected item index */
+    int32_t vis         = 0;     /* +0x0C: visible item slots across container extent */
+    int32_t total       = 0;     /* +0x10: total items along this axis */
+    int32_t top_cached  = 0;     /* +0x14: live first-visible item index cached by ACV */
+    int32_t anchor_mode = 0;     /* +0x20: 0=top/left, 1=center, 2=bottom/right */
+    int32_t scroll_mode = 0;     /* +0x24: 0=clamped, 1=circular/unclamped, 2=paged */
+    int32_t disp_cur    = -1;    /* +0x08: visual draw anchor (List2D::Draw); <0 = use cur */
+    bool    scrolling   = false; /* true while ACV scroll animation is in flight */
+};
+
+/* Focusable widget (or expanded CMenuListCtrl visible cell) extracted from ACV's active
+ * DRB CMenuDialog in guest RAM. */
+struct UiWidgetHit {
+    uint32_t     dlg_va      = 0;
+    uint32_t     obj_va      = 0;
+    int32_t      id          = 0;
+    float        left        = 0.0f;
+    float        top         = 0.0f;
+    float        right       = 0.0f;
+    float        bottom      = 0.0f;
+    bool         focused     = false;
+    ListCtrlKind list_kind   = ListCtrlKind::None;
+    int32_t      cell_col    = 0;
+    int32_t      cell_row    = 0;
+    int32_t      vis_col     = 0;
+    int32_t      vis_row     = 0;
+    bool         shifts_view    = false; /* true if selecting this cell scrolls the list viewport */
+    bool         list_scrolling = false; /* true while the list's scroll animation is in flight */
+    bool         circular_x     = false; /* true when X axis wraps (scroll_mode == 1) */
+    bool         circular_y     = false; /* true when Y axis wraps (scroll_mode == 1) */
+    bool         is_hcarousel   = false; /* companion unfocused horizontal category bar (driven by D-Pad Right) */
+    bool         is_slider      = false; /* horizontal CMenuSliderCtrl (e.g. Paint RGB 0..255) */
+    int32_t      slider_min     = 0;
+    int32_t      slider_max     = 0;
+    float        slider_track_l = 0.0f;
+    float        slider_track_r = 0.0f;
+    bool         is_lr_stepper  = false; /* Options/Settings row with < value/bar > arrows */
+    float        lr_left_x      = 0.0f;
+    float        lr_right_x     = 0.0f;
+};
+
+/* Minimal rect passed into detect_lr_stepper_arrows() for pure unit testing. */
+struct UiSubRect {
+    float left   = 0.0f;
+    float top    = 0.0f;
+    float right  = 0.0f;
+    float bottom = 0.0f;
+};
+
+/* Map horizontal pointer coordinate vx along [track_l, track_r] to an integer slider value
+ * clamped to [min_val, max_val]. */
+int32_t compute_slider_value(float vx, float track_l, float track_r, int32_t min_val, int32_t max_val);
+
+/* Detect a matching horizontal < ... > arrow pair inside an Options/Settings row sub-dialog.
+ * Returns true and sets local arrow X centers when a valid left/right pair is found. */
+bool detect_lr_stepper_arrows(const UiSubRect* rects, int count, float row_h,
+                              float* out_left_x, float* out_right_x);
+
+/* Choose D-Pad Left (0x0080), D-Pad Right (0x0020), or 0 (focus-only) when clicking
+ * an Options/Settings horizontal stepper row at vx with arrow centers (left_x, right_x). */
+unsigned choose_lr_stepper_pad_bit(float vx, float left_x, float right_x);
+
+/* Returns true if a non-modal dialog rect is a tiny sibling overlay strip (such as Screen
+ * Settings' 6 HUD color swatches) that should not steal sweep ownership from a full-screen dialog. */
+bool is_companion_strip_dialog(float dlg_w, float dlg_h);
+
+/* Filter unlinked sub_dlg==0 decorative labels strictly contained inside a real sub_dlg!=0
+ * button on the same dialog (two-pass immutable comparison, then compaction). */
+void filter_contained_orphan_widgets(std::vector<UiWidgetHit>& out, size_t start_count,
+                                     const std::vector<bool>& is_orphan_cand,
+                                     const std::vector<bool>& has_subdlg);
+
+/* Compute ACV's first visible item index (top_idx) matching func_0049F978 / func_0049FC78.
+ * Returns -1 when total <= 0, vis <= 0, or cur is out of range [0, total-1]. */
+int compute_list_top_index(int cur, int vis, int total, int anchor_mode, int scroll_mode);
+
+/* Expand a CMenuListCtrl container rect (sl, st, sr, sb) in 1280x720 virtual space into
+ * individual visible cell UiWidgetHit entries matching ACV's exact GetCursorRect geometry.
+ * Returns true if at least one valid cell was appended to `out`. */
+bool expand_list_cells(uint32_t dlg_va, uint32_t obj_va, int32_t id, bool obj_focused,
+                       float sl, float st, float sr, float sb,
+                       ListCtrlKind kind, const ListAxisInfo& x_axis, const ListAxisInfo& y_axis,
+                       int32_t total_items, std::vector<UiWidgetHit>& out,
+                       bool is_hcarousel = false);
+
+/* Decide whether hovering a list/grid cell should move ACV's cursor to that cell.
+ * Non-scrolling cells respond immediately when the list is settled; view-shifting cells
+ * (which would scroll items out from under the cursor and cause runaway scrolling in
+ * Workshop Cust. / Paint / Emblem / Shop) are left steady on hover and selected cleanly
+ * via Scroll Wheel or Left-Click. */
+bool should_hover_select_list_cell(bool shifts_view, bool list_scrolling);
+
+/* Choose the next single D-Pad bit (0x0010 Up, 0x0020 Right, 0x0040 Down, 0x0080 Left,
+ * or 0 if already at target) to walk a CMenuListCtrl from (cur_col, cur_row) toward
+ * (target_col, target_row). Supports shortest-path wrap on circular X and/or Y axes. */
+unsigned choose_list_step_pad_bit(int cur_col, int cur_row,
+                                  int target_col, int target_row,
+                                  int total_cols, bool circular_x,
+                                  int total_rows = 1, bool circular_y = false);
+
+/* Presentation viewport rectangle inside a host window / backbuffer, matching
+ * rsx_d3d12_backend.c's blit_to_window() including optional RSX_ASPECT override. */
+struct PresentationRect {
+    float ox = 0.0f;
+    float oy = 0.0f;
+    float vw = 0.0f;
+    float vh = 0.0f;
+};
+
+/* Parse RSX_ASPECT (<w:h>, <WxH>, <w/h>, or float in [0.5, 8.0]); returns 0 if unset/invalid. */
+float parse_rsx_aspect(const char* spec);
+
+/* Compute the centered presentation rectangle for a 1280x720 source frame inside
+ * (win_w x win_h), optionally stretched to aspect_override (> 0). */
+bool compute_presentation_rect(unsigned win_w, unsigned win_h, float aspect_override,
+                               PresentationRect* out_rect);
+
+/* Map host window client coordinates (wx, wy) inside (win_w x win_h) into ACV's
+ * 1280x720 virtual UI coordinate space, respecting optional RSX_ASPECT override.
+ * Returns false if outside the presented game viewport or if window dimensions are zero. */
+bool map_window_to_virtual_1280x720(float wx, float wy, unsigned win_w, unsigned win_h,
+                                    float* out_vx, float* out_vy,
+                                    float aspect_override = 0.0f);
+
+/* Hit-test (vx, vy) in 1280x720 virtual space against a list of focusable widgets.
+ * Ignores degenerate or full-screen backdrop rects and prefers the smallest-area
+ * containing widget so individual rows/buttons win over parent list/grid frames.
+ * Returns index in [0, count-1] or -1 if no widget contains (vx, vy). */
+int hit_test_ui_widgets(const UiWidgetHit* items, int count, float vx, float vy);
+
+/* Bounded button-pulse queue used to inject clean discrete menu presses
+ * (Cross = confirm, Circle = back, Up/Down = wheel scroll, L1/R1 = tabs)
+ * into cellPadGetData(0) via g_pad_title_hook with automatic release gaps. */
+class MenuPulseQueue {
+public:
+    static constexpr int kCapacity = 16;
+
+    void clear();
+    bool enqueue(unsigned pad_mask, int hold_polls = 2, int gap_polls = 2);
+    unsigned poll();
+    bool empty() const;
+
+private:
+    struct Entry {
+        unsigned mask = 0;
+        int      hold = 0;
+        int      gap  = 0;
+    };
+    Entry    q_[kCapacity]{};
+    int      head_      = 0;
+    int      count_     = 0;
+    unsigned cur_mask_  = 0;
+    int      cur_hold_  = 0;
+    int      cur_gap_   = 0;
+};
+
+/* Optional debug/hover rectangle snapshot for overlay rendering. */
+struct UiHoverOverlay {
+    bool  active   = false;
+    bool  has_hit  = false;
+    float left     = 0.0f;
+    float top      = 0.0f;
+    float right    = 0.0f;
+    float bottom   = 0.0f;
+    float mouse_vx = -1.0f;
+    float mouse_vy = -1.0f;
+};
+
+/* Live 3D combat targeting reticle & camera orientation extracted from
+ * ACV's CLockSightManager::Update (0x00CF16D0). */
+struct LockSightState {
+    bool     active     = false;  /* true while in live 3D combat/scan (updated recently) */
+    bool     scan_mode  = false;  /* true when ACV's Scan Mode HUD sight is active */
+    float    screen_x   = 640.0f; /* targeting reticle center X in 1280x720 virtual space */
+    float    screen_y   = 360.0f; /* targeting reticle center Y in 1280x720 virtual space */
+    float    px_per_deg = 12.62f; /* live perspective scale (virtual pixels per degree) */
+    float    pitch_deg  = 0.0f;   /* camera/AC pitch in degrees (decreases pitching down) */
+    float    yaw_deg    = 0.0f;   /* camera/AC yaw in degrees (decreases turning right) */
+    uint64_t seq        = 0;      /* monotonic frame counter */
+};
+
+/* Runtime API (no-op stubs in unit-test builds). */
+void     ui_mouse_install_hooks();
+void     ui_mouse_set_enabled(bool enabled);
+bool     ui_mouse_enabled();
+bool     ui_mouse_is_active();
+void     ui_mouse_update_viewport(unsigned win_w, unsigned win_h);
+void     ui_mouse_on_move(float wx, float wy);
+bool     ui_mouse_on_lclick(float wx, float wy);
+void     ui_mouse_on_lbutton_up();
+bool     ui_mouse_on_rclick();
+bool     ui_mouse_on_wheel(int notches);
+unsigned ui_mouse_poll_pad_bits();
+void     ui_mouse_reset_pulses();
+UiHoverOverlay ui_mouse_get_hover_overlay();
+LockSightState ui_get_lock_sight_state();
+
+} // namespace acv

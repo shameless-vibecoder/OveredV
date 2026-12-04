@@ -1,0 +1,20 @@
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index 5a896202..466760a8 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -1211,6 +1211,15 @@ static void spu_async_run(spu_async_job* j)
+             if (ps3_log_verbose()) fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
+                     "(job ran to completion, did not loop)\n", j->image_id, rc);
+             spu_serial_release();
++            /* ACV (Dantelion2 SpursTaskDmaCopy): a one-shot task that DMAs and EXITs
++             * without ever reaching WAIT_SIGNAL, so the taskset round-notify above
++             * (the WAIT_SIGNAL path) never ran for it, and the PPU thread blocked on
++             * the taskset's SPU->PPU event flag (bit 0x0002) waited forever. The PM's
++             * completion bookkeeping applies to a task that ends as much as to one that
++             * finishes a round; the notify itself only fires for a flag this taskset
++             * owns that a PPU thread is genuinely blocked on. */
++            if (j->taskset_ea) { extern void spurs_ef_notify_taskset_round(uint32_t);
++                                 spurs_ef_notify_taskset_round(j->taskset_ea); }
+             if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
+         }
+         /* Persistent LS is retained in its taskset slot for the next task; a

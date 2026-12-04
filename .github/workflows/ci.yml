@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  linux-tests:
+    name: Linux Unit Tests & Repo Hygiene (Clang + ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Repo hygiene check (no workstation paths, author emails in patches, or game binaries)
+        run: |
+          set -euo pipefail
+          if git grep -n -E "(^|[^A-Za-z0-9_])(/run/media/|/home/[a-zA-Z][a-zA-Z0-9._-]*/|/Users/[a-zA-Z][a-zA-Z0-9._-]*/)" -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Hardcoded workstation path found in tracked files" >&2
+            exit 1
+          fi
+          if git grep -n -E "^From: .*<.*@.*>" -- patches/; then
+            echo "ERROR: Personal author email header found in patches/" >&2
+            exit 1
+          fi
+          if git ls-files | grep -E "(^(work|build|gamedata|AppDir)/|\.AppImage$)"; then
+            echo "ERROR: Generated, packaged AppImage, or game-derived files tracked in git" >&2
+            exit 1
+          fi
+          python3 -B - <<'PY'
+          import subprocess, sys
+          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          bad = []
+          for raw in files:
+              if not raw:
+                  continue
+              p = raw.decode("utf-8", errors="replace")
+              try:
+                  with open(p, "rb") as f:
+                      hdr = f.read(16)
+              except OSError:
+                  continue
+              if hdr.startswith((b"\x7fELF", b"MZ", b"hsqs", b"sqsh", b"SCE\x00")):
+                  bad.append(p)
+          if bad:
+              sys.exit("ERROR: Binary executable/archive tracked in git: " + ", ".join(bad))
+          PY
+          bash -n run.sh
+          bash -n scripts/build_appimage.sh
+          test -f LICENSE
+          test -f THIRD_PARTY_NOTICES.md
+
+      - name: Build and run standalone C++ unit tests (ASan/UBSan)
+        run: |
+          set -euo pipefail
+          FLAGS="-std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Iport"
+          clang++ $FLAGS port/tests/test_acv_config.cpp port/acv_config.cpp -o /tmp/test_acv_config
+          /tmp/test_acv_config
+          clang++ $FLAGS -DACV_FPS_UNIT_TEST port/tests/test_acv_fps.cpp port/acv_fps.cpp -o /tmp/test_acv_fps
+          /tmp/test_acv_fps
+          clang++ $FLAGS -DACV_INPUT_UNIT_TEST port/tests/test_acv_input.cpp port/acv_input.cpp -o /tmp/test_acv_input
+          /tmp/test_acv_input
+          clang++ $FLAGS -DACV_UI_MOUSE_UNIT_TEST port/tests/test_acv_ui_mouse.cpp port/acv_ui_mouse.cpp -o /tmp/test_acv_ui_mouse
+          /tmp/test_acv_ui_mouse
+          clang++ $FLAGS -DACV_GLYPHS_UNIT_TEST port/tests/test_acv_glyphs.cpp port/acv_glyphs.cpp -o /tmp/test_acv_glyphs
+          /tmp/test_acv_glyphs
+          clang++ $FLAGS port/tests/test_acv_osk.cpp -o /tmp/test_acv_osk
+          /tmp/test_acv_osk
+          clang++ $FLAGS port/tests/test_acv_welcome.cpp -o /tmp/test_acv_welcome
+          /tmp/test_acv_welcome
+
+      - name: Run Python test suites
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest -v scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py
+
+      - name: Verify ps3recomp patch series (0001..0048) applies cleanly at pinned commit
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
+          bash scripts/apply_patches.sh ps3recomp
+          clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c -lm -o /tmp/test_acv_hooks_fma
+          /tmp/test_acv_hooks_fma
+          clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mno-fma -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c -lm -o /tmp/test_acv_hooks_nofma
+          /tmp/test_acv_hooks_nofma
+          clang -std=gnu17 -Wall -Wextra -Werror -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory -Ips3recomp/runtime/syscalls -Ips3recomp/libs/network -Ips3recomp/libs/audio -c port/tests/test_np_online_patch47.c -o /tmp/test_np47.o
+          clang -std=gnu17 -w -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory -Ips3recomp/runtime/syscalls -Ips3recomp/libs/network -Ips3recomp/libs/audio /tmp/test_np47.o ps3recomp/libs/network/sceNpScore.c ps3recomp/libs/network/sceNpMatching2.c ps3recomp/libs/network/sceNp.c ps3recomp/libs/audio/cellVoice.c -lpthread -o /tmp/test_np_online_patch47
+          /tmp/test_np_online_patch47
+
+  windows-tests:
+    name: Windows Unit Tests (MSVC + Win32 Headers)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Shell
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build and run standalone C++ unit tests on Windows
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          function Run-Checked([string]$Exe, [string[]]$CmdArgs) {
+            & $Exe @CmdArgs
+            if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Exe $($CmdArgs -join ' ')" }
+          }
+          $flags = @("/std:c++20", "/EHsc", "/W3", "/DNOMINMAX", "/DWIN32_LEAN_AND_MEAN", "/D_CRT_SECURE_NO_WARNINGS", "/Iport")
+          Run-Checked cl ($flags + @("port/tests/test_acv_config.cpp", "port/acv_config.cpp", "/Fe:test_acv_config.exe"))
+          Run-Checked .\test_acv_config.exe @()
+          Run-Checked cl ($flags + @("/DACV_FPS_UNIT_TEST", "port/tests/test_acv_fps.cpp", "port/acv_fps.cpp", "/Fe:test_acv_fps.exe"))
+          Run-Checked .\test_acv_fps.exe @()
+          Run-Checked cl ($flags + @("/DACV_INPUT_UNIT_TEST", "port/tests/test_acv_input.cpp", "port/acv_input.cpp", "/Fe:test_acv_input.exe"))
+          Run-Checked .\test_acv_input.exe @()
+          Run-Checked cl ($flags + @("/DACV_UI_MOUSE_UNIT_TEST", "port/tests/test_acv_ui_mouse.cpp", "port/acv_ui_mouse.cpp", "/Fe:test_acv_ui_mouse.exe"))
+          Run-Checked .\test_acv_ui_mouse.exe @()
+          Run-Checked cl ($flags + @("/DACV_GLYPHS_UNIT_TEST", "port/tests/test_acv_glyphs.cpp", "port/acv_glyphs.cpp", "/Fe:test_acv_glyphs.exe"))
+          Run-Checked .\test_acv_glyphs.exe @()
+          Run-Checked cl ($flags + @("port/tests/test_acv_osk.cpp", "/Fe:test_acv_osk.exe"))
+          Run-Checked .\test_acv_osk.exe @()
+          Run-Checked cl ($flags + @("port/tests/test_acv_welcome.cpp", "/Fe:test_acv_welcome.exe"))
+          Run-Checked .\test_acv_welcome.exe @()
+
+      - name: Run Python test suites on Windows
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -B -m unittest -v scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,0 +1,313 @@
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 0182c850..981f22d7 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -94,6 +94,9 @@ void rsx_state_init(rsx_state* state)
+     /* Default viewport */
+     state->viewport_w = 1280;
+     state->viewport_h = 720;
++    state->viewport_scale[2] = 1.0f;
++    state->viewport_offset[2] = 0.0f;
++    state->viewport_z_set = 0;
+     state->clip_min = 0.0f;
+     state->clip_max = 1.0f;
+ 
+@@ -394,6 +397,9 @@ void (*g_rsx_sync_hook)(void) = NULL;
+  * g_rsx_sync_hook's work; with it set, the 2D methods that write no memory
+  * don't call g_rsx_sync_hook. */
+ void (*g_rsx_sync_write_hook)(u32 ea, u32 len) = NULL;
++/* Called before a back-end label write (NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE,
++ * method 0x1D70) becomes visible to the guest CPU/SPU. */
++void (*g_rsx_backend_label_hook)(u32 sem_off) = NULL;
+ 
+ /* See rsx_commands.h. The per-word handlers these replace are the
+  * NV4097_SET_TRANSFORM_PROGRAM, _CONSTANT_LOAD and _CONSTANT cases of
+@@ -499,6 +505,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+          * 0x00010000 != 1 and spun forever (gcm/cube sample hang after init).
+          * Apply the same swap the hardware does so the pre-swap cancels out. */
+         u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
++        if (g_rsx_backend_label_hook) g_rsx_backend_label_hook(s_sem_off);
+         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
+         RSX_MARK("backend_label", s_sem_off, val);
+         { static u32 seen[64]; static int ns = 0; int k;   /* first write per label */
+@@ -553,12 +560,26 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+      * geometry clipped by D3D's 0<=z<=w rule (gcm/cube: missing polygons). */
+     if (method >= 0x0A20 && method < 0x0A30) {
+         u32 f = data; float v; memcpy(&v, &f, 4);
+-        state->viewport_offset[(method - 0x0A20) >> 2] = v;
++        u32 idx = (method - 0x0A20) >> 2;
++        state->viewport_offset[idx] = v;
++        if (idx == 2) state->viewport_z_set = 1;
+         return 0;
+     }
+     if (method >= 0x0A30 && method < 0x0A40) {
+         u32 f = data; float v; memcpy(&v, &f, 4);
+-        state->viewport_scale[(method - 0x0A30) >> 2] = v;
++        u32 idx = (method - 0x0A30) >> 2;
++        state->viewport_scale[idx] = v;
++        if (idx == 2) state->viewport_z_set = 1;
++        return 0;
++    }
++    if (method == NV4097_SET_CLIP_MIN) {
++        u32 f = data; float v; memcpy(&v, &f, 4);
++        state->clip_min = v;
++        return 0;
++    }
++    if (method == NV4097_SET_CLIP_MAX) {
++        u32 f = data; float v; memcpy(&v, &f, 4);
++        state->clip_max = v;
+         return 0;
+     }
+ 
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index da79c247..6b392c8c 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -346,6 +346,7 @@ typedef struct rsx_state {
+      * 4 floats each): window = ndc * scale + offset (pixels; z [0,1]). */
+     float viewport_offset[4];
+     float viewport_scale[4];
++    int   viewport_z_set;
+     u32 shader_program;       /* fragment program address (offset | location in bits [0:1]) */
+     u32 shader_control;       /* SET_SHADER_CONTROL (0x40 = 32-bit colour exports) */
+     u32 fragment_program_addr;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 0fe7e6e6..c7fc6614 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -8238,8 +8238,11 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
+     const float* vo_ = st->viewport_offset;
+     vpx[0] = vpx[1] = vpx[3] = 1.0f;
+     vpx[4] = vpx[5] = vpx[7] = 0.0f;
+-    if (vs_[2] != 0.0f) { vpx[2] = vs_[2]; vpx[6] = vo_[2]; }
+-    else                { vpx[2] = 1.0f;   vpx[6] = 0.0f;   }
++    if (st->viewport_z_set || vs_[2] != 0.0f || vo_[2] != 0.0f) {
++        vpx[2] = vs_[2]; vpx[6] = vo_[2];
++    } else {
++        vpx[2] = 1.0f;   vpx[6] = 0.0f;
++    }
+     /* DBG_ZOOM=<k> with DBG_CENTER="cx,cy": a debug camera applied in CLIP space,
+      * not a framebuffer crop -- the geometry is re-rasterized at full resolution.
+      * The shader epilogue already computes
+@@ -9791,6 +9794,18 @@ static ID3D12Resource* off_rt_snapshot(int slot)
+  * render-to-texture pass) must still run -- it is what fills the texture a
+  * later batch samples -- but presenting it would show a half-built frame. */
+ static int s_present_this_frame = 1;
++/* Non-presented mid-frame flushes (e.g. host-DMA label sync) may execute
++ * earlier display draws on render_targets[fi]; preserve display color/depth
++ * across continuation submissions until the frame is actually presented. */
++static int s_display_cont = 0;
++static u32 s_display_cont_fi = 0;
++static ID3D12Resource* s_display_cont_rt = NULL;
++
++static int display_cont_active(void)
++{
++    return s_display_cont && s_display_cont_fi == s_d3d.frame_index &&
++           s_display_cont_rt == s_d3d.render_targets[s_d3d.frame_index];
++}
+ 
+ /* Resolve a DRAW_*_TEX value: a hex raw offset, or the literal "duck" for the
+  * content-identified duck texture. */
+@@ -10189,8 +10204,8 @@ static void vf_grow(u64 want)
+  * reporting "visible" (read at init).
+  * -----------------------------------------------------------------------*/
+ extern void (*g_rsx_report_hook)(u32 method, u32 data);
+-#define ZQ_MAX     256    /* counted draws per batch */
+-#define ZQ_EV_MAX  256    /* report events per batch */
++#define ZQ_MAX     2048   /* counted draws per batch */
++#define ZQ_EV_MAX  8192   /* report events per batch */
+ enum { ZQ_OFF = 0, ZQ_ON = 1, ZQ_CLEAR = 2, ZQ_REPORT = 3 };
+ static ID3D12QueryHeap* s_zq_heap;
+ static ID3D12Resource*  s_zq_rb;
+@@ -10234,7 +10249,7 @@ static void zq_hook(u32 method, u32 data)
+     else { if ((data >> 24) != 1) return; kind = ZQ_REPORT; idx = (data & 0xFFFFFFu) / 16u; }
+     /* A report the title can read next: the last batch's are stored first, once
+      * its GPU work is done. */
+-    if (kind == ZQ_REPORT && s_zq_pend) {
++    if ((kind == ZQ_REPORT || s_zq_nev >= ZQ_EV_MAX) && s_zq_pend) {
+         s_zq_pend = 0;
+         wait_for_gpu();
+         zq_finish(s_zq_pend_nev, s_zq_pend_on);
+@@ -10250,10 +10265,15 @@ static void zq_hook(u32 method, u32 data)
+ /* Was counting on when record `slot` was made? */
+ static int zq_counted(u32 slot)
+ {
+-    int on = s_zq_on_start;
+-    for (int i = 0; i < s_zq_nev && s_zq_ev[i].at <= slot; i++)
+-        if (s_zq_ev[i].kind <= ZQ_ON) on = (int)s_zq_ev[i].kind;
+-    return on;
++    int lo = 0, hi = s_zq_nev;
++    while (lo < hi) {
++        int mid = lo + ((hi - lo) >> 1);
++        if (s_zq_ev[mid].at <= slot) lo = mid + 1;
++        else hi = mid;
++    }
++    for (int i = lo - 1; i >= 0; i--)
++        if (s_zq_ev[i].kind <= ZQ_ON) return (int)s_zq_ev[i].kind;
++    return s_zq_on_start;
+ }
+ 
+ static int zq_ready(void)
+@@ -10288,7 +10308,7 @@ static int zq_ready(void)
+ static void zq_finish(int nev, int on_after)
+ {
+     if (!nev && !s_zq_n) { s_zq_on_start = on_after; return; }
+-    u64 cnt[ZQ_MAX];
++    static u64 cnt[ZQ_MAX];
+     memset(cnt, 0, sizeof cnt);
+     if (s_zq_n) {
+         void* mp = NULL;
+@@ -12345,13 +12365,24 @@ rtt_dump_done:;
+     /* Set render target + depth */
+     s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_handle, FALSE, &dsv_handle);
+ 
+-    /* Clear color and depth */
+-    s_d3d.cmd_list->lpVtbl->ClearRenderTargetView(
+-        s_d3d.cmd_list, rtv_handle, s_d3d.clear_color, 0, NULL);
+-    s_d3d.cmd_list->lpVtbl->ClearDepthStencilView(
+-        s_d3d.cmd_list, dsv_handle,
+-        D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+-        1.0f, 0, 0, NULL);
++    int batch_has_display = 0;
++    for (u32 _di = 0; _di < s_d3d.draw_count && _di < MAX_DRAWS; _di++) {
++        if (!s_d3d.draws[_di].is_clear && s_d3d.draws[_di].rt_off == 0) {
++            batch_has_display = 1;
++            break;
++        }
++    }
++    const int cont_display = (s_display_cont && s_display_cont_fi == fi &&
++                              s_display_cont_rt == s_d3d.render_targets[fi]);
++    /* Clear color and depth unless continuing a display frame flushed mid-frame */
++    if (!cont_display) {
++        s_d3d.cmd_list->lpVtbl->ClearRenderTargetView(
++            s_d3d.cmd_list, rtv_handle, s_d3d.clear_color, 0, NULL);
++        s_d3d.cmd_list->lpVtbl->ClearDepthStencilView(
++            s_d3d.cmd_list, dsv_handle,
++            D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
++            1.0f, 0, 0, NULL);
++    }
+ 
+     /* Set viewport and scissor */
+     D3D12_VIEWPORT viewport = {0, 0, (float)s_d3d.host_w, (float)s_d3d.host_h, 0.0f, 1.0f};
+@@ -13623,6 +13654,15 @@ skip_dump_consider: ;
+     RF_CP(9); rf_slow_report();
+     if (s_present_this_frame) prof_record(s_rf_cp[9]);
+ 
++    if (s_present_this_frame) {
++        s_display_cont = 0;
++        s_display_cont_rt = NULL;
++    } else if (batch_has_display || cont_display) {
++        s_display_cont = 1;
++        s_display_cont_fi = fi;
++        s_display_cont_rt = s_d3d.render_targets[fi];
++    }
++
+     move_to_next_frame();
+     swap_resize();
+ 
+@@ -13633,7 +13673,7 @@ skip_dump_consider: ;
+     {
+         static ULONGLONG s_tt0 = 0;
+         static u64 s_tframes = 0;
+-        s_tframes++;
++        if (s_present_this_frame) s_tframes++;
+         ULONGLONG tnow = GetTickCount64();
+         if (s_tt0 == 0) s_tt0 = tnow;
+         if (tnow - s_tt0 >= 1000 && s_d3d.hwnd) {
+@@ -13772,7 +13812,7 @@ static void d3d12_present(void* ud, u32 buffer_id)
+      * it would strobe the bare backbuffer clear. Keep accumulating -- the
+      * composite draw that targets the display presents the whole chain, in
+      * order, in one command list. Empty batches still present (boot/idle). */
+-    int flip_has_display = (s_d3d.draw_count == 0);
++    int flip_has_display = (s_d3d.draw_count == 0) || display_cont_active();
+     for (u32 _i = 0; _i < s_d3d.draw_count && _i < MAX_DRAWS; _i++)
+         if (!s_d3d.draws[_i].is_clear && s_d3d.draws[_i].rt_off == 0) {
+             flip_has_display = 1;
+@@ -13937,6 +13977,61 @@ static int present_at_flip_on(void)
+     return v;
+ }
+ 
++/* Flush pending GPU renders targeting main-memory (host DMA) surfaces before a
++ * back-end label write becomes visible to the CPU/SPU. Titles render procedural
++ * or composited textures into CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER (0xFEED0001)
++ * targets, release a back-end label (e.g. label 255 / 0xFF0), and immediately
++ * read back / compress those pixels from main RAM. Deferring execution until the
++ * next flip (or deferring write-back one frame via RSX_WRITE_COLOR_DEFER) lets
++ * the guest read stale/black bytes or the previous asset's buffer. */
++static void d3d12_backend_label_sync(u32 sem_off)
++{
++    (void)sem_off;
++    if (!s_d3d.initialized) return;
++    static int flush_mode = -1;
++    PS3_KNOB(flush_mode, ps3_env_int("RSX_LABEL_FLUSH", 1));
++    if (!flush_mode) return;
++
++    int has_host_draw = 0;
++    for (u32 i = 0; i < s_d3d.draw_count && i < MAX_DRAWS; i++) {
++        const D3D12DrawRecord* dr = &s_d3d.draws[i];
++        if (dr->rt_off != 0 && dr->rt_dma[0] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) {
++            has_host_draw = 1;
++            break;
++        }
++        for (int k = 0; k < 3; k++) {
++            if (dr->rt_mrt[k] && dr->rt_dma[k + 1] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) {
++                has_host_draw = 1;
++                break;
++            }
++        }
++        if (has_host_draw) break;
++    }
++    int has_host_wb = 0;
++    if (s_wb_pending) {
++        for (int i = 0; i < MAX_OFF_RTS; i++) {
++            const OffRT* r = &s_d3d.off_rt[i];
++            if (r->res && r->used == 2 && r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) {
++                has_host_wb = 1;
++                break;
++            }
++        }
++    }
++    if (has_host_draw || has_host_wb) {
++        if (has_host_draw) {
++            int prev_present = s_present_this_frame;
++            s_present_this_frame = 0;
++            render_frame();
++            s_present_this_frame = prev_present;
++        }
++        if (s_wb_pending) {
++            wait_for_gpu();
++            s_wb_pending = 0;
++            rt_writeback_store();
++        }
++    }
++}
++
+ static void d3d12_fifo_flip(void)
+ {
+     present_stats_entry(PS_FIFO);
+@@ -13951,7 +14046,7 @@ static void d3d12_fifo_flip(void)
+     /* Same display gate as the other presents: offscreen pass work alone
+      * keeps accumulating until its composite arrives, unless the batch is
+      * full (flip_without_display). */
+-    int has_display = 0;
++    int has_display = display_cont_active();
+     for (u32 i = 0; i < s_d3d.draw_count && i < MAX_DRAWS; i++)
+         if (!s_d3d.draws[i].is_clear && s_d3d.draws[i].rt_off == 0) { has_display = 1; break; }
+     if (!has_display) { s_pc_flip_nodisp++; flip_without_display(); return; }
+@@ -13997,7 +14092,7 @@ static void d3d12_clear_display(const float cc[4])
+      * batch that actually contains DISPLAY draws is a completed frame: a
+      * batch of offscreen pass work (render-to-texture) must keep accumulating
+      * until its composite draw arrives, or the screen strobes intermediates. */
+-    int have_display_draws = 0;
++    int have_display_draws = display_cont_active();
+     for (u32 i = 0; i < s_d3d.draw_count && i < MAX_DRAWS; i++)
+         if (!s_d3d.draws[i].is_clear && s_d3d.draws[i].rt_off == 0) {
+             have_display_draws = 1;
+@@ -16624,6 +16719,7 @@ static rsx_backend s_d3d12_backend = {0};
+ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
+ {
+     { extern void (*g_gcm_fifo_flip_hook)(void); g_gcm_fifo_flip_hook = d3d12_fifo_flip; }
++    { extern void (*g_rsx_backend_label_hook)(u32); g_rsx_backend_label_hook = d3d12_backend_label_sync; }
+     { extern int (*g_gcm_nv3089_gpu_blit_hook)(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
+       g_gcm_nv3089_gpu_blit_hook = d3d12_record_nv3089_blit; }
+     if (ps3_env_int("RSX_ZPASS", 1)) g_rsx_report_hook = zq_hook;

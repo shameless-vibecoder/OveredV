@@ -1,0 +1,55 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 982f5462..40214ec7 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1803,6 +1803,18 @@ void spu_ch_wake(spu_context* ctx)
+ volatile long g_spu_llar_naps;   /* SPU_LLAR_HIST */
+ static void spu_llar_idle_wait(spu_context* ctx)
+ {
++    /* Bounded dispatcher-only evidence; never changes the wait predicate. */
++    static unsigned diag_count;
++    const unsigned diag = ctx->image_id == 2 &&
++        __atomic_load_n(&diag_count, __ATOMIC_RELAXED) < 16
++        ? __atomic_fetch_add(&diag_count, 1, __ATOMIC_RELAXED) : 16;
++    const uint32_t diag_ea = ctx->resv_ea;
++    uint8_t diag_snapshot[16], diag_live[16];
++    if (diag < 16) {
++        memcpy(diag_snapshot, ctx->resv_line, 16);
++        memcpy(diag_live, vm_base + diag_ea, 16);
++    }
++    const char* wake = "predicate-already-changed";
+     g_spu_llar_naps++;
+     LARGE_INTEGER nap_t0; QueryPerformanceCounter(&nap_t0);
+     /* Console trace: the nap as two marks, so a trace shows whether an SPU
+@@ -1812,14 +1824,29 @@ static void spu_llar_idle_wait(spu_context* ctx)
+     yz_lockstep_block_begin(ctx);
+     AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+     if (ctx->resv_valid && vm_base &&
+-        !memcmp(vm_base + ctx->resv_ea, ctx->resv_line, MFC_ATOMIC_LINE))
+-        SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
++        !memcmp(vm_base + ctx->resv_ea, ctx->resv_line, MFC_ATOMIC_LINE)) {
++        const BOOL signaled = SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
+                                   (SRWLOCK*)&ctx->ch_wait_lock, 2, 0);
++        wake = signaled ? "cv-notification" : "timeout-or-error";
++    }
+     ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+     yz_lockstep_block_end(ctx);
+     if (mark) mark("spu_wake", (uint32_t)ctx->image_id, ctx->resv_ea);
+     LARGE_INTEGER nap_t1; QueryPerformanceCounter(&nap_t1);
+     t_nap_ticks += (unsigned long long)(nap_t1.QuadPart - nap_t0.QuadPart);   /* SPU_RATE */
++    if (diag < 16) {
++        LARGE_INTEGER freq; QueryPerformanceFrequency(&freq);
++        fprintf(stderr, "[dispatcher-nap] n=%u ea=0x%08X snapshot=", diag + 1, diag_ea);
++        for (int i = 0; i < 16; i++) fprintf(stderr, "%02X", diag_snapshot[i]);
++        fprintf(stderr, " live-before=");
++        for (int i = 0; i < 16; i++) fprintf(stderr, "%02X", diag_live[i]);
++        fprintf(stderr, " live-after=");
++        for (int i = 0; i < 16; i++) fprintf(stderr, "%02X", vm_base[diag_ea + i]);
++        fprintf(stderr, " elapsed-us=%.3f wake=%s valid=%d changed=%d\n",
++                (double)(nap_t1.QuadPart - nap_t0.QuadPart) * 1000000.0 / freq.QuadPart,
++                wake, ctx->resv_valid,
++                memcmp(vm_base + diag_ea, ctx->resv_line, MFC_ATOMIC_LINE) != 0);
++    }
+ }
+ 
+ /* Block the calling SPU host thread until `channel` is readable. */

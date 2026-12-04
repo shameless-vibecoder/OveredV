@@ -1,0 +1,374 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 155a7775..b2ab2414 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2271,6 +2271,8 @@ static DWORD WINAPI spurs_spu_thread(LPVOID p)
+ 
+         static volatile long s_fs = -1;
+         PS3_KNOB(s_fs, spurs_parse_force_spus());
++        static volatile long s_bms = -1;
++        PS3_KNOB(s_bms, ps3_env_int("SPURS_BOOST_MULTI_SPUS", 0));
+ 
+         pass_no++;
+         for (u32 step = 0; step < 16; step++) {
+@@ -2309,7 +2311,13 @@ static DWORD WINAPI spurs_spu_thread(LPVOID p)
+             u8 maxcont = *(vm_base + ea + SPURS_WKL_MAXCONT + wid);
+             if (maxcont < 1) maxcont = 1;
+             if (maxcont > CELL_SPURS_MAX_SPU) maxcont = CELL_SPURS_MAX_SPU;
+-            if (s_fs > 0) maxcont = (u8)(s_fs > CELL_SPURS_MAX_SPU ? CELL_SPURS_MAX_SPU : s_fs);
++            if (s_fs > 0) {
++                maxcont = (u8)(s_fs > CELL_SPURS_MAX_SPU ? CELL_SPURS_MAX_SPU : s_fs);
++            } else if (s_bms > 1 && maxcont >= 2) {
++                u8 cap = (u8)(s_bms > (long)nspus ? nspus : (u32)s_bms);
++                if (cap > CELL_SPURS_MAX_SPU) cap = CELL_SPURS_MAX_SPU;
++                if (maxcont < cap) maxcont = cap;
++            }
+ 
+             /* Atomically claim a contention slot and mirror to guest RAM. */
+             if (!spurs_curcont_try_claim_n(si, ea, wid, 1, maxcont)) {
+diff --git a/runtime/host/host_stubs.c b/runtime/host/host_stubs.c
+index 885e4bd4..9a9602d4 100644
+--- a/runtime/host/host_stubs.c
++++ b/runtime/host/host_stubs.c
+@@ -24,6 +24,7 @@ void ppu_resv_break_store(uint64_t ea) { (void)ea; }
+  * stwcx can break its reservation. With g_resv_store_active off there is
+  * nothing to register into. */
+ void ppu_resv_register(void* ctx) { (void)ctx; }
++void ppu_resv_unregister(void* ctx) { (void)ctx; }
+ 
+ /* ppu_loader.cpp - a finished guest thread gives back its TLS block. Only the
+  * loader's thread entry claims one. */
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index c30e5675..2585c398 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -842,6 +842,7 @@ extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;   /* fwd (defined below)
+ #define PPU_RESV_INVALID 0x100000000ull   /* out of (uint32_t) ea range */
+ static ppu_context* g_resv_ctxs[PPU_RESV_MAX];
+ static volatile LONG g_resv_ctx_n = 0;
++static volatile LONG g_resv_reg_lock = 0;
+ /* Sharded by address: a single global lock convoyed all stwcx (workers spinning
+  * on a descheduled holder -> loader too slow to finish jobs). Shard by the
+  * 128-byte reservation granule (see "Line granularity" below), so unrelated
+@@ -869,8 +870,40 @@ extern "C" void ppu_resv_register(ppu_context* c)
+         g_ppu_resv_line_leave = ppu_resv_line_leave;
+         g_ppu_resv_line_break = ppu_resv_line_break;
+     }
+-    long i = _InterlockedExchangeAdd(&g_resv_ctx_n, 1);
+-    if (i < PPU_RESV_MAX) g_resv_ctxs[i] = c;
++    if (!c) return;
++    while (_InterlockedExchange(&g_resv_reg_lock, 1)) { while (g_resv_reg_lock) YieldProcessor(); }
++    long n = g_resv_ctx_n;
++    if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
++    long free_slot = -1;
++    for (long i = 0; i < n; i++) {
++        if (g_resv_ctxs[i] == c) {
++            _InterlockedExchange(&g_resv_reg_lock, 0);
++            return;   /* already registered (reused thread slot) */
++        }
++        if (free_slot < 0 && g_resv_ctxs[i] == NULL) free_slot = i;
++    }
++    if (free_slot >= 0) {
++        __atomic_store_n(&g_resv_ctxs[free_slot], c, __ATOMIC_RELEASE);
++    } else if (n < PPU_RESV_MAX) {
++        __atomic_store_n(&g_resv_ctxs[n], c, __ATOMIC_RELEASE);
++        __atomic_store_n(&g_resv_ctx_n, (LONG)(n + 1), __ATOMIC_RELEASE);
++    }
++    _InterlockedExchange(&g_resv_reg_lock, 0);
++}
++extern "C" void ppu_resv_unregister(ppu_context* c)
++{
++    if (!c) return;
++    __atomic_store_n(&c->reserve_addr, PPU_RESV_INVALID, __ATOMIC_RELAXED);
++    while (_InterlockedExchange(&g_resv_reg_lock, 1)) { while (g_resv_reg_lock) YieldProcessor(); }
++    long n = g_resv_ctx_n;
++    if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
++    for (long i = 0; i < n; i++) {
++        if (g_resv_ctxs[i] == c)
++            __atomic_store_n(&g_resv_ctxs[i], (ppu_context*)NULL, __ATOMIC_RELEASE);
++    }
++    while (n > 0 && g_resv_ctxs[n - 1] == NULL) n--;
++    __atomic_store_n(&g_resv_ctx_n, (LONG)n, __ATOMIC_RELEASE);
++    _InterlockedExchange(&g_resv_reg_lock, 0);
+ }
+ /* Where every guest thread is, as a GUEST address.
+  *
+@@ -897,9 +930,9 @@ extern "C" void ppu_resv_register(ppu_context* c)
+  * last DIRECT call site and nothing more. */
+ extern "C" void ppu_report_guest_lrs(void)
+ {
+-    long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
++    long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE); if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
+     for (long i = 0; i < n; i++) {
+-        ppu_context* c = g_resv_ctxs[i];
++        ppu_context* c = __atomic_load_n(&g_resv_ctxs[i], __ATOMIC_ACQUIRE);
+         if (!c) continue;
+         fprintf(stderr, "[WATCHDOG]   guest-tid %-3u lr=0x%08X  r3=0x%08X sp=0x%08X cia=0x%08X r11=0x%X r4=0x%08X r5=0x%08X\n",
+                 (unsigned)c->thread_id, (uint32_t)c->lr,
+@@ -942,11 +975,13 @@ extern "C" void ppu_resv_break_store(uint64_t ea)
+ {
+     const uint32_t m = resv_mask();
+     uint32_t a = (uint32_t)ea & m;
+-    long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
++    long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE); if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
+     for (long i = 0; i < n; i++) {
+-        ppu_context* c = g_resv_ctxs[i];
+-        if (c && c->reserve_addr < PPU_RESV_INVALID && ((uint32_t)c->reserve_addr & m) == a)
+-            c->reserve_addr = PPU_RESV_INVALID;
++        ppu_context* c = __atomic_load_n(&g_resv_ctxs[i], __ATOMIC_ACQUIRE);
++        if (!c) continue;
++        const uint64_t r = __atomic_load_n(&c->reserve_addr, __ATOMIC_RELAXED);
++        if (r < PPU_RESV_INVALID && ((uint32_t)r & m) == a)
++            __atomic_store_n(&c->reserve_addr, PPU_RESV_INVALID, __ATOMIC_RELAXED);
+     }
+ }
+ static inline volatile LONG* resv_slot(uint64_t ea) { return &g_resv_locks[((uint32_t)ea >> 7) & (PPU_RESV_LOCKS - 1)]; }
+@@ -956,11 +991,13 @@ static inline void ppu_resv_break(uint64_t addr)   /* MUST hold the line's slot
+ {
+     const uint32_t m = resv_mask();
+     const uint32_t a = (uint32_t)addr & m;
+-    long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
++    long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE); if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
+     for (long i = 0; i < n; i++) {
+-        ppu_context* c = g_resv_ctxs[i];
+-        if (c && c->reserve_addr < PPU_RESV_INVALID && ((uint32_t)c->reserve_addr & m) == a)
+-            c->reserve_addr = PPU_RESV_INVALID;
++        ppu_context* c = __atomic_load_n(&g_resv_ctxs[i], __ATOMIC_ACQUIRE);
++        if (!c) continue;
++        const uint64_t r = __atomic_load_n(&c->reserve_addr, __ATOMIC_RELAXED);
++        if (r < PPU_RESV_INVALID && ((uint32_t)r & m) == a)
++            __atomic_store_n(&c->reserve_addr, PPU_RESV_INVALID, __ATOMIC_RELAXED);
+     }
+ }
+ /* RESV_DIAG: detect a stwcx whose ctx isn't in the registry -- if that fires,
+@@ -969,8 +1006,8 @@ static inline void ppu_resv_break(uint64_t addr)   /* MUST hold the line's slot
+ static inline int resv_diag() { static int v = -1; PS3_KNOB(v, getenv("RESV_DIAG") ? 1 : 0); return v; }
+ static void resv_check_reg(ppu_context* self)
+ {
+-    long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
+-    for (long i = 0; i < n; i++) if (g_resv_ctxs[i] == self) return;
++    long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE); if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
++    for (long i = 0; i < n; i++) if (__atomic_load_n(&g_resv_ctxs[i], __ATOMIC_ACQUIRE) == self) return;
+     static ppu_context* seen[64]; static long sn = 0;
+     for (long i = 0; i < sn; i++) if (seen[i] == self) return;
+     if (sn < 64) seen[sn++] = self;
+@@ -1164,13 +1201,13 @@ static void ppu_resv_line_break(uint32_t line)
+      * read the line before the commit is seen here. */
+     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+     const uint32_t lo = line & ~127u;
+-    long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
++    long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE); if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
+     for (long i = 0; i < n; i++) {
+-        ppu_context* c = g_resv_ctxs[i];
++        ppu_context* c = __atomic_load_n(&g_resv_ctxs[i], __ATOMIC_ACQUIRE);
+         if (!c) continue;
+-        const uint64_t r = *(volatile uint64_t*)&c->reserve_addr;
++        const uint64_t r = __atomic_load_n(&c->reserve_addr, __ATOMIC_RELAXED);
+         if (r < PPU_RESV_INVALID && (uint32_t)r - lo < 128u)
+-            c->reserve_addr = PPU_RESV_INVALID;
++            __atomic_store_n(&c->reserve_addr, PPU_RESV_INVALID, __ATOMIC_RELAXED);
+     }
+ }
+ 
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 7fbb79d0..f13e2d0a 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -437,11 +437,12 @@ void spu_depth_guard(spu_context* ctx)
+ 
+     /* Ring of recent drain sites. When the depth trips, the useful question is
+      * not "where are we" but "what cycle got us here" -- one pc names a point,
+-     * a ring names the loop. */
+-    enum { RING = 24 };
+-    static uint32_t s_ring[RING];
+-    static uint32_t s_n;
+-    s_ring[s_n % RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
++     * a ring names the loop. Thread-local power-of-2 ring avoids cross-SPU
++     * cache-line ping-pong and integer division on every drain. */
++    enum { RING = 32 };
++    static SPU_THREAD_LOCAL uint32_t s_ring[RING];
++    static SPU_THREAD_LOCAL uint32_t s_n;
++    s_ring[s_n & (RING - 1u)] = ((uint32_t)ctx->pc & SPU_LS_MASK);
+     s_n++;
+ 
+     if (ctx->host_depth < s_max) return;
+@@ -455,7 +456,7 @@ void spu_depth_guard(spu_context* ctx)
+         fprintf(stderr, "[spu-depth] recent drain sites (oldest first):");
+         uint32_t start = (s_n > RING) ? (s_n - RING) : 0;
+         for (uint32_t k = start; k < s_n; k++)
+-            fprintf(stderr, " %05X", s_ring[k % RING]);
++            fprintf(stderr, " %05X", s_ring[k & (RING - 1u)]);
+         fprintf(stderr, "\n");
+         fflush(stderr);
+     }
+@@ -518,7 +519,7 @@ int spu_rejoin_return(spu_context* ctx)
+     return 0;
+ }
+ 
+-static void spu_drain_call_sp(spu_context*, uint32_t, uint32_t);
++static void spu_drain_call_sp(spu_context*, uint32_t, uint32_t, int);
+ 
+ /* Own the architectural return BEFORE entering the callee. A callee may
+  * return a tail chain at its own SP, before its epilogue restores caller r1.
+@@ -532,7 +533,7 @@ void spu_call_invoke(spu_context* ctx, void (*fn)(spu_context*), uint32_t pc)
+         fn(ctx);
+         if (g_spu_trampoline_fn || ((ctx->pc ^ pc) & SPU_LS_MASK) ||
+             ctx->gpr[1]._u32[0] != f.sp)
+-            spu_drain_call_sp(ctx, pc, f.sp);
++            spu_drain_call_sp(ctx, pc, f.sp, 0);
+     }
+     ctx->rejoin_frame = f.prev;
+ }
+@@ -557,7 +558,7 @@ int spu_interp_call(spu_context* ctx)
+          * rejoin. Sampling SP after interpretation would mistake recursion
+          * through the same return PC for the pending caller's return. */
+         g_spu_trampoline_fn = spu_indirect_branch;
+-        spu_drain_call_sp(ctx, f.pc, f.sp);
++        spu_drain_call_sp(ctx, f.pc, f.sp, 0);
+         ctx->rejoin_frame = f.prev;
+         return 1;
+     }
+@@ -567,14 +568,13 @@ int spu_interp_call(spu_context* ctx)
+ 
+ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+ {
+-    spu_drain_call_sp(ctx, return_pc, ctx->gpr[1]._u32[0]);
++    spu_drain_call_sp(ctx, return_pc, ctx->gpr[1]._u32[0], 1);
+ }
+ 
+-static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t return_sp)
++static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t return_sp, int owns_return)
+ {
+     spu_depth_guard(ctx);
+     spu_rejoin_frame rf;
+-    const int owns_return = 1;
+     if (owns_return) {
+         spu_rejoin_push(ctx, &rf, return_pc);
+         rf.sp = return_sp;
+@@ -583,6 +583,7 @@ static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t ret
+             return;
+         }
+     }
++    const uint32_t prev_drain_ret_pc = ctx->drain_ret_pc;
+     /* The frame an interrupt taken in THIS loop returns to. It stays armed
+      * after the handler's first host function returns -- the handler keeps
+      * running as trampolines of this loop -- until its iret fires or the
+@@ -592,7 +593,7 @@ static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t ret
+     /* The pc the resume below last re-entered, and the hops run since. */
+     uint32_t resumed_at = ~0u;
+     unsigned hops = 0;
+-#define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = 0; if (owns_return) ctx->rejoin_frame = rf.prev; } while (0)
++#define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = prev_drain_ret_pc; if (owns_return) ctx->rejoin_frame = rf.prev; } while (0)
+     for (;;) {
+         while (g_spu_trampoline_fn) {
+             spu_rejoin_return(ctx);
+@@ -606,7 +607,7 @@ static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t ret
+                  (void*)g_spu_trampoline_fn == ps3_split_module_spu_indirect_branch) &&
+ #endif
+                 (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK) &&
+-                (!owns_return || ctx->gpr[1]._u32[0] == rf.sp)) {
++                ctx->gpr[1]._u32[0] == return_sp) {
+                 g_spu_trampoline_fn = 0;
+                 SPU_DRAIN_POP_IRQ();
+                 return;
+@@ -647,7 +648,7 @@ static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t ret
+         }
+         spu_rejoin_return(ctx);
+         if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK) &&
+-            (!owns_return || ctx->gpr[1]._u32[0] == rf.sp)) {
++            ctx->gpr[1]._u32[0] == return_sp) {
+             SPU_DRAIN_POP_IRQ();
+             return;
+         }
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index ea72a974..190695f0 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -475,10 +475,17 @@ static spu_ts_ls_slot* ts_ls_get(uint32_t taskset_ea, uint32_t taskid)
+ #define TS_TRACK 256
+ static struct { uint32_t ea; uint8_t running[16]; } s_ts_run[TS_TRACK];
+ static volatile LONG s_ts_lock;
+-/* The lines s_ts_run holds, as a 256-way filter on the line address (set,
+- * never cleared, like the entries): spu_taskset_line_written runs for every
+- * committed SPU lock-line and looks in s_ts_run only on a hit. */
+-static volatile uint8_t s_ts_lines[256];
++/* The lines s_ts_run holds, as a 4096-way hashed filter on the line address
++ * (set, never cleared, like the entries): spu_taskset_line_written runs for
++ * every committed SPU lock-line and looks in s_ts_run only on a hit. 256 ways
++ * collided with hot non-taskset LFQueue lines in ACV, triggering a full
++ * s_ts_run scan on every PUTLLC. */
++#define TS_FILTER_N 4096u
++static volatile uint8_t s_ts_lines[TS_FILTER_N];
++static inline uint32_t ts_line_bucket(uint32_t line_ea)
++{
++    return ((line_ea >> 7) ^ (line_ea >> 19)) & (TS_FILTER_N - 1u);
++}
+ /* A full table, once (ts_lock held). */
+ static void ts_table_full(const char* table, uint32_t taskset_ea)
+ {
+@@ -494,7 +501,7 @@ static uint8_t* ts_running(uint32_t taskset_ea)
+     int i = 0;
+     for (; i < TS_TRACK && s_ts_run[i].ea; i++) if (s_ts_run[i].ea == taskset_ea) return s_ts_run[i].running;
+     if (i < TS_TRACK) {
+-        s_ts_lines[(taskset_ea >> 7) & 255u] = 1;   /* before the entry: see above */
++        s_ts_lines[ts_line_bucket(taskset_ea)] = 1;   /* before the entry: see above */
+         s_ts_run[i].ea = taskset_ea; return s_ts_run[i].running;
+     }
+     ts_table_full("running", taskset_ea);
+@@ -800,7 +807,7 @@ void spu_taskset_created(uint32_t taskset_ea)
+ static void spu_taskset_line_written(uint32_t line_ea)
+ {
+     extern uint8_t* vm_base;
+-    if (!s_ts_lines[(line_ea >> 7) & 255u]) return;
++    if (!s_ts_lines[ts_line_bucket(line_ea)]) return;
+     int known = 0;
+     for (int i = 0; i < TS_TRACK && s_ts_run[i].ea; i++) if (s_ts_run[i].ea == line_ea) { known = 1; break; }
+     if (!known || !vm_base) return;
+diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
+index 3f053ce2..b546c3ae 100644
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -274,12 +274,14 @@ static void* ppu_host_thread_proc(void* param)
+           } }
+ 
+         /* No more guest code on this thread: its TLS block can go to the next
+-         * one (ppu_tls_new_block in ppu_loader.cpp). */
++         * one (ppu_tls_new_block in ppu_loader.cpp), and its reservation entry
++         * can be dropped before the slot is marked reusable. */
+         { extern void ppu_tls_thread_done(void); ppu_tls_thread_done(); }
+     } else {
+         fprintf(stderr, "[THREAD %llu] g_ppu_thread_entry_trampoline is NULL — thread is a no-op!\n",
+                 (unsigned long long)info->ctx.thread_id);
+     }
++    { extern void ppu_resv_unregister(ppu_context*); ppu_resv_unregister(&info->ctx); }
+ 
+     /* Mark as finished, and signal anyone waiting for join, both under the
+      * table lock: once the slot reads FINISHED or FREE a joiner or a detach can
+@@ -484,7 +486,16 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+     }
+ 
+     ppu_thread_info* t = &g_ppu_threads[slot];
+-    memset(t, 0, sizeof(*t));
++    /* Clear all fields except ctx.reserve_addr, then invalidate reserve_addr
++     * atomically so any in-flight lock-free ppu_resv_* reader that still holds
++     * &t->ctx from before ppu_resv_unregister() never races with memset(). */
++    {
++        const size_t roff = offsetof(ppu_thread_info, ctx) + offsetof(ppu_context, reserve_addr);
++        const size_t rsz  = sizeof(t->ctx.reserve_addr);
++        memset((uint8_t*)t, 0, roff);
++        memset((uint8_t*)t + roff + rsz, 0, sizeof(*t) - roff - rsz);
++        __atomic_store_n(&t->ctx.reserve_addr, 0x100000000ull, __ATOMIC_RELEASE);
++    }
+ 
+     /* Allocate guest stack */
+     uint32_t stack_addr = vm_stack_allocate(&g_vm_stack_alloc, stack_size);
+@@ -493,8 +504,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_ENOMEM;
+     }
+ 
+-    /* Set up the PPU context for the new thread */
+-    ppu_context_init(&t->ctx);
++    /* Set up the PPU context for the new thread (already zeroed above) */
+     t->ctx.cia = entry;
+     t->ctx.gpr[3] = arg;
+     ppu_set_stack(&t->ctx, (uint64_t)stack_addr, (uint64_t)stack_size);

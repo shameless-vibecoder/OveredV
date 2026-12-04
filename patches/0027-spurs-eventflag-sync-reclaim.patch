@@ -1,0 +1,197 @@
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -89,10 +89,11 @@
+  * table (keyed by guest EA) only adds the host mutex + condvar used to block
+  * and wake PPU waiters.
+  * -----------------------------------------------------------------------*/
+-#define MAX_EVENT_FLAGS 64
++#define MAX_EVENT_FLAGS 512
+ 
+ typedef struct {
+-    uint32_t            ea;      /* guest EA of the 128-byte flag */
++    uint32_t            ea;          /* guest EA of the 128-byte flag */
++    uint32_t            taskset_ea;  /* owning taskset EA (0 if IWL/unknown) */
+ #ifdef _WIN32
+     CRITICAL_SECTION    cs;
+     CONDITION_VARIABLE  cv;
+@@ -100,7 +101,9 @@
+     pthread_mutex_t     mtx;
+     pthread_cond_t      cond;
+ #endif
+-    int                 initialized;
++    int                 sync_inited; /* host mutex/cond created once, never destroyed */
++    volatile int        initialized;
++    uint64_t            last_use;
+     /* Pattern the blocked PPU waiter is waiting for, 0 when nobody is waiting.
+      * The GUEST field EF_PPU_WAIT_MASK is deliberately never written (see the
+      * Set protocol note below: leaving it clear keeps the SPU-side lifted Set
+@@ -110,6 +113,16 @@
+ } EventFlagSync;
+ 
+ static EventFlagSync s_ef_sync[MAX_EVENT_FLAGS];
++static uint64_t s_ef_use_seq;
++#ifdef _WIN32
++static SRWLOCK s_ef_table_lock = SRWLOCK_INIT;
++static inline void ef_table_lock(void)   { AcquireSRWLockExclusive(&s_ef_table_lock); }
++static inline void ef_table_unlock(void) { ReleaseSRWLockExclusive(&s_ef_table_lock); }
++#else
++static pthread_mutex_t s_ef_table_lock = PTHREAD_MUTEX_INITIALIZER;
++static inline void ef_table_lock(void)   { pthread_mutex_lock(&s_ef_table_lock); }
++static inline void ef_table_unlock(void) { pthread_mutex_unlock(&s_ef_table_lock); }
++#endif
+ 
+ /* PPU threads inside cellSpursEventFlagWait. The SPU sets a flag with
+  * GETLLAR/PUTLLC on the guest struct, which never touched the waiter's
+@@ -122,7 +135,7 @@
+     if (!s_ef_ppu_waiters) return;
+     for (int i = 0; i < MAX_EVENT_FLAGS; i++) {
+         EventFlagSync* s = &s_ef_sync[i];
+-        if (!s->initialized || (s->ea & ~127u) != line) continue;
++        if (!s->initialized || !s->sync_inited || (s->ea & ~127u) != line) continue;
+         /* Take the waiter's lock so the wake cannot fall between its check of
+          * the flag and its sleep. Caller holds no lock-line lock. */
+ #ifdef _WIN32
+@@ -136,31 +149,64 @@
+ static EventFlagSync* ef_sync_find(uint32_t ea)
+ {
+     for (int i = 0; i < MAX_EVENT_FLAGS; i++) {
+-        if (s_ef_sync[i].initialized && s_ef_sync[i].ea == ea)
++        if (s_ef_sync[i].initialized && s_ef_sync[i].ea == ea) {
++            s_ef_sync[i].last_use = ++s_ef_use_seq;
+             return &s_ef_sync[i];
++        }
+     }
+     return NULL;
+ }
+ 
+-static EventFlagSync* ef_sync_alloc(uint32_t ea)
++static EventFlagSync* ef_sync_alloc_for(uint32_t ea, uint32_t taskset_ea)
+ {
++    ef_table_lock();
++    int free_idx = -1, lru_idx = -1;
++    uint64_t lru_seq = ~(uint64_t)0;
+     for (int i = 0; i < MAX_EVENT_FLAGS; i++) {
++        if (s_ef_sync[i].initialized && s_ef_sync[i].ea == ea) {
++            s_ef_sync[i].taskset_ea = taskset_ea;
++            s_ef_sync[i].ppu_wait_mask = 0;
++            s_ef_sync[i].last_use = ++s_ef_use_seq;
++            ef_table_unlock();
++            return &s_ef_sync[i];
++        }
+         if (!s_ef_sync[i].initialized) {
+-            s_ef_sync[i].ea = ea;
+-            { extern void (*g_spu_line_commit_hook)(uint32_t);
+-              g_spu_line_commit_hook = ef_line_committed; }
++            if (free_idx < 0) free_idx = i;
++        } else if (s_ef_sync[i].ppu_wait_mask == 0 && s_ef_sync[i].last_use < lru_seq) {
++            lru_seq = s_ef_sync[i].last_use;
++            lru_idx = i;
++        }
++    }
++    int idx = (free_idx >= 0) ? free_idx : lru_idx;
++    if (idx < 0) {
++        ef_table_unlock();
++        return NULL;
++    }
++    EventFlagSync* s = &s_ef_sync[idx];
++    if (!s->sync_inited) {
+ #ifdef _WIN32
+-            InitializeCriticalSection(&s_ef_sync[i].cs);
+-            InitializeConditionVariable(&s_ef_sync[i].cv);
++        InitializeCriticalSection(&s->cs);
++        InitializeConditionVariable(&s->cv);
+ #else
+-            pthread_mutex_init(&s_ef_sync[i].mtx, NULL);
+-            pthread_cond_init(&s_ef_sync[i].cond, NULL);
++        pthread_mutex_init(&s->mtx, NULL);
++        pthread_cond_init(&s->cond, NULL);
+ #endif
+-            s_ef_sync[i].initialized = 1;
+-            return &s_ef_sync[i];
+-        }
++        s->sync_inited = 1;
+     }
+-    return NULL;
++    s->ea = ea;
++    s->taskset_ea = taskset_ea;
++    s->ppu_wait_mask = 0;
++    s->last_use = ++s_ef_use_seq;
++    { extern void (*g_spu_line_commit_hook)(uint32_t);
++      g_spu_line_commit_hook = ef_line_committed; }
++    s->initialized = 1;
++    ef_table_unlock();
++    return s;
++}
++
++static EventFlagSync* ef_sync_alloc(uint32_t ea)
++{
++    return ef_sync_alloc_for(ea, 0);
+ }
+ 
+ /* Lenient lookup: a flag touched before we saw its Initialize (alternate init
+@@ -180,15 +226,28 @@
+ static void ef_sync_free(EventFlagSync* sync)
+ {
+     if (!sync) return;
+-#ifdef _WIN32
+-    DeleteCriticalSection(&sync->cs);
+-    /* CONDITION_VARIABLE has no destroy on Windows */
+-#else
+-    pthread_mutex_destroy(&sync->mtx);
+-    pthread_cond_destroy(&sync->cond);
+-#endif
+-    sync->ea = 0;
++    ef_table_lock();
+     sync->initialized = 0;
++    sync->ea = 0;
++    sync->taskset_ea = 0;
++    sync->ppu_wait_mask = 0;
++    ef_table_unlock();
++}
++
++static void ef_sync_release_taskset(uint32_t taskset_ea)
++{
++    if (!taskset_ea) return;
++    ef_table_lock();
++    for (int i = 0; i < MAX_EVENT_FLAGS; i++) {
++        EventFlagSync* s = &s_ef_sync[i];
++        if (!s->initialized || s->ppu_wait_mask) continue;
++        if (s->taskset_ea == taskset_ea) {
++            s->initialized = 0;
++            s->ea = 0;
++            s->taskset_ea = 0;
++        }
++    }
++    ef_table_unlock();
+ }
+ 
+ static inline void ef_lock(EventFlagSync* s)
+@@ -1028,6 +1087,7 @@
+     /* Bounded: a task that never reaches a syscall again would otherwise hang
+      * the joining PPU thread for good. */
+     int live = spu_taskset_join(taskset_ea, 20000);
++    ef_sync_release_taskset(taskset_ea);
+     printf("[cellSpurs] JoinTaskset() ea=0x%08X%s\n", taskset_ea,
+            live ? " -- tasks still running after 20s" : "");
+     return CELL_OK;
+@@ -2163,10 +2223,7 @@
+     if (eventFlag_ea & 0x7F)
+         return CELL_SPURS_TASK_ERROR_ALIGN;
+ 
+-    /* Re-initialization: recycle the sync slot. */
+-    EventFlagSync* old = ef_sync_find(eventFlag_ea);
+-    if (old) ef_sync_free(old);
+-
++    /* Re-initialization: recycle the sync slot in place (keeps host mutex live). */
+     for (uint32_t o = 0; o < EF_GUEST_SIZE; o += 8)
+         vm_write64(eventFlag_ea + o, 0);
+     vm_write8(eventFlag_ea + EF_DIRECTION,  (uint8_t)direction);
+@@ -2176,7 +2233,7 @@
+     vm_write8(eventFlag_ea + EF_IS_IWL, 0);
+     vm_write64(eventFlag_ea + EF_ADDR, (uint64_t)taskset_ea);
+ 
+-    EventFlagSync* sync = ef_sync_alloc(eventFlag_ea);
++    EventFlagSync* sync = ef_sync_alloc_for(eventFlag_ea, taskset_ea);
+     if (!sync) {
+         printf("[cellSpurs] EventFlagInitialize: no free sync slots!\n");
+         return CELL_SPURS_TASK_ERROR_NOMEM;

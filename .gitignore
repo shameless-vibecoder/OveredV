@@ -1,0 +1,13 @@
+# Everything made from the game stays out of git: it contains code converted from your copy.
+work/
+build/
+gamedata/
+*.elf
+*.BIN
+*.bin
+*.SFO
+__pycache__/
+ps3recomp/
+soulbrandt-ref/
+*.AppImage
+AppDir/

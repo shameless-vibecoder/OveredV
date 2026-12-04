@@ -1,0 +1,1081 @@
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+--- a/libs/audio/cellAudio.c	2026-11-06 01:57:15.000000000 +0900
++++ b/libs/audio/cellAudio.c	2026-11-30 11:34:19.210835870 +0900
+@@ -163,6 +163,10 @@
+ /* Mixing thread */
+ static unsigned long long g_audio_dropped;   /* frames the device had no room for */
+ static unsigned long long g_audio_gaps, g_audio_gap_blocks;   /* AUDIO_GAPS totals */
++/* AUDIO_RATE: the mixer's own pacing events. A gain or a late wake mixes two
++ * blocks back to back, and the title, which writes one block per notify,
++ * cannot fill the second in no time. */
++static unsigned long long g_mix_gain, g_mix_slip, g_mix_b2b;
+ static volatile int  s_mix_thread_running = 0;
+ static thread_t      s_mix_thread;
+ #ifndef _WIN32
+@@ -173,6 +177,24 @@
+ #endif
+ static mutex_t       s_audio_mutex;
+ 
++/* AUDIO_WAKE=1 (diagnostic): how soon the title writes each block we publish.
++ * The mixer stamps each slot it publishes and the time; a watcher thread looks
++ * at the slots still pending every 0.25 ms and notes when each one's samples
++ * turn non-zero. A slot still clear 1.9 block-times on (just before the mixer
++ * reads it, at a lag of one block) was never written in time: silence, or a
++ * slot the title skipped because it woke after the next publish (AUDIO_GAPS
++ * tells which). Every 5 s, per port: slots written, the median, 99th percentile
++ * and worst time to write, how many took longer than a block-time (a gap with
++ * AUDIO_LAG_BLOCKS=0), and how many were never written. */
++#define WAKE_RING 8
++static int               s_wake_on = -1;
++static volatile u32      s_wake_seq[CELL_AUDIO_PORT_MAX];
++static volatile u32      s_wake_blk[CELL_AUDIO_PORT_MAX][WAKE_RING];
++static volatile long long s_wake_ns[CELL_AUDIO_PORT_MAX][WAKE_RING];
++static thread_t          s_wake_thread;
++static int               s_wake_live;
++static long long mix_clock_ns(void);
++
+ /* Output mix buffer (stereo, one block worth) */
+ static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
+ 
+@@ -201,7 +223,20 @@
+     want.freq     = CELL_AUDIO_SAMPLE_RATE;
+     want.format   = AUDIO_F32SYS;
+     want.channels = 2;
+-    want.samples  = CELL_AUDIO_BLOCK_SAMPLES;
++    /* The device's buffer. SDL hands it to PulseAudio as the stream's whole
++     * target latency (tlength), and to PipeWire as the node's latency, so one
++     * block (256 frames, 5.3 ms) left the server 5.3 ms to cover any late
++     * write: crackle on a busy desktop (a Demon's Souls player on CachyOS,
++     * PipeWire, at 240 fps).
++     * 1024 frames, 21.3 ms, is SDL's usual size for games; with the queue
++     * below the sound leaves about 50 ms after it is mixed (it was 15-20).
++     * Beside four busy threads on two CPUs (the standalone test below), the
++     * server went without data 12% of the time at 256 frames and 1-3% at
++     * 1024. AUDIO_SDL_FRAMES=<n> sets it (256 is the size before). */
++    { static int frames = -1;
++      PS3_KNOB(frames, ps3_env_int("AUDIO_SDL_FRAMES", 1024));
++      want.samples = (Uint16)(frames < CELL_AUDIO_BLOCK_SAMPLES ? CELL_AUDIO_BLOCK_SAMPLES
++                              : frames > 8192 ? 8192 : frames); }
+     want.callback = NULL; /* We'll use SDL_QueueAudio */
+ 
+     s_sdl_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+@@ -211,7 +246,9 @@
+     }
+ 
+     s_sdl_chunk = have.samples > CELL_AUDIO_BLOCK_SAMPLES ? have.samples : CELL_AUDIO_BLOCK_SAMPLES;
+-    printf("[cellAudio] SDL audio: %s, %d Hz, %d channels, %u frames at a time\n",
++    /* (stderr, unbuffered: a report made mid-session must show the driver;
++     * stdout reaches des.log only when its buffer fills) */
++    fprintf(stderr, "[cellAudio] SDL audio: %s, %d Hz, %d channels, %u frames at a time\n",
+            SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?", have.freq, have.channels,
+            (unsigned)have.samples);
+ 
+@@ -246,19 +283,38 @@
+     SDL_QueueAudio(s_sdl_audio_dev, stereo_samples, num_samples * 2 * sizeof(float));
+ }
+ 
+-/* SDL queues without bound: keep up to three blocks beyond what the device
+- * takes at a time (four blocks with SDL's usual 256 frames). */
++/* SDL queues without bound: keep up to two of the device's takes and two
++ * blocks more (2560 frames, 53 ms, with the 1024-frame buffer; 1024 frames
++ * with 256, as before). A server may take twice within a few ms: WSLg's
++ * PulseAudio did so every few seconds, and one take's worth plus three
++ * blocks then ran dry. */
+ static int audio_backend_room(void)
+ {
+     if (!s_sdl_audio_dev) return -1;
+     return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)) <
+-           s_sdl_chunk + CELL_AUDIO_BLOCK_SAMPLES * 3 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
++           2 * s_sdl_chunk + CELL_AUDIO_BLOCK_SAMPLES * 2 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
+ }
+ 
+-/* The device is about to run dry: less queued than it takes at a time. */
++/* The device is about to run dry. SDL takes s_sdl_chunk frames at a time, so
++ * the queue climbs a block a mix and drops a chunk at each take: its level
++ * right after a take is the margin. The lowest level over two takes under
++ * half a take (at least a block) is starving, decided once per two takes.
++ * The level at one moment (under a chunk, as this read before) calls nearly
++ * every take starving once a chunk is larger than a block. With 1024 frames,
++ * in a standalone test against WSLg's PulseAudio on two CPUs, 30 s each: a
++ * one-block margin ran the queue dry 14 times idle; half a take, never, idle
++ * or beside four busy threads. */
+ static int audio_backend_starving(void)
+ {
+-    return s_sdl_audio_dev && SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)) < s_sdl_chunk;
++    if (!s_sdl_audio_dev) return 0;
++    static u32 low = 0xFFFFFFFFu, seen;
++    const u32 q = SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float));
++    if (q < low) low = q;
++    if (++seen < 2 * s_sdl_chunk / CELL_AUDIO_BLOCK_SAMPLES) return 0;
++    const u32 margin = s_sdl_chunk / 2 > CELL_AUDIO_BLOCK_SAMPLES ? s_sdl_chunk / 2 : CELL_AUDIO_BLOCK_SAMPLES;
++    const int starving = low < margin;
++    low = 0xFFFFFFFFu; seen = 0;
++    return starving;
+ }
+ 
+ static u32 audio_backend_queued_samples(void)
+@@ -814,6 +870,12 @@
+         port->read_index++;
+         if (port->read_idx_addr)
+             vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
++        if (s_wake_on > 0) {
++            const u32 i = s_wake_seq[p] % WAKE_RING;
++            s_wake_blk[p][i] = (u32)(port->read_index % nblock);
++            s_wake_ns[p][i] = mix_clock_ns();
++            s_wake_seq[p]++;
++        }
+     }
+ 
+     mutex_unlock(&s_audio_mutex);
+@@ -911,6 +973,7 @@
+     const long long period = (long long)CELL_AUDIO_BLOCK_SAMPLES * 1000000000LL / CELL_AUDIO_SAMPLE_RATE;
+     long long t0 = mix_clock_ns();
+     unsigned long long blocks = 0;
++    int gain_left = 0;   /* quarters of a block still to gain */
+     while (s_mix_thread_running) {
+         const long long now = mix_clock_ns();
+         const long long due = t0 + (long long)blocks * period;
+@@ -923,9 +986,17 @@
+         if (now - due > 50000000LL) t0 = now - (long long)blocks * period;
+         audio_backend_follow();
+         const int room = audio_backend_room();
+-        if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { t0 += period; continue; }   /* DAC slower: slip */
+-        if (blocks > 8 && audio_backend_starving()) t0 -= period;                     /* DAC faster: gain */
++        if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { t0 += period; g_mix_slip++; continue; }   /* DAC slower: slip */
++        /* DAC faster: gain a block, a quarter at a time over the next four
++         * mixes. A whole block at once mixed two back to back, and the title,
++         * which writes one block per notify, had no time for the second: it
++         * played as silence. Now each of the four comes 4 ms after the last. */
++        if (!gain_left && blocks > 8 && audio_backend_starving()) { gain_left = 4; g_mix_gain++; }
++        if (gain_left) { t0 -= period / 4; gain_left--; }
+         blocks++;
++        { static long long last_mix; const long long m = mix_clock_ns();
++          if (last_mix && m - last_mix < period / 2) g_mix_b2b++;
++          last_mix = m; }
+         /* Mix and submit one block */
+         audio_mix_one_block();
+         /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
+@@ -956,6 +1027,11 @@
+                             g_audio_gaps - g0, g_audio_gap_blocks - gb0,
+                             n ? 100.0 * (g_audio_gap_blocks - gb0) / n : 0.0, 10);
+                 g0 = g_audio_gaps; gb0 = g_audio_gap_blocks;
++                { static unsigned long long ga0, sl0, bb0;
++                  if (g_mix_gain != ga0 || g_mix_slip != sl0 || g_mix_b2b != bb0)
++                      fprintf(stderr, "[audio-rate] mixer: gained %llu, slipped %llu, mixed back to back %llu%c",
++                              g_mix_gain - ga0, g_mix_slip - sl0, g_mix_b2b - bb0, 10);
++                  ga0 = g_mix_gain; sl0 = g_mix_slip; bb0 = g_mix_b2b; }
+                 fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, %s %u%c",
+                         n * 1000.0 / (ms - t0ms), n ? 100.0 * z / n : 0.0, (g_audio_dropped - d0) * 1000.0 / (ms - t0ms),
+ #if AUDIO_BACKEND_WASAPI
+@@ -999,16 +1075,138 @@
+ static void* audio_mix_thread_func(void* arg)
+ {
+     (void)arg;
++#if AUDIO_BACKEND_SDL2
++    /* Off Windows there is no MMCSS. At the default priority the mixer wakes
++     * late when every core is busy (a fight on a 4-core handheld), and each
++     * late block is mixed with no time left for the title to write the next
++     * one: a gap. On Linux SDL asks for nice -20 and, without the privilege
++     * for that, asks RealtimeKit over D-Bus (the service PipeWire and
++     * PulseAudio use) for the best nice level it grants, -15 by default; the
++     * thread stays in the ordinary class, not a real-time one. (macOS: SDL's
++     * round-robin class, as Apple asks of audio threads.) If neither works it
++     * runs as before. */
++    const int raised = SDL_SetThreadPriority(SDL_THREAD_PRIORITY_TIME_CRITICAL) == 0;
++    fprintf(stderr, "[cellAudio] Mixing thread started (%s%s)\n", raised ? "raised priority" : "normal priority: ",
++           raised ? "" : SDL_GetError());
++#else
+     printf("[cellAudio] Mixing thread started\n");
++#endif
+     audio_mix_loop();
+     printf("[cellAudio] Mixing thread stopped\n");
+     return NULL;
+ }
+ #endif
+ 
++/* The AUDIO_WAKE watcher (see s_wake_on). */
++static void audio_wake_watch(void)
++{
++    enum { BINS = 120 };   /* 0.1 ms each */
++    const long long period = (long long)CELL_AUDIO_BLOCK_SAMPLES * 1000000000LL / CELL_AUDIO_SAMPLE_RATE;
++    static u32 next[CELL_AUDIO_PORT_MAX];                       /* the next published slot to take on */
++    static u32 pblk[CELL_AUDIO_PORT_MAX][WAKE_RING];            /* pending slots */
++    static long long pns[CELL_AUDIO_PORT_MAX][WAKE_RING];
++    static u8 plive[CELL_AUDIO_PORT_MAX][WAKE_RING];
++    static u32 hist[CELL_AUDIO_PORT_MAX][BINS];
++    static u32 n[CELL_AUDIO_PORT_MAX], late[CELL_AUDIO_PORT_MAX], never[CELL_AUDIO_PORT_MAX], lost[CELL_AUDIO_PORT_MAX];
++    static long long worst[CELL_AUDIO_PORT_MAX];
++#ifdef _WIN32
++    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
++#endif
++    long long t_report = mix_clock_ns();
++    while (s_mix_thread_running) {
++        for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
++            const AudioPortSlot* port = &s_ports[p];
++            if (!port->in_use || !port->running || !port->buffer) continue;
++            const u32 seq = s_wake_seq[p];
++            if (seq - next[p] > WAKE_RING / 2) { lost[p] += seq - next[p] - WAKE_RING / 2; next[p] = seq - WAKE_RING / 2; }
++            for (; next[p] != seq; next[p]++) {   /* take on the newly published slots */
++                const u32 i = next[p] % WAKE_RING;
++                pblk[p][i] = s_wake_blk[p][i]; pns[p][i] = s_wake_ns[p][i]; plive[p][i] = 1;
++            }
++            const long long now = mix_clock_ns();
++            const u32 words = CELL_AUDIO_BLOCK_SAMPLES * (u32)port->param.nChannel;
++            for (u32 i = 0; i < WAKE_RING; i++) {
++                if (!plive[p][i]) continue;
++                const u32* w = (const u32*)(port->buffer + pblk[p][i] * words);
++                int nz = 0;
++                for (u32 s = 0; s < words; s += 8) if (w[s]) { nz = 1; break; }
++                const long long lat = now - pns[p][i];
++                if (nz) {
++                    long long b = lat / 100000; if (b >= BINS) b = BINS - 1;
++                    hist[p][b]++; n[p]++;
++                    if (lat > period) late[p]++;
++                    if (lat > worst[p]) worst[p] = lat;
++                    plive[p][i] = 0;
++                } else if (lat > period * 19 / 10) {
++                    never[p]++; plive[p][i] = 0;
++                }
++            }
++        }
++        const long long now = mix_clock_ns();
++        if (now - t_report >= 5000000000LL) {
++            for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
++                if (!n[p] && !never[p]) continue;
++                int p50 = -1, p99 = -1; u32 acc = 0;
++                for (int b = 0; b < BINS; b++) {
++                    acc += hist[p][b];
++                    if (p50 < 0 && acc * 2 >= n[p]) p50 = b;
++                    if (p99 < 0 && acc * 100 >= n[p] * 99) p99 = b;
++                }
++                fprintf(stderr, "[audio-wake] port %d: %u written, median %.1f ms, 99%% %.1f ms, worst %.1f ms;"
++                        " after a block-time %u, never %u%s%c",
++                        p, n[p], p50 < 0 ? 0.0 : (p50 + 1) * 0.1, p99 < 0 ? 0.0 : (p99 + 1) * 0.1,
++                        worst[p] / 1e6, late[p], never[p], lost[p] ? " (watcher fell behind)" : "", 10);
++                memset(hist[p], 0, sizeof(hist[p]));
++                n[p] = late[p] = never[p] = lost[p] = 0; worst[p] = 0;
++            }
++            t_report = now;
++        }
++#ifdef _WIN32
++        if (timer) {
++            LARGE_INTEGER rel; rel.QuadPart = -2500;   /* 0.25 ms */
++            SetWaitableTimer(timer, &rel, 0, NULL, NULL, FALSE);
++            WaitForSingleObject(timer, 5);
++        } else {
++            Sleep(0);
++        }
++#else
++        { struct timespec ts = { 0, 250000 }; nanosleep(&ts, NULL); }
++#endif
++    }
++#ifdef _WIN32
++    if (timer) CloseHandle(timer);
++#endif
++}
++
++#ifdef _WIN32
++static unsigned __stdcall audio_wake_thread_func(void* arg)
++{
++    (void)arg;
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);   /* so its own wake is not the delay */
++    audio_wake_watch();
++    return 0;
++}
++#else
++static void* audio_wake_thread_func(void* arg)
++{
++    (void)arg;
++    audio_wake_watch();
++    return NULL;
++}
++#endif
++
+ static int audio_start_mix_thread(void)
+ {
+     s_mix_thread_running = 1;
++    PS3_KNOB(s_wake_on, getenv("AUDIO_WAKE") ? 1 : 0);
++    if (s_wake_on > 0) {
++#ifdef _WIN32
++        s_wake_thread = (HANDLE)_beginthreadex(NULL, 0, audio_wake_thread_func, NULL, 0, NULL);
++        s_wake_live = s_wake_thread != NULL;
++#else
++        s_wake_live = pthread_create(&s_wake_thread, NULL, audio_wake_thread_func, NULL) == 0;
++#endif
++    }
+ 
+ #ifdef _WIN32
+     s_mix_thread = (HANDLE)_beginthreadex(NULL, 0, audio_mix_thread_func,
+@@ -1030,6 +1228,15 @@
+ static void audio_stop_mix_thread(void)
+ {
+     s_mix_thread_running = 0;
++    if (s_wake_live) {
++#ifdef _WIN32
++        WaitForSingleObject(s_wake_thread, 2000);
++        CloseHandle(s_wake_thread);
++#else
++        pthread_join(s_wake_thread, NULL);
++#endif
++        s_wake_live = 0;
++    }
+ #ifdef _WIN32
+     if (s_mix_thread) {
+         WaitForSingleObject(s_mix_thread, 2000);
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c	2026-11-30 11:54:17.393825755 +0900
++++ b/runtime/spu/spu_channels.c	2026-11-30 11:36:58.802889295 +0900
+@@ -2272,6 +2272,11 @@
+     s_registry[i].fn = fn;
+     s_registry[i].image_id = s_reg_image;
+     s_registry_count = i + 1;
++    {
++        extern uint64_t g_spu_lifted_pc_mask[1024];
++        uint32_t a = addr & SPU_LS_MASK;
++        g_spu_lifted_pc_mask[a >> 8] |= 1ULL << ((a >> 2) & 63);
++    }
+     uint32_t h = spu_fn_hash(addr);
+     s_hash_next[i] = 0;
+     if (s_hash_head[h] == 0)
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+--- a/runtime/spu/spu_interp.c	2026-11-30 11:54:17.393889606 +0900
++++ b/runtime/spu/spu_interp.c	2026-11-30 11:52:37.096526264 +0900
+@@ -24,181 +24,162 @@
+ uint32_t g_spu_pending_evt[3];
+ int      g_spu_pending_evt_valid;
+ 
+-/* ---- decode: 32-bit insn -> fields (mirrors spu_disasm.spu_decode order) ---- */
+-typedef struct {
+-    spu_op   op;
+-    uint8_t  rt, ra, rb, rc, ch;
+-    int32_t  imm;     /* sign/zero-extended immediate or shift, per format */
+-    uint32_t tgt;     /* absolute LS branch target (br-family) */
+-} spu_ins;
+-
+-static int32_t sx(uint32_t v, int bits) {
+-    uint32_t m = 1u << (bits - 1);
+-    return (int32_t)((v ^ m) - m);
+-}
+-
+-static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
+-    uint32_t op4 = (insn >> 28) & 0xF,  op7 = (insn >> 25) & 0x7F;
+-    uint32_t op8 = (insn >> 24) & 0xFF, op9 = (insn >> 23) & 0x1FF;
+-    uint32_t op10 = (insn >> 22) & 0x3FF, op11 = (insn >> 21) & 0x7FF;
+-    d->rt = insn & 0x7F; d->ra = (insn >> 7) & 0x7F;
+-    d->rb = (insn >> 14) & 0x7F; d->rc = (insn >> 21) & 0x7F;
+-    d->ch = (insn >> 7) & 0x7F; d->imm = 0; d->tgt = 0;
+-    int32_t i10 = sx((insn >> 14) & 0x3FF, 10);
+-    int32_t i16 = sx((insn >> 7) & 0xFFFF, 16);
+-    uint32_t i18 = (insn >> 7) & 0x3FFFF;
+-
+-    /* RRR (4) */
+-    if ((d->op = spu_dec_rrr(op4)) != SPU_word) return;
+-    /* RI18 (7) */
+-    if ((d->op = spu_dec_ri18(op7)) != SPU_word) {
+-        d->imm = (d->op == SPU_ila) ? (int32_t)i18 : (int32_t)(i18 & 0xFFFF);
+-        return;
+-    }
+-    /* RI16 (9) — before RI10 (shared top-8-bit opcodes) */
+-    if ((d->op = spu_dec_ri16(op9)) != SPU_word) {
+-        switch (d->op) {
+-        case SPU_lqa: case SPU_stqa: d->tgt = ((uint32_t)(i16 & 0xFFFF) << 2) & 0x3FFF0; break;
+-        case SPU_lqr: case SPU_stqr: d->tgt = ((uint32_t)(i16 * 4) + pc) & 0x3FFF0; break;
+-        case SPU_br: case SPU_brsl: case SPU_brz: case SPU_brnz:
+-        case SPU_brhz: case SPU_brhnz: d->tgt = ((uint32_t)(i16 * 4) + pc) & 0x3FFFF; break;
+-        case SPU_bra: case SPU_brasl: d->tgt = ((uint32_t)(i16 * 4)) & 0x3FFFF; break;
+-        case SPU_il: d->imm = i16; break;
+-        default: d->imm = (int32_t)(i16 & 0xFFFF); break; /* ilh/ilhu/iohl */
+-        }
+-        return;
+-    }
+-    /* channel ops (op11) — before RI10 (wrch/shli op8 clash) */
+-    if (op11 == 0x00D) { d->op = SPU_rdch;   return; }
+-    if (op11 == 0x10D) { d->op = SPU_wrch;   return; }
+-    if (op11 == 0x00F) { d->op = SPU_rchcnt; return; }
+-    /* RI10 (8) */
+-    if ((d->op = spu_dec_ri10(op8)) != SPU_word) {
+-        d->imm = (d->op == SPU_lqd || d->op == SPU_stqd) ? (i10 << 4) : i10;
+-        return;
++/* 8 KB read-only bitmap of all 4-byte-aligned LS PCs that have at least one
++ * registered lifted function (populated by spu_register_function). Lets the
++ * interpreter skip the cross-TU spu_lifted_lookup() call on >99% of steps. */
++uint64_t g_spu_lifted_pc_mask[1024];
++
++/* ---- flat 2048-entry op11 decode table (built once from spu_dec_*) ---- */
++static uint8_t s_op11_tbl[2048];
++static volatile int s_op11_ready = 0;
++
++static void spu_init_op11_table(void) {
++    (void)spu_ri7_unsigned;
++    for (uint32_t op11 = 0; op11 < 2048; op11++) {
++        uint32_t op4  = op11 >> 7;
++        uint32_t op7  = op11 >> 4;
++        uint32_t op8  = op11 >> 3;
++        uint32_t op9  = op11 >> 2;
++        uint32_t op10 = op11 >> 1;
++        spu_op op;
++        if ((op = spu_dec_rrr(op4)) != SPU_word) {}
++        else if ((op = spu_dec_ri18(op7)) != SPU_word) {}
++        else if ((op = spu_dec_ri16(op9)) != SPU_word) {}
++        else if (op11 == 0x00D) op = SPU_rdch;
++        else if (op11 == 0x10D) op = SPU_wrch;
++        else if (op11 == 0x00F) op = SPU_rchcnt;
++        else if ((op = spu_dec_ri10(op8)) != SPU_word) {}
++        else if ((op = spu_dec_ri8(op10)) != SPU_word) {}
++        else if ((op = spu_dec_rr(op11)) != SPU_word) {}
++        else if ((op = spu_dec_ri7(op11)) != SPU_word) {}
++        else if ((op = spu_dec_lsx(op11)) != SPU_word) {}
++        else op = SPU_word;
++        s_op11_tbl[op11] = (uint8_t)op;
+     }
+-    /* RI8 (10) float<->int conversions */
+-    if ((d->op = spu_dec_ri8(op10)) != SPU_word) { d->imm = (insn >> 14) & 0xFF; return; }
+-    /* RR (11) */
+-    if ((d->op = spu_dec_rr(op11)) != SPU_word) {
+-        if (d->op == SPU_stop) d->imm = insn & 0x3FFF;
+-        return;
+-    }
+-    /* RI7 (11) rotate/shift/gen-control immediates */
+-    if ((d->op = spu_dec_ri7(op11)) != SPU_word) {
+-        d->imm = spu_ri7_unsigned(d->op) ? d->rb : sx(d->rb, 7);
+-        return;
+-    }
+-    /* LSX (redundant with RR's lqx/stqx, kept for order-parity) */
+-    if ((d->op = spu_dec_lsx(op11)) != SPU_word) return;
+-    d->op = SPU_word;
++    __atomic_store_n(&s_op11_ready, 1, __ATOMIC_RELEASE);
+ }
+ 
+-/* spu_lifted_lookup() is defined by spu_fn_registry.c (the single owner of the
++/* spu_lifted_lookup() is defined by spu_channels.c (the single owner of the
+  * lifted-function table + eviction). Declared in spu_interp.h. */
+ 
+ /* ---- execute one instruction; returns 1 if the SPU stopped ---- */
+-#define A   (ctx->gpr[d.ra])
+-#define B   (ctx->gpr[d.rb])
+-#define T   (ctx->gpr[d.rt])          /* also the 3rd source in RRR */
+-#define DST (ctx->gpr[d.rt])          /* default destination */
+-#define DSTC (ctx->gpr[d.rc])         /* RRR destination */
+-#define I   (d.imm)
++#define RT   (insn & 0x7Fu)
++#define RA   ((insn >> 7) & 0x7Fu)
++#define RB   ((insn >> 14) & 0x7Fu)
++#define RC   ((insn >> 21) & 0x7Fu)
++#define A    (gpr[RA])
++#define B    (gpr[RB])
++#define T    (gpr[RT])          /* also the 3rd source in RRR */
++#define DST  (gpr[RT])          /* default destination */
++#define DSTC (gpr[RC])          /* RRR destination */
++#define I7S  ((int32_t)(insn << 11) >> 25)
++#define I7U  ((int32_t)((insn >> 14) & 0x7Fu))
++#define I8   ((int32_t)((insn >> 14) & 0xFFu))
++#define I10  ((int32_t)(insn << 8) >> 22)
++#define I16  ((int32_t)(int16_t)((insn >> 7) & 0xFFFFu))
++#define I16U ((uint32_t)((insn >> 7) & 0xFFFFu))
++#define I18  ((uint32_t)((insn >> 7) & 0x3FFFFu))
++#define TGT_ABS16 ((I16U << 2) & 0x3FFF0u)
++#define TGT_REL16 (((uint32_t)(I16 * 4) + pc) & 0x3FFF0u)
++#define TGT_BR    (((uint32_t)(I16 * 4) + pc) & 0x3FFFFu)
++#define TGT_BRA   (((uint32_t)(I16 * 4)) & 0x3FFFFu)
+ #define PREF(r) ((r)._u32[0])
+ 
+-static int spu_step(spu_context* ctx) {
++static inline int spu_step(spu_context* ctx, int* branched) {
+     uint32_t pc = ctx->pc, m = pc & SPU_LS_MASK;
+     const uint8_t* p = ctx->ls;
+-    uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
+-                  | ((uint32_t)p[m+2] << 8) | p[m+3];
+-    spu_ins d; spu_decode1(insn, pc, &d);
++    u128* gpr = ctx->gpr;
++    uint32_t insn;
++    memcpy(&insn, p + m, 4);
++    insn = __builtin_bswap32(insn);
++    spu_op op = (spu_op)s_op11_tbl[insn >> 21];
+     uint32_t next = pc + 4;
+ 
+-    switch (d.op) {
++    switch (op) {
+     /* immediates / loads */
+-    case SPU_il: DST = spu_splat_u32((uint32_t)(int32_t)I); break;
+-    case SPU_ilh: DST = spu_ilh((uint16_t)I); break;
+-    case SPU_ilhu: DST = spu_splat_u32((uint32_t)I << 16); break;
+-    case SPU_ila:  DST = spu_splat_u32((uint32_t)I & 0x3FFFF); break;
+-    case SPU_iohl: DST = spu_ori(DST, (int32_t)((uint32_t)I & 0xFFFF)); break;
+-    case SPU_fsmbi: DST = spu_fsmbi(I); break;
+-    case SPU_lqd: case SPU_lqx: case SPU_lqa: case SPU_lqr: {
+-        uint32_t a = (d.op==SPU_lqd) ? PREF(A)+ (uint32_t)I
+-                   : (d.op==SPU_lqx) ? PREF(A)+PREF(B) : d.tgt;
+-        DST = spu_ls_read128(ctx, a); break; }
+-    case SPU_stqd: case SPU_stqx: case SPU_stqa: case SPU_stqr: {
+-        uint32_t a = (d.op==SPU_stqd) ? PREF(A)+ (uint32_t)I
+-                   : (d.op==SPU_stqx) ? PREF(A)+PREF(B) : d.tgt;
+-        spu_ls_write128(ctx, a, DST); break; }
++    case SPU_il:   DST = spu_splat_u32((uint32_t)I16); break;
++    case SPU_ilh:  DST = spu_ilh((uint16_t)I16U); break;
++    case SPU_ilhu: DST = spu_splat_u32(I16U << 16); break;
++    case SPU_ila:  DST = spu_splat_u32(I18); break;
++    case SPU_iohl: DST = spu_ori(DST, (int32_t)I16U); break;
++    case SPU_fsmbi: DST = spu_fsmbi((int32_t)I16U); break;
++    case SPU_lqd:  DST = spu_ls_read128(ctx, PREF(A) + ((uint32_t)I10 << 4)); break;
++    case SPU_lqx:  DST = spu_ls_read128(ctx, PREF(A) + PREF(B)); break;
++    case SPU_lqa:  DST = spu_ls_read128(ctx, TGT_ABS16); break;
++    case SPU_lqr:  DST = spu_ls_read128(ctx, TGT_REL16); break;
++    case SPU_stqd: spu_ls_write128(ctx, PREF(A) + ((uint32_t)I10 << 4), DST); break;
++    case SPU_stqx: spu_ls_write128(ctx, PREF(A) + PREF(B), DST); break;
++    case SPU_stqa: spu_ls_write128(ctx, TGT_ABS16, DST); break;
++    case SPU_stqr: spu_ls_write128(ctx, TGT_REL16, DST); break;
+     /* integer arithmetic */
+-    case SPU_a:  DST = spu_a(A,B); break;
+-    case SPU_ai: DST = spu_ai(A,I); break;
+-    case SPU_sf: DST = spu_sf(A,B); break;
+-    case SPU_sfi:DST = spu_sfi(A,I); break;
+-    case SPU_ah: DST = spu_ah(A,B); break;
+-    case SPU_ahi:DST = spu_ahi(A,I); break;
+-    case SPU_sfh:DST = spu_sfh(A,B); break;
+-    case SPU_sfhi:DST = spu_sfhi(A,I); break;
++    case SPU_a:    DST = spu_a(A,B); break;
++    case SPU_ai:   DST = spu_ai(A,I10); break;
++    case SPU_sf:   DST = spu_sf(A,B); break;
++    case SPU_sfi:  DST = spu_sfi(A,I10); break;
++    case SPU_ah:   DST = spu_ah(A,B); break;
++    case SPU_ahi:  DST = spu_ahi(A,I10); break;
++    case SPU_sfh:  DST = spu_sfh(A,B); break;
++    case SPU_sfhi: DST = spu_sfhi(A,I10); break;
+     case SPU_addx: DST = spu_addx(A,B,DST); break;
+     case SPU_sfx:  DST = spu_sfx(A,B,DST); break;
+     case SPU_cg:   DST = spu_cg(A,B); break;
+     case SPU_cgx:  DST = spu_cgx(A,B,DST); break;
+-    case SPU_mpyi: DST = spu_mpyi(A,I); break;
++    case SPU_mpyi: DST = spu_mpyi(A,I10); break;
+     /* logical */
+-    case SPU_and: DST = spu_and(A,B); break;
+-    case SPU_or:  DST = spu_or(A,B); break;
+-    case SPU_xor: DST = spu_xor(A,B); break;
+-    case SPU_nand:DST = spu_nand(A,B); break;
+-    case SPU_nor: DST = spu_nor(A,B); break;
+-    case SPU_andc:DST = spu_andc(A,B); break;
+-    case SPU_orc: DST = spu_orc(A,B); break;
+-    case SPU_eqv: DST = spu_eqv(A,B); break;
+-    case SPU_andi:DST = spu_andi(A,I); break;
+-    case SPU_ori: DST = spu_ori(A,I); break;
+-    case SPU_xori:DST = spu_xori(A,I); break;
+-    case SPU_andbi:DST = spu_andbi(A,I); break;
+-    case SPU_andhi:DST = spu_andhi(A,I); break;
+-    case SPU_orhi: DST = spu_orhi(A,I); break;
+-    case SPU_orbi: DST = spu_orbi(A,I); break;
+-    case SPU_xorhi:DST = spu_xorhi(A,I); break;
+-    case SPU_xorbi:DST = spu_xorbi(A,I); break;
++    case SPU_and:  DST = spu_and(A,B); break;
++    case SPU_or:   DST = spu_or(A,B); break;
++    case SPU_xor:  DST = spu_xor(A,B); break;
++    case SPU_nand: DST = spu_nand(A,B); break;
++    case SPU_nor:  DST = spu_nor(A,B); break;
++    case SPU_andc: DST = spu_andc(A,B); break;
++    case SPU_orc:  DST = spu_orc(A,B); break;
++    case SPU_eqv:  DST = spu_eqv(A,B); break;
++    case SPU_andi: DST = spu_andi(A,I10); break;
++    case SPU_ori:  DST = spu_ori(A,I10); break;
++    case SPU_xori: DST = spu_xori(A,I10); break;
++    case SPU_andbi:DST = spu_andbi(A,I10); break;
++    case SPU_andhi:DST = spu_andhi(A,I10); break;
++    case SPU_orhi: DST = spu_orhi(A,I10); break;
++    case SPU_orbi: DST = spu_orbi(A,I10); break;
++    case SPU_xorhi:DST = spu_xorhi(A,I10); break;
++    case SPU_xorbi:DST = spu_xorbi(A,I10); break;
+     case SPU_orx:  DST = spu_orx(A); break;
+     /* compares */
+-    case SPU_ceq: DST = spu_ceq(A,B); break;
+-    case SPU_ceqh:DST = spu_ceqh(A,B); break;
+-    case SPU_ceqb:DST = spu_ceqb(A,B); break;
+-    case SPU_ceqi:DST = spu_ceqi(A,I); break;
+-    case SPU_cgt: DST = spu_cgt(A,B); break;
+-    case SPU_cgth:DST = spu_cgth(A,B); break;
+-    case SPU_cgtb:DST = spu_cgtb(A,B); break;
+-    case SPU_cgti:DST = spu_cgti(A,I); break;
++    case SPU_ceq:  DST = spu_ceq(A,B); break;
++    case SPU_ceqh: DST = spu_ceqh(A,B); break;
++    case SPU_ceqb: DST = spu_ceqb(A,B); break;
++    case SPU_ceqi: DST = spu_ceqi(A,I10); break;
++    case SPU_cgt:  DST = spu_cgt(A,B); break;
++    case SPU_cgth: DST = spu_cgth(A,B); break;
++    case SPU_cgtb: DST = spu_cgtb(A,B); break;
++    case SPU_cgti: DST = spu_cgti(A,I10); break;
+     case SPU_clgt: DST = spu_clgt(A,B); break;
+     case SPU_clgth:DST = spu_clgth(A,B); break;
+     case SPU_clgtb:DST = spu_clgtb(A,B); break;
+-    case SPU_clgti:DST = spu_clgti(A,I); break;
++    case SPU_clgti:DST = spu_clgti(A,I10); break;
+     /* shifts / rotates */
+     case SPU_shl:  DST = spu_shl(A,B); break;
+-    case SPU_shli: DST = spu_shli(A,I); break;
++    case SPU_shli: DST = spu_shli(A,I7S); break;
+     case SPU_shlh: DST = spu_shlh(A,B); break;
+-    case SPU_shlhi:DST = spu_shlhi(A,I); break;
++    case SPU_shlhi:DST = spu_shlhi(A,I7S); break;
+     case SPU_rot:  DST = spu_rot(A,B); break;
+-    case SPU_roti: DST = spu_roti(A,I); break;
++    case SPU_roti: DST = spu_roti(A,I7S); break;
+     case SPU_rotm: DST = spu_rotm(A,B); break;
+-    case SPU_rotmi:DST = spu_rotmi(A,I); break;
++    case SPU_rotmi:DST = spu_rotmi(A,I7S); break;
+     case SPU_rotma:DST = spu_rotma(A,B); break;
+-    case SPU_rotmai:DST = spu_rotmai(A,I); break;
++    case SPU_rotmai:DST = spu_rotmai(A,I7S); break;
+     case SPU_roth: DST = spu_roth(A,B); break;
+-    case SPU_rothi:DST = spu_rothi(A,I); break;
++    case SPU_rothi:DST = spu_rothi(A,I7S); break;
+     case SPU_shlqbi: DST = spu_shlqbi(A,B); break;
+-    case SPU_shlqbii:DST = spu_shlqbii(A,I); break;
++    case SPU_shlqbii:DST = spu_shlqbii(A,I7S); break;
+     case SPU_shlqby: DST = spu_shlqby(A,B); break;
+-    case SPU_shlqbyi:DST = spu_shlqbyi(A,I); break;
++    case SPU_shlqbyi:DST = spu_shlqbyi(A,I7S); break;
+     case SPU_rotqbi: DST = spu_rotqbi(A,B); break;
+-    case SPU_rotqbii:DST = spu_rotqbii(A,I); break;
++    case SPU_rotqbii:DST = spu_rotqbii(A,I7S); break;
+     case SPU_rotqby: DST = spu_rotqby(A,B); break;
+-    case SPU_rotqbyi:DST = spu_rotqbyi(A,I); break;
++    case SPU_rotqbyi:DST = spu_rotqbyi(A,I7S); break;
+     case SPU_rotqmby: DST = spu_rotqmby(A,B); break;
+-    case SPU_rotqmbyi:DST = spu_rotqmbyi(A,I); break;
++    case SPU_rotqmbyi:DST = spu_rotqmbyi(A,I7S); break;
+     /* select / shuffle / masks / bitcount (RRR: dest=rc, srcs=ra,rb,rt) */
+     case SPU_selb:  DSTC = spu_selb(A,B,T); break;
+     case SPU_shufb: DSTC = spu_shufb(A,B,T); break;
+@@ -210,11 +191,11 @@
+     case SPU_gbh:  DST = spu_gbh(A); break;
+     case SPU_clz:  DST = spu_clz(A); break;
+     case SPU_cntb: DST = spu_cntb(A); break;
+-    /* gen-controls for insertion */
+-    case SPU_cbd: DST = spu_cbd(A,I); break;
+-    case SPU_chd: DST = spu_chd(A,I); break;
+-    case SPU_cwd: DST = spu_cwd(A,I); break;
+-    case SPU_cdd: DST = spu_cdd(A,I); break;
++    /* gen-controls for insertion (RI7 unsigned) */
++    case SPU_cbd: DST = spu_cbd(A,I7U); break;
++    case SPU_chd: DST = spu_chd(A,I7U); break;
++    case SPU_cwd: DST = spu_cwd(A,I7U); break;
++    case SPU_cdd: DST = spu_cdd(A,I7U); break;
+     case SPU_cbx: DST = spu_cbx(A,B); break;
+     case SPU_chx: DST = spu_chx(A,B); break;
+     case SPU_cwx: DST = spu_cwx(A,B); break;
+@@ -234,10 +215,10 @@
+     case SPU_fm: DST = spu_fm(A,B); break;
+     case SPU_fcgt: DST = spu_fcgt(A,B); break;
+     case SPU_fceq: DST = spu_fceq(A,B); break;
+-    case SPU_cflts: DST = spu_cflts(A,I); break;
+-    case SPU_cfltu: DST = spu_cfltu(A,I); break;
+-    case SPU_csflt: DST = spu_csflt(A,I); break;
+-    case SPU_cuflt: DST = spu_cuflt(A,I); break;
++    case SPU_cflts: DST = spu_cflts(A,I8); break;
++    case SPU_cfltu: DST = spu_cfltu(A,I8); break;
++    case SPU_csflt: DST = spu_csflt(A,I8); break;
++    case SPU_cuflt: DST = spu_cuflt(A,I8); break;
+     case SPU_frest:  DST = spu_frest(A); break;
+     case SPU_frsqest:DST = spu_frsqest(A); break;
+     case SPU_fi:     DST = spu_fi(A,B); break;
+@@ -262,12 +243,12 @@
+     case SPU_fms:  DSTC = spu_fms(A,B,T); break;
+     case SPU_fnms: DSTC = spu_fnms(A,B,T); break;
+     /* immediate byte/halfword compares */
+-    case SPU_ceqbi: DST = spu_ceqbi(A,I); break;
+-    case SPU_cgtbi: DST = spu_cgtbi(A,I); break;
+-    case SPU_clgtbi:DST = spu_clgtbi(A,I); break;
+-    case SPU_ceqhi: DST = spu_ceqhi(A,I); break;
+-    case SPU_cgthi: DST = spu_cgthi(A,I); break;
+-    case SPU_clgthi:DST = spu_clgthi(A,I); break;
++    case SPU_ceqbi: DST = spu_ceqbi(A,I10); break;
++    case SPU_cgtbi: DST = spu_cgtbi(A,I10); break;
++    case SPU_clgtbi:DST = spu_clgtbi(A,I10); break;
++    case SPU_ceqhi: DST = spu_ceqhi(A,I10); break;
++    case SPU_cgthi: DST = spu_cgthi(A,I10); break;
++    case SPU_clgthi:DST = spu_clgthi(A,I10); break;
+     /* integer / byte extras */
+     case SPU_bg:    DST = spu_bg(A,B); break;
+     case SPU_absdb: DST = spu_absdb(A,B); break;
+@@ -278,59 +259,62 @@
+     case SPU_mpyhhu:DST = spu_mpyhhu(A,B); break;
+     case SPU_mpyhha:  DST = spu_mpyhha(A,B,T); break;    /* RR: high-half multiply-accumulate into RT */
+     case SPU_mpyhhau: DST = spu_mpyhhau(A,B,T); break;   /* RR: unsigned high-half multiply-accumulate into RT */
+-    case SPU_mpyui:   DST = spu_mpyui(A,I); break;
++    case SPU_mpyui:   DST = spu_mpyui(A,I10); break;
+     case SPU_bgx:     DST = spu_bgx(A,B,DST); break;
+-    case SPU_dftsv:   DST = spu_dftsv(A,I); break;
++    case SPU_dftsv:   DST = spu_dftsv(A,I7U); break;
+     /* rotate / shift extras */
+     case SPU_rothm:    DST = spu_rothm(A,B); break;
+-    case SPU_rothmi:   DST = spu_rothmi(A,I); break;
++    case SPU_rothmi:   DST = spu_rothmi(A,I7S); break;
+     case SPU_rotmah:   DST = spu_rothma(A,B); break;
+-    case SPU_rotmahi:  DST = spu_rotmahi(A,I); break;
++    case SPU_rotmahi:  DST = spu_rotmahi(A,I7S); break;
+     case SPU_rotqmbi:  DST = spu_rotqmbi(A,B); break;
+-    case SPU_rotqmbii: DST = spu_rotqmbii(A,(int)I); break;
++    case SPU_rotqmbii: DST = spu_rotqmbii(A,(int)I7S); break;
+     case SPU_rotqbybi: DST = spu_rotqbybi(A,B); break;
+     case SPU_rotqmbybi:DST = spu_rotqmbybi(A,B); break;
+     case SPU_shlqbybi: DST = spu_shlqbybi(A,B); break;
+     /* channels */
+-    case SPU_wrch: spu_wrch(ctx, d.ch, DST); break;
+-    case SPU_rdch: DST = spu_rdch(ctx, d.ch); break;
+-    case SPU_rchcnt: DST = spu_splat_u32(spu_rchcnt(ctx, d.ch)); break;
++    case SPU_wrch: spu_wrch(ctx, RA, DST); break;
++    case SPU_rdch: DST = spu_rdch(ctx, RA); break;
++    case SPU_rchcnt: DST = spu_splat_u32(spu_rchcnt(ctx, RA)); break;
+     /* hints / no-ops */
+     case SPU_nop: case SPU_lnop: case SPU_sync: case SPU_dsync:
+     case SPU_hbr: case SPU_hbra: case SPU_hbrr: case SPU_mtspr:
+     case SPU_mfspr: case SPU_fscrrd: case SPU_fscrwr: break;
+     /* control flow */
+-    case SPU_br: case SPU_bra: next = d.tgt; break;
+-    case SPU_brsl: case SPU_brasl: DST = spu_link(pc + 4); next = d.tgt;
+-        { extern void spu_trace_call(uint32_t,uint32_t); spu_trace_call(pc, d.tgt); } break;
+-    case SPU_brz:  if (PREF(DST) == 0) next = d.tgt; break;
+-    case SPU_brnz: if (PREF(DST) != 0) next = d.tgt; break;
+-    case SPU_brhz: if ((PREF(DST) & 0xFFFF) == 0) next = d.tgt; break;
+-    case SPU_brhnz:if ((PREF(DST) & 0xFFFF) != 0) next = d.tgt; break;
+-    case SPU_bi:   next = PREF(A) & 0x3FFFC; break;
+-    case SPU_bisl: DST = spu_link(pc + 4); next = PREF(A) & 0x3FFFC; break;
+-    case SPU_iret: next = ctx->srr0 & 0x3FFFC; break;
+-    case SPU_biz:  if (PREF(DST) == 0) next = PREF(A) & 0x3FFFC; break;
+-    case SPU_binz: if (PREF(DST) != 0) next = PREF(A) & 0x3FFFC; break;
+-    case SPU_bihz: if ((PREF(DST) & 0xFFFF) == 0) next = PREF(A) & 0x3FFFC; break;
+-    case SPU_bihnz:if ((PREF(DST) & 0xFFFF) != 0) next = PREF(A) & 0x3FFFC; break;
++    case SPU_br:   next = TGT_BR;  *branched = 1; break;
++    case SPU_bra:  next = TGT_BRA; *branched = 1; break;
++    case SPU_brsl: { uint32_t t = TGT_BR; DST = spu_link(pc + 4); next = t; *branched = 1;
++        { extern void spu_trace_call(uint32_t,uint32_t); spu_trace_call(pc, t); } break; }
++    case SPU_brasl:{ uint32_t t = TGT_BRA; DST = spu_link(pc + 4); next = t; *branched = 1;
++        { extern void spu_trace_call(uint32_t,uint32_t); spu_trace_call(pc, t); } break; }
++    case SPU_brz:  if (PREF(DST) == 0) { next = TGT_BR; *branched = 1; } break;
++    case SPU_brnz: if (PREF(DST) != 0) { next = TGT_BR; *branched = 1; } break;
++    case SPU_brhz: if ((PREF(DST) & 0xFFFFu) == 0) { next = TGT_BR; *branched = 1; } break;
++    case SPU_brhnz:if ((PREF(DST) & 0xFFFFu) != 0) { next = TGT_BR; *branched = 1; } break;
++    case SPU_bi:   next = PREF(A) & 0x3FFFCu; *branched = 1; break;
++    case SPU_bisl: { uint32_t t = PREF(A) & 0x3FFFCu; DST = spu_link(pc + 4); next = t; *branched = 1; break; }
++    case SPU_iret: next = ctx->srr0 & 0x3FFFCu; *branched = 1; break;
++    case SPU_biz:  if (PREF(DST) == 0) { next = PREF(A) & 0x3FFFCu; *branched = 1; } break;
++    case SPU_binz: if (PREF(DST) != 0) { next = PREF(A) & 0x3FFFCu; *branched = 1; } break;
++    case SPU_bihz: if ((PREF(DST) & 0xFFFFu) == 0) { next = PREF(A) & 0x3FFFCu; *branched = 1; } break;
++    case SPU_bihnz:if ((PREF(DST) & 0xFFFFu) != 0) { next = PREF(A) & 0x3FFFCu; *branched = 1; } break;
+     case SPU_stop: case SPU_stopd:
+-        ctx->pc = next; ctx->stop_code = (uint32_t)I;
++        ctx->pc = next; ctx->stop_code = (op == SPU_stop) ? (insn & 0x3FFFu) : 0u;
+         ctx->status = SPU_STATUS_STOPPED_BY_STOP; return 1;
+     /* conditional halts (assertions): stop the SPU when the condition holds,
+      * else continue. The preferred word of ra is compared. */
+     case SPU_heq: case SPU_heqi: case SPU_hgt: case SPU_hgti:
+     case SPU_hlgt: case SPU_hlgti: {
+-        uint32_t a = PREF(A), rhs = (d.op==SPU_heq||d.op==SPU_hgt||d.op==SPU_hlgt) ? PREF(B) : (uint32_t)I;
+-        int hit = (d.op==SPU_heq||d.op==SPU_heqi)   ? (a == rhs)
+-                : (d.op==SPU_hgt||d.op==SPU_hgti)   ? ((int32_t)a > (int32_t)rhs)
+-                :                                     (a > rhs);      /* hlgt/hlgti */
++        uint32_t a = PREF(A), rhs = (op==SPU_heq||op==SPU_hgt||op==SPU_hlgt) ? PREF(B) : (uint32_t)I10;
++        int hit = (op==SPU_heq||op==SPU_heqi)   ? (a == rhs)
++                : (op==SPU_hgt||op==SPU_hgti)   ? ((int32_t)a > (int32_t)rhs)
++                :                                 (a > rhs);      /* hlgt/hlgti */
+         if (hit) { extern void spu_trace_dump(uint32_t); spu_trace_dump(pc);
+                    ctx->pc = pc; ctx->stop_code = 0x1000; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 1; }
+         break; }
+     default:
+         fprintf(stderr, "[spu_interp] unimplemented op '%s' (0x%08X) at LS 0x%05X\n",
+-                d.op < SPU_OP_COUNT ? spu_op_name[d.op] : "?", insn, pc);
++                op < SPU_OP_COUNT ? spu_op_name[op] : "?", insn, pc);
+         ctx->pc = pc; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 1;
+     }
+     ctx->pc = next;
+@@ -344,13 +328,17 @@
+ #define SPU_TRACE_N 32
+ static struct { uint32_t from, to; } s_trace[SPU_TRACE_N];
+ static unsigned s_trace_i = 0;
++static int s_calltrace_on = -1;
+ void spu_trace_call(uint32_t from, uint32_t to) {
++    if (s_calltrace_on < 0) s_calltrace_on = getenv("SPU_CALLTRACE") ? 1 : 0;
++    if (!s_calltrace_on) return;
+     s_trace[s_trace_i % SPU_TRACE_N].from = from;
+     s_trace[s_trace_i % SPU_TRACE_N].to   = to;
+     s_trace_i++;
+ }
+ void spu_trace_dump(uint32_t at) {
+-    if (!getenv("SPU_CALLTRACE")) return;
++    if (s_calltrace_on < 0) s_calltrace_on = getenv("SPU_CALLTRACE") ? 1 : 0;
++    if (!s_calltrace_on) return;
+     fprintf(stderr, "[SPU-TRACE] halt at LS 0x%05X; last %d calls (from->to):\n", at, SPU_TRACE_N);
+     unsigned n = s_trace_i < SPU_TRACE_N ? s_trace_i : SPU_TRACE_N;
+     for (unsigned k = 0; k < n; k++) {
+@@ -364,6 +352,8 @@
+ }
+ 
+ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
++    if (!__atomic_load_n(&s_op11_ready, __ATOMIC_ACQUIRE))
++        spu_init_op11_table();
+     ctx->pc = start_lsa & 0x3FFFC;
+     ctx->status = SPU_STATUS_RUNNING;
+     uint64_t steps = 0;
+@@ -380,49 +370,56 @@
+     static int _g1=-1; if(_g1<0){const char*e=getenv("YDKJ_CRI_GATE1TRACE");_g1=e?atoi(e):0;}
+     static int _g1in=0;
+     uint32_t ring[64]; int rc=0, rn=0;
++    int branched = 1;
+     for (;;) {
++        uint32_t pc = ctx->pc;
+         /* Match the lifted path: only synthetic HLE tasks may bypass the
+          * resident policy. Real tasksets also store 0xA70 in their API table.
+          * Preserve the legacy CRI return convention while invoking the HLE. */
+-        if (ctx->pc == 0xA70u) {
+-            uint32_t sc = ((uint32_t)ctx->ls[0x27C4]<<24)|((uint32_t)ctx->ls[0x27C5]<<16)
+-                        | ((uint32_t)ctx->ls[0x27C6]<<8) | ctx->ls[0x27C7];
+-            if (ctx->image_id == 22 || (ctx->policy_mode && sc == 0xA70u)) {
+-                extern void spu_spurs_taskset_syscall(spu_context*);
+-                int _save = ctx->image_id; ctx->image_id = 22;
+-                spu_spurs_taskset_syscall(ctx);
+-                ctx->image_id = _save;
+-                ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;   /* resume at link r0 */
+-                continue;
++        if (__builtin_expect(pc <= 0xA70u, 0)) {
++            if (pc == 0xA70u) {
++                uint32_t sc = ((uint32_t)ctx->ls[0x27C4]<<24)|((uint32_t)ctx->ls[0x27C5]<<16)
++                            | ((uint32_t)ctx->ls[0x27C6]<<8) | ctx->ls[0x27C7];
++                if (ctx->image_id == 22 || (ctx->policy_mode && sc == 0xA70u)) {
++                    extern void spu_spurs_taskset_syscall(spu_context*);
++                    int _save = ctx->image_id; ctx->image_id = 22;
++                    spu_spurs_taskset_syscall(ctx);
++                    ctx->image_id = _save;
++                    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;   /* resume at link r0 */
++                    branched = 1;
++                    continue;
++                }
+             }
+-        }
+-        /* Policy-mode kernel services (exitToKernelAddr / selectWorkloadAddr): hand them to the
+-         * runtime before stepping, as the lifted path does; the stubs hold no code. */
+-        if (ctx->policy_mode && (ctx->pc == 0x9C0u || ctx->pc == 0x9D0u)) {
+-            extern int spu_pm_kernel_service(spu_context*);
+-            if (spu_pm_kernel_service(ctx)) {
+-                if (ctx->status != SPU_STATUS_RUNNING) return ctx->pc;
+-                continue;
++            /* Policy-mode kernel services (exitToKernelAddr / selectWorkloadAddr): hand them to the
++             * runtime before stepping, as the lifted path does; the stubs hold no code. */
++            if (ctx->policy_mode && (pc == 0x9C0u || pc == 0x9D0u)) {
++                extern int spu_pm_kernel_service(spu_context*);
++                if (spu_pm_kernel_service(ctx)) {
++                    if (ctx->status != SPU_STATUS_RUNNING) return ctx->pc;
++                    branched = 1;
++                    continue;
++                }
+             }
+         }
+-        spu_rejoin_return(ctx);
++        if (__builtin_expect(branched && ctx->rejoin_frame != NULL, 0))
++            spu_rejoin_return(ctx);
+         /* Rejoin the compiled fast path only for images that HAVE lifted
+          * functions (image_id >= 0). image_id < 0 = pure interpretation: an
+          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
+          * another image's functions that happen to share an LS address. */
+         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
+-        if ((stop_lsa && ctx->pc == stop_lsa) ||
+-            (ctx->image_id >= 0 && spu_lifted_lookup(ctx, ctx->pc))) {
+-            if (!(stop_lsa && ctx->pc == stop_lsa))
+-                spu_live_rejoin(ctx, ctx->pc, steps);
++        if (__builtin_expect((stop_lsa && pc == stop_lsa) ||
++            (ctx->image_id >= 0 && ((g_spu_lifted_pc_mask[pc >> 8] >> ((pc >> 2) & 63)) & 1u) &&
++             spu_lifted_lookup(ctx, pc)), 0)) {
++            if (!(stop_lsa && pc == stop_lsa))
++                spu_live_rejoin(ctx, pc, steps);
+             g_spu_interp_steps = steps;
+-            g_spu_interp_last_pc = ctx->pc;
+-            return ctx->pc;
++            g_spu_interp_last_pc = pc;
++            return pc;
+         }
+ 
+-        g_spu_interp_last_pc = ctx->pc;
+-        if (_g1>0) {
+-            int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
++        if (__builtin_expect(_g1 > 0, 0)) {
++            int inr = (pc >= 0x26E80u && pc < 0x26F14u);
+             if (inr) { _g1in = 1; }
+             else if (_g1in) {
+                 _g1in = 0;
+@@ -435,32 +432,23 @@
+                 fflush(stderr); _g1--;
+             }
+         }
+-        if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
+-        steps++;
+-        /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
+-         * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
+-        if (_tr>0 && _cap && steps == _cap) {
+-            fprintf(stderr,"[spu-trace] STEPCAP pc=0x%05X after %llu steps; last %d PCs:",
+-                    ctx->pc, (unsigned long long)steps, rn);
+-            for(int k=rn;k>0;k--) fprintf(stderr," %05X", ring[(rc-k)&63]);
+-            fprintf(stderr,"\n");
+-            /* dump the LS 0x2700 SpursTasksetContext the poll reads -- compare to the
+-             * working RPCS3 SPU0 dump (RUNNING/READY/ENABLED=0x80000000, SIGNALLED=0). */
+-            #define LB(o) (((uint32_t)ctx->ls[(o)]<<24)|((uint32_t)ctx->ls[(o)+1]<<16)|((uint32_t)ctx->ls[(o)+2]<<8)|ctx->ls[(o)+3])
+-            fprintf(stderr,"[spu-trace] LS ctx: RUN=%08X READY=%08X PEND=%08X ENA=%08X SIG=%08X WAIT=%08X | 2790=%08X 2794=%08X 27D8=%08X 2FB0=%08X\n",
+-                LB(0x2700),LB(0x2710),LB(0x2720),LB(0x2730),LB(0x2740),LB(0x2750),LB(0x2790),LB(0x2794),LB(0x27D8),LB(0x2FB0));
+-            #undef LB
+-            fflush(stderr); _tr--; g_spu_interp_steps=steps; return 0x2000u;
++        if (__builtin_expect(_tr > 0, 0)) {
++            ring[rc&63]=pc; rc++; if(rn<64)rn++;
++            if (_cap && steps + 1 == _cap) {
++                fprintf(stderr,"[spu-trace] STEPCAP pc=0x%05X after %llu steps; last %d PCs:",
++                        pc, (unsigned long long)(steps + 1), rn);
++                for(int k=rn;k>0;k--) fprintf(stderr," %05X", ring[(rc-k)&63]);
++                fprintf(stderr,"\n");
++                #define LB(o) (((uint32_t)ctx->ls[(o)]<<24)|((uint32_t)ctx->ls[(o)+1]<<16)|((uint32_t)ctx->ls[(o)+2]<<8)|ctx->ls[(o)+3])
++                fprintf(stderr,"[spu-trace] LS ctx: RUN=%08X READY=%08X PEND=%08X ENA=%08X SIG=%08X WAIT=%08X | 2790=%08X 2794=%08X 27D8=%08X 2FB0=%08X\n",
++                    LB(0x2700),LB(0x2710),LB(0x2720),LB(0x2730),LB(0x2740),LB(0x2750),LB(0x2790),LB(0x2794),LB(0x27D8),LB(0x2FB0));
++                #undef LB
++                fflush(stderr); _tr--; g_spu_interp_steps = steps + 1; g_spu_interp_last_pc = pc; return 0x2000u;
++            }
+         }
+-        if (spu_step(ctx)) {
+-            /* stop 0x110 = SYS_SPU_THREAD_STOP_RECEIVE_EVENT. The worker writes
+-             * the SPU queue number to its out-mailbox, stops, and lv2 replies
+-             * with {CELL_OK, data1, data2, data3} in the in-mailbox -- which is
+-             * how these sim SPUs receive each frame's work-descriptor EA.
+-             * Treating the stop as "job finished" let them resume with nothing
+-             * in that structure and DMA their results to address 0.
+-             * Service it and keep running; with no event pending, fall through
+-             * to the old behaviour so nothing waits forever. */
++        steps++;
++        branched = 0;
++        if (__builtin_expect(spu_step(ctx, &branched), 0)) {
+             if (ctx->stop_code == 0x110 && g_spu_pending_evt_valid) {
+                 spu_channel_read(&ctx->ch_out_mbox);      /* the SPU queue key */
+                 ctx->rcv_evt[0] = 0;                      /* CELL_OK */
+@@ -470,14 +458,17 @@
+                 ctx->rcv_evt_n = 4; ctx->rcv_evt_i = 0;
+                 g_spu_pending_evt_valid = 0;
+                 ctx->status = SPU_STATUS_RUNNING;
++                branched = 1;
+                 continue;
+             }
+             g_spu_interp_steps = steps;
++            g_spu_interp_last_pc = ctx->pc;
+             if (_tr>0) { fprintf(stderr,"[spu-trace] halt stop=0x%X pc=0x%05X after %llu steps; last %d PCs:",
+                     ctx->stop_code, ctx->pc, (unsigned long long)steps, rn);
+                 for(int k=rn;k>0;k--) fprintf(stderr," %05X", ring[(rc-k)&63]);
+                 fprintf(stderr,"\n"); fflush(stderr); _tr--; }
+-            return ctx->stop_code; }
++            return ctx->stop_code;
++        }
+     }
+ }
+ 
+diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
+--- a/runtime/syscalls/sys_ppu_thread.c	2026-11-06 01:57:15.000000000 +0900
++++ b/runtime/syscalls/sys_ppu_thread.c	2026-11-30 11:36:56.630886663 +0900
+@@ -41,6 +41,80 @@
+                         * leaves per-thread CRT state uninit -> buffered fread() silently
+                         * returns 0 on those threads). */
+ #endif
++#if defined(__linux__)
++#include <SDL2/SDL.h>     /* SDL_LinuxSetThreadPriority: nice through RealtimeKit */
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
++
++/* Which guest threads get a raised host priority. A title orders its threads
++ * from 0 (most urgent) to 3071. Its main thread and most workers sit at the
++ * SDK's default, 1001; what it puts ahead of them are the threads that must
++ * not wait, its audio and I/O pollers. On the PS3 those preempt the rest
++ * (RPCS3 likewise runs two guest threads at a time, chosen by priority). Here
++ * every guest thread is a host thread of one priority, so under a busy frame
++ * they wake late:
++ * - The Simpsons Arcade Game's music thread (prio 0) polls the audio read
++ *   index every 2.5 ms and misses a 5.3 ms block whenever it is delayed.
++ * - Demon's Souls' libmixer threads (400-404) write each 5.3 ms block when
++ *   cellAudio's notify wakes them. Held to 2 CPUs, the game had 216 and 317
++ *   gaps in two 4-minute runs at normal priority, and 15 with those three
++ *   raised. Raising only the thread that takes the notify left 39: the
++ *   other two do part of the work.
++ * Each miss is an audible gap. The boost is mild (above normal on Windows,
++ * nice -5 elsewhere; libmixer's threads a step more, ppu_host_raise_level),
++ * not TIME_CRITICAL: these threads sleep between blocks.
++ * PPU_RAISE_BELOW=<prio> moves the line: 256 is where it was before, 0 turns
++ * it off. */
++static int ppu_host_raised(int32_t prio)
++{
++    static int below = -1;
++    PS3_KNOB(below, ps3_env_int("PPU_RAISE_BELOW", 1000));
++    return prio < below;
++}
++
++/* How far up a new guest thread goes: 0, 1 (ppu_host_raised) or 2. Level 2
++ * is libmixer's three threads, by the names the SDK's cellSurMixer gives them
++ * in every title that links it: they write each block cellAudio asks for.
++ * One step up still left them behind the busy threads one step up with them
++ * (Demon's Souls' Havok, 80-200): held to 2 CPUs, 31 and 20 gaps in two
++ * 4-minute runs; two steps up, 2 in one. Each uses well under 1% of a CPU, so
++ * going ahead of the title's own order costs the rest nothing. PPU_MIXER_RAISE=1
++ * leaves them at one step. */
++static int ppu_host_raise_level(int32_t prio, const char* name)
++{
++    static int mixer = -1;
++    PS3_KNOB(mixer, ps3_env_int("PPU_MIXER_RAISE", 2));
++    if (mixer >= 2 && name && (strcmp(name, "_cellsurMixerMain") == 0 || strcmp(name, "_sys_mixerSurBusReq") == 0 ||
++                               strcmp(name, "_sys_MixerChStripMain") == 0 ||
++                               strcmp(name, "FMOD libAudio event receive thread") == 0))
++        return 2;
++    return ppu_host_raised(prio) ? 1 : 0;
++}
++
++#ifndef _WIN32
++/* The calling thread to a raised level. Linux: nice -5 (level 2: -10) by
++ * setpriority, or, without the right to lower its own nice, through
++ * RealtimeKit (SDL asks it over D-Bus; desktop Linux and SteamOS run it for
++ * PipeWire and PulseAudio). Elsewhere the shim's mapping (macOS: QoS
++ * user-interactive). Best effort: a refusal leaves the thread as it was, and
++ * the first one is logged. */
++static void ppu_host_raise_self(int level)
++{
++#if defined(__linux__)
++    if (SDL_LinuxSetThreadPriority((Sint64)syscall(SYS_gettid), level > 1 ? -10 : -5) != 0) {
++        static int told;
++        if (!told) {
++            told = 1;
++            fprintf(stderr, "[SYS] guest threads ahead of the rest stay at normal priority: %s\n",
++                    SDL_GetError());
++        }
++    }
++#else
++    SetThreadPriority(GetCurrentThread(), level > 1 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL);
++#endif
++}
++#endif
+ 
+ /* ---------------------------------------------------------------------------
+  * Globals
+@@ -145,6 +219,8 @@
+      * then dies silently with an access violation INSIDE the handler and the
+      * backtrace that would name the recursing function is lost. */
+     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
++#else
++    { const int lv = ppu_host_raise_level(info->priority, info->name); if (lv) ppu_host_raise_self(lv); }
+ #endif
+ 
+     /* Register this thread's context for lwarx/stwcx cross-thread reservation
+@@ -531,15 +607,11 @@
+         return (int64_t)(int32_t)CELL_EAGAIN;
+     }
+     if (_gate_this && g_gate_n < 256) g_gate_pending[g_gate_n++] = t->host_thread;
+-    /* The guest's top priorities (0 is highest, 3071 lowest) are its audio and
+-     * I/O pollers. At normal host priority they wake late under a busy frame:
+-     * The Simpsons Arcade Game's music thread (prio 0) polls the audio read
+-     * index every 2.5 ms and misses a 5.3 ms block whenever it is delayed, and
+-     * each miss is an audible gap. A mild boost, not TIME_CRITICAL: these
+-     * threads sleep between polls.
+-     * ponytail: two host levels only; map the full range if a title needs it. */
+-    if (priority < 256)
+-        SetThreadPriority(t->host_thread, THREAD_PRIORITY_ABOVE_NORMAL);
++    /* (ppu_host_raise_level. Off Windows the new thread raises itself, in
++     * ppu_host_thread_proc: Linux's nice is per thread id, macOS's QoS only
++     * for the calling thread.) */
++    { const int lv = ppu_host_raise_level(priority, t->name);
++      if (lv) SetThreadPriority(t->host_thread, lv > 1 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL); }
+ #else
+     /* Same reservation, for the same reason. This is the HOST stack the
+      * recompiled C frames run on, not the guest stack (allocated above out of

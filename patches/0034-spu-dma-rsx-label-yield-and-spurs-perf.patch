@@ -1,0 +1,509 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 62aae36c..08a364ee 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -130,10 +130,39 @@ static inline void ef_table_unlock(void) { pthread_mutex_unlock(&s_ef_table_lock
+  * on its SPU task once or twice per 5.3 ms audio block, fell behind, and
+  * GH3's songs played ~60% silence (heard as static). */
+ static volatile long s_ef_ppu_waiters;
++static volatile uint64_t s_ef_line_bloom[4];
++static volatile int s_ef_hi;
++static inline void ef_bloom_add(uint32_t ea, int idx)
++{
++    uint32_t h = ((ea >> 7) ^ (ea >> 15)) & 255u;
++    uint64_t bit = 1ULL << (h & 63u);
++    int next_hi = idx + 1;
++#ifdef _WIN32
++    if (next_hi > s_ef_hi) InterlockedExchange((volatile LONG*)&s_ef_hi, next_hi);
++    _InterlockedOr64((volatile LONG64*)&s_ef_line_bloom[h >> 6], (LONG64)bit);
++#else
++    if (next_hi > __atomic_load_n(&s_ef_hi, __ATOMIC_RELAXED))
++        __atomic_store_n(&s_ef_hi, next_hi, __ATOMIC_RELEASE);
++    __atomic_fetch_or(&s_ef_line_bloom[h >> 6], bit, __ATOMIC_RELEASE);
++#endif
++}
+ static void ef_line_committed(uint32_t line)
+ {
+     if (!s_ef_ppu_waiters) return;
+-    for (int i = 0; i < MAX_EVENT_FLAGS; i++) {
++    uint32_t h = ((line >> 7) ^ (line >> 15)) & 255u;
++#ifdef _WIN32
++    uint64_t word = (uint64_t)s_ef_line_bloom[h >> 6];
++    int hi = s_ef_hi;
++#else
++    uint64_t word = __atomic_load_n(&s_ef_line_bloom[h >> 6], __ATOMIC_ACQUIRE);
++    if (!(word & (1ULL << (h & 63u)))) return;
++    int hi = __atomic_load_n(&s_ef_hi, __ATOMIC_ACQUIRE);
++#endif
++#ifdef _WIN32
++    if (!(word & (1ULL << (h & 63u)))) return;
++#endif
++    if (hi > MAX_EVENT_FLAGS) hi = MAX_EVENT_FLAGS;
++    for (int i = 0; i < hi; i++) {
+         EventFlagSync* s = &s_ef_sync[i];
+         if (!s->initialized || !s->sync_inited || (s->ea & ~127u) != line) continue;
+         /* Take the waiter's lock so the wake cannot fall between its check of
+@@ -197,9 +226,10 @@ static EventFlagSync* ef_sync_alloc_for(uint32_t ea, uint32_t taskset_ea)
+     s->taskset_ea = taskset_ea;
+     s->ppu_wait_mask = 0;
+     s->last_use = ++s_ef_use_seq;
++    s->initialized = 1;
++    ef_bloom_add(ea, idx);
+     { extern void (*g_spu_line_commit_hook)(uint32_t);
+       g_spu_line_commit_hook = ef_line_committed; }
+-    s->initialized = 1;
+     ef_table_unlock();
+     return s;
+ }
+@@ -1896,7 +1926,9 @@ struct spurs_pm_worker_arg {
+     spu_lifted_entry_fn fn; int image_id;
+     const uint8_t* pm; uint32_t pm_size;
+     uint64_t arg; uint32_t wid, ea, spu_num;
++    unsigned polls, work_done, jobs_run;
+ };
++extern void spu_pm_last_counts(unsigned* polls, unsigned* work_done, unsigned* jobs_run);
+ static DWORD WINAPI spurs_pm_worker(LPVOID p)
+ {
+ #ifdef _WIN32
+@@ -1905,6 +1937,7 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
+     struct spurs_pm_worker_arg* a = (struct spurs_pm_worker_arg*)p;
+     spu_run_policy_module(a->fn, a->image_id, a->pm, a->pm_size,
+                           a->arg, a->wid, a->ea, a->spu_num);
++    spu_pm_last_counts(&a->polls, &a->work_done, &a->jobs_run);
+     return 0;
+ }
+ 
+@@ -1934,8 +1967,13 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+     int watch = getenv("SPURS_KERN_WATCH") ? 1 : 0;
+     int changes_logged = 0;
+     int prof = getenv("SPURS_PROF") ? 1 : 0;
++    const char* bn_env = getenv("SPURS_BUSY_NOSLEEP");
++    int busy_nosleep = bn_env ? (atoi(bn_env) != 0) : (getenv("SPURS_PM_SONY_ABI") ? 1 : 0);
++    int prev_busy = 0;
+     uint64_t prof_us[16] = {0};
++    uint64_t prof_cpu_us[16] = {0};
+     uint64_t prof_cnt[16] = {0};
++    uint64_t prof_jobs[16] = {0};
+     uint64_t prof_sleeps = 0;
+     uint64_t prof_t0 = 0;
+     if (prof) {
+@@ -1946,8 +1984,13 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+     }
+ 
+     for (;;) {
+-        Sleep(1);
+-        if (prof) prof_sleeps++;
++        if (busy_nosleep && prev_busy) {
++            SwitchToThread();
++        } else {
++            Sleep(1);
++            if (prof) prof_sleeps++;
++        }
++        prev_busy = 0;
+         u32 ea = si->ea;
+         if (!ea || s_pm_off) continue;
+ 
+@@ -2089,17 +2132,21 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+               if (s_fs > 0) maxcont = (u8)(s_fs > 6 ? 6 : s_fs); }
+             *(vm_base + ea + SPURS_WKL_CURCONT + wid) = maxcont;
+             {
+-                uint64_t _dt0 = 0;
++                uint64_t _dt0 = 0, _ct0 = 0;
+                 if (prof) {
+ #ifndef _WIN32
+                     struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+                     _dt0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++                    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
++                    _ct0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+ #endif
+                 }
+                 const uint8_t* pm = (const uint8_t*)vm_base + (uint32_t)(uintptr_t)s_workloads[wid].pm;
+                 uint32_t sz = s_workloads[wid].sizePm;
++                unsigned agg_polls = 0, agg_work = 0, agg_jobs = 0;
+                 if (maxcont <= 1) {
+                     spu_run_policy_module(r->fn, r->image_id, pm, sz, arg, wid, ea, 0);
++                    spu_pm_last_counts(&agg_polls, &agg_work, &agg_jobs);
+                 } else {
+                     /* Run the workload's virtual SPUs CONCURRENTLY (see
+                      * spurs_pm_worker): each lane advances in parallel so the
+@@ -2112,30 +2159,47 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                         wa[nth].pm = pm; wa[nth].pm_size = sz;
+                         wa[nth].arg = arg; wa[nth].wid = wid; wa[nth].ea = ea;
+                         wa[nth].spu_num = sn;
++                        wa[nth].polls = wa[nth].work_done = wa[nth].jobs_run = 0;
+                         th[nth] = CreateThread(NULL, 1u << 20, spurs_pm_worker, &wa[nth], 0, NULL);
+                     }
+                     spu_run_policy_module(r->fn, r->image_id, pm, sz, arg, wid, ea, 0);
++                    spu_pm_last_counts(&agg_polls, &agg_work, &agg_jobs);
+                     if (nth) {
+                         WaitForMultipleObjects(nth, th, TRUE, INFINITE);
+-                        for (unsigned k = 0; k < nth; k++) CloseHandle(th[k]);
++                        for (unsigned k = 0; k < nth; k++) {
++                            agg_polls += wa[k].polls;
++                            agg_work  |= wa[k].work_done;
++                            agg_jobs  += wa[k].jobs_run;
++                            CloseHandle(th[k]);
++                        }
+                     }
+                 }
+                 if (prof) {
+ #ifndef _WIN32
+                     struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+                     uint64_t _dt1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++                    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
++                    uint64_t _ct1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+                     prof_us[wid] += (_dt1 - _dt0);
++                    prof_cpu_us[wid] += (_ct1 - _ct0);
+                     prof_cnt[wid]++;
++                    prof_jobs[wid] += agg_jobs;
+ #endif
+                 }
++                *(vm_base + ea + SPURS_WKL_CURCONT + wid) = 0;
++                /* "Found work" heuristic: Sony libspurs_jq (image 100) polls
++                 * selectWorkload even when empty, so use agg_work
++                 * (streamed job run or post-poll DMA) for it; other PMs exit
++                 * immediately with polls==0 when idle. */
++                int did_work = (r->image_id == 100) ? (agg_work != 0) : (agg_polls != 0);
++                if (!did_work) {
++                    u8 max_idle = (r->image_id == 100) ? 2 : 8;
++                    if (s_idle[wid] < max_idle) s_idle[wid]++;
++                } else {
++                    s_idle[wid] = 0;
++                    prev_busy = 1;
++                }
+             }
+-            *(vm_base + ea + SPURS_WKL_CURCONT + wid) = 0;
+-            /* "Found work" heuristic: a module that did something polls the
+-             * kernel for MORE work before exiting (selectWorkload calls >0);
+-             * an idle module exits immediately with polls==0. Grow the idle
+-             * streak on the latter, reset on the former. */
+-            if (g_spurs_pm_polls == 0) { if (s_idle[wid] < 8) s_idle[wid]++; }
+-            else s_idle[wid] = 0;
+             }
+         }
+         if (prof) {
+@@ -2150,10 +2214,12 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                         (unsigned long long)prof_sleeps, (double)tot_us / 1000.0);
+                 for (u32 w = 0; w < 16; w++) {
+                     if (prof_cnt[w]) {
+-                        fprintf(stderr, " w%u:%llu/%.1fms", w,
+-                                (unsigned long long)prof_cnt[w], (double)prof_us[w] / 1000.0);
++                        fprintf(stderr, " w%u:%llu/%.1fms(cpu=%.1fms,jobs=%llu)", w,
++                                (unsigned long long)prof_cnt[w], (double)prof_us[w] / 1000.0,
++                                (double)prof_cpu_us[w] / 1000.0,
++                                (unsigned long long)prof_jobs[w]);
+                     }
+-                    prof_us[w] = 0; prof_cnt[w] = 0;
++                    prof_us[w] = 0; prof_cpu_us[w] = 0; prof_cnt[w] = 0; prof_jobs[w] = 0;
+                 }
+                 fprintf(stderr, "\n");
+                 fflush(stderr);
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 10887857..b7635493 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2130,16 +2130,62 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                       if (s_park_wait < 0) { const char* e = getenv("GCM_JUMP_PARK_WAIT_MS"); s_park_wait = (e && *e) ? atoi(e) : 0; }
+                       int patched = 0;
+                       if (s_park_wait > 0) {
++                          static int s_park_sleep = -1;
++                          static int s_park_prof = -1;
++                          if (s_park_sleep < 0) { const char* e = getenv("GCM_JUMP_PARK_SLEEP"); s_park_sleep = (e && *e == '1') ? 1 : 0; }
++                          if (s_park_prof < 0) { const char* e = getenv("SPURS_PROF"); s_park_prof = (e && *e && *e != '0') ? 1 : 0; }
+                           const u32 pea = gcm_io2ea(s_fifo_getoff);
+-                          const ULONGLONG t0 = GetTickCount64();
+-                          while (pea && GetTickCount64() - t0 < (ULONGLONG)s_park_wait) {
++                          const u64 ns0 = get_timestamp_ns();
++                          const u64 limit_ns = (u64)s_park_wait * 1000000ULL;
++                          u64 elapsed_ns = 0;
++                          unsigned spins = 0;
++                          while (pea) {
+                               if (vm_read32(pea) != w) { patched = 1; break; }
+-                              Sleep(1);
++                              elapsed_ns = get_timestamp_ns() - ns0;
++                              if (elapsed_ns >= limit_ns) break;
++                              if (s_park_sleep) {
++                                  Sleep(1);
++                              } else if (spins < 500) {
++                                  YieldProcessor();
++                                  spins++;
++                              } else if (elapsed_ns < 2000000ULL) {
++                                  SwitchToThread();
++                              } else if (elapsed_ns < 10000000ULL) {
++#ifndef _WIN32
++                                  struct timespec ts = { 0, 50000 };
++                                  nanosleep(&ts, NULL);
++#else
++                                  SwitchToThread();
++#endif
++                              } else {
++                                  Sleep(1);
++                              }
++                          }
++                          elapsed_ns = get_timestamp_ns() - ns0;
++                          if (s_park_prof) {
++                              static u64 s_pwin0 = 0, s_pns = 0, s_pmax = 0, s_pcnt = 0, s_pto = 0;
++                              const u64 now_ns = ns0 + elapsed_ns;
++                              if (!s_pwin0) s_pwin0 = now_ns;
++                              s_pcnt++;
++                              s_pns += elapsed_ns;
++                              if (elapsed_ns > s_pmax) s_pmax = elapsed_ns;
++                              if (!patched) s_pto++;
++                              if (now_ns - s_pwin0 >= 2000000000ULL) {
++                                  fprintf(stderr, "[gcm-park] win=%.1fms hits=%llu total=%.1fms avg=%.1fus max=%.1fus timeouts=%llu\n",
++                                          (double)(now_ns - s_pwin0) / 1e6,
++                                          (unsigned long long)s_pcnt,
++                                          (double)s_pns / 1e6,
++                                          s_pcnt ? (double)s_pns / ((double)s_pcnt * 1000.0) : 0.0,
++                                          (double)s_pmax / 1000.0,
++                                          (unsigned long long)s_pto);
++                                  fflush(stderr);
++                                  s_pwin0 = now_ns; s_pns = 0; s_pmax = 0; s_pcnt = 0; s_pto = 0;
++                              }
+                           }
+                           { static unsigned long _np = 0, _nt = 0;
+                             if (patched) { if (++_np <= 8 || (_np & (_np - 1)) == 0)
+-                                fprintf(stderr, "[cellGcmSys] jump-park at 0x%08X patched after %llu ms (%lu so far)\n",
+-                                        s_fifo_getoff, (unsigned long long)(GetTickCount64() - t0), _np); }
++                                fprintf(stderr, "[cellGcmSys] jump-park at 0x%08X patched after %.3f ms (%lu so far)\n",
++                                        s_fifo_getoff, (double)elapsed_ns / 1e6, _np); }
+                             else if (++_nt <= 16)
+                                 fprintf(stderr, "[cellGcmSys] jump-park at 0x%08X not patched after %d ms -- following put 0x%08X\n",
+                                         s_fifo_getoff, s_park_wait, put); }
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 5acc24c8..4d66ec4d 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2519,6 +2519,8 @@ typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; ui
+ #define SPU_OVL_SRC_MAX 128
+ static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
+ static int s_ovl_src_count = 0;
++static uint32_t s_ovl_ea_min = 0xFFFFFFFFu, s_ovl_ea_max = 0;
++static int s_ovl_has_sig_any = 0;
+ /* Whether a GET has anything to note (mfc_note_get, spu_dma.h tests it): a
+  * registered source, or SPU_DUMP_OVL. 1 until the first note has read
+  * SPU_DUMP_OVL; a registration sets it again. */
+@@ -2531,6 +2533,8 @@ void spu_overlay_register_source(uint32_t content_ea, int image_id)
+         s_ovl_src[s_ovl_src_count].image_id = image_id;
+         s_ovl_src[s_ovl_src_count].has_sig = 0;
+         s_ovl_src_count++;
++        if (content_ea < s_ovl_ea_min) s_ovl_ea_min = content_ea;
++        if (content_ea > s_ovl_ea_max) s_ovl_ea_max = content_ea;
+         g_spu_ovl_note = 1;
+     }
+ }
+@@ -2660,6 +2664,7 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
+         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
+         s_ovl_src[s_ovl_src_count].has_sig = 1;
+         s_ovl_src_count++;
++        s_ovl_has_sig_any = 1;
+         g_spu_ovl_note = 1;
+     }
+ }
+@@ -2735,6 +2740,9 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+             (lsa < base || ea != ctx->resident_code[slot].source_ea + (lsa - base)))
+             ctx->resident_code[slot].image_id = 0;
+     }
++    if ((!s_ovl_has_sig_any || size < 512) &&
++        (ea < s_ovl_ea_min || ea > s_ovl_ea_max))
++        return;
+     for (int i = 0; i < s_ovl_src_count; i++) {
+         const spu_ovl_src* o = &s_ovl_src[i];
+         if (o->req_lsa && o->req_lsa != lsa) continue;
+@@ -2775,6 +2783,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+  * chunk), so resident_ovl is set at branch-in time by matching the buffer head. */
+ int spu_overlay_match_sig(const uint8_t hdr[16])
+ {
++    if (!s_ovl_has_sig_any) return 0;
+     for (int i = 0; i < s_ovl_src_count; i++) {
+         const spu_ovl_src* o = &s_ovl_src[i];
+         if (o->has_sig && memcmp(hdr, o->sig, 16) == 0)
+@@ -3214,6 +3223,17 @@ int spu_bi_switch_verify(int self, const spu_bi_target* t, unsigned n)
+     return !why;
+ }
+ 
++static SPU_THREAD_LOCAL unsigned long s_pm_poll_xfers = 0;
++static SPU_THREAD_LOCAL unsigned s_pm_idle_polls = 0;
++static SPU_THREAD_LOCAL unsigned s_pm_poll_jobs = 0;
++
++void spu_pm_run_begin(void)
++{
++    s_pm_poll_xfers = t_spu_xfers;
++    s_pm_idle_polls = 0;
++    s_pm_poll_jobs  = 0;
++}
++
+ /* The HLE kernel's two services for a policy module (exitToKernelAddr 0x9C0, selectWorkloadAddr
+  * 0x9D0). Returns 1 when ctx->pc was one of them and it was served; shared with the interpreter,
+  * which otherwise steps the empty stub as a stop (ACV: libspurs_jq's PM second half is interpreted). */
+@@ -3221,6 +3241,7 @@ int spu_pm_kernel_service(spu_context* ctx)
+ {
+     if (ctx->policy_mode) {
+         extern volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited;
++        extern SPU_THREAD_LOCAL unsigned t_spurs_pm_polls, t_spurs_pm_work_done, t_spurs_pm_jobs_run;
+         if (ctx->pc == SPURS_PM_EXIT_TO_KERNEL_LS) {
+             /* Module exit: the workload returned to the kernel (drained/yield).
+              * Print gated: fires once per policy run = thousands/sec. */
+@@ -3229,7 +3250,7 @@ int spu_pm_kernel_service(spu_context* ctx)
+               if (s_t) { static unsigned long _n = 0; unsigned long n = ++_n;
+                 if (n <= 64 || (n & 0xFFF) == 0)
+                     fprintf(stderr, "[spurs-pm] exit-to-kernel#%lu (r3=0x%08X polls=%u)\n",
+-                            n, ctx->gpr[3]._u32[0], g_spurs_pm_polls); } }
++                            n, ctx->gpr[3]._u32[0], t_spurs_pm_polls); } }
+             ctx->status = SPU_STATUS_STOPPED_BY_STOP;
+             spu_halt(ctx);
+             return 1;
+@@ -3237,7 +3258,8 @@ int spu_pm_kernel_service(spu_context* ctx)
+         if (ctx->pc == SPURS_PM_SELECT_WORKLOAD_LS) {
+             /* cellSpursModulePoll: report "no contention — keep running".
+              * (One virtual SPU per workload here, so nothing ever preempts.) */
+-            unsigned n = ++g_spurs_pm_polls;
++            unsigned n = ++t_spurs_pm_polls;
++            g_spurs_pm_polls = n;
+             /* SPURS_PM_YIELD_AFTER=<polls>: after that many polls in one run, answer
+              * CELL_SPURS_MODULE_POLL_STATUS_READYCOUNT (1): another workload wants
+              * the SPU. A policy module that idles by polling (libspurs_jq's
+@@ -3245,8 +3267,25 @@ int spu_pm_kernel_service(spu_context* ctx)
+              * spinning the one kernel thread forever, which starved every taskset
+              * dispatch; the kernel re-dispatches it on the queue's next signal. */
+             static int s_yield = -1;
++            static int s_idle_yield = -1;
+             if (s_yield < 0) { const char* e = getenv("SPURS_PM_YIELD_AFTER"); s_yield = e ? atoi(e) : 0; }
+-            unsigned status = (s_yield > 0 && n >= (unsigned)s_yield) ? 1u : 0u;
++            if (s_idle_yield < 0) { const char* e = getenv("SPURS_PM_IDLE_YIELD"); s_idle_yield = e ? atoi(e) : 2; }
++            unsigned cur_jobs = t_spurs_pm_jobs_run;
++            if (n == 1) {
++                s_pm_poll_xfers = t_spu_xfers;
++                s_pm_poll_jobs = cur_jobs;
++                s_pm_idle_polls = (cur_jobs > 0) ? 0u : 1u;
++            } else if (cur_jobs != s_pm_poll_jobs || t_spu_xfers != s_pm_poll_xfers) {
++                s_pm_poll_xfers = t_spu_xfers;
++                s_pm_poll_jobs = cur_jobs;
++                s_pm_idle_polls = 0;
++                t_spurs_pm_work_done = 1;
++            } else {
++                s_pm_idle_polls++;
++            }
++            unsigned status = (s_yield > 0 &&
++                (n >= (unsigned)s_yield ||
++                 (s_idle_yield > 0 && s_pm_idle_polls >= (unsigned)s_idle_yield))) ? 1u : 0u;
+             { static int s_pt = -1; PS3_KNOB(s_pt, getenv("SPURS_PM_TRACE") ? 1 : 0);
+               if (s_pt && (n <= 4 || (n % 4096) == 0 || (status && n == (unsigned)s_yield)))
+                   fprintf(stderr, "[spurs-pm] poll #%u (r3=0x%08X) -> %s\n",
+@@ -3412,6 +3451,12 @@ void spu_indirect_branch(spu_context* ctx)
+             ctx->pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
+             code_owner = ctx->resident_code[slot].image_id;
+             fn = spu_lookup(ctx->pc, code_owner);
++            if (ctx->policy_mode && fn) {
++                extern SPU_THREAD_LOCAL unsigned t_spurs_pm_work_done, t_spurs_pm_jobs_run;
++                if (ctx->pc == ctx->resident_code[slot].lsa)
++                    t_spurs_pm_jobs_run++;
++                t_spurs_pm_work_done = 1;
++            }
+             break;
+         }
+     }
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 17f078b7..360a02f1 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -1051,6 +1051,23 @@ static inline void mfc_repeat_check(mfc_engine* mfc, spu_context* spu, uint32_t
+     static int s_limit_read;
+     if (ea32 == mfc->rep_ea && lsa == mfc->rep_lsa) {
+         if (!s_limit_read) { s_limit = mfc_repeat_limit(); s_limit_read = 1; }
++        /* RSX label/report window (VM_HLE_INJECT_BASE = 0x20000000..0x2000FFFF):
++         * EdgeGeometry's output ring-buffer allocator legitimately polls RSX
++         * labels (e.g. 0x20000860) via MFC GET while waiting for the RSX FIFO
++         * walker to execute NV4097_TEXTURE_READ_SEMAPHORE_RELEASE (0x1D74) and
++         * free ring space. Halting after 256 fast polls (~2 ms) killed w0
++         * mid-frame and left the next jump-park unpatched; yield instead so the
++         * RSX drain thread gets CPU immediately. */
++        if ((ea32 & 0xFFFF0000u) == 0x20000000u) {
++            uint32_t n = ++mfc->rep_n;
++            if ((n & 31u) == 0u) SwitchToThread();
++            if (n == 200000u) {
++                fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: polling RSX label ea=0x%08X (200k polls)\n",
++                        spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, ea32);
++                fflush(stderr);
++            }
++            return;
++        }
+         if (++mfc->rep_n >= s_limit) {
+             mfc->rep_n = 0;   /* re-arm: the chain may run this job again */
+             mfc_repeat_halt(spu, ea32, s_limit);
+@@ -1161,7 +1178,7 @@ static inline int mfc_is_plain_xfer(uint32_t cmd)
+ static inline int mfc_fast_xfer(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+ {
+     extern uint32_t g_barrier_sync_watch;
+-    if (!mfc_is_plain_xfer(cmd) || spu->policy_mode || g_barrier_sync_watch || mfc_diag())
++    if (!mfc_is_plain_xfer(cmd) || (spu->policy_mode && spu->image_id != 100) || g_barrier_sync_watch || mfc_diag())
+         return -1;
+     const uint32_t lsa_raw = spu->mfc_lsa;
+     const uint64_t ea = ((uint64_t)spu->mfc_eah << 32) | spu->mfc_eal;
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 07f2ca0f..7fbb79d0 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -102,6 +102,15 @@ static void spu_step_diag_load(void)
+                       getenv("SPU_GOTO_OFF") || getenv("SPU_TAILRET") ||
+                       getenv("SPU_PCHIST");
+     s_step_diag_gen = ps3_env_gen;
++    if (getenv("SPURS_PROF")) {
++        static int s_printed = 0;
++        if (!s_printed) {
++            s_printed = 1;
++            fprintf(stderr, "[SPU-FLAGS] goto_slow=%d bi_switch=%d stack_reset_n=%u step_diag=%d\n",
++                    g_spu_goto_slow, g_spu_bi_switch, g_spu_stack_reset_n, s_step_diag);
++            fflush(stderr);
++        }
++    }
+ }
+ static void spu_task_launch_check_full(spu_context* ctx, void* fn);
+ static inline void spu_step_check(spu_context* ctx, void* fn)
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 83099968..55f46364 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -31,11 +31,24 @@
+ 
+ extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
+ 
+-/* Counters the intercepts in spu_channels.c maintain for the CURRENT run
+- * (single writer per run; reads are diagnostic). */
+-volatile unsigned g_spurs_pm_polls = 0;   /* selectWorkload calls this run */
++/* Per-thread counters maintained by the spu_channels.c intercepts for the
++ * CURRENT policy-module run on this host thread (safe across concurrent SPU
++ * lanes and multiple SPURS instances). g_spurs_pm_polls / g_spurs_pm_exited
++ * remain for legacy diagnostic callers. */
++volatile unsigned g_spurs_pm_polls = 0;   /* selectWorkload calls (diagnostic) */
+ volatile unsigned g_spurs_pm_exited = 0;  /* set when exitToKernel was taken */
++SPU_THREAD_LOCAL unsigned t_spurs_pm_polls = 0;
++SPU_THREAD_LOCAL unsigned t_spurs_pm_work_done = 0;
++SPU_THREAD_LOCAL unsigned t_spurs_pm_jobs_run = 0;
+ volatile unsigned g_wws_batch_gets = 0;   /* loadCommands (LS 0xC00) fetch count, spu_dma.h */
++extern void spu_pm_run_begin(void);
++
++void spu_pm_last_counts(unsigned* polls, unsigned* work_done, unsigned* jobs_run)
++{
++    if (polls)     *polls     = t_spurs_pm_polls;
++    if (work_done) *work_done = t_spurs_pm_work_done;
++    if (jobs_run)  *jobs_run  = t_spurs_pm_jobs_run;
++}
+ 
+ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+                           const uint8_t* pm_host, uint32_t pm_size,
+@@ -205,8 +218,12 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     }
+     ctx->gpr[5]._u32[0] = 0;                           /* poll status */
+ 
+-    g_spurs_pm_polls  = 0;
+-    g_spurs_pm_exited = 0;
++    g_spurs_pm_polls     = 0;
++    g_spurs_pm_exited    = 0;
++    t_spurs_pm_polls     = 0;
++    t_spurs_pm_work_done = 0;
++    t_spurs_pm_jobs_run  = 0;
++    spu_pm_run_begin();
+ 
+     /* RUN/END tracing: thousands of policy dispatches per second made these
+      * unconditional fprintf+fflush pairs a real fraction of movie playback.

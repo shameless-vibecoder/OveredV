@@ -1,0 +1,144 @@
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -558,8 +558,12 @@
+       }
+       if (method == 0x1D74) {
+         extern void vm_write32(uint32_t a, uint32_t v);
+-        if (!g_rsx_label_defer_hook || !g_rsx_label_defer_hook(s_sem_off & 0x00FFFFFFu, data))
+-            vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
++        /* NV4097_TEXTURE_READ_SEMAPHORE_RELEASE is a front-end texture/vertex
++         * fetch fence (e.g. EdgeGeometry output ring-buffer consumer pointers),
++         * never a back-end ROP/ZPASS fence. Publish immediately after the
++         * upfront g_rsx_sync_hook() so SPU ring allocators are not stalled
++         * behind deferred ZPASS occlusion queries. */
++        vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
+         RSX_MARK("texture_label", s_sem_off, data);
+         return 0;
+       } }
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -10706,6 +10706,10 @@
+ static int  s_zq_pend_on;                  /* ... and counting at its end */
+ static u64  s_zq_pend_fence;               /* dedicated s_zq_fence value signaled after ExecuteCommandLists */
+ static int  s_zq_cur_has_report;           /* current unsubmitted batch saw ZQ_REPORT */
++static u64  s_zq_lbl_seen[4];              /* 256-bit bitmap of ZPASS-associated RSX labels (0x000..0xFF0) */
++static int  s_zq_lbl_nonstd_seen;          /* 1 if a nonstandard label offset (>=0x1000 or unaligned) was used for ZPASS */
++static int  s_zq_await_lbl;                /* 1 after ZQ_REPORT until next label release or draw */
++static u32  s_zq_await_draw;               /* s_d3d.draw_count at that ZQ_REPORT */
+ #define ZQ_LBL_MAX 1024
+ typedef struct { u32 off, val; } ZqLabel;
+ static ZqLabel s_zq_lbl_cur[ZQ_LBL_MAX];   /* strict FIFO label releases behind current batch */
+@@ -10726,6 +10730,10 @@
+     s_zq_pend_on = 0;
+     s_zq_pend_fence = 0;
+     s_zq_cur_has_report = 0;
++    memset(s_zq_lbl_seen, 0, sizeof s_zq_lbl_seen);
++    s_zq_lbl_nonstd_seen = 0;
++    s_zq_await_lbl = 0;
++    s_zq_await_draw = 0;
+     s_zq_lbl_cur_n = 0;
+     s_zq_lbl_pend_n = 0;
+     s_zq_idle_since = 0;
+@@ -10854,7 +10862,11 @@
+         s_zq_ev[s_zq_nev].idx = idx;
+         s_zq_nev++;
+     }
+-    if (kind == ZQ_REPORT) s_zq_cur_has_report = 1;
++    if (kind == ZQ_REPORT) {
++        s_zq_cur_has_report = 1;
++        s_zq_await_lbl = 1;
++        s_zq_await_draw = s_d3d.draw_count;
++    }
+ }
+ 
+ /* Was counting on when record `slot` was made? */
+@@ -14429,6 +14441,7 @@
+         s_zq_lbl_cur_n = 0;
+     }
+     s_zq_cur_has_report = 0;
++    s_zq_await_lbl = 0;
+     s_zq_idle_since = 0;
+     if (s_zq_n) {
+         s_zq_pend = 1;
+@@ -15033,10 +15046,20 @@
+ }
+ 
+ /* Preserve RSX FIFO ordering between NV4097_GET_REPORT (ZPASS pixel count) and
+- * subsequent label releases (0x1D70/0x1D74/0x006C). Titles such as Armored Core V
+- * gate cellGcmGetReport(ZPASS, idx) behind a label fence (label 0x52); publishing
+- * the label before render_frame()+zq_finish() resolve the occlusion queries lets
+- * the PPU read stale 0 counts and cull visible buildings/props for a frame. */
++ * subsequent ZPASS fence label releases (0x1D70/0x006C). Titles such as Armored
++ * Core V gate cellGcmGetReport(ZPASS, idx) behind a dedicated label fence
++ * (label 0x52); publishing that label before render_frame()+zq_finish() resolve
++ * the occlusion queries lets the PPU read stale 0 counts and cull visible
++ * buildings/props for a frame. Unrelated back-end labels (e.g. EdgeGeometry SPU
++ * job sync 0x810 and frame flip 0xFF0) must NOT be deferred behind ZPASS
++ * queries or SPU workers spin-wait for them while the RSX FIFO jump-parks for
++ * SPU output (150 ms combat/hit stall).
++ *
++ * RSX_ZPASS_LABEL_SYNC:
++ *   0 = off (defer no labels)
++ *   1 = default (defer only ZPASS-associated labels learned immediately after
++ *       NV4097_GET_REPORT(ZPASS) with no intervening draws)
++ *   2 = legacy (defer all 0x1D70/0x006C labels while ZPASS reports are pending) */
+ /* Queue (sem_off, val) strictly in FIFO order so cross-label dependencies and
+  * intermediate equality values are never reordered or dropped. Returns 1 if
+  * queued, 0 when the queue is full (caller must flush/drain before writing). */
+@@ -15058,6 +15081,33 @@
+     if (!on) return 0;
+ 
+     zq_drain_pending(0);
++    if (on == 1) {
++        const int std_lbl = (sem_off < 0x1000u && (sem_off & 0xFu) == 0u);
++        const u32 idx = std_lbl ? (sem_off >> 4) : 0u;
++        int is_zq_lbl = std_lbl
++            ? (int)((s_zq_lbl_seen[idx >> 6] >> (idx & 63u)) & 1ULL)
++            : s_zq_lbl_nonstd_seen;
++        if (s_zq_await_lbl) {
++            s_zq_await_lbl = 0;
++            if (s_d3d.draw_count == s_zq_await_draw) {
++                if (std_lbl && !is_zq_lbl) {
++                    s_zq_lbl_seen[idx >> 6] |= 1ULL << (idx & 63u);
++                    static int lim = -1;
++                    PS3_KNOB(lim, ps3_env_int("ZPASS_LOG", 0));
++                    if (lim > 0)
++                        fprintf(stderr, "[ZPASS-LBL] learned ZPASS fence label off=0x%X\n", sem_off);
++                } else if (!std_lbl && !s_zq_lbl_nonstd_seen) {
++                    s_zq_lbl_nonstd_seen = 1;
++                    static int lim = -1;
++                    PS3_KNOB(lim, ps3_env_int("ZPASS_LOG", 0));
++                    if (lim > 0)
++                        fprintf(stderr, "[ZPASS-LBL] learned nonstandard ZPASS fence label off=0x%X\n", sem_off);
++                }
++                is_zq_lbl = 1;
++            }
++        }
++        if (!is_zq_lbl) return 0;
++    }
+     if (s_zq_cur_has_report) {
+         if (!zq_lbl_push(s_zq_lbl_cur, &s_zq_lbl_cur_n, sem_off, val)) {
+             int prev_present = s_present_this_frame;
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -1066,7 +1066,16 @@
+      * RSX drain thread gets CPU immediately. */
+     if ((ea32 & 0xFFFF0000u) == 0x20000000u) {
+         uint32_t n = ++mfc->rep_n;
+-        if ((n & 31u) == 0u) SwitchToThread();
++        if (n < 512u) {
++            if ((n & 31u) == 0u) SwitchToThread();
++        } else if ((n & 63u) == 0u) {
++#ifndef _WIN32
++            struct timespec ts = { 0, 50000 }; /* 50 us backoff so polling SPUs yield CPU cleanly */
++            nanosleep(&ts, NULL);
++#else
++            SwitchToThread();
++#endif
++        }
+         if (n == 200000u) {
+             fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: polling RSX label ea=0x%08X (200k polls)\n",
+                     spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, ea32);

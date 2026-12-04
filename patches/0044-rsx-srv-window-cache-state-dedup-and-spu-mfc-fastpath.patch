@@ -1,0 +1,1151 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index c89016cd..2d8985ca 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -302,6 +302,7 @@ typedef struct {
+     int   rt_slot;      /* pre-pass OffRT slot for rt_off (-1 = backbuffer/none) */
+     int   rt_mrt_slot[3]; /* pre-pass OffRT slots for rt_mrt[0..2] */
+     int   z_slot;       /* pre-pass ZetaRT slot for zeta (-1 = shared/none) */
++    int   srv_win;      /* pre-pass SRV window index in DRAW_SRV_BASE (-1 = direct draw index) */
+ } D3D12DrawRecord;
+ 
+ /* Offscreen render target (render-to-texture). Persistent across frames --
+@@ -8972,9 +8973,28 @@ static void off_rt_defer_release(ID3D12Resource* res)
+     s_rt_grave[s_rt_grave_n++] = res;
+ }
+ 
++/* 64-bit Bloom filter over live OffRT guest offsets: fast-rejects regular
++ * texture bindings without scanning all MAX_OFF_RTS slots per texture unit.
++ * Conservative superset of live s_d3d.off_rt[].res != NULL offsets (no false
++ * negatives). */
++static u64 s_off_rt_bloom = 0;
++
++static inline u64 off_rt_bloom_bit(u32 off)
++{
++    return 1ull << (((off >> 8) ^ (off >> 16)) & 63u);
++}
++
++static void off_rt_bloom_rebuild(void)
++{
++    u64 m = 0;
++    for (int i = 0; i < MAX_OFF_RTS; i++)
++        if (s_d3d.off_rt[i].res) m |= off_rt_bloom_bit(s_d3d.off_rt[i].off);
++    s_off_rt_bloom = m;
++}
++
+ static int off_rt_find(u32 off)
+ {
+-    if (!off) return -1;
++    if (!off || !(s_off_rt_bloom & off_rt_bloom_bit(off))) return -1;
+     int first = -1;
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].off == off) {
+@@ -8987,7 +9007,7 @@ static int off_rt_find(u32 off)
+ 
+ static int off_rt_find_exact(u32 off, u32 w, u32 h, DXGI_FORMAT fmt)
+ {
+-    if (!off) return -1;
++    if (!off || !(s_off_rt_bloom & off_rt_bloom_bit(off))) return -1;
+     if (!w) w = s_d3d.width;
+     if (!h) h = s_d3d.height;
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+@@ -9015,7 +9035,7 @@ static DXGI_FORMAT rsx_tex_to_rt_dxgi(u32 tex_fmt)
+  * (off, w, h, guest-format) match, then exact (off, w, h), then any off. */
+ static int off_rt_find_for_tex(u32 off, u32 w, u32 h, u32 tex_fmt)
+ {
+-    if (!off) return -1;
++    if (!off || !(s_off_rt_bloom & off_rt_bloom_bit(off))) return -1;
+     DXGI_FORMAT want = rsx_tex_to_rt_dxgi(tex_fmt);
+     int best_exact_any = -1, best_sub_used = -1, best_sub_any = -1;
+     int best_dim_used = -1, best_dim_any = -1;
+@@ -9261,6 +9281,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
+             &IID_ID3D12Resource, (void**)&r->res)))
+         return -1;
+     r->off = off; r->w = w; r->h = h; r->hw = hw; r->hh = hh; r->dxgi = (u32)want_fmt;
++    s_off_rt_bloom |= off_rt_bloom_bit(off);
+     r->gdxgi = (u32)gfmt;
+     r->st = D3D12_RESOURCE_STATE_COPY_DEST;
+     r->used = 1;
+@@ -9991,6 +10012,7 @@ static void off_rt_drop_rewritten(void)
+     static int en = -1;
+     PS3_KNOB(en, ps3_env_int("RSX_RT_REWRITTEN", 1));
+     if (!en || !vm_base) return;
++    int dropped = 0;
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || !r->gsum_ok) continue;
+@@ -10004,7 +10026,9 @@ static void off_rt_drop_rewritten(void)
+         off_rt_defer_release(r->snap); r->snap = NULL;
+         off_rt_defer_release(r->down); r->down = NULL;
+         r->gsum_ok = 0;
++        dropped = 1;
+     }
++    if (dropped) off_rt_bloom_rebuild();
+ }
+ 
+ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
+@@ -10062,6 +10086,120 @@ static void srv_write(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt, UINT
+     srv_write_ex(heap_slot, res, fmt, mapping, 0);
+ }
+ 
++/* Content-addressed SRV descriptor window cache (RSX_SRV_WIN_CACHE=1).
++ * Partitions DRAW_SRV_BASE's MAX_DRAWS windows into persistent content-addressed
++ * windows [0 .. SRV_WIN_CACHE_CAP-1] and per-frame scratch/overflow windows
++ * [SRV_WIN_SCRATCH_BASE .. MAX_DRAWS-1]. Unlike draw-index-keyed s_srv_memo
++ * (which thrashes whenever frustum culling shifts draw indices by +/-1),
++ * identical 16-unit binding tuples reuse the same descriptor table across draws
++ * and across frames without calling CreateShaderResourceView. */
++#define SRV_WIN_CACHE_CAP    (MAX_DRAWS / 2)
++#define SRV_WIN_SCRATCH_BASE SRV_WIN_CACHE_CAP
++#define SRV_WIN_HT_SIZE      16384u  /* power-of-two, load <= 50% */
++
++typedef struct {
++    ID3D12Resource* res[RSX_FP_UNITS];
++    u32             fmt[RSX_FP_UNITS];
++    u32             mapping[RSX_FP_UNITS];
++    u64             cube_mask;
++} SrvWinKey;
++
++static SrvWinKey s_srv_win[SRV_WIN_CACHE_CAP];
++static u16       s_srv_win_ht[SRV_WIN_HT_SIZE]; /* win + 1; 0 = empty */
++static int       s_srv_win_n = 0;
++static int       s_srv_scratch_n = 0;
++static u32       s_srv_win_res_gen = 0;
++
++static void srv_win_cache_reset(void)
++{
++    s_srv_win_n = 0;
++    s_srv_scratch_n = 0;
++    memset(s_srv_win_ht, 0, sizeof s_srv_win_ht);
++    s_srv_win_res_gen = s_res_gen;
++}
++
++static void srv_win_frame_begin(void)
++{
++    s_srv_scratch_n = 0;
++    if (s_srv_win_res_gen != s_res_gen || s_srv_win_n >= SRV_WIN_CACHE_CAP - 1024)
++        srv_win_cache_reset();
++}
++
++static u32 srv_win_hash(const SrvWinKey* k)
++{
++    u64 h = 14695981039346656037ull ^ k->cube_mask;
++    h *= 1099511628211ull;
++    for (int u = 0; u < RSX_FP_UNITS; u++) {
++        u64 r = (u64)(uintptr_t)k->res[u];
++        if (!r) continue;
++        u64 m = ((u64)k->fmt[u] << 32) | (u64)k->mapping[u];
++        h ^= (r ^ ((u64)(u + 1) * 0x9e3779b97f4a7c15ull));
++        h *= 1099511628211ull;
++        h ^= m;
++        h *= 1099511628211ull;
++    }
++    h ^= h >> 33;
++    h *= 0xff51afd7ed558ccdull;
++    h ^= h >> 33;
++    return (u32)h;
++}
++
++static void srv_win_populate(int win, const SrvWinKey* k)
++{
++    const u32 base = DRAW_SRV_BASE + (u32)win * RSX_FP_UNITS;
++    for (int u = 0; u < RSX_FP_UNITS; u++) {
++        srv_write_ex(base + (u32)u, k->res[u], (DXGI_FORMAT)k->fmt[u],
++                     k->mapping[u], (int)((k->cube_mask >> u) & 1ull));
++    }
++}
++
++static int srv_win_get(const SrvWinKey* k, u32 fallback_draw)
++{
++    /* Mid-frame resource allocation bumped s_res_gen during draw-prepass:
++     * drop only the hash table so windows [0..s_srv_win_n-1] already assigned
++     * to earlier draws in THIS frame remain intact while recycled pointers
++     * cannot match stale entries. */
++    if (s_srv_win_res_gen != s_res_gen) {
++        memset(s_srv_win_ht, 0, sizeof s_srv_win_ht);
++        s_srv_win_res_gen = s_res_gen;
++    }
++    const u32 mask = SRV_WIN_HT_SIZE - 1u;
++    u32 idx = srv_win_hash(k) & mask;
++    for (u32 probe = 0; probe < SRV_WIN_HT_SIZE; probe++) {
++        u16 e = s_srv_win_ht[idx];
++        if (!e) {
++            if (s_srv_win_n < SRV_WIN_CACHE_CAP) {
++                int w = s_srv_win_n++;
++                s_srv_win[w] = *k;
++                s_srv_win_ht[idx] = (u16)(w + 1);
++                srv_win_populate(w, k);
++                return w;
++            }
++            break;
++        }
++        int w = (int)e - 1;
++        if (memcmp(&s_srv_win[w], k, sizeof(*k)) == 0)
++            return w;
++        idx = (idx + 1u) & mask;
++    }
++    if (s_srv_scratch_n < MAX_DRAWS - SRV_WIN_SCRATCH_BASE) {
++        int sw = SRV_WIN_SCRATCH_BASE + s_srv_scratch_n++;
++        srv_win_populate(sw, k);
++        return sw;
++    }
++    srv_win_populate((int)fallback_draw, k);
++    return (int)fallback_draw;
++}
++
++static int srv_win_detach_scratch(int orig_win)
++{
++    if (orig_win < 0 || orig_win >= SRV_WIN_CACHE_CAP) return orig_win;
++    if (s_srv_scratch_n >= MAX_DRAWS - SRV_WIN_SCRATCH_BASE) return orig_win;
++    int sw = SRV_WIN_SCRATCH_BASE + s_srv_scratch_n++;
++    srv_win_populate(sw, &s_srv_win[orig_win]);
++    return sw;
++}
++
+ static void off_rt_transition(int slot, D3D12_RESOURCE_STATES to)
+ {
+     OffRT* r = &s_d3d.off_rt[slot];
+@@ -11405,6 +11543,8 @@ static void rsx_scale_apply(void)
+         abort();
+     }
+     blit_srvs_write();
++    s_off_rt_bloom = 0;
++    srv_win_cache_reset();
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -12569,6 +12709,7 @@ rtt_dump_done:;
+         dr->rt_slot = -1;
+         dr->rt_mrt_slot[0] = dr->rt_mrt_slot[1] = dr->rt_mrt_slot[2] = -1;
+         dr->z_slot = -1;
++        dr->srv_win = -1;
+         if (dr->is_vp && dr->is_clear == 2) {
+             /* Ordered GPU NV3089 blit: resolve source OffRT and allocate/reuse
+              * the destination OffRT so later draws in this frame (and writeback)
+@@ -12685,6 +12826,12 @@ rtt_dump_done:;
+         }                                                               \
+     }                                                                   \
+ } while (0)
++    static int s_srv_win_cache_en = -1;
++    PS3_KNOB(s_srv_win_cache_en, ps3_env_int("RSX_SRV_WIN_CACHE", 1));
++    const int use_srv_cache = s_srv_win_cache_en &&
++                              s_d3d.draw_count <= (MAX_DRAWS - SRV_WIN_SCRATCH_BASE);
++    if (use_srv_cache) srv_win_frame_begin();
++    else               srv_win_cache_reset();
+     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+         D3D12DrawRecord* dr = &s_d3d.draws[_d];
+         if (!dr->is_vp) continue;
+@@ -12790,13 +12937,32 @@ rtt_dump_done:;
+                                                      dr->fp_addr & ~0x3u);
+               if (foff != 0xFFFFFFFFu) _used = fp_units_at(foff);
+           } }
++        SrvWinKey _wkey;
++        if (use_srv_cache) memset(&_wkey, 0, sizeof _wkey);
++#define SET_UNIT_SRV(u_idx, r_ptr, r_fmt, r_map, r_cube) do {           \
++    ID3D12Resource* _rp = (r_ptr);                                      \
++    if (use_srv_cache) {                                                \
++        if (_rp) {                                                      \
++            _wkey.res[(u_idx)]     = _rp;                               \
++            _wkey.fmt[(u_idx)]     = (u32)(r_fmt);                      \
++            _wkey.mapping[(u_idx)] = (u32)(r_map);                      \
++            if (r_cube) _wkey.cube_mask |= (1ull << (u_idx));           \
++        } else {                                                        \
++            _wkey.res[(u_idx)]     = NULL;                              \
++            _wkey.fmt[(u_idx)]     = (u32)DXGI_FORMAT_R8G8B8A8_UNORM;   \
++            _wkey.mapping[(u_idx)] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; \
++        }                                                               \
++    } else {                                                            \
++        srv_write_ex(DRAW_SRV_BASE + _d * RSX_FP_UNITS + (u32)(u_idx),  \
++                     _rp, (r_fmt), (r_map), (r_cube));                  \
++    }                                                                   \
++} while (0)
+         for (int _u = 0; _u < RSX_FP_UNITS; _u++) {
+-            u32 wslot = DRAW_SRV_BASE + _d * RSX_FP_UNITS + (u32)_u;
+             dr->tex_rt[_u] = -1;
+             dr->tex_z[_u] = -1;
+             if (!(_used & (1u << _u))) {
+-                srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
+-                          D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                SET_UNIT_SRV(_u, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
++                             D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                 continue;
+             }
+             /* An A8R8G8B8 / D8R8G8B8 unit over a depth surface reads the depth
+@@ -12829,8 +12995,8 @@ rtt_dump_done:;
+                             _ts[_u*4+1] = (float)dr->tex[_u].h / (float)s_zeta[zs].h;
+                         }
+                     }
+-                    srv_write(wslot, s_zeta[zs].res, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+-                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                    SET_UNIT_SRV(_u, s_zeta[zs].res, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
++                                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                     continue;
+                 }
+             }
+@@ -12854,11 +13020,11 @@ rtt_dump_done:;
+                             _ts[_u*4+1] = (float)dr->tex[_u].h / (float)s_zeta[zs].h;
+                         }
+                     }
+-                    srv_write(wslot, s_zeta[zs].res, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+-                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                    SET_UNIT_SRV(_u, s_zeta[zs].res, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
++                                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                 } else
+-                    srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
+-                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                    SET_UNIT_SRV(_u, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
++                                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                 continue;
+             }
+             /* Display-sized sampler source -> the rendered frame. Only when no
+@@ -12880,8 +13046,8 @@ rtt_dump_done:;
+                         fprintf(stderr, "[SCREENTEX] bound frame copy at unit %d for"
+                                         " fp=0x%X (%ux%u)%c", _u, dr->fp_addr,
+                                 dr->tex[_u].w, dr->tex[_u].h, 10); }
+-                    srv_write(wslot, s_screen_copy, DXGI_FORMAT_R8G8B8A8_UNORM,
+-                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                    SET_UNIT_SRV(_u, s_screen_copy, DXGI_FORMAT_R8G8B8A8_UNORM,
++                                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                     continue;
+                 }
+             }
+@@ -12901,8 +13067,8 @@ rtt_dump_done:;
+                         { static int _n = 0; if (getenv("SUBVP_DBG") && _n < 8 && ++_n)
+                             fprintf(stderr, "[SUBVP] unit %d fp=0x%X <- captured %ux%u%c",
+                                     _u, dr->fp_addr, dr->tex[_u].w, dr->tex[_u].h, 10); }
+-                        srv_write(wslot, s_subvp[hit].res, DXGI_FORMAT_R8G8B8A8_UNORM,
+-                                  D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                        SET_UNIT_SRV(_u, s_subvp[hit].res, DXGI_FORMAT_R8G8B8A8_UNORM,
++                                     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                         continue;
+                     }
+                 }
+@@ -12944,8 +13110,8 @@ rtt_dump_done:;
+                             _ts[_u*4+1] = (float)dr->tex[_u].h / (float)_ort->h;
+                         }
+                     }
+-                    srv_write(wslot, _ort->res, (DXGI_FORMAT)_ort->dxgi,
+-                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                    SET_UNIT_SRV(_u, _ort->res, (DXGI_FORMAT)_ort->dxgi,
++                                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                     continue;
+                 }
+                 u32 _bf = dr->tex[_u].fmt & 0x9F;
+@@ -12971,11 +13137,11 @@ rtt_dump_done:;
+                          * ones are viewed as stored, like an offscreen RT. */
+                         const int _x8 = _tl.fmt == RSX_TEXFMT_R8G8B8A8 ||
+                                         _tl.fmt == RSX_TEXFMT_R8G8 || _tl.compressed;
+-                        srv_write_ex(wslot, s_d3d.vp_tex[ts].res, rsx_texfmt_dxgi(_tl.fmt),
+-                                  (_bf == 0x81) ? 0x1000
+-                                  : _x8 ? rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf)
+-                                        : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+-                                  _cube);
++                        SET_UNIT_SRV(_u, s_d3d.vp_tex[ts].res, rsx_texfmt_dxgi(_tl.fmt),
++                                     (_bf == 0x81) ? 0x1000
++                                     : _x8 ? rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf)
++                                           : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                                     _cube);
+                         continue;
+                     }
+                 }
+@@ -12989,9 +13155,11 @@ rtt_dump_done:;
+                 fprintf(stderr, "[TEXBIND] null SRV unit=%d raw=0x%X off=0x%X %ux%u fmt=0x%02X%c",
+                         _u, dr->tex[_u].raw, dr->tex[_u].off, dr->tex[_u].w,
+                         dr->tex[_u].h, dr->tex[_u].fmt, 10); } }
+-            srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
+-                      D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++            SET_UNIT_SRV(_u, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
++                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+         }
++#undef SET_UNIT_SRV
++        dr->srv_win = use_srv_cache ? srv_win_get(&_wkey, _d) : (int)_d;
+         if (perf_on()) s_perf_srv += perf_now() - _sv0;
+         double _ps0 = perf_on() ? perf_now() : 0.0;
+         const int _pm0 = s_perf_pso_miss;
+@@ -13246,6 +13414,28 @@ rtt_dump_done:;
+                     + (u64)s_d3d.vp_parity * s_vf_cap);
+             D3D12_GPU_DESCRIPTOR_HANDLE gh_base;
+             s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &gh_base);
++            D3D12_GPU_DESCRIPTOR_HANDLE samp_gh_base = {0};
++            if (s_d3d.samp_heap)
++                s_d3d.samp_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.samp_heap, &samp_gh_base);
++            const D3D12_GPU_VIRTUAL_ADDRESS vp_cb_gpu =
++                s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb)
++                + (u64)s_d3d.vp_parity * MAX_DRAWS * VP_CB_STRIDE;
++            const D3D12_GPU_VIRTUAL_ADDRESS vp_fpcb_gpu = s_d3d.vp_fpcb
++                ? (s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb)
++                   + (u64)s_d3d.vp_parity * MAX_DRAWS * VP_FPCB_STRIDE)
++                : 0;
++            static int state_dedup = -1;
++            PS3_KNOB(state_dedup, ps3_env_int("RSX_STATE_DEDUP", 1));
++            ID3D12PipelineState* cur_pso = vpso;
++            int cur_srv_win = -1;
++            int cur_samp_tbl = -1;
++            u32 cur_vcb_slot = ~0u;
++            u32 cur_fpcb_slot = ~0u;
++            u32 cur_fdesc = 0;
++            int cur_fdesc_valid = 0;
++            int cur_vp_valid = 0;
++            D3D12_VIEWPORT cur_dvp = {0};
++            D3D12_RECT cur_dsc = {0};
+             int cur_rt = -1;                       /* target A: -1 = backbuffer */
+             float vp_last_w = 0, vp_last_h = 0;    /* bound target's guest size; DRAWARGS */
+             /* its host size over guest size (RSX_SCALE). The batch starts on the display
+@@ -13310,6 +13500,13 @@ rtt_dump_done:;
+                         D3D12_CPU_DESCRIPTOR_HANDLE dz = cur_z < 0 ? dsv_handle
+                                                        : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
+                         cl->lpVtbl->OMSetRenderTargets(cl, nrt, nrt ? rh : NULL, FALSE, &dz);
++                        cur_pso = NULL;
++                        cur_srv_win = -1;
++                        cur_samp_tbl = -1;
++                        cur_vcb_slot = ~0u;
++                        cur_fpcb_slot = ~0u;
++                        cur_fdesc_valid = 0;
++                        cur_vp_valid = 0;
+                     }
+                     aa_t = -1;
+                 }
+@@ -13416,6 +13613,13 @@ rtt_dump_done:;
+                         s_vp_topo_strip = 0;
+                         cur_rt = -2;
+                         cur_z = -2;
++                        cur_pso = NULL;
++                        cur_srv_win = -1;
++                        cur_samp_tbl = -1;
++                        cur_vcb_slot = ~0u;
++                        cur_fpcb_slot = ~0u;
++                        cur_fdesc_valid = 0;
++                        cur_vp_valid = 0;
+                     }
+                     if (_vp_prof) s_rf_vp[3] += perf_now() - _t0;
+                 }
+@@ -13457,6 +13661,9 @@ rtt_dump_done:;
+                                                                nrt ? rh : NULL, FALSE, &dsv_op);
+                     s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &vp);
+                     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &sc);
++                    cur_dvp = vp;
++                    cur_dsc = sc;
++                    cur_vp_valid = 1;
+                     /* The shared buffer stands in for "no guest depth surface",
+                      * so it starts each target fresh; a zeta keeps its content. */
+                     if (wz < 0)
+@@ -13580,10 +13787,13 @@ rtt_dump_done:;
+                         dpso = look;
+                     }
+                 }
+-                { const double _t0 = _vp_prof ? perf_now() : 0.0;
+-                  s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,
+-                                                           dpso ? dpso : vpso);
+-                  if (_vp_prof) s_rf_vp[1] += perf_now() - _t0; }
++                { ID3D12PipelineState* want_pso = dpso ? dpso : vpso;
++                  if (!state_dedup || want_pso != cur_pso) {
++                      const double _t0 = _vp_prof ? perf_now() : 0.0;
++                      s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, want_pso);
++                      if (_vp_prof) s_rf_vp[1] += perf_now() - _t0;
++                      cur_pso = want_pso;
++                  } }
+                 /* Per-draw viewport: the guest rect when sane, else the
+                  * full target. Scissor tracks the same rect. */
+                 {
+@@ -13613,21 +13823,40 @@ rtt_dump_done:;
+                         dsc.right  = lroundf(dvp.TopLeftX + dvp.Width);
+                         dsc.bottom = lroundf(dvp.TopLeftY + dvp.Height);
+                     }
+-                    s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &dvp);
+-                    s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &dsc);
++                    if (!state_dedup || !cur_vp_valid ||
++                        dvp.TopLeftX != cur_dvp.TopLeftX || dvp.TopLeftY != cur_dvp.TopLeftY ||
++                        dvp.Width != cur_dvp.Width || dvp.Height != cur_dvp.Height ||
++                        dvp.MinDepth != cur_dvp.MinDepth || dvp.MaxDepth != cur_dvp.MaxDepth) {
++                        s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &dvp);
++                        cur_dvp = dvp;
++                    }
++                    if (!state_dedup || !cur_vp_valid ||
++                        dsc.left != cur_dsc.left || dsc.top != cur_dsc.top ||
++                        dsc.right != cur_dsc.right || dsc.bottom != cur_dsc.bottom) {
++                        s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &dsc);
++                        cur_dsc = dsc;
++                    }
++                    cur_vp_valid = 1;
+                 }
+                 /* Per-draw textures: bind this draw's SRV window.
+                  * Any sampled offscreen RT transitions to PSR first (never
+-                 * one of the currently-bound colour targets). */
++                 * one of the currently-bound colour targets). If a shared
++                 * cached window needs an unreadable-depth or RT-snapshot
++                 * override, detach to a draw-private scratch window first. */
++                int srv_win = (use_srv_cache && dr->srv_win >= 0) ? dr->srv_win : (int)d;
++                int srv_mutated = 0;
+                 for (int _u = 0; _u < RSX_FP_UNITS; _u++) {
+                     int tz = dr->tex_z[_u];
+                     if (tz >= 0) {
+                         if (tz == cur_z && cur_zro)   /* bound read-only: readable */
+                             ;
+                         else if (tz == cur_z) { /* bound as this draw's depth: unreadable */
+-                            srv_write(DRAW_SRV_BASE + d * RSX_FP_UNITS + (u32)_u, NULL,
++                            if (use_srv_cache && srv_win < SRV_WIN_CACHE_CAP)
++                                srv_win = srv_win_detach_scratch(srv_win);
++                            srv_write(DRAW_SRV_BASE + (u32)srv_win * RSX_FP_UNITS + (u32)_u, NULL,
+                                       DXGI_FORMAT_R8G8B8A8_UNORM,
+                                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                            srv_mutated = 1;
+                             fpwatch_unreadable(dr->fp_addr);
+                         }
+                         else
+@@ -13645,24 +13874,41 @@ rtt_dump_done:;
+                     const double _ts0 = _vp_prof ? perf_now() : 0.0;
+                     ID3D12Resource* snap = off_rt_snapshot(rt);
+                     if (_vp_prof) s_rf_vp[4] += perf_now() - _ts0;
+-                    srv_write(DRAW_SRV_BASE + d * RSX_FP_UNITS + (u32)_u, snap,
++                    if (use_srv_cache && srv_win < SRV_WIN_CACHE_CAP)
++                        srv_win = srv_win_detach_scratch(srv_win);
++                    srv_write(DRAW_SRV_BASE + (u32)srv_win * RSX_FP_UNITS + (u32)_u, snap,
+                               (DXGI_FORMAT)s_d3d.off_rt[rt].dxgi,
+                               D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                    srv_mutated = 1;
++                }
++                if (!state_dedup || srv_win != cur_srv_win || srv_mutated) {
++                    D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
++                    gh.ptr += (u64)(DRAW_SRV_BASE + (u32)srv_win * RSX_FP_UNITS) * s_d3d.srv_inc;
++                    s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
++                    cur_srv_win = srv_win;
++                }
++                if (s_d3d.samp_heap) {
++                    const double _t0 = _vp_prof ? perf_now() : 0.0;
++                    const u32 stbl = vp_sampler_table(dr);
++                    if (!state_dedup || (int)stbl != cur_samp_tbl) {
++                        D3D12_GPU_DESCRIPTOR_HANDLE sg = samp_gh_base;
++                        sg.ptr += (u64)stbl * RSX_FP_UNITS * s_d3d.samp_inc;
++                        s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 3, sg);
++                        cur_samp_tbl = (int)stbl;
++                    }
++                    if (_vp_prof) s_rf_vp[2] += perf_now() - _t0;
+                 }
+-                D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
+-                gh.ptr += (u64)(DRAW_SRV_BASE + d * RSX_FP_UNITS) * s_d3d.srv_inc;
+-                s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+-                { const double _t0 = _vp_prof ? perf_now() : 0.0;
+-                  vp_bind_sampler_table(dr);
+-                  if (_vp_prof) s_rf_vp[2] += perf_now() - _t0; }
+                 /* Per-draw constants: this draw's vp_cb + FP texscale slots. */
+-                s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
+-                    s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb)
+-                    + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->vcb_slot) * VP_CB_STRIDE);
+-                if (s_d3d.vp_fpcb)
++                if (!state_dedup || dr->vcb_slot != cur_vcb_slot) {
++                    s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
++                        vp_cb_gpu + (u64)dr->vcb_slot * VP_CB_STRIDE);
++                    cur_vcb_slot = dr->vcb_slot;
++                }
++                if (s_d3d.vp_fpcb && (!state_dedup || dr->cb_slot != cur_fpcb_slot)) {
+                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 2,
+-                        s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb)
+-                        + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->cb_slot) * VP_FPCB_STRIDE);
++                        vp_fpcb_gpu + (u64)dr->cb_slot * VP_FPCB_STRIDE);
++                    cur_fpcb_slot = dr->cb_slot;
++                }
+                 /* DRAWARGS=<N>: the arguments actually handed to the GPU, plus
+                  * the target they are aimed at. A zero vertex count, or a start
+                  * vertex past the buffer, rasterises nothing while every other
+@@ -13707,9 +13953,12 @@ rtt_dump_done:;
+                       s_d3d.cmd_list->lpVtbl->BeginQuery(s_d3d.cmd_list, s_zq_heap,
+                           D3D12_QUERY_TYPE_OCCLUSION, (UINT)zq);
+                   }
+-                if (dr->fetch)
++                if (dr->fetch && (!state_dedup || !cur_fdesc_valid || dr->fdesc != cur_fdesc)) {
+                     s_d3d.cmd_list->lpVtbl->SetGraphicsRoot32BitConstant(s_d3d.cmd_list, 5,
+                         dr->fdesc, 0);
++                    cur_fdesc = dr->fdesc;
++                    cur_fdesc_valid = 1;
++                }
+                 /* A strip draw's indices are a strip (vf_strip_native). */
+                 if ((dr->fetch == 2) != s_vp_topo_strip) {
+                     s_vp_topo_strip = dr->fetch == 2;
+@@ -17854,6 +18103,8 @@ void rsx_d3d12_backend_shutdown(void)
+     if (s_c2d.rs)  s_c2d.rs->lpVtbl->Release(s_c2d.rs);
+     memset(&s_c2d, 0, sizeof s_c2d);
+     s_c2d_seq = 0;
++    s_off_rt_bloom = 0;
++    srv_win_cache_reset();
+     if (s_d3d.swap_chain) s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain);
+     if (s_d3d.cmd_queue) s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue);
+     if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 2585c398..5d5effdb 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -848,7 +848,8 @@ static volatile LONG g_resv_reg_lock = 0;
+  * 128-byte reservation granule (see "Line granularity" below), so unrelated
+  * structures never serialize and every store-conditional on one line does. */
+ #define PPU_RESV_LOCKS 1024
+-static volatile LONG g_resv_locks[PPU_RESV_LOCKS];
++struct alignas(64) ppu_resv_lock_line { volatile LONG v; };
++static ppu_resv_lock_line g_resv_locks[PPU_RESV_LOCKS];
+ /* PPU_RESV_STORE=1 -> also invalidate reservations on PLAIN stores (vm_write32/64)
+  * to a reserved word, matching real PPC (any store to the reservation granule
+  * kills it). stwcx-break alone covers stwcx-vs-stwcx ABA, but a value that returns
+@@ -984,9 +985,9 @@ extern "C" void ppu_resv_break_store(uint64_t ea)
+             __atomic_store_n(&c->reserve_addr, PPU_RESV_INVALID, __ATOMIC_RELAXED);
+     }
+ }
+-static inline volatile LONG* resv_slot(uint64_t ea) { return &g_resv_locks[((uint32_t)ea >> 7) & (PPU_RESV_LOCKS - 1)]; }
++static inline volatile LONG* resv_slot(uint64_t ea) { return &g_resv_locks[((uint32_t)ea >> 7) & (PPU_RESV_LOCKS - 1)].v; }
+ static inline void resv_lock(volatile LONG* L)   { while (_InterlockedExchange(L, 1)) { while (*L) YieldProcessor(); } }
+-static inline void resv_unlock(volatile LONG* L) { _InterlockedExchange(L, 0); }
++static inline void resv_unlock(volatile LONG* L) { __atomic_store_n(L, 0, __ATOMIC_RELEASE); }
+ static inline void ppu_resv_break(uint64_t addr)   /* MUST hold the line's slot */
+ {
+     const uint32_t m = resv_mask();
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 1f52a263..03a95796 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -735,18 +735,27 @@ static inline void spu_llar_nap_check(spu_context* ctx, uint32_t ea)
+       if (s_nap) {
+           const int worked = t_spu_xfers != n_xfers;
+           n_xfers = t_spu_xfers;
+-          const int same = ea == n_ea && !worked &&
+-                           !memcmp(n_line, ctx->resv_line, MFC_ATOMIC_LINE);
++          int same = 0;
++          if (ea == n_ea && !worked) {
++              if (n_same == 0) {
++                  memcpy(n_line, ctx->resv_line, MFC_ATOMIC_LINE);
++                  n_same = 1;
++                  same = 1;
++              } else if (memcmp(n_line, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
++                  same = 1;
++                  if (++n_same > 20000u) spu_llar_idle_wait(ctx);
++              } else {
++                  memcpy(n_line, ctx->resv_line, MFC_ATOMIC_LINE);
++                  n_same = 1;
++              }
++          } else {
++              n_ea = ea; n_same = 0;
++          }
+           if (spu_rate_img() == ctx->image_id) {
+               LARGE_INTEGER q; QueryPerformanceCounter(&q);
+               if (same) t_poll_ticks += (unsigned long long)q.QuadPart - t_llar_last;
+               t_llar_last = (unsigned long long)q.QuadPart;
+           }
+-          if (same) {
+-              if (++n_same > 20000u) spu_llar_idle_wait(ctx);
+-          } else {
+-              n_ea = ea; n_same = 0; memcpy(n_line, ctx->resv_line, MFC_ATOMIC_LINE);
+-          }
+       } }
+ }
+ 
+@@ -767,6 +776,23 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+     uint8_t* ls  = &ctx->ls[lsa];
+     uint8_t* mem = vm_base + ea;
+ 
++    /* ACV diag: SPU_ATOMIC_WATCH=<hex line EA> prints every GETLLAR/PUTLLC/PUTLLUC on that
++     * 128-byte line with the first 16 bytes in memory and in the LS source. */
++    { static int s_wn = -1; static uint32_t s_wl[4];
++      if (s_wn < 0) { int n = 0; const char* e = getenv("SPU_ATOMIC_WATCH");
++          for (const char* q = e; q && *q && n < 4; ) { char* end; unsigned long v = strtoul(q, &end, 16);
++              if (end == q) { q++; continue; } s_wl[n++] = (uint32_t)v & ~127u; q = end; }
++          s_wn = n; }
++      uint32_t s_w = 0; for (int i = 0; i < s_wn; i++) if (ea == s_wl[i]) s_w = s_wl[i];
++      if (s_w && mfc_ea_range_committed(s_w, 16)) {
++          const uint8_t* m = vm_base + s_w;
++          fprintf(stderr, "[atomwatch] img=%d cmd=0x%X ea=0x%08X mem:", ctx->image_id, cmd, s_w);
++          for (int i = 0; i < 16; i++) fprintf(stderr, " %02X", m[i]);
++          fprintf(stderr, "  ls:");
++          for (int i = 0; i < 16; i++) fprintf(stderr, " %02X", ls[i]);
++          fprintf(stderr, "\n");
++      } }
++
+     { static int s_t = -1; PS3_KNOB(s_t, getenv("SPU_POLLTRACE") ? 1 : 0);
+       if (s_t) { static uint64_t s_n = 0; static uint32_t s_lastea = 0;
+         if ((++s_n % 2000000) == 0 || ea != s_lastea) {
+@@ -1371,17 +1397,23 @@ static SPU_NOINLINE void spu_wrch_full(spu_context* ctx, uint32_t channel, u128
+ /* Atomic-path diagnostics (knobs read inside spu_mfc_atomic). While none is
+  * set, spu_wrch answers the two frequent atomics itself (spu_atomic_lean). */
+ static int g_spu_atom_diag;
++static int g_spu_putllc_same = 1;
++static int g_spu_putllc_seq  = 1;
++static int g_spu_putllc_resv = 1;
+ static unsigned g_spu_atom_diag_gen = ~0u;
+ static SPU_NOINLINE int spu_atom_diag_load(void)
+ {
+     static const char* const names[] = {
+         "SPU_POLLTRACE", "SPU_ATOMHIST", "SPU_ATOMTRACE", "SPU_ATOM_EA", "YDKJ_CRI_CHAIN",
+         "SPU_SLOW_GETLLAR", "SPU_LLAR_HIST", "SPU_LLARWATCH", "SPU_RATE", "SPU_CHHIST",
+-        "SPU_PUTLLC_WHY", "SPU_HIST_LINE", "SPU_LOCKGUARD",
++        "SPU_PUTLLC_WHY", "SPU_HIST_LINE", "SPU_LOCKGUARD", "SPU_ATOMIC_WATCH",
+         "SPU_ATOM_LEAN_OFF",
+     };
+     int d = 0;
+     for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) if (getenv(names[i])) d = 1;
++    g_spu_putllc_same = ps3_env_int("SPU_PUTLLC_SAME", 1);
++    g_spu_putllc_seq  = ps3_env_int("SPU_PUTLLC_SEQ", 1);
++    g_spu_putllc_resv = ps3_env_int("SPU_PUTLLC_RESV", 1);
+     g_spu_atom_diag = d;
+     g_spu_atom_diag_gen = ps3_env_gen;
+     return d;
+@@ -1396,22 +1428,6 @@ static SPU_NOINLINE int spu_atom_diag_load(void)
+  * knob set (SPU_ATOM_LEAN_OFF=1 forces it) -- returns 0 for the long way. */
+ static int spu_atomic_lean(spu_context* ctx, uint32_t cmd)
+ {
+-    /* ACV diag: SPU_ATOMIC_WATCH=<hex line EA> prints every GETLLAR/PUTLLC/PUTLLUC on that
+-     * 128-byte line with the first 16 bytes in memory and in the LS source. */
+-    { static int s_wn = -1; static uint32_t s_wl[4];
+-      if (s_wn < 0) { int n = 0; const char* e = getenv("SPU_ATOMIC_WATCH");
+-          for (const char* q = e; q && *q && n < 4; ) { char* end; unsigned long v = strtoul(q, &end, 16);
+-              if (end == q) { q++; continue; } s_wl[n++] = (uint32_t)v & ~127u; q = end; }
+-          s_wn = n; }
+-      uint32_t s_w = 0; for (int i = 0; i < s_wn; i++) if ((ctx->mfc_eal & ~127u) == s_wl[i]) s_w = s_wl[i];
+-      if (s_w) {
+-          const uint8_t* m = vm_base + s_w; const uint8_t* l = &ctx->ls[ctx->mfc_lsa & SPU_LS_MASK];
+-          fprintf(stderr, "[atomwatch] img=%d cmd=0x%X ea=0x%08X mem:", ctx->image_id, cmd, s_w);
+-          for (int i = 0; i < 16; i++) fprintf(stderr, " %02X", m[i]);
+-          fprintf(stderr, "  ls:");
+-          for (int i = 0; i < 16; i++) fprintf(stderr, " %02X", l[i]);
+-          fprintf(stderr, "\n");
+-      } }
+     if ((g_spu_atom_diag_gen == ps3_env_gen ? g_spu_atom_diag : spu_atom_diag_load()) ||
+         g_yz_lockstep_on)
+         return 0;
+@@ -1423,21 +1439,25 @@ static int spu_atomic_lean(spu_context* ctx, uint32_t cmd)
+     uint8_t* mem = vm_base + ea;
+     if (cmd == MFC_GETLLAR_CMD) {
+         if (!spu_getllar_read(ctx, ea, ls, mem))
+-            spu_lockline_unlock_ea(ea & ~127u, MFC_ATOMIC_LINE);
++            spu_lockline_unlock_ea(ea, MFC_ATOMIC_LINE);
+         ctx->dbg_getllar++;
+         spu_llar_nap_check(ctx, ea);
+         return 1;
+     }
+-    /* PUTLLC: try the unchanged-line fast path first; otherwise commit or fail
+-     * the storing PUTLLC inline here so active LFQueue/mutex SPU tasks (such as
++    /* PUTLLC: only this SPU thread can set resv_valid = 1, so an already-lost
++     * or mismatched reservation is guaranteed to fail without acquiring any
++     * PPU/SPU stripe lock. */
++    if (!ctx->resv_valid || ctx->resv_ea != ea) {
++        ctx->resv_valid = 0;
++        ctx->atomic_stat = 1;
++        t_llu_n++;
++        return 1;
++    }
++    /* Try the unchanged-line fast path first; otherwise commit or fail the
++     * storing PUTLLC inline here so active LFQueue/mutex SPU tasks (such as
+      * ACV's GCM dispatcher) do not bounce through spu_wrch_full and its dozen
+      * diagnostic checks on every modifying lock-line commit. */
+-    static int s_same = -1, s_psq = -1;
+-    PS3_KNOB(s_same, ps3_env_int("SPU_PUTLLC_SAME", 1));
+-    PS3_KNOB(s_psq, ps3_env_int("SPU_PUTLLC_SEQ", 1));
+-    if (!s_same || !ctx->resv_valid || ctx->resv_ea != ea ||
+-        memcmp(ls, ctx->resv_line, MFC_ATOMIC_LINE) != 0) {
+-        g_spu_putllc_count++;
++    if (!g_spu_putllc_same || memcmp(ls, ctx->resv_line, MFC_ATOMIC_LINE) != 0) {
+         t_llu_n++;
+         if (g_ppu_resv_line_enter) g_ppu_resv_line_enter(ea);
+         spu_lockline_lock_ea(ea, MFC_ATOMIC_LINE);
+@@ -1446,7 +1466,7 @@ static int spu_atomic_lean(spu_context* ctx, uint32_t cmd)
+             memcpy(mem, ls, MFC_ATOMIC_LINE);
+             if (g_ppu_resv_line_break) g_ppu_resv_line_break(ea);
+             ctx->resv_valid = 0;
+-            spu_coh_notify_write(ea);
++            spu_coh_notify_write_except(ea, ctx);
+             ctx->atomic_stat = 0;
+         } else {
+             ctx->resv_valid = 0;
+@@ -1474,45 +1494,41 @@ static int spu_atomic_lean(spu_context* ctx, uint32_t cmd)
+      * frozen picture with the music playing on). The stripe word and its
+      * fences, which the long way below reads, stay skipped.
+      * SPU_PUTLLC_RESV=0 (live) takes the long way. */
+-    { static int s_resv = -1;
+-      PS3_KNOB(s_resv, ps3_env_int("SPU_PUTLLC_RESV", 1));
+-      if (s_resv) {
+-          if (!__atomic_exchange_n(&ctx->resv_valid, 0, __ATOMIC_SEQ_CST)) return 0;
+-          if (memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) != 0) {
+-              const unsigned long long n = ++g_spu_putllc_stale;
+-              if (n <= 8 || (n & (n - 1)) == 0)
+-                  fprintf(stderr, "[putllc] line 0x%08X img=%d changed under a held reservation "
+-                          "(a store that clears none); PUTLLC fails (%llu so far)%c", ea, ctx->image_id, n, 10);
+-              return 0;
+-          }
+-          ctx->atomic_stat = 0;
+-          g_spu_putllc_count++;
+-          t_llu_n++; t_llu_same++;
+-          spu_taskset_line_committed(ea & ~127u);
+-          if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
+-          return 1;
+-      } }
++    if (g_spu_putllc_resv) {
++        if (!__atomic_exchange_n(&ctx->resv_valid, 0, __ATOMIC_SEQ_CST)) return 0;
++        if (memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) != 0) {
++            const unsigned long long n = ++g_spu_putllc_stale;
++            if (n <= 8 || (n & (n - 1)) == 0)
++                fprintf(stderr, "[putllc] line 0x%08X img=%d changed under a held reservation "
++                        "(a store that clears none); PUTLLC fails (%llu so far)%c", ea, ctx->image_id, n, 10);
++            return 0;
++        }
++        ctx->atomic_stat = 0;
++        t_llu_n++; t_llu_same++;
++        spu_taskset_line_committed(ea);
++        if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea);
++        return 1;
++    }
+     long seq; int same = 0;
+-    if (s_psq && spu_lockline_read_begin(ea & ~127u, &seq) &&
++    if (g_spu_putllc_seq && spu_lockline_read_begin(ea, &seq) &&
+         memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
+         ctx->resv_valid = 0;
+-        if (spu_lockline_read_ok(ea & ~127u, seq)) same = 1;
++        if (spu_lockline_read_ok(ea, seq)) same = 1;
+         else ctx->resv_valid = 1;
+     }
+     if (!same) {
+-        spu_lockline_lock_ea(ea & ~127u, MFC_ATOMIC_LINE);
++        spu_lockline_lock_ea(ea, MFC_ATOMIC_LINE);
+         if (ctx->resv_valid && ctx->resv_ea == ea &&
+             memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
+             ctx->resv_valid = 0; same = 1;
+         }
+-        spu_lockline_unlock_ea(ea & ~127u, MFC_ATOMIC_LINE);
++        spu_lockline_unlock_ea(ea, MFC_ATOMIC_LINE);
+         if (!same) return 0;
+     }
+     ctx->atomic_stat = 0;
+-    g_spu_putllc_count++;
+     t_llu_n++; t_llu_same++;
+-    spu_taskset_line_committed(ea & ~127u);
+-    if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
++    spu_taskset_line_committed(ea);
++    if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea);
+     return 1;
+ }
+ 
+@@ -2560,8 +2576,8 @@ typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; ui
+ #define SPU_OVL_SRC_MAX 128
+ static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
+ static int s_ovl_src_count = 0;
+-static uint32_t s_ovl_ea_min = 0xFFFFFFFFu, s_ovl_ea_max = 0;
+-static int s_ovl_has_sig_any = 0;
++uint32_t g_spu_ovl_ea_min = 0xFFFFFFFFu, g_spu_ovl_ea_max = 0;
++int g_spu_ovl_has_sig_any = 0;
+ /* Whether a GET has anything to note (mfc_note_get, spu_dma.h tests it): a
+  * registered source, or SPU_DUMP_OVL. 1 until the first note has read
+  * SPU_DUMP_OVL; a registration sets it again. */
+@@ -2574,8 +2590,8 @@ void spu_overlay_register_source(uint32_t content_ea, int image_id)
+         s_ovl_src[s_ovl_src_count].image_id = image_id;
+         s_ovl_src[s_ovl_src_count].has_sig = 0;
+         s_ovl_src_count++;
+-        if (content_ea < s_ovl_ea_min) s_ovl_ea_min = content_ea;
+-        if (content_ea > s_ovl_ea_max) s_ovl_ea_max = content_ea;
++        if (content_ea < g_spu_ovl_ea_min) g_spu_ovl_ea_min = content_ea;
++        if (content_ea > g_spu_ovl_ea_max) g_spu_ovl_ea_max = content_ea;
+         g_spu_ovl_note = 1;
+     }
+ }
+@@ -2707,7 +2723,7 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
+         s_ovl_src[s_ovl_src_count].span = 0;
+         s_ovl_src[s_ovl_src_count].req_lsa = 0;
+         s_ovl_src_count++;
+-        s_ovl_has_sig_any = 1;
++        g_spu_ovl_has_sig_any = 1;
+         g_spu_ovl_note = 1;
+     }
+ }
+@@ -2736,14 +2752,14 @@ void spu_overlay_register_sig_region_at(const uint8_t sig[16], uint32_t lsa, uin
+  * file. One file per source EA: ovl_<ea>.bin. */
+ /* Out of line, with the gate in spu_overlay_note_get: inlined, its path
+  * buffers gave that function (every GET) a /GS cookie check. */
+-static int s_ovl_dump_on = -1;
++int g_spu_ovl_dump_on = -1;
+ static SPU_NOINLINE void spu_ovl_dump(spu_context* ctx, uint32_t ea, uint32_t lsa, const uint8_t* ls, uint32_t size)
+ {
+-    int s_on = s_ovl_dump_on; static char s_dir[400]; static uint32_t s_lsa = 0x5000;
++    int s_on = g_spu_ovl_dump_on; static char s_dir[400]; static uint32_t s_lsa = 0x5000;
+     if (s_on < 0) { const char* e = getenv("SPU_DUMP_OVL"); s_on = e && *e;
+         if (s_on) { snprintf(s_dir, sizeof s_dir, "%s", e);
+                     char* c = strchr(s_dir, ','); if (c) { *c = 0; s_lsa = (uint32_t)strtoul(c + 1, 0, 0); } }
+-        s_ovl_dump_on = s_on;
++        g_spu_ovl_dump_on = s_on;
+         if (!s_on && !s_ovl_src_count) g_spu_ovl_note = 0; }
+     if (!s_on) return;
+     static uint32_t s_seen[256]; static unsigned s_n;
+@@ -2788,7 +2804,7 @@ void spu_lockguard_check(spu_context* ctx, uint32_t ea, const uint8_t* src, uint
+ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
+ {
+     uint32_t lsa = (uint32_t)(ls - ctx->ls);
+-    if (s_ovl_dump_on) spu_ovl_dump(ctx, ea, lsa, ls, size);
++    if (g_spu_ovl_dump_on) spu_ovl_dump(ctx, ea, lsa, ls, size);
+     for (unsigned slot = 0; slot < 4; ++slot) {
+         if (!ctx->resident_code[slot].image_id) continue;
+         uint32_t base = ctx->resident_code[slot].lsa;
+@@ -2797,8 +2813,8 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+             (lsa < base || ea != ctx->resident_code[slot].source_ea + (lsa - base)))
+             ctx->resident_code[slot].image_id = 0;
+     }
+-    if ((!s_ovl_has_sig_any || size < 512) &&
+-        (ea < s_ovl_ea_min || ea > s_ovl_ea_max))
++    if ((!g_spu_ovl_has_sig_any || size < 512) &&
++        (ea < g_spu_ovl_ea_min || ea > g_spu_ovl_ea_max))
+         return;
+     for (int i = 0; i < s_ovl_src_count; i++) {
+         const spu_ovl_src* o = &s_ovl_src[i];
+@@ -2840,7 +2856,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+  * chunk), so resident_ovl is set at branch-in time by matching the buffer head. */
+ int spu_overlay_match_sig(const uint8_t hdr[16])
+ {
+-    if (!s_ovl_has_sig_any) return 0;
++    if (!g_spu_ovl_has_sig_any) return 0;
+     for (int i = 0; i < s_ovl_src_count; i++) {
+         const spu_ovl_src* o = &s_ovl_src[i];
+         if (o->has_sig && memcmp(hdr, o->sig, 16) == 0)
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index 88758274..eaa35df2 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -473,6 +473,17 @@ static inline int spu_coh_ctz(uint64_t m)
+ 
+ unsigned long g_spu_lr_raise = 0;
+ 
++/* Thread-local 1-entry cache of this thread's last registered slot in s_coh_ctxs[].
++ * A context only ever registers/unregisters on its own host thread, so verifying
++ * s_coh_ctxs[slot] == ctx is exact and skips the linear scan on every GETLLAR. */
++#if defined(_MSC_VER)
++static __declspec(thread) spu_context* t_coh_ctx = NULL;
++static __declspec(thread) int          t_coh_slot = -1;
++#else
++static __thread spu_context* t_coh_ctx = NULL;
++static __thread int          t_coh_slot = -1;
++#endif
++
+ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+ {
+     /* Store only on a change. Every guest store on every PPU thread reads
+@@ -500,6 +511,12 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+     if (!s_coh_armed) s_coh_armed = 1;
+ 
+     if (!ctx) return;
++    const uint32_t line_ea = ea & ~127u;
++    if (t_coh_ctx == ctx && t_coh_slot >= 0 && t_coh_slot < SPU_COH_MAX_CTX &&
++        __atomic_load_n(&s_coh_ctxs[t_coh_slot], __ATOMIC_ACQUIRE) == ctx) {
++        spu_coh_hint_set(t_coh_slot, line_ea);
++        return;
++    }
+     /* Look for ctx in the whole table before claiming a slot. Only ctx's own
+      * thread adds or removes it, so this pass is exact; but other slots empty
+      * under us (the GETLLAR fast path reserves without the stripe lock, so it
+@@ -509,10 +526,11 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+      * spu_coh_notify_write faulted on it. The slot found or claimed takes
+      * the line's hint before the caller sets resv_valid. ctx's own entry is
+      * below s_coh_used, which its own claim raised. */
+-    const uint32_t line_ea = ea & ~127u;
+     const int used = spu_coh_used();
+     for (int i = 0; i < used; i++)
+         if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE) == ctx) {
++            t_coh_ctx = ctx;
++            t_coh_slot = i;
+             spu_coh_hint_set(i, line_ea);
+             return;
+         }
+@@ -525,6 +543,8 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
+                 expect == ctx) {
+                 spu_coh_used_raise(i + 1);
++                t_coh_ctx = ctx;
++                t_coh_slot = i;
+                 spu_coh_hint_set(i, line_ea);
+                 return;
+             }
+@@ -565,6 +585,7 @@ void spu_coh_unregister(spu_context* ctx)
+     const int used = spu_coh_used();
+     int in = 0;
+     for (int i = 0; i < used; i++) if (s_coh_ctxs[i] == ctx) in = 1;
++    if (t_coh_ctx == ctx) { t_coh_ctx = NULL; t_coh_slot = -1; }
+     if (!in) return;
+     spu_lockline_lock();
+     for (int i = 0; i < used; i++)
+@@ -581,6 +602,10 @@ void spu_coh_unregister(spu_context* ctx)
+ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
+ {
+     spu_lockline_lock();
++    if ((uintptr_t)t_coh_ctx >= lo && (uintptr_t)t_coh_ctx < hi) {
++        t_coh_ctx = NULL;
++        t_coh_slot = -1;
++    }
+     for (int i = 0, used = spu_coh_used(); i < used; i++) {
+         uintptr_t c = (uintptr_t)s_coh_ctxs[i];
+         if (c >= lo && c < hi) {
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 360a02f1..2a299a3a 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -51,7 +51,7 @@ extern uint8_t* vm_base;
+ #define MFC_NOINLINE __attribute__((noinline))
+ #endif
+ static MFC_NOINLINE int mfc_ea_range_commit_slow(uint64_t ea, uint32_t size);
+-static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
++SPU_LS_INLINE int mfc_ea_range_committed(uint64_t ea, uint32_t size)
+ {
+     extern uint8_t g_vm_page_bitmap[65536 / 8];
+     const uint32_t e = (uint32_t)ea;
+@@ -201,11 +201,18 @@ static inline int mfc_is_fence(uint32_t cmd)
+  * and the call was 0.4% of image 2. */
+ SPU_LS_INLINE void mfc_note_get(spu_context* spu, uint32_t ea, const uint8_t* ls, uint32_t size)
+ {
+-    extern int g_spu_ovl_note;
++    extern int g_spu_ovl_note, g_spu_ovl_has_sig_any, g_spu_ovl_dump_on;
++    extern uint32_t g_spu_ovl_ea_min, g_spu_ovl_ea_max;
+     extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+     static int gate = -1;
+     PS3_KNOB(gate, ps3_env_int("SPU_OVL_GATE", 1));
+-    if (g_spu_ovl_note || !gate) spu_overlay_note_get(spu, ea, ls, size);
++    if (!g_spu_ovl_note && gate) return;
++    if (!gate || g_spu_ovl_dump_on != 0 ||
++        (spu->resident_code[0].image_id | spu->resident_code[1].image_id |
++         spu->resident_code[2].image_id | spu->resident_code[3].image_id) != 0 ||
++        (size >= 512u && g_spu_ovl_has_sig_any) ||
++        (ea >= g_spu_ovl_ea_min && ea <= g_spu_ovl_ea_max))
++        spu_overlay_note_get(spu, ea, ls, size);
+ }
+ 
+ /*
+@@ -1045,34 +1052,40 @@ static MFC_NOINLINE void mfc_repeat_halt(spu_context* spu, uint32_t ea32, uint32
+  * and a run of identical transfers was counted across SPUs that had nothing
+  * to do with one another. (Then it was per thread, which is the same thing
+  * for a context, at three TLS lookups a transfer.) */
+-static inline void mfc_repeat_check(mfc_engine* mfc, spu_context* spu, uint32_t ea32, uint32_t lsa)
++static MFC_NOINLINE void mfc_repeat_check_match(mfc_engine* mfc, spu_context* spu, uint32_t ea32)
+ {
+     static uint32_t s_limit;
+     static int s_limit_read;
+-    if (ea32 == mfc->rep_ea && lsa == mfc->rep_lsa) {
+-        if (!s_limit_read) { s_limit = mfc_repeat_limit(); s_limit_read = 1; }
+-        /* RSX label/report window (VM_HLE_INJECT_BASE = 0x20000000..0x2000FFFF):
+-         * EdgeGeometry's output ring-buffer allocator legitimately polls RSX
+-         * labels (e.g. 0x20000860) via MFC GET while waiting for the RSX FIFO
+-         * walker to execute NV4097_TEXTURE_READ_SEMAPHORE_RELEASE (0x1D74) and
+-         * free ring space. Halting after 256 fast polls (~2 ms) killed w0
+-         * mid-frame and left the next jump-park unpatched; yield instead so the
+-         * RSX drain thread gets CPU immediately. */
+-        if ((ea32 & 0xFFFF0000u) == 0x20000000u) {
+-            uint32_t n = ++mfc->rep_n;
+-            if ((n & 31u) == 0u) SwitchToThread();
+-            if (n == 200000u) {
+-                fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: polling RSX label ea=0x%08X (200k polls)\n",
+-                        spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, ea32);
+-                fflush(stderr);
+-            }
+-            return;
+-        }
+-        if (++mfc->rep_n >= s_limit) {
+-            mfc->rep_n = 0;   /* re-arm: the chain may run this job again */
+-            mfc_repeat_halt(spu, ea32, s_limit);
++    if (!s_limit_read) { s_limit = mfc_repeat_limit(); s_limit_read = 1; }
++    /* RSX label/report window (VM_HLE_INJECT_BASE = 0x20000000..0x2000FFFF):
++     * EdgeGeometry's output ring-buffer allocator legitimately polls RSX
++     * labels (e.g. 0x20000860) via MFC GET while waiting for the RSX FIFO
++     * walker to execute NV4097_TEXTURE_READ_SEMAPHORE_RELEASE (0x1D74) and
++     * free ring space. Halting after 256 fast polls (~2 ms) killed w0
++     * mid-frame and left the next jump-park unpatched; yield instead so the
++     * RSX drain thread gets CPU immediately. */
++    if ((ea32 & 0xFFFF0000u) == 0x20000000u) {
++        uint32_t n = ++mfc->rep_n;
++        if ((n & 31u) == 0u) SwitchToThread();
++        if (n == 200000u) {
++            fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: polling RSX label ea=0x%08X (200k polls)\n",
++                    spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, ea32);
++            fflush(stderr);
+         }
+-    } else { mfc->rep_ea = ea32; mfc->rep_lsa = lsa; mfc->rep_n = 0; }
++        return;
++    }
++    if (++mfc->rep_n >= s_limit) {
++        mfc->rep_n = 0;   /* re-arm: the chain may run this job again */
++        mfc_repeat_halt(spu, ea32, s_limit);
++    }
++}
++SPU_LS_INLINE void mfc_repeat_check(mfc_engine* mfc, spu_context* spu, uint32_t ea32, uint32_t lsa)
++{
++    if (ea32 == mfc->rep_ea && lsa == mfc->rep_lsa) {
++        mfc_repeat_check_match(mfc, spu, ea32);
++    } else {
++        mfc->rep_ea = ea32; mfc->rep_lsa = lsa; mfc->rep_n = 0;
++    }
+ }
+ 
+ /* The copy of a fast-path transfer. Nearly all of them are a few whole
+@@ -1113,6 +1126,20 @@ static inline int mfc_coh_reserved(uint32_t addr)
+     const uint32_t line = addr >> 7;
+     return (g_spu_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
+ }
++SPU_LS_INLINE int mfc_span_coh_reserved(uint32_t a0, uint32_t a1)
++{
++    if (!*(volatile int*)&g_spu_coh_armed_line.v) return 0;
++    const uint32_t l0 = a0 >> 7, l1 = a1 >> 7;
++    if (l0 == l1) return (g_spu_coh_bitmap[l0 >> 3] >> (l0 & 7)) & 1u;
++    const uint32_t b0 = l0 >> 3, b1 = l1 >> 3;
++    const unsigned char m0 = (unsigned char)(0xFFu << (l0 & 7));
++    const unsigned char m1 = (unsigned char)((2u << (l1 & 7)) - 1u);
++    if (b0 == b1) return (g_spu_coh_bitmap[b0] & (unsigned char)(m0 & m1)) != 0;
++    if (g_spu_coh_bitmap[b0] & m0) return 1;
++    for (uint32_t b = b0 + 1u; b < b1; b++)
++        if (g_spu_coh_bitmap[b]) return 1;
++    return (g_spu_coh_bitmap[b1] & m1) != 0;
++}
+ #else   /* split build: the game module's bitmap and flag (ps3emu/game_split.h) */
+ static inline int mfc_coh_reserved(uint32_t addr)
+ {
+@@ -1120,6 +1147,20 @@ static inline int mfc_coh_reserved(uint32_t addr)
+     const uint32_t line = addr >> 7;
+     return (ps3_split_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
+ }
++SPU_LS_INLINE int mfc_span_coh_reserved(uint32_t a0, uint32_t a1)
++{
++    if (!*(volatile int*)ps3_split_coh_armed) return 0;
++    const uint32_t l0 = a0 >> 7, l1 = a1 >> 7;
++    if (l0 == l1) return (ps3_split_coh_bitmap[l0 >> 3] >> (l0 & 7)) & 1u;
++    const uint32_t b0 = l0 >> 3, b1 = l1 >> 3;
++    const unsigned char m0 = (unsigned char)(0xFFu << (l0 & 7));
++    const unsigned char m1 = (unsigned char)((2u << (l1 & 7)) - 1u);
++    if (b0 == b1) return (ps3_split_coh_bitmap[b0] & (unsigned char)(m0 & m1)) != 0;
++    if (ps3_split_coh_bitmap[b0] & m0) return 1;
++    for (uint32_t b = b0 + 1u; b < b1; b++)
++        if (ps3_split_coh_bitmap[b]) return 1;
++    return (ps3_split_coh_bitmap[b1] & m1) != 0;
++}
+ #endif
+ 
+ /* ---------------------------------------------------------------------------
+@@ -1207,12 +1248,7 @@ static inline int mfc_fast_xfer(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+         extern void spu_lockline_unlock_ea(uint32_t, uint32_t);
+         const uint32_t a0 = ea32 & ~127u;
+         const uint32_t a1 = (ea32 + size - 1u) & ~127u;
+-        int span_reserved = 0;
+-        for (uint32_t a = a0; ; a += 128u) {
+-            if (mfc_coh_reserved(a)) { span_reserved = 1; break; }
+-            if (a == a1) break;
+-        }
+-        if (span_reserved) {
++        if (mfc_span_coh_reserved(a0, a1)) {
+             spu_lockline_lock_ea(a0, a1 - a0 + 128u);
+             memcpy(ea_ptr, ls_ptr, size);
+             for (uint32_t a = a0; ; a += 128u) {
+@@ -1222,13 +1258,15 @@ static inline int mfc_fast_xfer(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+             spu_lockline_unlock_ea(a0, a1 - a0 + 128u);
+         } else {
+             mfc_copy(ea_ptr, ls_ptr, size);
+-            for (uint32_t a = a0; ; a += 128u) {
+-                if (mfc_coh_reserved(a)) {
+-                    spu_lockline_lock_ea(a, 128u);
+-                    spu_coh_notify_write_except(a, spu);
+-                    spu_lockline_unlock_ea(a, 128u);
++            if (mfc_span_coh_reserved(a0, a1)) {
++                for (uint32_t a = a0; ; a += 128u) {
++                    if (mfc_coh_reserved(a)) {
++                        spu_lockline_lock_ea(a, 128u);
++                        spu_coh_notify_write_except(a, spu);
++                        spu_lockline_unlock_ea(a, 128u);
++                    }
++                    if (a == a1) break;
+                 }
+-                if (a == a1) break;
+             }
+         }
+         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);

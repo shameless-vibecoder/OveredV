@@ -1,0 +1,527 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index eed00ffe..982f5462 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -369,6 +369,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+      * recursion guard halted the SPU at 2000 after a few minutes of idling. */
+     ctx->host_depth = 0;
+     ctx->irq_frame = 0;
++    ctx->rejoin_frame = 0;
+     ctx->drain_ret_pc = 0;
+     /* Nest-safe: a job run synchronously from inside another SPU's execution
+      * re-enters here on the same host thread. The halt target is per-thread,
+@@ -394,6 +395,9 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+         /* A one-way guest stack reset invalidates every lifted host caller.
+          * Re-enter its target with the same guest state on the driver stack. */
+         ctx->host_depth = 0;
++        ctx->irq_frame = 0;
++        ctx->rejoin_frame = 0;
++        ctx->drain_ret_pc = 0;
+         g_spu_trampoline_fn = 0;
+         spu_indirect_branch(ctx);
+         SPU_DRAIN(ctx);
+@@ -3186,6 +3190,7 @@ void spu_indirect_branch(spu_context* ctx)
+      * and falls into branch-to-0. All lifted funcs live below SPU_LS_SIZE, so
+      * masking is a no-op for already-valid targets. */
+     ctx->pc &= SPU_LS_MASK;
++    spu_rejoin_return(ctx); /* Return ownership wins over an exact lift entry. */
+     /* Interrupt-return register restore (see spu_drain.c spu_irq_regs_save):
+      * the WWS handler's save/restore shim lives at unlifted top-of-LS, so we
+      * enforce the preserve-all-registers hardware contract here -- the first
+@@ -3313,6 +3318,13 @@ void spu_indirect_branch(spu_context* ctx)
+      * job staging space. Interpret in-place, preserving LS, registers and LR
+      * (notably the PM's 0x5838 return). The drain resumes ctx->pc on rejoin. */
+     if (spu_live_code(ctx, ctx->pc)) {
++        if (ctx->image_id == 4) {
++            if (spu_interp_call(ctx)) return;
++            /* Route unmatched rejoins through the return-aware drain first. */
++            if (ctx->status == SPU_STATUS_RUNNING && spu_lifted_lookup(ctx, ctx->pc))
++                g_spu_trampoline_fn = spu_indirect_branch;
++            return;
++        }
+         spu_interp_run_until(ctx, ctx->pc, ctx->drain_ret_pc);
+         /* Interpretation returns at an exact lifted entry, but does not queue
+          * it. A top-level SPU_DRAIN only consumes queued transfers: without
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 0cf64b2a..c8904950 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -417,6 +417,8 @@ typedef struct spu_context {
+      * manager then ran its buffer loop a second time on the job's registers
+      * and died in its own assert (the song-freeze). */
+     uint32_t drain_ret_pc;
++    void* rejoin_frame; /* pending guest returns; reset with host stack */
++    uint32_t depth_trace_samples, depth_trace_max, depth_trace_lines;
+ 
+     /* The MFC engine slot this context was last found in, plus 1 (0: none),
+      * for spu_channels.c's mfc_for. Checked against the slot's owner on
+@@ -963,7 +965,11 @@ void (*spu_take_interrupt(spu_context* ctx,
+                           void (*tf)(spu_context*)))(spu_context*);
+ 
+ /* Drain a translated call up to its explicit architectural return PC. */
++void spu_call_invoke(spu_context* ctx, void (*fn)(spu_context*), uint32_t return_pc);
+ void spu_drain_call(spu_context* ctx, uint32_t return_pc);
++void spu_depth_sample(spu_context* ctx);
++int spu_rejoin_return(spu_context* ctx);
++int spu_interp_call(spu_context* ctx);
+ 
+ /* The end of a lifted call bracket (brsl/bisl): drain, host_depth--, then
+  * spu_img_restore. Most callees return straight to the link address with
+@@ -972,6 +978,8 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc);
+  * drain path, which any lifted-call recursion goes through. */
+ static inline void spu_call_done(spu_context* ctx, uint32_t return_pc, int32_t saved_img)
+ {
++    if (ctx->image_id == 4 && !(++ctx->depth_trace_samples & 255u))
++        spu_depth_sample(ctx);
+     if (g_spu_trampoline_fn || ((ctx->pc ^ return_pc) & SPU_LS_MASK))
+         spu_drain_call(ctx, return_pc);
+     else
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 7f47be75..50da0b17 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -9,6 +9,7 @@
+ #include "spu_bi_switch.h"
+ #include "ps3emu/ps3_knob.h"
+ #include <setjmp.h>
++#include "spu_interp.h"
+ 
+ /* See spu_context.h `irq_frame`. */
+ typedef struct spu_irq_frame {
+@@ -16,6 +17,7 @@ typedef struct spu_irq_frame {
+     struct spu_irq_frame* prev;
+     uint32_t              depth;
+     int                   image_id;
++    void*                 rejoin_frame;
+ } spu_irq_frame;
+ 
+ /* Pending cross-function transfer target for this host thread's SPU context. */
+@@ -403,6 +405,18 @@ void (*spu_take_interrupt(spu_context* ctx,
+     return spu_indirect_branch;
+ }
+ 
++/* Sample before the fix as well as after it: no per-call printing or lock. */
++void spu_depth_sample(spu_context* ctx)
++{
++    if (ctx->depth_trace_lines < 128 &&
++        ctx->host_depth >= ctx->depth_trace_max + 8) {
++        ctx->depth_trace_max = ctx->host_depth;
++        ctx->depth_trace_lines++;
++        fprintf(stderr, "[spu-depth-trace] img=4 pc=0x%05X depth=%d\n",
++                ctx->pc & SPU_LS_MASK, (int)ctx->host_depth);
++    }
++}
++
+ /* See the declaration in spu_context.h. */
+ void spu_depth_guard(spu_context* ctx)
+ {
+@@ -447,28 +461,119 @@ int spu_tailret_enabled(void)
+     return s_on;
+ }
+ 
+-/* A return may use any register, not only r0. Running that branch target
+- * inside this drain executes the caller's continuation twice (once here,
+- * once when its real host frame resumes), including its stack adjustment.
+- *
+- * One kind of "wrong" pc is safe to run here, and must be: a lifted ENTRY
+- * that has no host frame of its own. Every WWS job module starts with
+- *
+- *     ila $r0, entry+0xAC ; a $r0, $r0, $r126 ; br body
+- *
+- * so the body ends `bi $r0` at a point the entry function tail-jumped to and
+- * whose host frame is therefore gone: the continuation exists only as the
+- * lifted function seeded at that address. Unwinding instead (the restart
+- * below) leaves the manager unable to resume at ITS return point, which is a
+- * plain r0 drain with no entry, and the job ends on a garbage r0. So when the
+- * callee comes back on a lifted entry, run it in this drain until the pc
+- * reaches return_pc; only a pc with no lifted code behind it is unwound. */
++/* Registered entries may be either fresh tail targets or caller continuations.
++ * Pending PC/r1 ownership decides first. An unowned entry must still run:
++ * WWS job entry shims tail-jump away from continuations with no host owner. */
+ typedef void (*spu_drain_fn)(spu_context*);
+ extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
+ 
++/* Each context owns its pending links. A drain owns its pending link;
++ * a synchronous interpreter call owns the LR/SP present before its first
++ * instruction (there may not be a spu_call_done/drain frame yet). */
++typedef struct spu_rejoin_frame {
++    jmp_buf env;
++    struct spu_rejoin_frame* prev;
++    uint32_t pc, sp, depth, drain_ret_pc;
++    int image_id;
++    void* irq_frame;
++} spu_rejoin_frame;
++
++static void spu_rejoin_push(spu_context* ctx, spu_rejoin_frame* f, uint32_t pc)
++{
++    f->prev = (spu_rejoin_frame*)ctx->rejoin_frame;
++    f->pc = pc & SPU_LS_MASK;
++    f->sp = ctx->gpr[1]._u32[0];
++    f->depth = ctx->host_depth;
++    f->image_id = ctx->image_id;
++    f->irq_frame = ctx->irq_frame;
++    f->drain_ret_pc = ctx->drain_ret_pc;
++    ctx->rejoin_frame = f;
++}
++
++int spu_rejoin_return(spu_context* ctx)
++{
++    for (spu_rejoin_frame* f = (spu_rejoin_frame*)ctx->rejoin_frame;
++         f; f = f->prev) {
++        if ((ctx->pc & SPU_LS_MASK) != f->pc ||
++            ctx->gpr[1]._u32[0] != f->sp || ctx->image_id != f->image_id)
++            continue;
++        /* Guest registers and LS already describe the return. Only restore
++         * host bookkeeping for the frames abandoned by this guest return. */
++        ctx->host_depth = f->depth;
++        ctx->irq_frame = f->irq_frame;
++        ctx->drain_ret_pc = f->drain_ret_pc;
++        ctx->rejoin_frame = f;
++        g_spu_trampoline_fn = 0;
++        longjmp(f->env, 1);
++    }
++    return 0;
++}
++
++static void spu_drain_call_sp(spu_context*, uint32_t, uint32_t);
++
++/* Own the architectural return BEFORE entering the callee. A callee may
++ * return a tail chain at its own SP, before its epilogue restores caller r1.
++ * Keeping this record alive through the drain also covers direct lifted calls
++ * whose continuations have exact registry entries. */
++void spu_call_invoke(spu_context* ctx, void (*fn)(spu_context*), uint32_t pc)
++{
++    spu_rejoin_frame f;
++    spu_rejoin_push(ctx, &f, pc);
++    if (!setjmp(f.env)) {
++        fn(ctx);
++        if (g_spu_trampoline_fn || ((ctx->pc ^ pc) & SPU_LS_MASK) ||
++            ctx->gpr[1]._u32[0] != f.sp)
++            spu_drain_call_sp(ctx, pc, f.sp);
++    }
++    ctx->rejoin_frame = f.prev;
++}
++
++int spu_interp_call(spu_context* ctx)
++{
++    if (!ctx->host_depth) {
++        spu_interp_run_until(ctx, ctx->pc, 0);
++        return 0; /* top-level dispatch has no lifted caller owning LR */
++    }
++    spu_rejoin_frame f;
++    spu_rejoin_push(ctx, &f, ctx->gpr[0]._u32[0]);
++    if (setjmp(f.env)) {
++        ctx->rejoin_frame = f.prev;
++        return 1; /* the lifted caller, rather than a fresh dispatch, owns pc */
++    }
++    /* The old stop_lsa is PC-only. Ownership above also validates guest SP,
++     * including recursion through the same return site. */
++    spu_interp_run_until(ctx, ctx->pc, 0);
++    if (ctx->status == SPU_STATUS_RUNNING) {
++        /* Keep the original caller SP while executing an unmatched lifted
++         * rejoin. Sampling SP after interpretation would mistake recursion
++         * through the same return PC for the pending caller's return. */
++        g_spu_trampoline_fn = spu_indirect_branch;
++        spu_drain_call_sp(ctx, f.pc, f.sp);
++        ctx->rejoin_frame = f.prev;
++        return 1;
++    }
++    ctx->rejoin_frame = f.prev;
++    return 0;
++}
++
+ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
++{
++    spu_drain_call_sp(ctx, return_pc, ctx->gpr[1]._u32[0]);
++}
++
++static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t return_sp)
+ {
+     spu_depth_guard(ctx);
++    spu_rejoin_frame rf;
++    const int owns_return = 1;
++    if (owns_return) {
++        spu_rejoin_push(ctx, &rf, return_pc);
++        rf.sp = return_sp;
++        if (setjmp(rf.env)) {
++            ctx->rejoin_frame = rf.prev;
++            return;
++        }
++    }
+     /* The frame an interrupt taken in THIS loop returns to. It stays armed
+      * after the handler's first host function returns -- the handler keeps
+      * running as trampolines of this loop -- until its iret fires or the
+@@ -478,9 +583,10 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+     /* The pc the resume below last re-entered, and the hops run since. */
+     uint32_t resumed_at = ~0u;
+     unsigned hops = 0;
+-#define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = 0; } while (0)
++#define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = 0; if (owns_return) ctx->rejoin_frame = rf.prev; } while (0)
+     for (;;) {
+         while (g_spu_trampoline_fn) {
++            spu_rejoin_return(ctx);
+ #ifndef PS3_GAME_SPLIT
+             if (g_spu_trampoline_fn == spu_indirect_branch &&
+ #else
+@@ -490,7 +596,8 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+             if ((g_spu_trampoline_fn == spu_indirect_branch ||
+                  (void*)g_spu_trampoline_fn == ps3_split_module_spu_indirect_branch) &&
+ #endif
+-                (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
++                (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK) &&
++                (!owns_return || ctx->gpr[1]._u32[0] == rf.sp)) {
+                 g_spu_trampoline_fn = 0;
+                 SPU_DRAIN_POP_IRQ();
+                 return;
+@@ -509,16 +616,19 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+                         f.prev = (spu_irq_frame*)ctx->irq_frame;
+                         f.depth = ctx->host_depth;
+                         f.image_id = ctx->image_id;
++                        f.rejoin_frame = ctx->rejoin_frame;
+                         ctx->irq_frame = &f;
+                     }
+                     if (setjmp(f.env) == 0) {
+                         vf(ctx);
+                     } else {
+                         /* iret fired deeper: registers restored, pc = srr0 */
++                        ctx->rejoin_frame = f.rejoin_frame;
+                         ctx->host_depth = f.depth;
+                         ctx->image_id = f.image_id;
+                         g_spu_trampoline_fn = spu_indirect_branch;
+-                        SPU_DRAIN_POP_IRQ();
++                        if (ctx->irq_frame == &f) ctx->irq_frame = f.prev;
++                        ctx->drain_ret_pc = 0;
+                     }
+                     continue;
+                 }
+@@ -526,7 +636,9 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+             hops++;
+             fn(ctx);
+         }
+-        if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
++        spu_rejoin_return(ctx);
++        if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK) &&
++            (!owns_return || ctx->gpr[1]._u32[0] == rf.sp)) {
+             SPU_DRAIN_POP_IRQ();
+             return;
+         }
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index 23484980..bc4599d1 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -406,6 +406,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+                 continue;
+             }
+         }
++        spu_rejoin_return(ctx);
+         /* Rejoin the compiled fast path only for images that HAVE lifted
+          * functions (image_id >= 0). image_id < 0 = pure interpretation: an
+          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
+diff --git a/runtime/spu/tests/test_spu_rejoin_depth.c b/runtime/spu/tests/test_spu_rejoin_depth.c
+new file mode 100644
+index 00000000..39ea5dba
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_rejoin_depth.c
+@@ -0,0 +1,180 @@
++/* Offline ownership regression. Link the real drain; the interpreter stub
++ * models its pre-rejoin callback without loading or executing any game code.
++ * clang -O2 -msse4.1 -Iinclude -Iruntime/spu \
++ *   runtime/spu/tests/test_spu_rejoin_depth.c runtime/spu/spu_drain.c \
++ *   -o /tmp/test-spu-rejoin && /tmp/test-spu-rejoin
++ */
++#include "spu_context.h"
++#include "spu_interp.h"
++#include <assert.h>
++#include <stdio.h>
++
++unsigned g_spu_stack_reset_n;
++volatile int g_yz_lockstep_on;
++static int mode, dispatched, skipped;
++static spu_context c;
++void yz_lockstep_tick(spu_context* ctx) { (void)ctx; }
++void spu_check_stack_reset(spu_context* ctx, void (*fn)(spu_context*))
++{ (void)ctx; (void)fn; }
++void spu_halt(spu_context* ctx) { (void)ctx; assert(!"unexpected halt"); }
++void spu_restart_dispatch(spu_context* ctx)
++{ (void)ctx; assert(!"unexpected restart"); }
++int spu_live_code(const spu_context* ctx, uint32_t pc)
++{ (void)ctx; (void)pc; return 0; }
++static void continuation(spu_context* ctx)
++{
++    dispatched++;
++    if (mode == 4) {
++        ctx->gpr[1]._u32[0] += 128;
++        ctx->pc = 0x90A4;
++    } else ctx->pc = 0x2220;
++}
++void (*spu_lookup(uint32_t pc, int img))(spu_context*)
++{ (void)img; return pc == 0x1110 ? continuation : 0; }
++void spu_indirect_branch(spu_context* ctx) { continuation(ctx); }
++
++uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start, uint32_t stop)
++{
++    (void)start;
++    assert(stop == 0);
++    if (mode == 1) { /* same PC at a deeper guest stack must not unwind */
++        ctx->pc = 0x90A4;
++        ctx->gpr[1]._u32[0] -= 128;
++        assert(!spu_rejoin_return(ctx));
++        ctx->gpr[1]._u32[0] += 128;
++    }
++    if (mode == 2) { ctx->pc = 0x1110; return ctx->pc; }
++    if (mode == 4) {
++        ctx->pc = 0x90A4;
++        ctx->gpr[1]._u32[0] -= 128;
++        assert(!spu_rejoin_return(ctx));
++        return ctx->pc; /* exact lifted entry, but wrong SP for caller */
++    }
++    if (mode == 3) { /* return to an ancestor drain, abandoning this call */
++        ctx->pc = 0x2220;
++        ctx->gpr[1]._u32[0] = 0x3f000;
++    } else ctx->pc = ctx->gpr[0]._u32[0];
++    spu_rejoin_return(ctx);
++    assert(!"owned return must unwind");
++    return 0;
++}
++static void nested(spu_context* ctx)
++{
++    ctx->host_depth += 3;
++    ctx->gpr[1]._u32[0] -= 128;
++    ctx->gpr[0]._u32[0] = 0x10900;
++    (void)spu_interp_call(ctx);
++    skipped++;
++}
++/* A tail callee first returns at callee SP; its queued epilogue then
++ * restores r1 and branches to an exact lifted caller continuation. */
++static void lifted_epilogue(spu_context* ctx)
++{
++    ctx->gpr[1]._u32[0] += 128;
++    ctx->pc = 0x1110;
++    g_spu_trampoline_fn = continuation;
++}
++static void lifted_callee(spu_context* ctx)
++{
++    ctx->gpr[1]._u32[0] -= 128;
++    ctx->pc = 0x1110;
++    assert(!spu_rejoin_return(ctx)); /* same return PC, different r1 */
++    ctx->pc = 0x4440;
++    g_spu_trampoline_fn = lifted_epilogue;
++}
++static void ancestor_return(spu_context* ctx)
++{
++    ctx->pc = 0x1110;
++    ctx->gpr[1]._u32[0] = 0x3f000;
++    spu_rejoin_return(ctx);
++    assert(!"ancestor must unwind before dispatch");
++}
++static void lifted_nested(spu_context* ctx)
++{
++    ctx->gpr[1]._u32[0] -= 128;
++    ctx->host_depth++;
++    spu_call_invoke(ctx, ancestor_return, 0x5550);
++    assert(!"ancestor abandoned nested frame");
++}
++int main(void)
++{
++    c.image_id = 4;
++    c.gpr[1]._u32[0] = 0x3f000;
++    for (int i = 0; i < 10000; ++i) {
++        mode = i & 1;
++        c.gpr[0]._u32[0] = 0x90A4;
++        c.pc = 0x20000;
++        c.host_depth++;
++        assert(spu_interp_call(&c));
++        spu_call_done(&c, 0x90A4, 4);
++        assert(c.host_depth == 0 && !c.rejoin_frame);
++    }
++    c.status = SPU_STATUS_RUNNING;
++    mode = 4;
++    c.host_depth = 1;
++    c.pc = 0x20000;
++    assert(spu_interp_call(&c));
++    spu_call_done(&c, 0x90A4, 4);
++    assert(c.host_depth == 0 && !c.rejoin_frame && dispatched == 1);
++    dispatched = 0;
++    mode = 2;
++    c.pc = 0x20000;
++    assert(!spu_interp_call(&c)); /* fresh entry has no owning frame */
++    assert(c.pc == 0x1110 && !c.rejoin_frame);
++    c.host_depth = 1;
++    g_spu_trampoline_fn = continuation;
++    spu_call_done(&c, 0x2220, 4);
++    assert(dispatched == 1 && c.host_depth == 0 && !c.rejoin_frame);
++
++    mode = 3;
++    c.host_depth = 1;
++    c.pc = 0x3330;
++    g_spu_trampoline_fn = nested;
++    spu_call_done(&c, 0x2220, 4);
++    assert(!skipped && c.host_depth == 0 && !c.rejoin_frame);
++    assert(!g_spu_trampoline_fn && !c.irq_frame);
++
++    /* Even a queued lifted return must be consumed before executing it. */
++    c.host_depth = 1;
++    c.pc = 0x1110;
++    g_spu_trampoline_fn = continuation;
++    spu_call_done(&c, 0x1110, 4);
++    assert(dispatched == 1 && c.host_depth == 0 && !c.rejoin_frame);
++
++    /* Image 100 keeps its old queued-dispatch and explicit-return behavior. */
++    c.image_id = 100;
++    c.host_depth = 1;
++    c.pc = 0x1110;
++    assert(!spu_rejoin_return(&c));
++    g_spu_trampoline_fn = continuation;
++    spu_call_done(&c, 0x2220, 100);
++    assert(dispatched == 2 && c.host_depth == 0 && !c.rejoin_frame);
++    c.host_depth = 1;
++    c.pc = 0x2220;
++    g_spu_trampoline_fn = spu_indirect_branch;
++    spu_call_done(&c, 0x2220, 100);
++    assert(dispatched == 2 && !g_spu_trampoline_fn && c.host_depth == 0);
++
++    for (int img = 1; img <= 100; ++img) {
++        c.image_id = img;
++        for (int i = 0; i < 10000; ++i) {
++            c.host_depth = 1;
++            c.gpr[1]._u32[0] = 0x3f000;
++            int before = dispatched;
++            spu_call_invoke(&c, lifted_callee, 0x1110);
++            spu_call_done(&c, 0x1110, img);
++            assert(dispatched == before && !c.host_depth && !c.rejoin_frame);
++        }
++        c.host_depth = 1;
++        spu_call_invoke(&c, lifted_nested, 0x1110);
++        spu_call_done(&c, 0x1110, img);
++        assert(!c.host_depth && !c.rejoin_frame && !c.irq_frame);
++    }
++    c.image_id = 4;
++    for (unsigned i = 0; i < 150; ++i) {
++        c.host_depth = i * 8;
++        spu_depth_sample(&c);
++    }
++    assert(c.depth_trace_lines == 128 && c.depth_trace_max == 1024);
++    puts("SPU rejoin ownership/depth: PASS (1000000 lifted returns + interpreter cases)");
++}
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index 5f156889..2e7da933 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -1114,7 +1114,7 @@ class SPULifter:
+                 # callee's own tail-chains so they don't grow the caller frame)
+                 # + image save/restore (adopt-on-serve cannot leak upward).
+                 return (f"{link} {{ int32_t _si = (int32_t)ctx->image_id; "
+-                        f"ctx->host_depth++; {self.prefix}spu_func_{tgt:08X}(ctx); "
++                        f"ctx->host_depth++; spu_call_invoke(ctx, {self.prefix}spu_func_{tgt:08X}, 0x{addr + 4:X}); "
+                         f"spu_call_done(ctx, 0x{addr + 4:X}, _si); }}")
+             return f"{link} /* TODO spu: brsl unresolved target */;"
+         if mn in _COND_BR:
+@@ -1180,7 +1180,7 @@ class SPULifter:
+             return (f"{g(link_rt)} = spu_link(0x{addr + 4:X}); "
+                     f"{{ int32_t _si = (int32_t)ctx->image_id; "
+                     f"{_ied}ctx->pc = {g(tgt_reg)}._u32[0]; ctx->host_depth++; "
+-                    f"spu_indirect_branch(ctx); spu_call_done(ctx, 0x{addr + 4:X}, _si); }}")
++                    f"spu_call_invoke(ctx, spu_indirect_branch, 0x{addr + 4:X}); spu_call_done(ctx, 0x{addr + 4:X}, _si); }}")
+         # bisled: set link, branch to RA only if an external event is pending.
+         if mn in ("bisled",):
+             link_rt = insn.raw & 0x7F            # rt = link; ra (last) = target

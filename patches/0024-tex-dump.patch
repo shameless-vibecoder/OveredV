@@ -1,0 +1,123 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 6466173a..5bf066e3 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -7149,6 +7149,86 @@ static void tex_res_release(VPTexSlot* t)
+     t->blk_heap = NULL; t->blk_class = -1;
+ }
+ 
++/* Opt-in texture evidence. Render-thread only; retain actual upload rows so
++ * cache hits can expose newer guest bytes paired with an older GPU payload.
++ * Cubes report face zero, level zero. Row alignment padding is not image data. */
++typedef struct TexDumpEA {
++    u32 ea, count;
++    u64 hash;
++    struct TexDumpEA* next;
++} TexDumpEA;
++static TexDumpEA* tex_dump_select(u32 ea)
++{
++    static int init;
++    static TexDumpEA* head;
++    if (!init) {
++        init = 1;
++        const char* e = getenv("TEX_DUMP_EA");
++        while (e && *e) {
++            char* end;
++            unsigned long v = strtoul(e, &end, 16);
++            if (end == e || v > 0xffffffffUL || (*end && *end != ',')) {
++                fprintf(stderr, "[TEX_DUMP] invalid EA list near %s\n", e);
++                break;
++            }
++            TexDumpEA* d = (TexDumpEA*)calloc(1, sizeof(*d));
++            if (!d) break;
++            d->ea = (u32)v; d->next = head; head = d;
++            e = *end ? end + 1 : end;
++        }
++    }
++    for (TexDumpEA* d = head; d; d = d->next)
++        if (d->ea == ea) return d->count < 4 ? d : NULL;
++    return NULL;
++}
++static struct {
++    u8* bytes;
++    u32 source, raw_size, up_size, row_pitch;
++} s_tex_dump_up[VP_TEX_SLOTS];
++static u64 tex_dump_hash(const u8* p, u32 size)
++{
++    u64 h = 14695981039346656037ull;
++    for (u32 i = 0; i < size; i++) { h ^= p[i]; h *= 1099511628211ull; }
++    return h;
++}
++static int tex_dump_file(const char* path, const void* bytes, u32 size)
++{
++    FILE* f = fopen(path, "wb");
++    if (!f) return 0;
++    int ok = fwrite(bytes, 1, size, f) == size;
++    if (fclose(f)) ok = 0;
++    return ok;
++}
++static void tex_dump_bind(int slot, u32 ea, u32 fmt, u32 w, u32 h, u32 remap)
++{
++    TexDumpEA* d = tex_dump_select(ea);
++    if (!d || !s_tex_dump_up[slot].bytes) return;
++    extern uint8_t* vm_base;
++    const u8* raw = vm_base + s_tex_dump_up[slot].source;
++    u32 nr = s_tex_dump_up[slot].raw_size, nu = s_tex_dump_up[slot].up_size;
++    u64 rh = tex_dump_hash(raw, nr);
++    if (d->count && rh == d->hash) return;
++    const char* dir = getenv("TEX_DUMP_DIR");
++    if (!dir || !*dir) dir = ".";
++    char rp[4096], up[4096], log[4096];
++    int a = snprintf(rp, sizeof(rp), "%s/tex_%08X_%02X_%ux%u_%u_raw.bin", dir, ea, fmt, w, h, d->count);
++    int b = snprintf(up, sizeof(up), "%s/tex_%08X_%02X_%ux%u_%u_up.bin", dir, ea, fmt, w, h, d->count);
++    int c = snprintf(log, sizeof(log), "%s/tex_dump.txt", dir);
++    if (a < 0 || a >= (int)sizeof(rp) || b < 0 || b >= (int)sizeof(up) || c < 0 || c >= (int)sizeof(log)) return;
++    if (!tex_dump_file(rp, raw, nr) || !tex_dump_file(up, s_tex_dump_up[slot].bytes, nu)) {
++        fprintf(stderr, "[TEX_DUMP] write failed: %s\n", rp); return;
++    }
++    FILE* f = fopen(log, "a");
++    if (!f) { fprintf(stderr, "[TEX_DUMP] open failed: %s\n", log); return; }
++    int ok = fprintf(f, "ea=%08X fmt=%02X layout=%s w=%u h=%u pitch=%u remap=%08X raw_size=%u up_size=%u raw_fnv1a64=%016llX up_fnv1a64=%016llX frame=%u n=%u source=%08X\n",
++        ea, fmt, (fmt & 0x20) ? "LN" : "SZ", w, h,
++        s_tex_dump_up[slot].row_pitch, remap, nr, nu,
++        (unsigned long long)rh, (unsigned long long)tex_dump_hash(s_tex_dump_up[slot].bytes, nu),
++        s_rf_serial, d->count, s_tex_dump_up[slot].source) >= 0;
++    if (fclose(f)) ok = 0;
++    if (ok) { d->hash = rh; d->count++; }
++}
++
+ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
+ {
+     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
+@@ -7678,6 +7758,22 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+       } }
+     }   /* end per-face conversion */
+     off = _off0; mapped = _map0;
++    free(s_tex_dump_up[slot].bytes);
++    s_tex_dump_up[slot].bytes = NULL;
++    if (tex_dump_select(key_off)) {
++        u32 size = tl.dst_row_bytes * tl.rows;
++        u8* copy = (u8*)malloc(size);
++        if (copy) {
++            for (u32 y = 0; y < tl.rows; y++)
++                memcpy(copy + (size_t)y * tl.dst_row_bytes,
++                       (u8*)mapped + (size_t)y * pitch, tl.dst_row_bytes);
++            s_tex_dump_up[slot].bytes = copy;
++            s_tex_dump_up[slot].source = off;
++            s_tex_dump_up[slot].raw_size = tl.face_bytes;
++            s_tex_dump_up[slot].up_size = size;
++            s_tex_dump_up[slot].row_pitch = tl.row_bytes;
++        }
++    }
+ 
+     if (!fresh) {   /* reused resource: PSR -> COPY_DEST first */
+         D3D12_RESOURCE_BARRIER b = {0};
+@@ -11894,6 +11990,8 @@ rtt_dump_done:;
+                     if (s_duck_off && dr->tex[_u].off == s_duck_off)
+                         s_duck_raw = dr->tex[_u].raw;
+                     if (ts >= 0) {
++                        tex_dump_bind(ts, dr->tex[_u].off, dr->tex[_u].fmt,
++                                      dr->tex[_u].w, dr->tex[_u].h, dr->tex[_u].ctrl1);
+                         rsx_tex_layout _tl;
+                         rsx_texture_layout(dr->tex[_u].fmt, dr->tex[_u].w, dr->tex[_u].h, &_tl);
+                         /* The crossbar is defined for the 8-bit colour classes

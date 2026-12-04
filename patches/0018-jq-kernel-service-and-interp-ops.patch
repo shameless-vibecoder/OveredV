@@ -1,0 +1,142 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 6eb0ffb6..c582652d 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -3045,28 +3045,11 @@ int spu_bi_switch_verify(int self, const spu_bi_target* t, unsigned n)
+     return !why;
+ }
+ 
+-void spu_indirect_branch(spu_context* ctx)
++/* The HLE kernel's two services for a policy module (exitToKernelAddr 0x9C0, selectWorkloadAddr
++ * 0x9D0). Returns 1 when ctx->pc was one of them and it was served; shared with the interpreter,
++ * which otherwise steps the empty stub as a stop (ACV: libspurs_jq's PM second half is interpreted). */
++int spu_pm_kernel_service(spu_context* ctx)
+ {
+-    /* Real SPU bi/bisl mask the target to the 256 KB local store; the high bits
+-     * of a computed pointer (e.g. a packed handle like 0x7a028803) are ignored.
+-     * Without this, any indirect branch through such a value fails the lookup
+-     * and falls into branch-to-0. All lifted funcs live below SPU_LS_SIZE, so
+-     * masking is a no-op for already-valid targets. */
+-    ctx->pc &= SPU_LS_MASK;
+-    /* Interrupt-return register restore (see spu_drain.c spu_irq_regs_save):
+-     * the WWS handler's save/restore shim lives at unlifted top-of-LS, so we
+-     * enforce the preserve-all-registers hardware contract here -- the first
+-     * interrupts-enabled dispatch at the saved srr0 is the irete. */
+-    { extern int spu_irq_regs_maybe_restore(spu_context*);
+-      if (spu_irq_regs_maybe_restore(ctx)) {
+-          static int s_it = -1; PS3_KNOB(s_it, getenv("SPU_IRQTRACE") ? 1 : 0);
+-          static int _r = 0;
+-          if (s_it && _r < 200 && ++_r)
+-              fprintf(stderr, "[irq] IRET restore at srr0=0x%05X\n", ctx->pc & SPU_LS_MASK);
+-      } }
+-    /* SPURS kernel services (policy-module runs only): the HLE kernel plants
+-     * these two reserved addresses as exitToKernelAddr / selectWorkloadAddr in
+-     * the SpursKernelContext (spurs_policy.c). */
+     if (ctx->policy_mode) {
+         extern volatile unsigned g_spurs_pm_polls, g_spurs_pm_exited;
+         if (ctx->pc == SPURS_PM_EXIT_TO_KERNEL_LS) {
+@@ -3080,7 +3063,7 @@ void spu_indirect_branch(spu_context* ctx)
+                             n, ctx->gpr[3]._u32[0], g_spurs_pm_polls); } }
+             ctx->status = SPU_STATUS_STOPPED_BY_STOP;
+             spu_halt(ctx);
+-            return;
++            return 1;
+         }
+         if (ctx->pc == SPURS_PM_SELECT_WORKLOAD_LS) {
+             /* cellSpursModulePoll: report "no contention — keep running".
+@@ -3098,11 +3081,46 @@ void spu_indirect_branch(spu_context* ctx)
+             if (n <= 4 || (n % 4096) == 0 || (status && n == (unsigned)s_yield))
+                 fprintf(stderr, "[spurs-pm] poll #%u (r3=0x%08X) -> %s\n",
+                         n, ctx->gpr[3]._u32[0], status ? "contention (yield)" : "continue");
+-            ctx->gpr[3] = spu_make_preferred_u32(status);
++            /* Sony's selectWorkload returns a packed doubleword in r3: word 0 = the selected
++             * workload id, word 1 = the poll status (RPCS3 cellSpursSpu.cpp). libspurs_jq's PM
++             * compares word 0 with wklCurrentId (LS 0x1DC) to decide whether to yield; status
++             * alone in word 0 made every poll look like a switch (ACV garage, docs/15). */
++            { uint32_t wid = ((uint32_t)ctx->ls[0x1DC] << 24) | ((uint32_t)ctx->ls[0x1DD] << 16) |
++                             ((uint32_t)ctx->ls[0x1DE] << 8) | ctx->ls[0x1DF];
++              u128 r = spu_make_preferred_u32(status ? wid + 1u : wid);   /* a different id when yielding */
++              r._u32[1] = status;
++              ctx->gpr[3] = r; }
+             ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+-            return;
++            return 1;
+         }
+     }
++    return 0;
++}
++
++
++void spu_indirect_branch(spu_context* ctx)
++{
++    /* Real SPU bi/bisl mask the target to the 256 KB local store; the high bits
++     * of a computed pointer (e.g. a packed handle like 0x7a028803) are ignored.
++     * Without this, any indirect branch through such a value fails the lookup
++     * and falls into branch-to-0. All lifted funcs live below SPU_LS_SIZE, so
++     * masking is a no-op for already-valid targets. */
++    ctx->pc &= SPU_LS_MASK;
++    /* Interrupt-return register restore (see spu_drain.c spu_irq_regs_save):
++     * the WWS handler's save/restore shim lives at unlifted top-of-LS, so we
++     * enforce the preserve-all-registers hardware contract here -- the first
++     * interrupts-enabled dispatch at the saved srr0 is the irete. */
++    { extern int spu_irq_regs_maybe_restore(spu_context*);
++      if (spu_irq_regs_maybe_restore(ctx)) {
++          static int s_it = -1; PS3_KNOB(s_it, getenv("SPU_IRQTRACE") ? 1 : 0);
++          static int _r = 0;
++          if (s_it && _r < 200 && ++_r)
++              fprintf(stderr, "[irq] IRET restore at srr0=0x%05X\n", ctx->pc & SPU_LS_MASK);
++      } }
++    /* SPURS kernel services (policy-module runs only): the HLE kernel plants
++     * these two reserved addresses as exitToKernelAddr / selectWorkloadAddr in
++     * the SpursKernelContext (spurs_policy.c). */
++    if (spu_pm_kernel_service(ctx)) return;
+     /* Synthetic HLE tasks have no resident taskset policy at 0xA70. Real
+      * tasksets use the SAME syscall address, so the API table alone is not
+      * evidence that this is an HLE context. LLE tasks must enter Sony's policy
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 2cfad34b..b382b353 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -440,6 +440,7 @@ static inline int spu_jq_live_code(const spu_context* ctx, uint32_t pc)
+ {
+     if (!ctx || !ctx->policy_mode || ctx->image_id != 100 || !ctx->jq_interp_jobs)
+         return 0;
++    if (pc < 0xA00) return 0;   /* the HLE kernel's service stubs (0x9C0 / 0x9D0): a kernel call, never job code */
+     if (spu_jq_job_diff(ctx, pc)) return 1;
+     const uint8_t* original = ctx->jq_pm_original + pc - 0xA00;
+     return !(original[0] | original[1] | original[2] | original[3]);
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index 3aebd94c..8517c558 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -279,6 +279,14 @@ static int spu_step(spu_context* ctx) {
+     case SPU_mpyhha:DSTC = spu_mpyhha(A,B,T); break;  /* RRR */
+     /* rotate / shift extras */
+     case SPU_rothm:    DST = spu_rothm(A,B); break;
++    case SPU_rothmi:   DST = spu_rothmi(A,I); break;     /* ACV: Edge geometry JobQueue job code */
++    /* ACV: every remaining op with a helper, added at once (the JobQueue jobs hit them one by one) */
++    case SPU_rotmah: { u128 r; for (int i = 0; i < 8; i++) { int sh = (0 - (int)B._u16[i]) & 0x1F;
++                       r._s16[i] = (sh > 15) ? (int16_t)(A._s16[i] >> 15) : (int16_t)(A._s16[i] >> sh); } DST = r; break; }
++    case SPU_mpyui:  { u128 r; for (int i = 0; i < 4; i++) r._u32[i] = (uint32_t)A._u16[i*2] * (uint32_t)(uint16_t)I; DST = r; break; }
++    case SPU_mpyhhau:{ u128 r; for (int i = 0; i < 4; i++) r._u32[i] = T._u32[i] + (uint32_t)A._u16[2*i+1] * (uint32_t)B._u16[2*i+1]; DSTC = r; break; }
++
++    case SPU_rotmahi:  DST = spu_rotmahi(A,I); break;
+     case SPU_rotqmbi:  DST = spu_rotqmbi(A,B); break;
+     case SPU_rotqmbii: DST = spu_rotqmbii(A,(int)I); break;
+     case SPU_rotqbybi: DST = spu_rotqbybi(A,B); break;
+@@ -388,6 +396,15 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+                 continue;
+             }
+         }
++        /* Policy-mode kernel services (exitToKernelAddr / selectWorkloadAddr): hand them to the
++         * runtime before stepping, as the lifted path does; the stubs hold no code. */
++        if (ctx->policy_mode && (ctx->pc == 0x9C0u || ctx->pc == 0x9D0u)) {
++            extern int spu_pm_kernel_service(spu_context*);
++            if (spu_pm_kernel_service(ctx)) {
++                if (ctx->status != SPU_STATUS_RUNNING) return ctx->pc;
++                continue;
++            }
++        }
+         /* Rejoin the compiled fast path only for images that HAVE lifted
+          * functions (image_id >= 0). image_id < 0 = pure interpretation: an
+          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin

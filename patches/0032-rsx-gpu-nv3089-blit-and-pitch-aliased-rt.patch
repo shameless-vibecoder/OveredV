@@ -1,0 +1,420 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index f6290ca..1088785 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1084,6 +1084,14 @@ static void nv3089_engine_wrote(u32 dst_pitch, u32 x0, u32 y0, u32 x1, u32 y1)
+                                 x1 - x0, y1 - y0);
+ }
+ 
++/* Ordered GPU NV3089 blit hook (bound by rsx_d3d12_backend_init): when the
++ * source offset is an active/queued GPU render target, defer the 2D copy into
++ * the D3D12 command list in exact FIFO order instead of copying stale zeros
++ * from guest VRAM before the frame's GPU draws execute. Returns 1 if claimed. */
++int (*g_gcm_nv3089_gpu_blit_hook)(u32 src_raw, u32 sx, u32 sy, u32 src_pitch,
++                                  u32 dst_raw, u32 dx, u32 dy, u32 dst_pitch,
++                                  u32 w, u32 h, u32 ds_dx, u32 dt_dy) = NULL;
++
+ static void nv3089_blit(void)
+ {
+     u32 out_w = s_nv3089.out_sz & 0xFFFF, out_h = s_nv3089.out_sz >> 16;
+@@ -1234,6 +1242,26 @@ static void nv3089_blit(void)
+     u32 dbpp = (s_gcm2d.color_fmt == 4u /* R5G6B5 */) ? 2u
+              : (s_gcm2d.color_fmt == 1u /* Y8 */)     ? 1u : 4u;
+     u32 bpp = (sbpp == dbpp) ? sbpp : 4u;
++    if (bpp == 4 && src_local && dst_local && g_gcm_nv3089_gpu_blit_hook) {
++        const u32 x0 = out_x > cx0 ? out_x : cx0, y0 = out_y > cy0 ? out_y : cy0;
++        const u32 x1 = (out_x + out_w < cx1) ? out_x + out_w : cx1;
++        const u32 y1 = (out_y + out_h < cy1) ? out_y + out_h : cy1;
++        if (x1 > x0 && y1 > y0) {
++            const u32 sx0 = (u32)((((u64)u0 << 16) + (u64)(x0 - out_x) * s_nv3089.ds_dx) >> 20);
++            const u32 sy0 = (u32)((((u64)v0 << 16) + (u64)(y0 - out_y) * s_nv3089.dt_dy) >> 20);
++            if (g_gcm_nv3089_gpu_blit_hook(s_nv3089.in_off, sx0, sy0, in_pitch,
++                                           s_gcm2d.dst_offset, x0, y0, dst_pitch,
++                                           x1 - x0, y1 - y0,
++                                           s_nv3089.ds_dx, s_nv3089.dt_dy)) {
++                { static int _n = 0; static int cap = -1;
++                  PS3_KNOB(cap, ps3_env_int("NV3089_DBG", 0));
++                  if (cap && _n < cap) { _n++;
++                    printf("[NV3089-GPU] %ux%u fmt=0x%X src=0x%08X(pitch %u) -> dst=0x%08X(pitch %u) at %u,%u\n",
++                           x1 - x0, y1 - y0, f, src, in_pitch, dst, dst_pitch, x0, y0); } }
++                return;
++            }
++        }
++    }
+     if (bpp == 4) nv3089_engine_read(in_pitch, out_w, out_h);
+     for (u32 y = 0; y < out_h; y++) {
+         u32 dy = out_y + y;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index db08d14..76b84bf 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -333,8 +333,8 @@ typedef struct {
+     u32                   gpu_dst;     /* used == 3: the GPU stored it at this guest address */
+     int                   gpu_check;   /* RSX_WB_GPU=2: the CPU store goes to a scratch copy to compare */
+ } OffRT;
+-#define MAX_OFF_RTS  64  /* titles reuse VRAM offsets at multiple sizes/formats per frame */
+-#define RT_SRV_BASE  5   /* SRV heap slots 5..68 hold offscreen-RT SRVs */
++#define MAX_OFF_RTS  128 /* titles reuse VRAM offsets + NV3089 GPU-blitted targets */
++#define RT_SRV_BASE  5   /* SRV heap slots 5..132 hold offscreen-RT SRVs */
+ /* Per-draw SRV windows: each VP draw gets RSX_FP_UNITS consecutive descriptors
+  * (t0-t15) so multi-unit fragment programs see all their textures. */
+ #define DRAW_SRV_BASE (RT_SRV_BASE + MAX_OFF_RTS + 16)
+@@ -8672,21 +8672,30 @@ static int off_rt_find_for_tex(u32 off, u32 w, u32 h, u32 tex_fmt)
+ {
+     if (!off) return -1;
+     DXGI_FORMAT want = rsx_tex_to_rt_dxgi(tex_fmt);
+-    int best_exact_any = -1, best_dim_used = -1, best_dim_any = -1;
++    int best_exact_any = -1, best_sub_used = -1, best_sub_any = -1;
++    int best_dim_used = -1, best_dim_any = -1;
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || r->off != off) continue;
++        int fmt_ok = (r->gdxgi == (u32)want || r->dxgi == (u32)want);
+         if (r->w == w && r->h == h) {
+-            if (r->gdxgi == (u32)want || r->dxgi == (u32)want) {
++            if (fmt_ok) {
+                 if (r->used) return i;
+                 if (best_exact_any < 0) best_exact_any = i;
+             } else {
+                 if (r->used && best_dim_used < 0) best_dim_used = i;
+                 if (best_dim_any < 0) best_dim_any = i;
+             }
++        } else if (fmt_ok && r->w >= w && r->h == h) {
++            /* Sub-width linear surface sharing pitch (e.g. 1024x720 rendered
++             * into a pitch=5120 1280x720 buffer); rsx_texscale adjusts U. */
++            if (r->used && best_sub_used < 0) best_sub_used = i;
++            if (best_sub_any < 0) best_sub_any = i;
+         }
+     }
+     if (best_exact_any >= 0) return best_exact_any;
++    if (best_sub_used >= 0)  return best_sub_used;
++    if (best_sub_any >= 0)   return best_sub_any;
+     if (best_dim_used >= 0)  return best_dim_used;
+     if (best_dim_any >= 0)   return best_dim_any;
+     return off_rt_find(off);
+@@ -8749,14 +8758,20 @@ static int zeta_find_exact(u32 off, u32 w, u32 h)
+ 
+ static int zeta_find_for_tex(u32 off, u32 w, u32 h)
+ {
+-    int best_any = -1;
++    int best_any = -1, best_sub_used = -1, best_sub_any = -1;
+     for (int i = 0; i < MAX_ZETA; i++) {
+-        if (s_zeta[i].res && s_zeta[i].off == off && s_zeta[i].w == w && s_zeta[i].h == h) {
++        if (!s_zeta[i].res || s_zeta[i].off != off) continue;
++        if (s_zeta[i].w == w && s_zeta[i].h == h) {
+             if (s_zeta[i].used) return i;
+             if (best_any < 0) best_any = i;
++        } else if (s_zeta[i].w >= w && s_zeta[i].h == h) {
++            if (s_zeta[i].used && best_sub_used < 0) best_sub_used = i;
++            if (best_sub_any < 0) best_sub_any = i;
+         }
+     }
+-    if (best_any >= 0) return best_any;
++    if (best_any >= 0)      return best_any;
++    if (best_sub_used >= 0) return best_sub_used;
++    if (best_sub_any >= 0)  return best_sub_any;
+     return zeta_find(off);
+ }
+ 
+@@ -9590,7 +9605,24 @@ static void rt_writeback_store(void)
+         r->gsum_new = 1;
+     }
+     /* Checksums after every store, so targets that share memory do not
+-     * count each other's write-back as a foreign write. */
++     * count each other's write-back as a foreign write. Also refresh any
++     * other resident target whose guest range overlaps a written target
++     * (e.g. a 1280x720 slot at the same offset as a 1024x720 slot written
++     * this frame), so off_rt_drop_rewritten() does not falsely drop it. */
++    for (int i = 0; i < MAX_OFF_RTS; i++) {
++        OffRT* r = &s_d3d.off_rt[i];
++        if (!r->res || !r->gsum_ok || r->gsum_new || !r->glen) continue;
++        u64 r0 = r->gaddr, r1 = r0 + r->glen;
++        for (int j = 0; j < MAX_OFF_RTS; j++) {
++            OffRT* s = &s_d3d.off_rt[j];
++            if (!s->gsum_new || !s->glen) continue;
++            u64 s0 = s->gaddr, s1 = s0 + s->glen;
++            if (r0 < s1 && s0 < r1) {
++                r->gsum = tex_csum(vm_base + r->gaddr, r->glen);
++                break;
++            }
++        }
++    }
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->gsum_new) continue;
+@@ -11836,12 +11868,76 @@ rtt_dump_done:;
+         dr->rt_slot = -1;
+         dr->rt_mrt_slot[0] = dr->rt_mrt_slot[1] = dr->rt_mrt_slot[2] = -1;
+         dr->z_slot = -1;
+-        if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u)))
+-            dr->z_slot = zeta_get(dr->zeta, dr->rt_w, dr->rt_h);
++        if (dr->is_vp && dr->is_clear == 2) {
++            /* Ordered GPU NV3089 blit: resolve source OffRT and allocate/reuse
++             * the destination OffRT so later draws in this frame (and writeback)
++             * see the GPU-rendered contents instead of stale guest zeros. */
++            const u32 src_raw = dr->tex[0].raw;
++            const u32 need_sw = dr->vp_x + dr->vp_w, need_sh = dr->vp_y + dr->vp_h;
++            const u32 pitch_w = dr->tex[0].off / 4u;
++            int ss = -1, ss_used = -1, ss_exact = -1;
++            for (int _i = 0; _i < MAX_OFF_RTS; _i++) {
++                const OffRT* r = &s_d3d.off_rt[_i];
++                if (!r->res || r->off != src_raw) continue;
++                if (r->w >= need_sw && r->h >= need_sh) {
++                    if (r->used && pitch_w && r->w == pitch_w) { ss_exact = _i; break; }
++                    if (r->used && ss_used < 0) ss_used = _i;
++                    if (ss < 0) ss = _i;
++                }
++            }
++            if (ss_exact >= 0) ss = ss_exact;
++            else if (ss_used >= 0) ss = ss_used;
++            else if (ss < 0) ss = off_rt_find(src_raw);
++            dr->tex_rt[0] = ss;
++            if (ss >= 0) {
++                OffRT* sr = &s_d3d.off_rt[ss];
++                sr->used = 1;
++                const u32 dst_gfmt = (sr->gfmt & 0xFFu) ? ((sr->gfmt & 0xFFu) | 0x100u) : 0x105u;
++                int ds = -1;
++                for (int _i = 0; _i < MAX_OFF_RTS; _i++) {
++                    const OffRT* r = &s_d3d.off_rt[_i];
++                    if (r->res && r->off == dr->rt_off && r->dxgi == sr->dxgi &&
++                        r->w >= dr->rt_w && r->h >= dr->rt_h) {
++                        ds = _i;
++                        if (r->used) break;
++                    }
++                }
++                if (ds >= 0) {
++                    s_d3d.off_rt[ds].used = 1;
++                } else {
++                    u32 dw = dr->rt_w;
++                    if (dr->rt_pitch[0] >= dw * 4u && dr->rt_pitch[0] <= 4096u * 4u)
++                        dw = dr->rt_pitch[0] / 4u;
++                    ds = off_rt_get(dr->rt_off, dw, dr->rt_h, dst_gfmt);
++                }
++                if (ds >= 0) {
++                    s_d3d.off_rt[ds].gfmt   = dst_gfmt;
++                    s_d3d.off_rt[ds].gpitch = dr->rt_pitch[0];
++                    s_d3d.off_rt[ds].gdma   = dr->rt_dma[0];
++                    dr->rt_slot = ds;
++                }
++            }
++            continue;
++        }
++        /* For linear colour targets, use the surface's pitch-implied stride
++         * width when pitch > clip_w * bpp (e.g. ACV renders 1024x720 scenes
++         * into a pitch=5120 1280x720 buffer and later samples it as 1280x720
++         * with uv.x *= 0.8). Keeping one shared physical OffRT/ZetaRT avoids
++         * splitting the 1024x720 writer from the 1280x720 reader. */
++        u32 _zw = dr->rt_w;
+         u32 _offs[4] = { dr->rt_off, dr->rt_mrt[0], dr->rt_mrt[1], dr->rt_mrt[2] };
++        int _is_lin = ((dr->rt_fmt >> 8) & 0xF) != 2;
++        u32 _gbpp = rt_guest_bpp((u32)rsx_surface_dxgi(dr->rt_fmt));
+         for (int _m = 0; _m < 4; _m++) {
+             if (!dr->is_vp || !_offs[_m]) continue;
+-            int _s = off_rt_get(_offs[_m], dr->rt_w, dr->rt_h, dr->rt_fmt);
++            u32 _sw = dr->rt_w;
++            if (_is_lin && _gbpp && dr->rt_pitch[_m] >= dr->rt_w * _gbpp &&
++                dr->rt_pitch[_m] <= 4096u * _gbpp) {
++                u32 _pw = dr->rt_pitch[_m] / _gbpp;
++                if (_pw > _sw && _pw <= 4096u) _sw = _pw;
++            }
++            if (_sw > _zw) _zw = _sw;
++            int _s = off_rt_get(_offs[_m], _sw, dr->rt_h, dr->rt_fmt);
+             if (_s >= 0) {
+                 s_d3d.off_rt[_s].gfmt = dr->rt_fmt;
+                 s_d3d.off_rt[_s].gpitch = dr->rt_pitch[_m];
+@@ -11850,6 +11946,8 @@ rtt_dump_done:;
+                 else         dr->rt_mrt_slot[_m - 1] = _s;
+             }
+         }
++        if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u)))
++            dr->z_slot = zeta_get(dr->zeta, _zw, dr->rt_h);
+     }
+ 
+     /* Per-frame VP textures + guest-FP pipelines: for each VP draw, upload the
+@@ -11987,6 +12085,20 @@ rtt_dump_done:;
+                 if (zs >= 0) {
+                     dr->tex_z[_u] = zs;
+                     dr->d2c_mask |= 1u << _u;
++                    if (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS &&
++                        dr->tex[_u].w && dr->tex[_u].h &&
++                        (s_zeta[zs].w != dr->tex[_u].w || s_zeta[zs].h != dr->tex[_u].h) &&
++                        dr->tex[_u].w <= s_zeta[zs].w && dr->tex[_u].h <= s_zeta[zs].h) {
++                        float* _ts = (float*)((char*)s_d3d.vp_fpcb_mapped
++                            + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->cb_slot) * VP_FPCB_STRIDE);
++                        if (dr->tex[_u].fmt & 0x40) {
++                            _ts[_u*4+0] = 1.0f / (float)s_zeta[zs].w;
++                            _ts[_u*4+1] = 1.0f / (float)s_zeta[zs].h;
++                        } else {
++                            _ts[_u*4+0] = (float)dr->tex[_u].w / (float)s_zeta[zs].w;
++                            _ts[_u*4+1] = (float)dr->tex[_u].h / (float)s_zeta[zs].h;
++                        }
++                    }
+                     srv_write(wslot, s_zeta[zs].res, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+                               D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+                     continue;
+@@ -11998,6 +12110,20 @@ rtt_dump_done:;
+                 int zs = zeta_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h);
+                 if (zs >= 0) {
+                     dr->tex_z[_u] = zs;
++                    if (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS &&
++                        dr->tex[_u].w && dr->tex[_u].h &&
++                        (s_zeta[zs].w != dr->tex[_u].w || s_zeta[zs].h != dr->tex[_u].h) &&
++                        dr->tex[_u].w <= s_zeta[zs].w && dr->tex[_u].h <= s_zeta[zs].h) {
++                        float* _ts = (float*)((char*)s_d3d.vp_fpcb_mapped
++                            + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->cb_slot) * VP_FPCB_STRIDE);
++                        if (dr->tex[_u].fmt & 0x40) {
++                            _ts[_u*4+0] = 1.0f / (float)s_zeta[zs].w;
++                            _ts[_u*4+1] = 1.0f / (float)s_zeta[zs].h;
++                        } else {
++                            _ts[_u*4+0] = (float)dr->tex[_u].w / (float)s_zeta[zs].w;
++                            _ts[_u*4+1] = (float)dr->tex[_u].h / (float)s_zeta[zs].h;
++                        }
++                    }
+                     srv_write(wslot, s_zeta[zs].res, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+                               D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+                 } else
+@@ -12055,7 +12181,22 @@ rtt_dump_done:;
+                 int rt = off_rt_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h, dr->tex[_u].fmt);
+                 if (rt >= 0) {
+                     dr->tex_rt[_u] = rt;
+-                    srv_write(wslot, s_d3d.off_rt[rt].res, (DXGI_FORMAT)s_d3d.off_rt[rt].dxgi,
++                    OffRT* _ort = &s_d3d.off_rt[rt];
++                    if (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS &&
++                        dr->tex[_u].w && dr->tex[_u].h &&
++                        (_ort->w != dr->tex[_u].w || _ort->h != dr->tex[_u].h) &&
++                        dr->tex[_u].w <= _ort->w && dr->tex[_u].h <= _ort->h) {
++                        float* _ts = (float*)((char*)s_d3d.vp_fpcb_mapped
++                            + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->cb_slot) * VP_FPCB_STRIDE);
++                        if (dr->tex[_u].fmt & 0x40) {
++                            _ts[_u*4+0] = 1.0f / (float)_ort->w;
++                            _ts[_u*4+1] = 1.0f / (float)_ort->h;
++                        } else {
++                            _ts[_u*4+0] = (float)dr->tex[_u].w / (float)_ort->w;
++                            _ts[_u*4+1] = (float)dr->tex[_u].h / (float)_ort->h;
++                        }
++                    }
++                    srv_write(wslot, _ort->res, (DXGI_FORMAT)_ort->dxgi,
+                               D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+                     continue;
+                 }
+@@ -12399,6 +12540,48 @@ rtt_dump_done:;
+                     aa_t = -1;
+                 }
+                 if (d >= skip_a && d <= skip_b && !dr->is_clear) continue;
++                if (dr->is_clear == 2) {
++                    const int ss = dr->tex_rt[0], ds = dr->rt_slot;
++                    if (ss >= 0 && ds >= 0 && ss != ds) {
++                        OffRT* sr  = &s_d3d.off_rt[ss];
++                        OffRT* dst = &s_d3d.off_rt[ds];
++                        if (sr->res && dst->res && sr->dxgi == dst->dxgi &&
++                            sr->w && sr->h && dst->w && dst->h) {
++                            u32 sx = dr->vp_x * sr->hw / sr->w;
++                            u32 sy = dr->vp_y * sr->hh / sr->h;
++                            u32 sw = dr->vp_w * sr->hw / sr->w;
++                            u32 sh = dr->vp_h * sr->hh / sr->h;
++                            u32 dx = dr->tex[0].w * dst->hw / dst->w;
++                            u32 dy = dr->tex[0].h * dst->hh / dst->h;
++                            if (sx < sr->hw && sy < sr->hh && dx < dst->hw && dy < dst->hh) {
++                                if (sx + sw > sr->hw)  sw = sr->hw  - sx;
++                                if (sy + sh > sr->hh)  sh = sr->hh  - sy;
++                                if (dx + sw > dst->hw) sw = dst->hw - dx;
++                                if (dy + sh > dst->hh) sh = dst->hh - dy;
++                                if (sw > 0 && sh > 0) {
++                                    off_rt_transition(ss, D3D12_RESOURCE_STATE_COPY_SOURCE);
++                                    off_rt_transition(ds, D3D12_RESOURCE_STATE_COPY_DEST);
++                                    D3D12_TEXTURE_COPY_LOCATION cl_dst = {0}, cl_src = {0};
++                                    cl_dst.pResource = dst->res;
++                                    cl_dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++                                    cl_src.pResource = sr->res;
++                                    cl_src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++                                    D3D12_BOX box = { sx, sy, 0, sx + sw, sy + sh, 1 };
++                                    s_d3d.cmd_list->lpVtbl->CopyTextureRegion(
++                                        s_d3d.cmd_list, &cl_dst, dx, dy, 0, &cl_src, &box);
++                                    off_rt_transition(ss, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++                                    off_rt_transition(ds, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++                                    if (cur_rt == ss || cur_rt == ds ||
++                                        cur_m[0] == ss || cur_m[0] == ds ||
++                                        cur_m[1] == ss || cur_m[1] == ds ||
++                                        cur_m[2] == ss || cur_m[2] == ds)
++                                        cur_rt = -2;
++                                }
++                            }
++                        }
++                    }
++                    continue;
++                }
+                 /* The reduced-viewport passes (this title's reflection, drawn
+                  * into a region of the same target) finish here -- snapshot
+                  * before the full-screen scene overwrites them. */
+@@ -13626,6 +13809,62 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
+     }
+ }
+ 
++/* Ordered GPU NV3089 2D blit: if the source offset is an existing GPU OffRT or
++ * targeted by an earlier draw in this frame, queue a CopyTextureRegion in exact
++ * FIFO order instead of letting cellGcmSys copy stale zeros from guest RAM. */
++static int d3d12_record_nv3089_blit(u32 src_raw, u32 sx, u32 sy, u32 src_pitch,
++                                    u32 dst_raw, u32 dx, u32 dy, u32 dst_pitch,
++                                    u32 w, u32 h, u32 ds_dx, u32 dt_dy)
++{
++    extern int cellGcmOffsetIsDisplay(u32 offset);
++    if (!s_d3d.initialized || !src_raw || !dst_raw || !w || !h) return 0;
++    if (src_raw == dst_raw || cellGcmOffsetIsDisplay(dst_raw)) return 0;
++    int src_is_rt = (off_rt_find(src_raw) >= 0);
++    if (!src_is_rt) {
++        for (u32 i = 0; i < s_d3d.draw_count && i < MAX_DRAWS; i++) {
++            const D3D12DrawRecord* prev = &s_d3d.draws[i];
++            if (!prev->is_vp) continue;
++            if (prev->rt_off == src_raw || prev->rt_mrt[0] == src_raw ||
++                prev->rt_mrt[1] == src_raw || prev->rt_mrt[2] == src_raw) {
++                src_is_rt = 1;
++                break;
++            }
++        }
++    }
++    if (!src_is_rt) return 0;
++    if (ds_dx != 0x100000u || dt_dy != 0x100000u) {
++        static int _s = 0;
++        if (_s < 16 && ++_s)
++            fprintf(stderr, "[NV3089-GPU] scaled RT blit skipped: src=0x%X(%u,%u) -> dst=0x%X(%u,%u %ux%u) ds=0x%X dt=0x%X\n",
++                    src_raw, sx, sy, dst_raw, dx, dy, w, h, ds_dx, dt_dy);
++        return 0;
++    }
++    if (!draw_room()) return 0;
++    D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count++];
++    memset(dr, 0, sizeof(*dr));
++    dr->is_vp = 1;
++    dr->is_clear = 2;
++    dr->tex_slot = -1;
++    dr->tex[0].raw = src_raw;
++    dr->tex[0].off = src_pitch;
++    dr->tex[0].w   = dx;
++    dr->tex[0].h   = dy;
++    dr->vp_x = sx;
++    dr->vp_y = sy;
++    dr->vp_w = w;
++    dr->vp_h = h;
++    dr->rt_off = dst_raw;
++    dr->rt_w   = dx + w;
++    dr->rt_h   = dy + h;
++    dr->rt_pitch[0] = dst_pitch;
++    dr->rt_dma[0]   = CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
++    { static int _n = 0;
++      if (_n < 16 && ++_n)
++          fprintf(stderr, "[NV3089-GPU] queued 0x%X(%u,%u %ux%u p=%u) -> 0x%X(%u,%u p=%u)\n",
++                  src_raw, sx, sy, w, h, src_pitch, dst_raw, dx, dy, dst_pitch); }
++    return 1;
++}
++
+ /* Frames end at the title's flips once the command stream carries them
+  * (cellGcmSys calls d3d12_fifo_flip when the walker reaches one), which is
+  * where the RSX ends a frame. Until then -- and for a title that flips
+@@ -16331,6 +16570,8 @@ static rsx_backend s_d3d12_backend = {0};
+ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
+ {
+     { extern void (*g_gcm_fifo_flip_hook)(void); g_gcm_fifo_flip_hook = d3d12_fifo_flip; }
++    { extern int (*g_gcm_nv3089_gpu_blit_hook)(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
++      g_gcm_nv3089_gpu_blit_hook = d3d12_record_nv3089_blit; }
+     if (ps3_env_int("RSX_ZPASS", 1)) g_rsx_report_hook = zq_hook;
+     { extern void (*g_rcap_mark_hook)(int end); g_rcap_mark_hook = cap_mark; }
+     memset(&s_d3d, 0, sizeof(s_d3d));

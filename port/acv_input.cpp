@@ -1,0 +1,1775 @@
+#include "acv_input.h"
+#include "acv_config.h"
+#include "acv_glyphs.h"
+#include "acv_ui_mouse.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+#ifndef ACV_INPUT_UNIT_TEST
+#  ifndef _WIN32
+#    if defined(__has_include)
+#      if __has_include(<SDL.h>)
+#        include <SDL.h>
+#      else
+#        include <SDL2/SDL.h>
+#      endif
+#    else
+#      include <SDL2/SDL.h>
+#    endif
+#  else
+#    ifndef NOMINMAX
+#      define NOMINMAX
+#    endif
+#    ifndef WIN32_LEAN_AND_MEAN
+#      define WIN32_LEAN_AND_MEAN
+#    endif
+#    include <windows.h>
+#  endif
+
+extern "C" {
+void cellPad_set_host_hold(int hold);
+void cellPad_host_mouse_buttons(unsigned mask);
+void cellPad_host_mouse_wheel(int notches);
+void cellPad_host_stick(int stick, unsigned char x, unsigned char y, unsigned reads);
+int  cellPad_host_keys_out(void);
+int  cellPad_host_controllers(char* out, int n);
+extern unsigned (*g_pad_title_hook)(void);
+}
+#endif
+
+namespace acv {
+
+namespace {
+
+enum : unsigned {
+    kMsgSize            = 0x0005,
+    kMsgSetFocus        = 0x0007,
+    kMsgKillFocus       = 0x0008,
+    kMsgKeyDown         = 0x0100,
+    kMsgMouseMove       = 0x0200,
+    kMsgLButtonDown     = 0x0201,
+    kMsgLButtonUp       = 0x0202,
+    kMsgRButtonDown     = 0x0204,
+    kMsgRButtonUp       = 0x0205,
+    kMsgMButtonDown     = 0x0207,
+    kMsgMButtonUp       = 0x0208,
+    kMsgMouseWheel      = 0x020A,
+    kMsgXButtonDown     = 0x020B,
+    kMsgXButtonUp       = 0x020C,
+    kMsgCaptureChanged  = 0x0215,
+    kMsgMouseLeave      = 0x02A3,
+    kMsgRsxMouseMotion  = 0x8053, /* WM_RSX_MOUSE_MOTION = WM_APP + 0x53 */
+};
+
+enum : unsigned {
+    kVkEscape = 0x1B,
+    kVkF2     = 0x71,
+};
+
+constexpr uint64_t kPollMinIntervalUs = 8000;   /* <= 125 Hz cadence; prevents duplicate drain double-stepping */
+constexpr uint64_t kPollIdleResetUs   = 60000;  /* treat motion after >60 ms pause as a fresh 30 Hz stroke */
+constexpr uint64_t kMicroAccumHoldUs  = 140000; /* preserve slow 1-count/frame micro-aim deltas across polls */
+constexpr float    kDirectDecayTauSec = 0.036f; /* short leaky tail so micro-gaps between OS reports never zero stick */
+constexpr float    kDirectStopCps     = 14.0f;  /* velocity cutoff (counts/sec) to snap direct stick cleanly to 128 */
+constexpr float    kReversalBrake     = 1.35f;  /* extra responsiveness when reversing turn direction */
+
+uint8_t clamp_stick_byte(float v)
+{
+    if (v <= 0.0f) return 0;
+    if (v >= 255.0f) return 255;
+    return static_cast<uint8_t>(std::lround(v));
+}
+
+float wrap_delta_deg(float d)
+{
+    while (d > 180.0f) d -= 360.0f;
+    while (d < -180.0f) d += 360.0f;
+    return d;
+}
+
+StickBytePair map_vector_to_stick(float vx, float vy, float mag, float deadzone, float gamma)
+{
+    StickBytePair out{};
+    if (mag < 1e-5f) return out;
+
+    const float dz     = std::clamp(deadzone, 0.0f, 0.50f);
+    const float norm   = std::min(1.0f, mag);
+    const float curved = std::pow(norm, std::clamp(gamma, 0.35f, 1.50f));
+
+    const float ux  = vx / mag;
+    const float uy  = vy / mag;
+    const float aux = std::fabs(ux);
+    const float auy = std::fabs(uy);
+
+    /* Convex monotonic soft-axial deadzone compensation:
+     * 1) Compute minimum deadzone-cleared floor (fx, fy) strictly inside the unit disk,
+     *    smoothly lifting active minor axes past ACV's inner axial deadzone.
+     * 2) Compute full-deflection circular endpoint (ex, ey) with ex >= fx, ey >= fy,
+     *    and hypot(ex, ey) == 1.0 (projecting the major axis cleanly if the minor floor
+     *    exceeds |u|).
+     * 3) Linearly interpolate (fx, fy) -> (ex, ey) by `curved`: guaranteed monotonically
+     *    non-decreasing on BOTH axes for every direction and strictly inside the unit disk
+     *    without post-normalization. */
+    auto axis_floor = [&](float au) -> float {
+        if (au < 1e-6f) return 0.0f;
+        const float t  = std::clamp((au - 0.04f) / 0.22f, 0.0f, 1.0f);
+        const float st = t * t * (3.0f - 2.0f * t);
+        return std::max(dz * au, st * (dz * 0.85f));
+    };
+
+    const float fx = axis_floor(aux);
+    const float fy = axis_floor(auy);
+    float ex = std::max(aux, fx);
+    float ey = std::max(auy, fy);
+    if (ex > aux && ey <= auy) {
+        ey = std::sqrt(std::max(0.0f, 1.0f - ex * ex));
+        if (ey < fy) ey = fy;
+    } else if (ey > auy && ex <= aux) {
+        ex = std::sqrt(std::max(0.0f, 1.0f - ey * ey));
+        if (ex < fx) ex = fx;
+    }
+
+    const float mag_x = fx + (ex - fx) * curved;
+    const float mag_y = fy + (ey - fy) * curved;
+    const float ox    = (ux < 0.0f) ? -mag_x : mag_x;
+    const float oy    = (uy < 0.0f) ? -mag_y : mag_y;
+
+    out.x = (aux < 1e-6f) ? 128 : clamp_stick_byte(127.5f + ox * 127.5f);
+    out.y = (auy < 1e-6f) ? 128 : clamp_stick_byte(127.5f + oy * 127.5f);
+    out.active = (out.x != 128 || out.y != 128);
+    return out;
+}
+
+} // namespace
+
+StickBytePair compute_mouse_stick(int dx, int dy, float dt_sec, const MouseLookConfig& cfg)
+{
+    StickBytePair out{};
+    if (!cfg.enabled || !cfg.mouse_look || (dx == 0 && dy == 0)) {
+        return out;
+    }
+
+    const float dt    = std::clamp(dt_sec, 0.008f, 0.050f);
+    const float sens  = std::clamp(cfg.sensitivity, 25, 300) / 100.0f;
+    const float ymul  = std::clamp(cfg.y_scale, 50, 200) / 100.0f;
+    const float scale = (sens * cfg.base_gain) / dt;
+
+    const float sx  = static_cast<float>(dx) * scale;
+    const float sy  = static_cast<float>(dy) * scale * ymul * (cfg.invert_y ? -1.0f : 1.0f);
+    const float mag = std::hypot(sx, sy);
+    return map_vector_to_stick(sx, sy, mag, cfg.deadzone, cfg.gamma);
+}
+
+StickBytePair compute_chase_stick(float aim_x, float aim_y, const MouseLookConfig& cfg)
+{
+    StickBytePair out{};
+    if (!cfg.enabled || !cfg.mouse_look) {
+        return out;
+    }
+
+    const float r = std::hypot(aim_x, aim_y);
+    const float stop_px = std::max(0.5f, cfg.chase_stop_px);
+    if (r < stop_px) {
+        return out;
+    }
+
+    const float elastic = std::clamp(cfg.chase_elasticity, 25, 200) / 100.0f;
+    const float full_px = std::max(stop_px + 4.0f, cfg.chase_full_px * elastic);
+    const float norm    = std::min(1.0f, (r - stop_px) / (full_px - stop_px));
+    return map_vector_to_stick(aim_x / r * norm, aim_y / r * norm, norm, cfg.deadzone, cfg.gamma);
+}
+
+InputController::InputController(const InputHostOps& ops) : ops_(ops) {}
+
+void InputController::set_config(const MouseLookConfig& cfg)
+{
+    const bool mode_changed = (cfg_.chase_reticle != cfg.chase_reticle);
+    cfg_ = cfg;
+    cfg_.sensitivity      = std::clamp(cfg_.sensitivity, 25, 300);
+    cfg_.y_scale          = std::clamp(cfg_.y_scale, 50, 200);
+    cfg_.chase_elasticity = std::clamp(cfg_.chase_elasticity, 25, 200);
+    cfg_.deadzone         = std::clamp(cfg_.deadzone, 0.0f, 0.50f);
+    cfg_.gamma            = std::clamp(cfg_.gamma, 0.35f, 1.50f);
+    if (mode_changed) {
+        aim_x_ = 0.0f;
+        aim_y_ = 0.0f;
+        last_chase_input_us_ = 0;
+        cam_valid_ = false;
+        cam_dt_ = 0.0f;
+        vel_x_ = 0.0f;
+        vel_y_ = 0.0f;
+        accum_dx_ = 0;
+        accum_dy_ = 0;
+    }
+    if (!cfg_.enabled || !cfg_.mouse_look) {
+        restore_capture_after_menu_ = false;
+        if (captured_) {
+            clear_mouse_state();
+            captured_ = false;
+            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        } else if (stick_active_) {
+            stick_active_ = false;
+            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        }
+        if (!cfg_.enabled && mouse_mask_ != 0) {
+            clear_mouse_state();
+        }
+    }
+}
+
+MouseLookConfig InputController::config() const
+{
+    return cfg_;
+}
+
+void InputController::start_orbit_drag(void* hwnd, unsigned btn, int x, int y)
+{
+    orbit_drag_active_ = true;
+    orbit_drag_btn_    = btn;
+    orbit_anchor_x_    = x;
+    orbit_anchor_y_    = y;
+    orbit_cur_x_       = x;
+    orbit_cur_y_       = y;
+    if (!orbit_drag_captured_ && ops_.set_drag_capture) {
+        if (ops_.set_drag_capture(hwnd, 1) == 0) {
+            orbit_drag_captured_ = true;
+        }
+    }
+}
+
+void InputController::clear_orbit_drag(void* hwnd, bool release_os)
+{
+    const bool had_capture = orbit_drag_captured_;
+    orbit_drag_active_   = false;
+    orbit_drag_captured_ = false;
+    orbit_drag_btn_      = 0;
+    orbit_anchor_x_      = 0;
+    orbit_anchor_y_      = 0;
+    orbit_cur_x_         = 0;
+    orbit_cur_y_         = 0;
+    orbit_last_poll_us_  = 0;
+    if (had_capture && release_os && ops_.set_drag_capture) {
+        ops_.set_drag_capture(hwnd, 0);
+    }
+    if (orbit_stick_active_) {
+        orbit_stick_active_ = false;
+        if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+    }
+}
+
+void InputController::clear_mouse_state(void* hwnd)
+{
+    mouse_mask_          = 0;
+    aim_x_               = 0.0f;
+    aim_y_               = 0.0f;
+    last_chase_input_us_ = 0;
+    cam_valid_    = false;
+    cam_coupled_  = false;
+    scan_mode_    = false;
+    cam_dt_       = 0.0f;
+    anchor_x_     = 640.0f;
+    anchor_y_     = 360.0f;
+    reticle_x_    = 640.0f;
+    reticle_y_    = 360.0f;
+    accum_dx_     = 0;
+    accum_dy_     = 0;
+    vel_x_        = 0.0f;
+    vel_y_        = 0.0f;
+    wheel_rem_    = 0;
+    stick_active_ = false;
+    clear_orbit_drag(hwnd);
+#ifdef _WIN32
+    have_win_center_ = false;
+#endif
+    if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+}
+
+void InputController::set_capture(void* hwnd, bool on)
+{
+    if (on) {
+        if (overlay_visible_ || !cfg_.enabled || !cfg_.mouse_look) return;
+        if (ops_.no_user_input && ops_.no_user_input()) return;
+        if (ops_.keys_out && ops_.keys_out()) return;
+        if (captured_) return;
+        if (ops_.set_relative_mouse && ops_.set_relative_mouse(hwnd, 1) != 0) {
+            return;
+        }
+        os_relative_ = true;
+        captured_ = true;
+        aim_x_ = 0.0f;
+        aim_y_ = 0.0f;
+        last_chase_input_us_ = 0;
+        cam_valid_ = false;
+        cam_dt_ = 0.0f;
+        accum_dx_ = 0;
+        accum_dy_ = 0;
+        vel_x_ = 0.0f;
+        vel_y_ = 0.0f;
+        wheel_rem_ = 0;
+#ifdef _WIN32
+        have_win_center_ = false;
+#endif
+        last_poll_us_ = 0;
+    } else {
+        captured_ = false;
+        if (os_relative_) {
+            os_relative_ = false;
+            if (ops_.set_relative_mouse) ops_.set_relative_mouse(hwnd, 0);
+        }
+        clear_mouse_state(hwnd);
+        if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+    }
+}
+
+void InputController::release_capture(void* hwnd)
+{
+    restore_capture_after_menu_ = false;
+    set_capture(hwnd, false);
+}
+
+void InputController::set_overlay_visible(bool visible, void* hwnd)
+{
+    overlay_visible_ = visible;
+    if (visible) {
+        restore_capture_after_menu_ = false;
+        set_capture(hwnd, false);
+        if (ops_.ui_menu_reset_pulses) ops_.ui_menu_reset_pulses();
+        if (ops_.set_host_hold) ops_.set_host_hold(1);
+    } else {
+        clear_mouse_state(hwnd);
+        if (ops_.ui_menu_reset_pulses) ops_.ui_menu_reset_pulses();
+        if (ops_.set_host_hold) ops_.set_host_hold(0);
+    }
+}
+
+bool InputController::overlay_visible() const
+{
+    return overlay_visible_;
+}
+
+bool InputController::mouse_captured() const
+{
+    return captured_;
+}
+
+unsigned InputController::mouse_buttons_mask() const
+{
+    return mouse_mask_;
+}
+
+AimReticleState InputController::aim_reticle() const
+{
+    AimReticleState st{};
+    if (!captured_ || overlay_visible_ || !cfg_.enabled || !cfg_.mouse_look) {
+        return st;
+    }
+    if (!cfg_.chase_reticle && !scan_mode_) {
+        return st;
+    }
+    const float r = std::hypot(aim_x_, aim_y_);
+    st.x         = cfg_.chase_reticle ? aim_x_ : 0.0f;
+    st.y         = cfg_.chase_reticle ? aim_y_ : 0.0f;
+    st.anchor_x  = cfg_.chase_reticle ? anchor_x_ : reticle_x_;
+    st.anchor_y  = cfg_.chase_reticle ? anchor_y_ : reticle_y_;
+    st.reticle_x = reticle_x_;
+    st.reticle_y = reticle_y_;
+    st.coupled   = cam_coupled_;
+    st.scan_mode = scan_mode_;
+    st.visible   = scan_mode_ || (r >= std::max(3.0f, cfg_.chase_stop_px + 1.0f));
+    return st;
+}
+
+void InputController::apply_chase_delta(int dx, int dy)
+{
+    const float sens = std::clamp(cfg_.sensitivity, 25, 300) / 100.0f;
+    const float ymul = std::clamp(cfg_.y_scale, 50, 200) / 100.0f;
+    float vx = static_cast<float>(dx) * cfg_.chase_gain_vpx * sens;
+    float vy = static_cast<float>(dy) * cfg_.chase_gain_vpx * sens * ymul * (cfg_.invert_y ? -1.0f : 1.0f);
+
+    /* Extra braking gain when pulling back against current turn offset so stopping/reversing is instant. */
+    if (aim_x_ * vx < 0.0f) {
+        const float boosted = vx * kReversalBrake;
+        if (std::fabs(boosted) <= std::fabs(aim_x_)) vx = boosted;
+        else vx = -aim_x_ + (vx + aim_x_ / kReversalBrake);
+    }
+    if (aim_y_ * vy < 0.0f) {
+        const float boosted = vy * kReversalBrake;
+        if (std::fabs(boosted) <= std::fabs(aim_y_)) vy = boosted;
+        else vy = -aim_y_ + (vy + aim_y_ / kReversalBrake);
+    }
+
+    if (dx != 0 || dy != 0) {
+        last_chase_input_us_ = ops_.now_us ? ops_.now_us() : 0;
+    }
+    aim_x_ += vx;
+    aim_y_ += vy;
+
+    /* Elliptical clamp inside virtual 1280x720 tactical zone, scaled by elasticity */
+    const float elastic   = std::clamp(cfg_.chase_elasticity, 25, 200) / 100.0f;
+    const float leash_mul = 0.45f + 0.55f * elastic;
+    const float rx = std::max(40.0f, cfg_.chase_max_x * leash_mul);
+    const float ry = std::max(40.0f, cfg_.chase_max_y * leash_mul);
+    const float nx = aim_x_ / rx;
+    const float ny = aim_y_ / ry;
+    const float nr = std::hypot(nx, ny);
+    if (nr > 1.0f) {
+        aim_x_ /= nr;
+        aim_y_ /= nr;
+    }
+}
+
+bool InputController::is_3d_gameplay_active(CameraSightSample* out_cam) const
+{
+    if (!ops_.query_lock_sight) {
+        if (out_cam) *out_cam = CameraSightSample{};
+        return true; /* unit-test fallback when LockSight probe is not wired */
+    }
+    CameraSightSample cam{};
+    const bool ok = ops_.query_lock_sight(&cam) && cam.active;
+    if (out_cam) *out_cam = cam;
+    return ok;
+}
+
+void InputController::poll_orbit_drag(float /*dt*/)
+{
+    if (!orbit_drag_active_ && !orbit_stick_active_) return;
+
+    /* Continuous displacement-from-click-origin virtual joystick: dragging off the initial
+     * click point holds smooth, steady camera rotation until the mouse button is released. */
+    constexpr float kOrbitDeadbandPx = 5.0f;
+    const float off_x = static_cast<float>(orbit_cur_x_ - orbit_anchor_x_);
+    const float off_y = static_cast<float>(orbit_cur_y_ - orbit_anchor_y_);
+    const float dist  = std::hypot(off_x, off_y);
+
+    if (!orbit_drag_active_ || dist < kOrbitDeadbandPx) {
+        if (orbit_stick_active_) {
+            orbit_stick_active_ = false;
+            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        }
+        return;
+    }
+
+    const float sens    = std::clamp(cfg_.sensitivity, 25, 300) / 100.0f;
+    const float ymul    = std::clamp(cfg_.y_scale, 50, 200) / 100.0f;
+    const float full_px = std::clamp(110.0f / sens, 35.0f, 240.0f);
+    const float eff     = (dist - kOrbitDeadbandPx) / full_px;
+    const float sx      = (off_x / dist) * eff;
+    const float sy      = (off_y / dist) * eff * ymul * (cfg_.invert_y ? -1.0f : 1.0f);
+    const StickBytePair st = map_vector_to_stick(sx, sy, std::hypot(sx, sy), cfg_.deadzone, cfg_.gamma);
+    if (st.active) {
+        if (ops_.set_stick) ops_.set_stick(1, st.x, st.y, 4);
+        orbit_stick_active_ = true;
+    } else if (orbit_stick_active_) {
+        orbit_stick_active_ = false;
+        if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+    }
+}
+
+void InputController::sync_menu_handoff(void* hwnd, bool menu_active, bool in_3d)
+{
+    if (!cfg_.enabled) return;
+    if (cfg_.mouse_menus && menu_active) {
+        if (captured_ || os_relative_) {
+            restore_capture_after_menu_ = in_3d;
+            set_capture(hwnd, false);
+        } else if (mouse_mask_ != 0) {
+            mouse_mask_ = 0;
+            if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+        }
+        return;
+    }
+    if (!in_3d) {
+        /* Never stay captured, hold combat weapon buttons, or auto-restore capture on
+         * logos, loading screens, Welcome Tips, briefing screens, cutscenes, or View Mode. */
+        restore_capture_after_menu_ = false;
+        if (captured_ || os_relative_) {
+            set_capture(hwnd, false);
+        } else if (mouse_mask_ != 0) {
+            mouse_mask_ = 0;
+            if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+        }
+        return;
+    }
+    clear_orbit_drag(hwnd);
+    if (cfg_.mouse_menus && restore_capture_after_menu_) {
+        restore_capture_after_menu_ = false;
+        if (cfg_.mouse_look) {
+            set_capture(hwnd, true);
+        }
+    }
+}
+
+int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long long wp, long long lp)
+{
+    if (overlay_visible_) {
+        if (captured_ || os_relative_) set_capture(hwnd, false);
+        return 0;
+    }
+    if (ops_.no_user_input && ops_.no_user_input()) {
+        if (captured_ || os_relative_) set_capture(hwnd, false);
+        return 0;
+    }
+    if (ops_.keys_out && ops_.keys_out()) {
+        if (captured_ || os_relative_) set_capture(hwnd, false);
+        return 0;
+    }
+    if (!cfg_.enabled) {
+        if (captured_ || os_relative_) set_capture(hwnd, false);
+        else if (mouse_mask_ != 0) clear_mouse_state();
+        return 0;
+    }
+    if (!cfg_.mouse_look && (captured_ || os_relative_)) {
+        set_capture(hwnd, false);
+    }
+
+    /* Keep Tier-1 UI viewport aligned to logical mouse-event window coordinates
+     * (handles HiDPI displays where SDL_GetWindowSize != drawable backbuffer pixels). */
+    auto sync_logical_viewport = [&](unsigned fallback_w, unsigned fallback_h) {
+        if (!ops_.ui_menu_viewport) return;
+        unsigned lw = 0, lh = 0;
+        if (ops_.query_window_size && ops_.query_window_size(hwnd, &lw, &lh) && lw > 0 && lh > 0) {
+            ops_.ui_menu_viewport(lw, lh);
+        } else if (fallback_w > 0 && fallback_h > 0) {
+            ops_.ui_menu_viewport(fallback_w, fallback_h);
+        }
+    };
+
+    if (msg == kMsgSize) {
+        if (wp == 1 /* SIZE_MINIMIZED */) {
+            restore_capture_after_menu_ = false;
+            set_capture(hwnd, false);
+        } else {
+            const unsigned lw = static_cast<unsigned>(lp & 0xFFFFu);
+            const unsigned lh = static_cast<unsigned>((lp >> 16) & 0xFFFFu);
+            sync_logical_viewport(lw, lh);
+#ifdef _WIN32
+            have_win_center_ = false;
+#endif
+        }
+        return 0;
+    }
+
+    /* Tier-1 in-game menu & 3D-gameplay auto-handoff: release OS relative capture while
+     * an interactive DRB menu OR non-3D screen (logos / loading / Welcome Tips / garage)
+     * is showing, and restore capture only when returning to active 3D combat. */
+    const bool menu_active = cfg_.mouse_menus && ops_.ui_menu_active && ops_.ui_menu_active();
+    const bool in_3d       = is_3d_gameplay_active();
+    sync_menu_handoff(hwnd, menu_active, in_3d);
+
+    if (menu_active) {
+        switch (msg) {
+        case kMsgKillFocus:
+            restore_capture_after_menu_ = false;
+            set_capture(hwnd, false);
+            clear_orbit_drag(hwnd);
+            if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
+            return 0;
+        case kMsgCaptureChanged:
+            clear_orbit_drag(hwnd, false);
+            if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
+            return 0;
+        case kMsgMouseLeave:
+            if (orbit_drag_active_ && !orbit_drag_captured_) {
+                clear_orbit_drag(hwnd);
+            }
+            if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
+            return 0;
+        case kMsgKeyDown: {
+            const bool repeat = (lp & (1LL << 30)) != 0;
+            if (!repeat && (wp == kVkEscape || wp == kVkF2)) {
+                restore_capture_after_menu_ = false;
+            }
+            return 0;
+        }
+        case kMsgMouseMove: {
+            sync_logical_viewport(0, 0);
+            int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
+            int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+#if defined(_WIN32) && !defined(ACV_INPUT_UNIT_TEST)
+            if ((wp & 0x0001u) == 0u && ops_.ui_menu_lbutton_up) {
+                ops_.ui_menu_lbutton_up();
+            }
+            if (orbit_drag_active_ &&
+                ((orbit_drag_btn_ == 1 && (wp & 0x0001u) == 0u) ||
+                 (orbit_drag_btn_ == 2 && (wp & 0x0010u) == 0u))) {
+                clear_orbit_drag(hwnd);
+            }
+#endif
+            if (orbit_drag_active_) {
+                orbit_cur_x_ = imx;
+                orbit_cur_y_ = imy;
+                return 1;
+            }
+            if (ops_.ui_menu_move) ops_.ui_menu_move(static_cast<float>(imx), static_cast<float>(imy));
+            return 0;
+        }
+        case kMsgLButtonDown: {
+            sync_logical_viewport(0, 0);
+            int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
+            int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+            if (ops_.ui_menu_lclick && ops_.ui_menu_lclick(static_cast<float>(imx), static_cast<float>(imy))) {
+                return 1;
+            }
+            /* Clicked empty space (e.g. 3D AC preview in Workshop/Shop): drag to rotate camera! */
+            if (!in_3d) {
+                start_orbit_drag(hwnd, 1, imx, imy);
+                return 1;
+            }
+            return 0;
+        }
+        case kMsgMButtonDown: {
+            if (!in_3d) {
+                int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
+                int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+                start_orbit_drag(hwnd, 2, imx, imy);
+                return 1;
+            }
+            return 0;
+        }
+        case kMsgLButtonUp:
+            if (orbit_drag_active_ && orbit_drag_btn_ == 1) {
+                clear_orbit_drag(hwnd);
+            }
+            if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
+            if (mouse_mask_ != 0) {
+                mouse_mask_ = 0;
+                if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+            }
+            return 1;
+        case kMsgMButtonUp:
+            if (orbit_drag_active_ && orbit_drag_btn_ == 2) {
+                clear_orbit_drag(hwnd);
+            }
+            if (mouse_mask_ != 0) {
+                mouse_mask_ = 0;
+                if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+            }
+            return 1;
+        case kMsgRButtonUp:
+        case kMsgXButtonUp:
+            if (mouse_mask_ != 0) {
+                mouse_mask_ = 0;
+                if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+            }
+            return 1;
+        case kMsgRButtonDown:
+            clear_orbit_drag(hwnd);
+            if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
+            if (ops_.ui_menu_rclick && ops_.ui_menu_rclick()) return 1;
+            return 0;
+        case kMsgMouseWheel: {
+            int delta = static_cast<int>(static_cast<int16_t>((wp >> 16) & 0xFFFFu));
+            wheel_rem_ += delta;
+            int notches = wheel_rem_ / 120;
+            if (notches != 0) {
+                wheel_rem_ -= notches * 120;
+                if (ops_.ui_menu_wheel && ops_.ui_menu_wheel(notches)) return 1;
+            }
+            return 1;
+        }
+        default:
+            return 0;
+        }
+    }
+
+    /* Non-3D non-menu screens (FromSoft logo, Title screen, Welcome Tips / Loading screen,
+     * Cinematics, Workshop View Mode): NEVER capture cursor into Chase Reticle!
+     * Support click-and-drag (LMB or MMB) to rotate the 3D AC in Workshop View Mode without
+     * locking or hiding the cursor. */
+    if (!in_3d) {
+        switch (msg) {
+        case kMsgKillFocus:
+            clear_orbit_drag(hwnd);
+            return 0;
+        case kMsgCaptureChanged:
+            clear_orbit_drag(hwnd, false);
+            return 0;
+        case kMsgMouseLeave:
+            if (orbit_drag_active_ && !orbit_drag_captured_) {
+                clear_orbit_drag(hwnd);
+            }
+            if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
+            return 0;
+        case kMsgLButtonDown:
+        case kMsgMButtonDown: {
+            int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
+            int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+            start_orbit_drag(hwnd, (msg == kMsgLButtonDown) ? 1u : 2u, imx, imy);
+            return 1;
+        }
+        case kMsgLButtonUp:
+            if (orbit_drag_active_ && orbit_drag_btn_ == 1u) clear_orbit_drag(hwnd);
+            if (mouse_mask_ != 0) {
+                mouse_mask_ = 0;
+                if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+            }
+            return 1;
+        case kMsgMButtonUp:
+            if (orbit_drag_active_ && orbit_drag_btn_ == 2u) clear_orbit_drag(hwnd);
+            if (mouse_mask_ != 0) {
+                mouse_mask_ = 0;
+                if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+            }
+            return 1;
+        case kMsgRButtonUp:
+        case kMsgXButtonUp:
+            if (mouse_mask_ != 0) {
+                mouse_mask_ = 0;
+                if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+            }
+            return 0;
+        case kMsgMouseMove: {
+            int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
+            int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+#if defined(_WIN32) && !defined(ACV_INPUT_UNIT_TEST)
+            if (orbit_drag_active_ &&
+                ((orbit_drag_btn_ == 1u && (wp & 0x0001u) == 0u) ||
+                 (orbit_drag_btn_ == 2u && (wp & 0x0010u) == 0u))) {
+                clear_orbit_drag(hwnd);
+            }
+#endif
+            if (orbit_drag_active_) {
+                orbit_cur_x_ = imx;
+                orbit_cur_y_ = imy;
+                return 1;
+            }
+            if (cfg_.mouse_menus && ops_.ui_menu_move) {
+                sync_logical_viewport(0, 0);
+                ops_.ui_menu_move(static_cast<float>(imx), static_cast<float>(imy));
+            }
+            return 0;
+        }
+        default:
+            return 0;
+        }
+    }
+
+    clear_orbit_drag(hwnd);
+
+    /* Mouse buttons and scroll wheel work while captured (mouse-look ON) OR whenever
+     * KB+M is enabled with mouse-look OFF so LMB/RMB weapon bindings keep working. */
+    const bool buttons_ok = captured_ || !cfg_.mouse_look;
+
+    switch (msg) {
+    case kMsgKillFocus:
+        restore_capture_after_menu_ = false;
+        set_capture(hwnd, false);
+        return 0;
+
+    case kMsgKeyDown: {
+        const bool repeat = (lp & (1LL << 30)) != 0;
+        if (!repeat && wp == kVkF2 && cfg_.mouse_look) {
+            restore_capture_after_menu_ = false;
+            set_capture(hwnd, !captured_);
+            return 1;
+        }
+        if (!repeat && wp == kVkEscape && captured_) {
+            restore_capture_after_menu_ = false;
+            set_capture(hwnd, false);
+            return 1;
+        }
+        return 0;
+    }
+
+    case kMsgLButtonDown:
+        if (cfg_.mouse_look && !captured_) {
+            set_capture(hwnd, true);
+            return 1; /* swallow initial click-to-capture so we don't fire weapon */
+        }
+        if (!buttons_ok) return 0;
+        mouse_mask_ |= (1u << 0);
+        if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(mouse_mask_);
+        return 1;
+
+    case kMsgLButtonUp:
+        if (mouse_mask_ & (1u << 0)) {
+            mouse_mask_ &= ~(1u << 0);
+            if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(mouse_mask_);
+        }
+        return buttons_ok ? 1 : 0;
+
+    case kMsgRButtonDown:
+        if (!buttons_ok) return 0;
+        mouse_mask_ |= (1u << 1);
+        if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(mouse_mask_);
+        return 1;
+
+    case kMsgRButtonUp:
+        if (mouse_mask_ & (1u << 1)) {
+            mouse_mask_ &= ~(1u << 1);
+            if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(mouse_mask_);
+        }
+        return buttons_ok ? 1 : 0;
+
+    case kMsgMButtonDown:
+        if (!buttons_ok) return 0;
+        mouse_mask_ |= (1u << 2);
+        if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(mouse_mask_);
+        return 1;
+
+    case kMsgMButtonUp:
+        if (mouse_mask_ & (1u << 2)) {
+            mouse_mask_ &= ~(1u << 2);
+            if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(mouse_mask_);
+        }
+        return buttons_ok ? 1 : 0;
+
+    case kMsgXButtonDown: {
+        if (!buttons_ok) return 0;
+        unsigned xb = static_cast<unsigned>((wp >> 16) & 0xFFFFu);
+        if (xb == 1) mouse_mask_ |= (1u << 3);
+        else if (xb == 2) mouse_mask_ |= (1u << 4);
+        if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(mouse_mask_);
+        return 1;
+    }
+
+    case kMsgXButtonUp: {
+        unsigned xb = static_cast<unsigned>((wp >> 16) & 0xFFFFu);
+        unsigned bit = (xb == 1) ? (1u << 3) : (xb == 2) ? (1u << 4) : 0u;
+        if (bit && (mouse_mask_ & bit)) {
+            mouse_mask_ &= ~bit;
+            if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(mouse_mask_);
+        }
+        return buttons_ok ? 1 : 0;
+    }
+
+    case kMsgMouseWheel: {
+        if (!buttons_ok) return 0;
+        int delta = static_cast<int>(static_cast<int16_t>((wp >> 16) & 0xFFFFu));
+        wheel_rem_ += delta;
+        int notches = wheel_rem_ / 120;
+        if (notches != 0) {
+            wheel_rem_ -= notches * 120;
+            if (ops_.send_mouse_wheel) ops_.send_mouse_wheel(notches);
+        }
+        return 1;
+    }
+
+    case kMsgRsxMouseMotion: {
+        if (!captured_ || !cfg_.mouse_look) return 0;
+        int dx = static_cast<int>(static_cast<long long>(wp));
+        int dy = static_cast<int>(lp);
+        /* Clamp pathological spikes (e.g. compositor warp on capture start). */
+        dx = std::clamp(dx, -2000, 2000);
+        dy = std::clamp(dy, -2000, 2000);
+        if (cfg_.chase_reticle) {
+            apply_chase_delta(dx, dy);
+        } else {
+            accum_dx_ = std::clamp(accum_dx_ + dx, -4000, 4000);
+            accum_dy_ = std::clamp(accum_dy_ + dy, -4000, 4000);
+        }
+        return 1;
+    }
+
+#if defined(_WIN32) && !defined(ACV_INPUT_UNIT_TEST)
+    case kMsgMouseMove: {
+        if (!captured_ || !cfg_.mouse_look || !hwnd) {
+            if (!captured_ && cfg_.mouse_menus && ops_.ui_menu_move) {
+                sync_logical_viewport(0, 0);
+                float mx = static_cast<float>(static_cast<int16_t>(lp & 0xFFFF));
+                float my = static_cast<float>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+                ops_.ui_menu_move(mx, my);
+            }
+            return 0;
+        }
+        int mx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
+        int my = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+        RECT rc{};
+        if (GetClientRect(static_cast<HWND>(hwnd), &rc)) {
+            int cx = (rc.right - rc.left) / 2;
+            int cy = (rc.bottom - rc.top) / 2;
+            if (!have_win_center_) {
+                win_center_x_ = cx;
+                win_center_y_ = cy;
+                have_win_center_ = true;
+            } else {
+                int dx = std::clamp(mx - win_center_x_, -2000, 2000);
+                int dy = std::clamp(my - win_center_y_, -2000, 2000);
+                if (dx != 0 || dy != 0) {
+                    if (cfg_.chase_reticle) {
+                        apply_chase_delta(dx, dy);
+                    } else {
+                        accum_dx_ = std::clamp(accum_dx_ + dx, -4000, 4000);
+                        accum_dy_ = std::clamp(accum_dy_ + dy, -4000, 4000);
+                    }
+                    POINT pt{ cx, cy };
+                    ClientToScreen(static_cast<HWND>(hwnd), &pt);
+                    SetCursorPos(pt.x, pt.y);
+                }
+            }
+        }
+        return 1;
+    }
+#else
+    case kMsgMouseMove: {
+        /* Track hover coordinates even when not captured (menu open / pre-capture). */
+        if (!captured_ && cfg_.mouse_menus && ops_.ui_menu_move) {
+            sync_logical_viewport(0, 0);
+            float mx = static_cast<float>(static_cast<int16_t>(lp & 0xFFFF));
+            float my = static_cast<float>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+            ops_.ui_menu_move(mx, my);
+        }
+        return 0;
+    }
+#endif
+
+    default:
+        return 0;
+    }
+}
+
+unsigned InputController::poll_pad_hook()
+{
+    if (overlay_visible_ || !cfg_.enabled) {
+        return 0u;
+    }
+    if ((ops_.no_user_input && ops_.no_user_input()) ||
+        (ops_.keys_out && ops_.keys_out())) {
+        return 0u;
+    }
+
+    const uint64_t now = ops_.now_us ? ops_.now_us() : 0;
+
+    /* Helper to compute a clamped poll dt for garage orbit-drag without colliding with
+     * 3D mouse-look's last_poll_us_ cadence. */
+    auto step_orbit_if_needed = [&]() {
+        if (!orbit_drag_active_ && !orbit_stick_active_) return;
+        if (orbit_last_poll_us_ != 0 && now >= orbit_last_poll_us_ &&
+            (now - orbit_last_poll_us_) < kPollMinIntervalUs) {
+            return;
+        }
+        float odt = 1.0f / 30.0f;
+        if (orbit_last_poll_us_ != 0 && now > orbit_last_poll_us_ &&
+            (now - orbit_last_poll_us_) <= kPollIdleResetUs) {
+            odt = static_cast<float>(now - orbit_last_poll_us_) * 1e-6f;
+        }
+        odt = std::clamp(odt, 0.004f, 0.050f);
+        orbit_last_poll_us_ = now;
+        poll_orbit_drag(odt);
+    };
+
+    /* Only emit Tier-1 menu button pulses while an interactive DRB menu is actually active;
+     * flush any residual pulses immediately when leaving a menu so none leak into gameplay. */
+    const bool menu_active = cfg_.mouse_menus && ops_.ui_menu_active && ops_.ui_menu_active();
+    if (menu_active) {
+        menu_was_active_ = true;
+        scan_mode_ = false;
+        cam_valid_ = false;
+        cam_coupled_ = false;
+        cam_dt_ = 0.0f;
+        if (stick_active_ || aim_x_ != 0.0f || aim_y_ != 0.0f || vel_x_ != 0.0f || vel_y_ != 0.0f) {
+            aim_x_ = aim_y_ = 0.0f;
+            vel_x_ = vel_y_ = 0.0f;
+            accum_dx_ = accum_dy_ = 0;
+            stick_active_ = false;
+            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        }
+        if (mouse_mask_ != 0) {
+            mouse_mask_ = 0;
+            if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+        }
+        step_orbit_if_needed();
+        return ops_.ui_menu_poll_pad ? ops_.ui_menu_poll_pad() : 0u;
+    }
+    if (menu_was_active_) {
+        menu_was_active_ = false;
+        if (ops_.ui_menu_reset_pulses) ops_.ui_menu_reset_pulses();
+    }
+
+    CameraSightSample cam{};
+    const bool in_3d = is_3d_gameplay_active(&cam);
+    if (!in_3d) {
+        /* Left 3D gameplay (e.g. loading screen / results / Workshop View Mode):
+         * immediately hide Chase Reticle & Scan Mode reticle, release combat buttons,
+         * and center combat stick; still service View Mode orbit drag. */
+        scan_mode_   = false;
+        cam_valid_   = false;
+        cam_coupled_ = false;
+        cam_dt_      = 0.0f;
+        if (mouse_mask_ != 0) {
+            mouse_mask_ = 0;
+            if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+        }
+        if (stick_active_ || aim_x_ != 0.0f || aim_y_ != 0.0f || vel_x_ != 0.0f || vel_y_ != 0.0f) {
+            aim_x_ = aim_y_ = 0.0f;
+            vel_x_ = vel_y_ = 0.0f;
+            accum_dx_ = accum_dy_ = 0;
+            stick_active_ = false;
+            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        }
+        step_orbit_if_needed();
+        return 0u;
+    }
+
+    if (!captured_ || !cfg_.mouse_look) {
+        return 0u;
+    }
+
+    if (last_poll_us_ != 0 && now >= last_poll_us_ && (now - last_poll_us_) < kPollMinIntervalUs) {
+        return 0u;
+    }
+
+    float dt = 1.0f / 30.0f;
+    if (last_poll_us_ != 0 && now > last_poll_us_ && (now - last_poll_us_) <= kPollIdleResetUs) {
+        dt = static_cast<float>(now - last_poll_us_) * 1e-6f;
+    }
+    dt = std::clamp(dt, 0.004f, 0.050f);
+    last_poll_us_ = now;
+
+    const bool has_cam_now = (ops_.query_lock_sight != nullptr && cam.active);
+    scan_mode_ = has_cam_now && cam.scan_mode;
+    if (!cfg_.chase_reticle && has_cam_now) {
+        reticle_x_   = std::clamp(cam.screen_x, 160.0f, 1120.0f);
+        reticle_y_   = std::clamp(cam.screen_y, 90.0f, 630.0f);
+        cam_coupled_ = true;
+    }
+
+    if (cfg_.chase_reticle) {
+        const bool has_cam = (ops_.query_lock_sight != nullptr && cam.active);
+        const StickBytePair st = compute_chase_stick(aim_x_, aim_y_, cfg_);
+
+        if (has_cam) {
+            reticle_x_   = std::clamp(cam.screen_x, 160.0f, 1120.0f);
+            reticle_y_   = std::clamp(cam.screen_y, 90.0f, 630.0f);
+            cam_coupled_ = true;
+        } else {
+            cam_valid_   = false;
+            cam_coupled_ = false;
+            cam_dt_      = 0.0f;
+            anchor_x_    = 640.0f;
+            anchor_y_    = 360.0f;
+            reticle_x_   = 640.0f;
+            reticle_y_   = 360.0f;
+        }
+
+        if (st.active) {
+            /* Hold for 4 packets (constantly refreshed) so back-to-back pad drain calls
+             * never drop the stick back to neutral mid-turn. */
+            if (ops_.set_stick) ops_.set_stick(1, st.x, st.y, 4);
+            stick_active_ = true;
+
+            if (has_cam) {
+                if (!cam_valid_) {
+                    cam_valid_      = true;
+                    prev_cam_yaw_   = cam.yaw_deg;
+                    prev_cam_pitch_ = cam.pitch_deg;
+                    prev_cam_seq_   = cam.seq;
+                    cam_dt_         = 0.0f;
+                    anchor_x_       = reticle_x_;
+                    anchor_y_       = reticle_y_;
+                } else {
+                    cam_dt_ += dt;
+                    if (cam.seq != prev_cam_seq_) {
+                        float d_yaw_right  = -wrap_delta_deg(cam.yaw_deg - prev_cam_yaw_);
+                        float d_pitch_down = -(cam.pitch_deg - prev_cam_pitch_);
+                        prev_cam_yaw_   = cam.yaw_deg;
+                        prev_cam_pitch_ = cam.pitch_deg;
+                        prev_cam_seq_   = cam.seq;
+
+                        /* Ignore teleport/cutscene camera jumps. */
+                        if (std::fabs(d_yaw_right) > 35.0f || std::fabs(d_pitch_down) > 35.0f) {
+                            d_yaw_right  = 0.0f;
+                            d_pitch_down = 0.0f;
+                        }
+
+                        const float step_dt = std::clamp(cam_dt_, 0.004f, 0.100f);
+                        cam_dt_ = 0.0f;
+
+                        const float ppd    = std::clamp(cam.px_per_deg, 4.0f, 350.0f);
+                        const float cam_dx = d_yaw_right * ppd;
+                        const float cam_dy = d_pitch_down * ppd;
+
+                        const float r = std::hypot(aim_x_, aim_y_);
+                        if (r >= cfg_.chase_stop_px) {
+                            /* Keep micro-aim floor drain gentle so small 1-3 vpx nudges
+                             * persist until ACV's camera inertia executes the turn, while
+                             * preserving full floor drain at larger offsets / pitch limits. */
+                            const float floor_scale = std::clamp(r / 22.0f, 0.22f, 1.0f);
+                            const float eff_floor   = cfg_.chase_floor_drain * floor_scale;
+                            const float floor_x = (std::fabs(aim_x_) / r) * eff_floor * step_dt;
+                            const float floor_y = (std::fabs(aim_y_) / r) * eff_floor * step_dt;
+                            const float sx = std::max((aim_x_ * cam_dx > 0.0f) ? std::fabs(cam_dx) : 0.0f, floor_x);
+                            const float sy = std::max((aim_y_ * cam_dy > 0.0f) ? std::fabs(cam_dy) : 0.0f, floor_y);
+
+                            if (sx >= std::fabs(aim_x_)) aim_x_ = 0.0f;
+                            else aim_x_ -= (aim_x_ > 0.0f ? sx : -sx);
+
+                            if (sy >= std::fabs(aim_y_)) aim_y_ = 0.0f;
+                            else aim_y_ -= (aim_y_ > 0.0f ? sy : -sy);
+
+                            if (std::hypot(aim_x_, aim_y_) < cfg_.chase_stop_px) {
+                                aim_x_ = 0.0f;
+                                aim_y_ = 0.0f;
+                            }
+                        }
+
+                        /* Smoothly follow steady pitch/shoulder reticle position while resisting
+                         * ACV's dynamic horizontal turn-lead swing so target cursor stays steady. */
+                        const float yaw_rate = std::fabs(d_yaw_right) / step_dt;
+                        const float tau_x = (yaw_rate > 12.0f) ? 0.40f : 0.08f;
+                        const float tau_y = 0.08f;
+                        anchor_x_ += (reticle_x_ - anchor_x_) * (1.0f - std::exp(-step_dt / tau_x));
+                        anchor_y_ += (reticle_y_ - anchor_y_) * (1.0f - std::exp(-step_dt / tau_y));
+                    } else if (cam_dt_ >= 0.060f) {
+                        /* Camera seq stalled (e.g. freeze-pause banner or stagger): drain gently via floor. */
+                        const float step_dt = std::clamp(cam_dt_, 0.004f, 0.100f);
+                        cam_dt_ = 0.0f;
+                        const float r = std::hypot(aim_x_, aim_y_);
+                        if (r >= cfg_.chase_stop_px) {
+                            const float step = cfg_.chase_floor_drain * step_dt;
+                            if (step >= r) {
+                                aim_x_ = 0.0f;
+                                aim_y_ = 0.0f;
+                            } else {
+                                const float scale = (r - step) / r;
+                                aim_x_ *= scale;
+                                aim_y_ *= scale;
+                            }
+                            if (std::hypot(aim_x_, aim_y_) < cfg_.chase_stop_px) {
+                                aim_x_ = 0.0f;
+                                aim_y_ = 0.0f;
+                            }
+                        }
+                    }
+                }
+            } else {
+                /* Fallback timer drain when live CLockSightManager telemetry is unavailable. */
+                const float r = std::hypot(aim_x_, aim_y_);
+                if (r >= cfg_.chase_stop_px) {
+                    const float dx_norm = (static_cast<float>(st.x) - 127.5f) / 127.5f;
+                    const float dy_norm = (static_cast<float>(st.y) - 127.5f) / 127.5f;
+                    const float deflect = std::min(1.0f, std::hypot(dx_norm, dy_norm));
+                    const float dz = std::clamp(cfg_.deadzone, 0.0f, 0.50f);
+                    const float eff = std::clamp((deflect - dz) / std::max(0.05f, 1.0f - dz), 0.0f, 1.0f);
+                    const float rate_scale = 0.22f + 0.78f * eff;
+
+                    const float step_x = (aim_x_ / r) * cfg_.chase_drain_x * rate_scale * dt;
+                    const float step_y = (aim_y_ / r) * cfg_.chase_drain_y * rate_scale * dt;
+
+                    if (std::fabs(step_x) >= std::fabs(aim_x_)) aim_x_ = 0.0f;
+                    else aim_x_ -= step_x;
+
+                    if (std::fabs(step_y) >= std::fabs(aim_y_)) aim_y_ = 0.0f;
+                    else aim_y_ -= step_y;
+
+                    if (std::hypot(aim_x_, aim_y_) < cfg_.chase_stop_px) {
+                        aim_x_ = 0.0f;
+                        aim_y_ = 0.0f;
+                    }
+                }
+            }
+        } else {
+            const bool keep_micro = (!stick_active_ && last_chase_input_us_ != 0 &&
+                                     now >= last_chase_input_us_ &&
+                                     (now - last_chase_input_us_) < kMicroAccumHoldUs);
+            if (!keep_micro) {
+                aim_x_ = 0.0f;
+                aim_y_ = 0.0f;
+            }
+            if (has_cam) {
+                /* At rest: glue Chase Reticle anchor directly onto ACV's live targeting reticle
+                 * so shoulder switches, strafing, and vertical pitch shifts stay 100% synced. */
+                cam_valid_      = true;
+                prev_cam_yaw_   = cam.yaw_deg;
+                prev_cam_pitch_ = cam.pitch_deg;
+                prev_cam_seq_   = cam.seq;
+                cam_dt_         = 0.0f;
+                anchor_x_       = reticle_x_;
+                anchor_y_       = reticle_y_;
+            }
+            if (stick_active_) {
+                stick_active_ = false;
+                if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+            }
+        }
+        return 0u;
+    }
+
+    /* Fixed Direct Stick mode: short leaky velocity integrator prevents empty sub-frame
+     * polls from slamming stick to 128 mid-stroke while preserving instant hand-stop feel. */
+    const int dx = accum_dx_;
+    const int dy = accum_dy_;
+    accum_dx_ = 0;
+    accum_dy_ = 0;
+
+    const float decay = std::exp(-dt / kDirectDecayTauSec);
+    vel_x_ *= decay;
+    vel_y_ *= decay;
+    if (dx != 0 || dy != 0) {
+        const float inst_x = static_cast<float>(dx) / dt;
+        const float inst_y = static_cast<float>(dy) / dt;
+        /* Blend aggressively toward new stroke; snap immediately on direction reversal. */
+        vel_x_ = (vel_x_ * inst_x < 0.0f) ? inst_x : (vel_x_ * 0.35f + inst_x * 0.65f);
+        vel_y_ = (vel_y_ * inst_y < 0.0f) ? inst_y : (vel_y_ * 0.35f + inst_y * 0.65f);
+    }
+
+    const float speed = std::hypot(vel_x_, vel_y_);
+    if (speed < kDirectStopCps) {
+        vel_x_ = 0.0f;
+        vel_y_ = 0.0f;
+        if (stick_active_) {
+            stick_active_ = false;
+            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        }
+    } else {
+        const float sens = std::clamp(cfg_.sensitivity, 25, 300) / 100.0f;
+        const float ymul = std::clamp(cfg_.y_scale, 50, 200) / 100.0f;
+        const float sx = vel_x_ * sens * cfg_.base_gain;
+        const float sy = vel_y_ * sens * cfg_.base_gain * ymul * (cfg_.invert_y ? -1.0f : 1.0f);
+        const StickBytePair st = map_vector_to_stick(sx, sy, std::hypot(sx, sy), cfg_.deadzone, cfg_.gamma);
+        if (st.active) {
+            if (ops_.set_stick) ops_.set_stick(1, st.x, st.y, 4);
+            stick_active_ = true;
+        } else if (stick_active_) {
+            stick_active_ = false;
+            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        }
+    }
+    return 0u;
+}
+
+/* ===========================================================================
+ * Procedural 32x32 ACV Orange Chevron / Caret hardware cursor generator
+ * =========================================================================*/
+namespace {
+
+float seg_dist(float px, float py, float ax, float ay, float bx, float by)
+{
+    const float vx = bx - ax, vy = by - ay;
+    const float wx = px - ax, wy = py - ay;
+    const float denom = vx * vx + vy * vy;
+    const float t = (denom > 1e-6f) ? std::clamp((wx * vx + wy * vy) / denom, 0.0f, 1.0f) : 0.0f;
+    return std::hypot(px - (ax + t * vx), py - (ay + t * vy));
+}
+
+bool point_in_tri(float px, float py,
+                  float ax, float ay, float bx, float by, float cx, float cy)
+{
+    const float d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+    const float d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+    const float d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+    const bool has_neg = (d1 < 0.0f) || (d2 < 0.0f) || (d3 < 0.0f);
+    const bool has_pos = (d1 > 0.0f) || (d2 > 0.0f) || (d3 > 0.0f);
+    return !(has_neg && has_pos);
+}
+
+float tri_sdf(float px, float py,
+              float ax, float ay, float bx, float by, float cx, float cy)
+{
+    const float d = std::min(seg_dist(px, py, ax, ay, bx, by),
+                    std::min(seg_dist(px, py, bx, by, cx, cy),
+                             seg_dist(px, py, cx, cy, ax, ay)));
+    return point_in_tri(px, py, ax, ay, bx, by, cx, cy) ? -d : d;
+}
+
+} // namespace
+
+void generate_chevron_cursor_rgba(uint8_t* out_rgba, int size)
+{
+    if (!out_rgba || size <= 0) return;
+    const float s = static_cast<float>(size) / 32.0f;
+    /* Crisp faceted ACV notched chevron/caret pointing to hotspot (2, 2). */
+    const float ax = 2.0f * s,  ay = 2.0f * s;
+    const float bx = 24.0f * s, by = 9.5f * s;
+    const float cx = 12.0f * s, cy = 12.0f * s;
+    const float dx = 9.5f * s,  dy = 24.0f * s;
+    const float rim_w = 1.45f * s;
+
+    for (int y = 0; y < size; y++) {
+        for (int x = 0; x < size; x++) {
+            float acc_r = 0.0f, acc_g = 0.0f, acc_b = 0.0f, acc_a = 0.0f;
+            for (int sy = 0; sy < 4; sy++) {
+                for (int sx = 0; sx < 4; sx++) {
+                    const float px = static_cast<float>(x) + (static_cast<float>(sx) + 0.5f) * 0.25f;
+                    const float py = static_cast<float>(y) + (static_cast<float>(sy) + 0.5f) * 0.25f;
+                    const float d_up = tri_sdf(px, py, ax, ay, bx, by, cx, cy);
+                    const float d_lo = tri_sdf(px, py, ax, ay, cx, cy, dx, dy);
+                    const float d = std::min(d_up, d_lo);
+                    if (d <= 0.0f) {
+                        /* Faceted ACV orange gradient: brighter amber on top wing, deeper fiery
+                         * orange on bottom wing, subtle warm highlight near leading tip. */
+                        const float tip_t = std::clamp(std::hypot(px - ax, py - ay) / (22.0f * s), 0.0f, 1.0f);
+                        const bool upper = (d_up <= d_lo);
+                        float r = upper ? (255.0f - 10.0f * tip_t) : (238.0f - 28.0f * tip_t);
+                        float g = upper ? (174.0f - 66.0f * tip_t) : (106.0f - 36.0f * tip_t);
+                        float b = upper ? (74.0f  - 44.0f * tip_t) : (32.0f  - 16.0f * tip_t);
+                        /* Subtle inner specular ridge along leading edge */
+                        const float spine = seg_dist(px, py, ax, ay, cx, cy);
+                        if (spine < 0.85f * s) {
+                            const float sp = 1.0f - spine / (0.85f * s);
+                            r = std::min(255.0f, r + 40.0f * sp);
+                            g = std::min(255.0f, g + 58.0f * sp);
+                            b = std::min(255.0f, b + 52.0f * sp);
+                        }
+                        acc_r += r; acc_g += g; acc_b += b; acc_a += 1.0f;
+                    } else if (d <= rim_w) {
+                        /* Dark gunmetal outline for crisp contrast over bright cyan & white UI. */
+                        acc_r += 10.0f; acc_g += 13.0f; acc_b += 18.0f; acc_a += 1.0f;
+                    }
+                }
+            }
+            uint8_t* dst = &out_rgba[(static_cast<size_t>(y) * static_cast<size_t>(size) + static_cast<size_t>(x)) * 4u];
+            if (acc_a > 0.0f) {
+                dst[0] = static_cast<uint8_t>(std::clamp(std::lround(acc_r / acc_a), 0l, 255l));
+                dst[1] = static_cast<uint8_t>(std::clamp(std::lround(acc_g / acc_a), 0l, 255l));
+                dst[2] = static_cast<uint8_t>(std::clamp(std::lround(acc_b / acc_a), 0l, 255l));
+                dst[3] = static_cast<uint8_t>(std::clamp(std::lround((acc_a / 16.0f) * 255.0f), 0l, 255l));
+            } else {
+                dst[0] = dst[1] = dst[2] = dst[3] = 0u;
+            }
+        }
+    }
+}
+
+/* ===========================================================================
+ * Live runtime singleton (skipped in standalone unit test builds)
+ * =========================================================================*/
+#ifndef ACV_INPUT_UNIT_TEST
+
+namespace {
+
+std::mutex g_input_mtx;
+InputController* g_input = nullptr;
+
+uint64_t host_now_us()
+{
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+int host_no_user_input()
+{
+    const char* e = std::getenv("PS3_NO_USER_INPUT");
+    return (e && e[0] && e[0] != '0') ? 1 : 0;
+}
+
+int host_set_relative_mouse(void* hwnd, int on)
+{
+#ifndef _WIN32
+    (void)hwnd;
+    int rc = SDL_SetRelativeMouseMode(on ? SDL_TRUE : SDL_FALSE);
+    if (rc != 0) {
+        static int s_warned = 0;
+        if (!s_warned++) {
+            std::fprintf(stderr, "[ACV-Input] SDL_SetRelativeMouseMode(%d) failed: %s\n", on, SDL_GetError());
+        }
+    }
+    return rc;
+#else
+    if (on) {
+        if (!hwnd) return -1;
+        RECT rc{};
+        if (!GetClientRect(static_cast<HWND>(hwnd), &rc)) return -1;
+        POINT tl{ rc.left, rc.top };
+        POINT br{ rc.right, rc.bottom };
+        ClientToScreen(static_cast<HWND>(hwnd), &tl);
+        ClientToScreen(static_cast<HWND>(hwnd), &br);
+        RECT clip{ tl.x, tl.y, br.x, br.y };
+        ClipCursor(&clip);
+        SetCursorPos((tl.x + br.x) / 2, (tl.y + br.y) / 2);
+        while (ShowCursor(FALSE) >= 0) {}
+        return 0;
+    } else {
+        ClipCursor(NULL);
+        while (ShowCursor(TRUE) < 0) {}
+        return 0;
+    }
+#endif
+}
+
+int host_set_drag_capture(void* hwnd, int on)
+{
+#ifndef _WIN32
+    (void)hwnd;
+    return SDL_CaptureMouse(on ? SDL_TRUE : SDL_FALSE);
+#else
+    if (on) {
+        if (!hwnd) return -1;
+        SetCapture(static_cast<HWND>(hwnd));
+        return 0;
+    }
+    if (hwnd && GetCapture() == static_cast<HWND>(hwnd)) {
+        ReleaseCapture();
+    }
+    return 0;
+#endif
+}
+
+bool host_query_window_size(void* hwnd, unsigned* out_w, unsigned* out_h)
+{
+    if (!hwnd || !out_w || !out_h) return false;
+#ifndef _WIN32
+    int w = 0, h = 0;
+    SDL_GetWindowSize(static_cast<SDL_Window*>(hwnd), &w, &h);
+    if (w <= 0 || h <= 0) return false;
+    *out_w = static_cast<unsigned>(w);
+    *out_h = static_cast<unsigned>(h);
+    return true;
+#else
+    RECT rc{};
+    if (!GetClientRect(static_cast<HWND>(hwnd), &rc)) return false;
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return false;
+    *out_w = static_cast<unsigned>(w);
+    *out_h = static_cast<unsigned>(h);
+    return true;
+#endif
+}
+
+bool poll_physical_gamepad_activity(GlyphScheme* out_scheme)
+{
+    static std::atomic<uint64_t> s_last_check_us{0};
+    const uint64_t t = host_now_us();
+    uint64_t prev = s_last_check_us.load(std::memory_order_relaxed);
+    if (prev != 0 && t >= prev && (t - prev) < 50000ull) {
+        return false;
+    }
+    if (!s_last_check_us.compare_exchange_strong(prev, t, std::memory_order_acq_rel)) {
+        return false;
+    }
+
+    char buf[64]{};
+    if (cellPad_host_controllers(buf, static_cast<int>(sizeof(buf))) <= 0) {
+        return false;
+    }
+#ifndef _WIN32
+    bool active = false;
+    GlyphScheme detected = GlyphScheme::PlayStation;
+    SDL_LockJoysticks();
+    const int njoy = SDL_NumJoysticks();
+    for (int i = 0; i < njoy && !active; i++) {
+        if (!SDL_IsGameController(i)) continue;
+        const SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(i);
+        if (jid < 0) continue;
+        SDL_GameController* gc = SDL_GameControllerFromInstanceID(jid);
+        if (!gc) continue;
+        for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX; b++) {
+            if (SDL_GameControllerGetButton(gc, static_cast<SDL_GameControllerButton>(b))) {
+                active = true;
+                break;
+            }
+        }
+        if (!active) {
+            for (int a = 0; a < SDL_CONTROLLER_AXIS_MAX; a++) {
+                const int v = SDL_GameControllerGetAxis(gc, static_cast<SDL_GameControllerAxis>(a));
+                if (v > 10000 || v < -10000) {
+                    active = true;
+                    break;
+                }
+            }
+        }
+        if (active) {
+            const char* cname = SDL_GameControllerName(gc);
+            if (!cname || !cname[0]) {
+                SDL_Joystick* js = SDL_GameControllerGetJoystick(gc);
+                cname = js ? SDL_JoystickName(js) : nullptr;
+            }
+            detected = glyph_scheme_from_controller_name(cname);
+        }
+    }
+    SDL_UnlockJoysticks();
+    if (active && out_scheme) *out_scheme = detected;
+    return active;
+#else
+    struct XInputGamepad {
+        WORD  wButtons;
+        BYTE  bLeftTrigger;
+        BYTE  bRightTrigger;
+        SHORT sThumbLX;
+        SHORT sThumbLY;
+        SHORT sThumbRX;
+        SHORT sThumbRY;
+    };
+    struct XInputState {
+        DWORD         dwPacketNumber;
+        XInputGamepad Gamepad;
+    };
+    using FnXInputGetState = DWORD (WINAPI*)(DWORD, XInputState*);
+    static FnXInputGetState s_xinput_get_state = []() -> FnXInputGetState {
+        const char* dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
+        for (const char* name : dlls) {
+            HMODULE mod = GetModuleHandleA(name);
+            if (!mod) mod = LoadLibraryA(name);
+            if (mod) {
+                auto fn = reinterpret_cast<FnXInputGetState>(GetProcAddress(mod, "XInputGetState"));
+                if (fn) return fn;
+            }
+        }
+        return nullptr;
+    }();
+    if (!s_xinput_get_state) return false;
+    for (DWORD u = 0; u < 4; u++) {
+        XInputState xs{};
+        if (s_xinput_get_state(u, &xs) != ERROR_SUCCESS) continue;
+        if (xs.Gamepad.wButtons != 0 ||
+            xs.Gamepad.bLeftTrigger > 60 || xs.Gamepad.bRightTrigger > 60 ||
+            xs.Gamepad.sThumbLX > 10000 || xs.Gamepad.sThumbLX < -10000 ||
+            xs.Gamepad.sThumbLY > 10000 || xs.Gamepad.sThumbLY < -10000 ||
+            xs.Gamepad.sThumbRX > 10000 || xs.Gamepad.sThumbRX < -10000 ||
+            xs.Gamepad.sThumbRY > 10000 || xs.Gamepad.sThumbRY < -10000) {
+            if (out_scheme) *out_scheme = GlyphScheme::Xbox360;
+            return true;
+        }
+    }
+    return false;
+#endif
+}
+
+unsigned acv_pad_title_hook_cb()
+{
+    unsigned bits = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_input_mtx);
+        bits = g_input ? g_input->poll_pad_hook() : 0u;
+    }
+    GlyphScheme pad_scheme = GlyphScheme::PlayStation;
+    if (!host_no_user_input() && poll_physical_gamepad_activity(&pad_scheme)) {
+        glyphs_notify_gamepad_activity(pad_scheme);
+    }
+    glyphs_tick(cellPad_host_keys_out() != 0);
+    return bits;
+}
+
+MouseLookConfig make_mouselook_cfg(const LauncherConfig& cfg)
+{
+    MouseLookConfig mc{};
+    mc.enabled          = cfg.kbm_enabled;
+    mc.mouse_look       = cfg.mouse_look;
+    mc.chase_reticle    = (cfg.mouse_aim_mode == MouseAimMode::ChaseReticle);
+    mc.mouse_menus      = cfg.mouse_menus;
+    mc.sensitivity      = cfg.mouse_sensitivity;
+    mc.y_scale          = cfg.mouse_y_scale;
+    mc.chase_elasticity = cfg.chase_elasticity;
+    mc.invert_y         = cfg.mouse_invert_y;
+    mc.deadzone         = std::clamp(cfg.mouse_deadzone, 15, 45) / 100.0f;
+    mc.gamma            = std::clamp(cfg.mouse_gamma, 40, 100) / 100.0f;
+    return mc;
+}
+
+bool host_query_lock_sight(CameraSightSample* out)
+{
+    if (!out) return false;
+    const LockSightState ls = ui_get_lock_sight_state();
+    out->active     = ls.active;
+    out->scan_mode  = ls.scan_mode;
+    out->screen_x   = ls.screen_x;
+    out->screen_y   = ls.screen_y;
+    out->px_per_deg = ls.px_per_deg;
+    out->pitch_deg  = ls.pitch_deg;
+    out->yaw_deg    = ls.yaw_deg;
+    out->seq        = ls.seq;
+    return ls.active;
+}
+
+void ensure_input_locked()
+{
+    if (!g_input) {
+        InputHostOps ops{};
+        ops.set_host_hold        = cellPad_set_host_hold;
+        ops.set_mouse_buttons    = cellPad_host_mouse_buttons;
+        ops.send_mouse_wheel     = cellPad_host_mouse_wheel;
+        ops.set_stick            = cellPad_host_stick;
+        ops.keys_out             = cellPad_host_keys_out;
+        ops.no_user_input        = host_no_user_input;
+        ops.set_relative_mouse   = host_set_relative_mouse;
+        ops.set_drag_capture     = host_set_drag_capture;
+        ops.now_us               = host_now_us;
+        ops.ui_menu_active       = ui_mouse_is_active;
+        ops.ui_menu_viewport     = ui_mouse_update_viewport;
+        ops.ui_menu_move         = ui_mouse_on_move;
+        ops.ui_menu_lclick       = ui_mouse_on_lclick;
+        ops.ui_menu_lbutton_up   = ui_mouse_on_lbutton_up;
+        ops.ui_menu_rclick       = ui_mouse_on_rclick;
+        ops.ui_menu_wheel        = ui_mouse_on_wheel;
+        ops.ui_menu_poll_pad     = ui_mouse_poll_pad_bits;
+        ops.ui_menu_reset_pulses = ui_mouse_reset_pulses;
+        ops.query_window_size    = host_query_window_size;
+        ops.query_lock_sight     = host_query_lock_sight;
+        g_input = new InputController(ops);
+        g_pad_title_hook = acv_pad_title_hook_cb;
+    }
+}
+
+} // namespace
+
+GlyphMode to_glyph_mode(ButtonGlyphMode m)
+{
+    if (m == ButtonGlyphMode::Kbm) return GlyphMode::Kbm;
+    if (m == ButtonGlyphMode::PlayStation) return GlyphMode::PlayStation;
+    if (m == ButtonGlyphMode::Xbox360) return GlyphMode::Xbox360;
+    if (m == ButtonGlyphMode::SteamDeck) return GlyphMode::SteamDeck;
+    return GlyphMode::Auto;
+}
+
+void input_init(const LauncherConfig& cfg)
+{
+    std::lock_guard<std::mutex> lk(g_input_mtx);
+    ensure_input_locked();
+    ui_mouse_set_enabled(cfg.kbm_enabled && cfg.mouse_menus);
+    glyphs_set_kbm_enabled(cfg.kbm_enabled);
+    glyphs_set_mode(to_glyph_mode(cfg.button_glyphs));
+    g_input->set_config(make_mouselook_cfg(cfg));
+}
+
+void input_apply_config(const LauncherConfig& cfg)
+{
+    std::lock_guard<std::mutex> lk(g_input_mtx);
+    ensure_input_locked();
+    ui_mouse_set_enabled(cfg.kbm_enabled && cfg.mouse_menus);
+    glyphs_set_kbm_enabled(cfg.kbm_enabled);
+    glyphs_set_mode(to_glyph_mode(cfg.button_glyphs));
+    g_input->set_config(make_mouselook_cfg(cfg));
+}
+
+void input_set_overlay_visible(bool visible, void* hwnd)
+{
+    std::lock_guard<std::mutex> lk(g_input_mtx);
+    ensure_input_locked();
+    g_input->set_overlay_visible(visible, hwnd);
+}
+
+bool input_is_mouse_captured()
+{
+    std::lock_guard<std::mutex> lk(g_input_mtx);
+    return g_input ? g_input->mouse_captured() : false;
+}
+
+AimReticleState input_get_aim_reticle()
+{
+    std::lock_guard<std::mutex> lk(g_input_mtx);
+    return g_input ? g_input->aim_reticle() : AimReticleState{};
+}
+
+int input_handle_window_msg(void* hwnd, unsigned msg, unsigned long long wp, long long lp)
+{
+    bool notify_kbm = false;
+    int rc = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_input_mtx);
+        ensure_input_locked();
+        if (!g_input->overlay_visible() && !host_no_user_input()) {
+            if (msg == kMsgKeyDown || msg == kMsgLButtonDown || msg == kMsgRButtonDown ||
+                msg == kMsgMButtonDown || msg == kMsgMouseWheel || msg == kMsgRsxMouseMotion) {
+                notify_kbm = true;
+            }
+        }
+        rc = g_input->handle_window_msg(hwnd, msg, wp, lp);
+    }
+    if (notify_kbm) {
+        glyphs_notify_kbm_activity();
+    }
+    return rc;
+}
+
+bool input_query_window_size(void* hwnd, unsigned* out_w, unsigned* out_h)
+{
+    return host_query_window_size(hwnd, out_w, out_h);
+}
+
+int input_apply_custom_cursor(void* /*hwnd*/, unsigned msg, long long lp, long long* result)
+{
+    if (host_no_user_input()) return 0;
+#ifndef _WIN32
+    (void)msg;
+    (void)lp;
+    (void)result;
+    static SDL_Cursor* s_cursor = nullptr;
+    static bool s_tried = false;
+    if (!s_tried) {
+        s_tried = true;
+        uint8_t rgba[32 * 32 * 4];
+        generate_chevron_cursor_rgba(rgba, 32);
+        SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormatFrom(
+            rgba, 32, 32, 32, 32 * 4, SDL_PIXELFORMAT_ABGR8888);
+        if (surf) {
+            s_cursor = SDL_CreateColorCursor(surf, 2, 2);
+            SDL_FreeSurface(surf);
+            if (s_cursor) {
+                SDL_SetCursor(s_cursor);
+                std::atexit([]() {
+                    if (s_cursor && (SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) {
+                        SDL_FreeCursor(s_cursor);
+                    }
+                    s_cursor = nullptr;
+                });
+            }
+        }
+    }
+    return 0;
+#else
+    static HCURSOR s_hcur = nullptr;
+    static bool s_tried = false;
+    if (!s_tried) {
+        s_tried = true;
+        uint8_t rgba[32 * 32 * 4];
+        generate_chevron_cursor_rgba(rgba, 32);
+        BITMAPV5HEADER bi{};
+        bi.bV5Size        = sizeof(bi);
+        bi.bV5Width       = 32;
+        bi.bV5Height      = -32; /* top-down DIB */
+        bi.bV5Planes      = 1;
+        bi.bV5BitCount    = 32;
+        bi.bV5Compression = BI_BITFIELDS;
+        bi.bV5RedMask     = 0x00FF0000u;
+        bi.bV5GreenMask   = 0x0000FF00u;
+        bi.bV5BlueMask    = 0x000000FFu;
+        bi.bV5AlphaMask   = 0xFF000000u;
+        void* bits = nullptr;
+        HDC hdc = GetDC(NULL);
+        HBITMAP hcolor = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi),
+                                          DIB_RGB_COLORS, &bits, NULL, 0);
+        if (hdc) ReleaseDC(NULL, hdc);
+        if (hcolor && bits) {
+            uint8_t* dst = static_cast<uint8_t*>(bits);
+            for (int i = 0; i < 32 * 32; i++) {
+                dst[i * 4 + 0] = rgba[i * 4 + 2]; /* B */
+                dst[i * 4 + 1] = rgba[i * 4 + 1]; /* G */
+                dst[i * 4 + 2] = rgba[i * 4 + 0]; /* R */
+                dst[i * 4 + 3] = rgba[i * 4 + 3]; /* A */
+            }
+            uint8_t mask_bits[32 * 4]{};
+            HBITMAP hmask = CreateBitmap(32, 32, 1, 1, mask_bits);
+            if (hmask) {
+                ICONINFO ii{};
+                ii.fIcon    = FALSE;
+                ii.xHotspot = 2;
+                ii.yHotspot = 2;
+                ii.hbmMask  = hmask;
+                ii.hbmColor = hcolor;
+                s_hcur = reinterpret_cast<HCURSOR>(CreateIconIndirect(&ii));
+                DeleteObject(hmask);
+            }
+        }
+        if (hcolor) DeleteObject(hcolor);
+        if (s_hcur) {
+            SetCursor(s_hcur);
+            std::atexit([]() {
+                if (s_hcur) {
+                    DestroyCursor(s_hcur);
+                    s_hcur = nullptr;
+                }
+            });
+        }
+    }
+    if (msg == 0x0020u /* WM_SETCURSOR */ && (lp & 0xFFFFLL) == 1 /* HTCLIENT */ && s_hcur) {
+        if (!input_is_mouse_captured()) {
+            SetCursor(s_hcur);
+            if (result) *result = 1;
+            return 1;
+        }
+    }
+    return 0;
+#endif
+}
+
+#endif /* ACV_INPUT_UNIT_TEST */
+
+} // namespace acv

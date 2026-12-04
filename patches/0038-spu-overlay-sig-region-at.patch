@@ -1,0 +1,33 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 4d66ec4d..70832bd8 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2663,12 +2663,28 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
+         s_ovl_src[s_ovl_src_count].image_id = image_id;
+         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
+         s_ovl_src[s_ovl_src_count].has_sig = 1;
++        s_ovl_src[s_ovl_src_count].span = 0;
++        s_ovl_src[s_ovl_src_count].req_lsa = 0;
+         s_ovl_src_count++;
+         s_ovl_has_sig_any = 1;
+         g_spu_ovl_note = 1;
+     }
+ }
+ 
++/* Bounded content-signature variant for heap-copied streamed code (e.g. FMOD's
++ * MultiStream MP3 SPU decoder): installs into resident_code[slot] when the
++ * signature matches at `lsa`, bypassing spu_live_code while resident and
++ * evicting cleanly if unrelated DMA traffic overwrites `[lsa, lsa+span)`. */
++void spu_overlay_register_sig_region_at(const uint8_t sig[16], uint32_t lsa, uint32_t span, int image_id)
++{
++    if (!sig || !span || lsa > SPU_LS_SIZE || span > SPU_LS_SIZE - lsa ||
++        s_ovl_src_count >= SPU_OVL_SRC_MAX)
++        return;
++    spu_overlay_register_sig(sig, image_id);
++    s_ovl_src[s_ovl_src_count - 1].span = span;
++    s_ovl_src[s_ovl_src_count - 1].req_lsa = lsa;
++}
++
+ /* Called from the MFC GET path after the copy: ls points at the JUST-COPIED
+  * bytes. EA match first (exact, cheap), then content signature for sizeable
+  * chunks (overlay bodies are >= 0x500 bytes). */

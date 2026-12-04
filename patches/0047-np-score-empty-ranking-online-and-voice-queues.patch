@@ -1,0 +1,1048 @@
+diff --git a/libs/audio/cellVoice.c b/libs/audio/cellVoice.c
+index 8a2d6e53..8f93e9e8 100644
+--- a/libs/audio/cellVoice.c
++++ b/libs/audio/cellVoice.c
+@@ -10,11 +10,36 @@
+ #include <string.h>
+ #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
+ 
+-/* Internal state */
++#ifdef _WIN32
++#  define WIN32_LEAN_AND_MEAN
++#  include <windows.h>
++static SRWLOCK s_voice_lock = SRWLOCK_INIT;
++#  define VOICE_LOCK()   AcquireSRWLockExclusive(&s_voice_lock)
++#  define VOICE_UNLOCK() ReleaseSRWLockExclusive(&s_voice_lock)
++#else
++#  include <pthread.h>
++static pthread_mutex_t s_voice_lock = PTHREAD_MUTEX_INITIALIZER;
++#  define VOICE_LOCK()   pthread_mutex_lock(&s_voice_lock)
++#  define VOICE_UNLOCK() pthread_mutex_unlock(&s_voice_lock)
++#endif
++
++extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
++extern uint32_t sys_event_find_queue_by_key(uint64_t key);
++
++/* Internal state (guarded by s_voice_lock) */
+ 
+ static int s_initialized = 0;
+ static int s_started = 0;
+ 
++#define CELL_VOICE_MAX_NOTIFY_EVENT_QUEUES 8
++typedef struct {
++    u64 key;
++    u64 source;
++} VoiceNotifyEntry;
++static VoiceNotifyEntry s_voice_notify[CELL_VOICE_MAX_NOTIFY_EVENT_QUEUES];
++static int              s_voice_notify_count = 0;
++static uint64_t         s_voice_next_key = 0x8000564F00000001ull; /* distinct 'VO' namespace */
++
+ typedef struct {
+     int in_use;
+     CellVoicePortParam param;
+@@ -28,137 +53,276 @@ s32 cellVoiceInit(const CellVoiceInitParam* param)
+ {
+     (void)param;
+     printf("[cellVoice] Init()\n");
+-    if (s_initialized)
++    VOICE_LOCK();
++    if (s_initialized) {
++        VOICE_UNLOCK();
+         return (s32)CELL_VOICE_ERROR_ALREADY_INITIALIZED;
++    }
+     memset(s_ports, 0, sizeof(s_ports));
++    memset(s_voice_notify, 0, sizeof(s_voice_notify));
++    s_voice_notify_count = 0;
+     s_initialized = 1;
+     s_started = 0;
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceEnd(void)
+ {
+     printf("[cellVoice] End()\n");
++    VOICE_LOCK();
++    memset(s_ports, 0, sizeof(s_ports));
++    memset(s_voice_notify, 0, sizeof(s_voice_notify));
++    s_voice_notify_count = 0;
+     s_initialized = 0;
+     s_started = 0;
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceCreatePort(const CellVoicePortParam* param, CellVoicePortId* portId)
+ {
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
+-    if (!param || !portId) return (s32)CELL_VOICE_ERROR_INVALID_ARGUMENT;
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    if (!param || !portId) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_INVALID_ARGUMENT; }
+ 
+     for (int i = 0; i < CELL_VOICE_PORT_MAX; i++) {
+         if (!s_ports[i].in_use) {
+             s_ports[i].in_use = 1;
+             s_ports[i].param = *GUEST_PTR(param, const CellVoicePortParam*);
+             vm_write32((u32)(uintptr_t)portId, (u32)i);
++            VOICE_UNLOCK();
+             return CELL_OK;
+         }
+     }
++    VOICE_UNLOCK();
+     return (s32)CELL_VOICE_ERROR_OUT_OF_MEMORY;
+ }
+ 
+ s32 cellVoiceDeletePort(CellVoicePortId portId)
+ {
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
+-    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use)
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use) {
++        VOICE_UNLOCK();
+         return (s32)CELL_VOICE_ERROR_PORT_NOT_FOUND;
++    }
+     s_ports[portId].in_use = 0;
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceConnectIPortToOPort(CellVoicePortId inPortId, CellVoicePortId outPortId)
+ {
+     (void)inPortId; (void)outPortId;
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceDisconnectIPortFromOPort(CellVoicePortId inPortId, CellVoicePortId outPortId)
+ {
+     (void)inPortId; (void)outPortId;
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceStart(void)
+ {
+     printf("[cellVoice] Start()\n");
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
+     s_started = 1;
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceStop(void)
+ {
+     printf("[cellVoice] Stop()\n");
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
+     s_started = 0;
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceSetNotifyEventType(u32 eventType, u32 enableFlag)
+ {
+     (void)eventType; (void)enableFlag;
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
++/* Create a real LV2 event queue so guest voice threads blocking in
++ * sys_event_queue_receive(id) sleep cleanly instead of spinning on CELL_ESRCH. */
++s32 cellVoiceCreateNotifyEventQueue(u32* id, u64* key)
++{
++    uint32_t id_ea  = (uint32_t)(uintptr_t)id;
++    uint32_t key_ea = (uint32_t)(uintptr_t)key;
++
++    VOICE_LOCK();
++    if (!s_initialized) {
++        VOICE_UNLOCK();
++        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    }
++    if (!id_ea || !key_ea || (u64)id_ea + 4ULL > 0x100000000ULL || (u64)key_ea + 8ULL > 0x100000000ULL) {
++        VOICE_UNLOCK();
++        return (s32)CELL_VOICE_ERROR_INVALID_ARGUMENT;
++    }
++    uint64_t k = s_voice_next_key++;
++    VOICE_UNLOCK();
++
++    uint32_t qid = sys_event_queue_create_direct(k, 8);
++    if (!qid) return (s32)CELL_VOICE_ERROR_EVENT_QUEUE;
++
++    VOICE_LOCK();
++    if (!s_initialized) {
++        VOICE_UNLOCK();
++        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    }
++    vm_write32(id_ea, qid);
++    vm_write64(key_ea, k);
++    VOICE_UNLOCK();
++    printf("[cellVoice] CreateNotifyEventQueue -> id=%u key=0x%llX\n",
++           qid, (unsigned long long)k);
++    return CELL_OK;
++}
++
++s32 cellVoiceSetNotifyEventQueue(u64 key, u64 source)
++{
++    VOICE_LOCK();
++    if (!s_initialized) {
++        VOICE_UNLOCK();
++        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    }
++    VOICE_UNLOCK();
++
++    if (!key || !sys_event_find_queue_by_key(key))
++        return (s32)CELL_VOICE_ERROR_EVENT_QUEUE;
++
++    VOICE_LOCK();
++    if (!s_initialized) {
++        VOICE_UNLOCK();
++        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    }
++    if (s_voice_notify_count >= CELL_VOICE_MAX_NOTIFY_EVENT_QUEUES) {
++        VOICE_UNLOCK();
++        return (s32)CELL_VOICE_ERROR_OUT_OF_MEMORY;
++    }
++    /* Preserve source registrations in FIFO order (including repeated keys). */
++    s_voice_notify[s_voice_notify_count].key = key;
++    s_voice_notify[s_voice_notify_count].source = source;
++    s_voice_notify_count++;
++    VOICE_UNLOCK();
++    printf("[cellVoice] SetNotifyEventQueue(key=0x%llX, source=0x%llX)\n",
++           (unsigned long long)key, (unsigned long long)source);
++    return CELL_OK;
++}
++
++s32 cellVoiceRemoveNotifyEventQueue(u64 key)
++{
++    VOICE_LOCK();
++    if (!s_initialized) {
++        VOICE_UNLOCK();
++        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    }
++    int found = 0;
++    for (int i = 0; i < s_voice_notify_count; ) {
++        if (s_voice_notify[i].key == key) {
++            found = 1;
++            for (int j = i + 1; j < s_voice_notify_count; j++)
++                s_voice_notify[j - 1] = s_voice_notify[j];
++            s_voice_notify_count--;
++            memset(&s_voice_notify[s_voice_notify_count], 0, sizeof(VoiceNotifyEntry));
++        } else {
++            i++;
++        }
++    }
++    VOICE_UNLOCK();
++    return found ? CELL_OK : (s32)CELL_VOICE_ERROR_EVENT_QUEUE;
++}
++
+ s32 cellVoiceSetMuteFlag(CellVoicePortId portId, u32 muteFlag)
+ {
+     (void)muteFlag;
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
+-    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use)
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use) {
++        VOICE_UNLOCK();
+         return (s32)CELL_VOICE_ERROR_PORT_NOT_FOUND;
++    }
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceSetVolume(CellVoicePortId portId, float volume)
+ {
+     (void)volume;
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
+-    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use)
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use) {
++        VOICE_UNLOCK();
+         return (s32)CELL_VOICE_ERROR_PORT_NOT_FOUND;
++    }
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceGetPortInfo(CellVoicePortId portId, CellVoicePortParam* param)
+ {
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
+-    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use)
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use) {
++        VOICE_UNLOCK();
+         return (s32)CELL_VOICE_ERROR_PORT_NOT_FOUND;
+-    if (!param) return (s32)CELL_VOICE_ERROR_INVALID_ARGUMENT;
++    }
++    if (!param) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_INVALID_ARGUMENT; }
+     *GUEST_PTR(param, CellVoicePortParam*) = s_ports[portId].param;
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceWriteToIPort(CellVoicePortId portId, const void* data, u32* size)
+ {
+     (void)data;
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
+-    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use)
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use) {
++        VOICE_UNLOCK();
+         return (s32)CELL_VOICE_ERROR_PORT_NOT_FOUND;
++    }
+     /* Accept and discard voice data */
+     if (size) vm_write32((u32)(uintptr_t)size, 0);
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceReadFromOPort(CellVoicePortId portId, void* data, u32* size)
+ {
+     (void)data;
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
+-    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use)
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    if (portId >= CELL_VOICE_PORT_MAX || !s_ports[portId].in_use) {
++        VOICE_UNLOCK();
+         return (s32)CELL_VOICE_ERROR_PORT_NOT_FOUND;
++    }
+     /* No voice data to return */
+     if (size) vm_write32((u32)(uintptr_t)size, 0);
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+ 
+ s32 cellVoiceSetCallback(CellVoiceEventCallback callback, void* arg)
+ {
+     (void)callback; (void)arg;
+-    if (!s_initialized) return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
++    VOICE_LOCK();
++    if (!s_initialized) { VOICE_UNLOCK(); return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED; }
++    VOICE_UNLOCK();
+     return CELL_OK;
+ }
+diff --git a/libs/audio/cellVoice.h b/libs/audio/cellVoice.h
+index 3edafca4..383166dd 100644
+--- a/libs/audio/cellVoice.h
++++ b/libs/audio/cellVoice.h
+@@ -15,13 +15,15 @@
+ extern "C" {
+ #endif
+ 
+-/* Error codes */
++/* Error codes (PS3 SDK cellVoice.h) */
+ #define CELL_VOICE_ERROR_NOT_INITIALIZED     0x80310801
+ #define CELL_VOICE_ERROR_ALREADY_INITIALIZED 0x80310802
+-#define CELL_VOICE_ERROR_INVALID_ARGUMENT    0x80310803
++#define CELL_VOICE_ERROR_GENERAL             0x80310803
+ #define CELL_VOICE_ERROR_PORT_NOT_FOUND      0x80310804
+-#define CELL_VOICE_ERROR_OUT_OF_MEMORY       0x80310805
+-#define CELL_VOICE_ERROR_SERVICE_DETACHED    0x80310806
++#define CELL_VOICE_ERROR_INVALID_ARGUMENT    0x80310805
++#define CELL_VOICE_ERROR_OUT_OF_MEMORY       0x80310808
++#define CELL_VOICE_ERROR_SERVICE_DETACHED    0x8031080B
++#define CELL_VOICE_ERROR_EVENT_QUEUE         0x8031080F
+ 
+ /* Constants */
+ #define CELL_VOICE_PORT_MAX          16
+@@ -72,6 +74,9 @@ s32 cellVoiceStart(void);
+ s32 cellVoiceStop(void);
+ 
+ s32 cellVoiceSetNotifyEventType(u32 eventType, u32 enableFlag);
++s32 cellVoiceCreateNotifyEventQueue(u32* id, u64* key);
++s32 cellVoiceSetNotifyEventQueue(u64 key, u64 source);
++s32 cellVoiceRemoveNotifyEventQueue(u64 key);
+ s32 cellVoiceSetMuteFlag(CellVoicePortId portId, u32 muteFlag);
+ s32 cellVoiceSetVolume(CellVoicePortId portId, float volume);
+ 
+diff --git a/libs/network/sceNp.c b/libs/network/sceNp.c
+index e24f3ce8..2618c554 100644
+--- a/libs/network/sceNp.c
++++ b/libs/network/sceNp.c
+@@ -313,6 +313,15 @@ s32 sceNpManagerUnregisterCallback(void)
+ s32 sceNpManagerGetNpId(SceNpId* npId)               { np_fire_manager_cb_once(); return sceNpGetNpId(0, npId); }
+ s32 sceNpManagerGetOnlineId(SceNpOnlineId* onlineId) { return sceNpGetOnlineId(0, onlineId); }
+ s32 sceNpManagerGetOnlineName(SceNpOnlineName* name) { np_fire_manager_cb_once(); return sceNpGetOnlineName(0, name); }
++s32 sceNpManagerGetAvatarUrl(SceNpAvatarUrl* avatarUrl)
++{
++    if (!s_np_initialized)
++        return SCE_NP_ERROR_NOT_INITIALIZED;
++    if (!avatarUrl)
++        return SCE_NP_ERROR_INVALID_ARGUMENT;
++    memset(GUEST_PTR(avatarUrl, void*), 0, sizeof(SceNpAvatarUrl));
++    return CELL_OK;
++}
+ s32 sceNpManagerGetAccountAge(s32* age)              { return sceNpGetAccountAge(0, age); }
+ 
+ /* Parental controls: an unrestricted adult account. Unimplemented, these
+@@ -399,3 +408,13 @@ s32 sceNpManagerGetEntitlementById(const char* entId, void* ent)
+     printf("[sceNp] ManagerGetEntitlementById() -> SCE_NP_ERROR_OFFLINE\n");
+     return SCE_NP_ERROR_OFFLINE;
+ }
++
++/* NPDRM availability check: edat.c decrypts EDAT/SDAT files transparently at
++ * open time, so report available when a path is provided. */
++s32 sceNpDrmIsAvailable(const void* k_licensee, const char* path)
++{
++    (void)k_licensee;
++    if (!path)
++        return SCE_NP_ERROR_INVALID_ARGUMENT;
++    return CELL_OK;
++}
+diff --git a/libs/network/sceNp.h b/libs/network/sceNp.h
+index ea160aa4..484768f6 100644
+--- a/libs/network/sceNp.h
++++ b/libs/network/sceNp.h
+@@ -131,7 +131,9 @@ s32 sceNpManagerUnregisterCallback(void);
+ s32 sceNpManagerGetNpId(SceNpId* npId);
+ s32 sceNpManagerGetOnlineId(SceNpOnlineId* onlineId);
+ s32 sceNpManagerGetOnlineName(SceNpOnlineName* onlineName);
++s32 sceNpManagerGetAvatarUrl(SceNpAvatarUrl* avatarUrl);
+ s32 sceNpManagerGetAccountAge(s32* age);
++s32 sceNpDrmIsAvailable(const void* k_licensee, const char* path);
+ 
+ /* Set the fake PSN username (call before sceNpInit if desired) */
+ void sceNpSetFakeUsername(const char* username);
+diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
+index 7fe5be13..27890e44 100644
+--- a/libs/network/sceNpMatching2.c
++++ b/libs/network/sceNpMatching2.c
+@@ -737,15 +737,31 @@ static void on_push(const psnr_msg* m)
+ 
+ static s32 m2_init(void)
+ {
+-    if (s_init) return (s32)SCE_NP_MATCHING2_ERROR_ALREADY_INITIALIZED;
++    LOCK();
++    if (s_init) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_ALREADY_INITIALIZED; }
+     memset(s_ctx, 0, sizeof(s_ctx));
+     s_init = 1;
++    UNLOCK();
+     np_psnr_on_push(on_push);
+     np_psnr_on_tick(m2_tick);
+     printf("[sceNpMatching2] Init (%s)\n", np_psnr_enabled() ? "online via psnr" : "offline");
+     return CELL_OK;
+ }
+ 
++static s32 m2_term(void)
++{
++    LOCK();
++    if (!s_init) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED; }
++    s_init = 0;
++    memset(s_ctx, 0, sizeof(s_ctx));
++    for (int i = 0; i < EVENT_RING; i++) {
++        rb_free(&s_events[i].img);
++        s_events[i].key = 0;
++    }
++    UNLOCK();
++    return CELL_OK;
++}
++
+ s32 sceNp2Init(u32 poolSize, u32 pool)
+ {
+     /* sceNp2Init is the NP init for titles built against libsceNp2: without
+@@ -768,15 +784,16 @@ s32 sceNpMatching2Init2(u32 stackSize, s32 priority, u32 param)
+     return m2_init();
+ }
+ 
+-s32 sceNpMatching2Term(void)  { s_init = 0; return CELL_OK; }
+-s32 sceNpMatching2Term2(void) { s_init = 0; return CELL_OK; }
++s32 sceNpMatching2Term(void)  { return m2_term(); }
++s32 sceNpMatching2Term2(void) { return m2_term(); }
+ 
+ /* SceNpCommunicationId { char data[9]; char term; u8 num; u8 pad } -> "NPWR01444_00" */
+ s32 sceNpMatching2CreateContext(u32 npId, u32 commId, u32 passPhrase, u32 ctxIdOut, s32 option)
+ {
+     (void)npId; (void)passPhrase; (void)option;
+-    if (!s_init) return (s32)SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED;
+-    if (!ctxIdOut || !commId) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
++    LOCK();
++    if (!s_init) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED; }
++    if (!ctxIdOut || !commId) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT; }
+     for (u16 i = 1; i <= SCE_NP_MATCHING2_CTX_MAX; i++) {
+         if (s_ctx[i].in_use) continue;
+         memset(&s_ctx[i], 0, sizeof(m2_ctx));
+@@ -786,16 +803,21 @@ s32 sceNpMatching2CreateContext(u32 npId, u32 commId, u32 passPhrase, u32 ctxIdO
+         snprintf(s_ctx[i].comm_id, sizeof(s_ctx[i].comm_id), "%s_%02u", data, vm_read8(commId + 10));
+         vm_write16(ctxIdOut, i);
+         printf("[sceNpMatching2] CreateContext(%s) -> %u\n", s_ctx[i].comm_id, i);
++        UNLOCK();
+         return CELL_OK;
+     }
++    UNLOCK();
+     return (s32)SCE_NP_MATCHING2_ERROR_OUT_OF_MEMORY;
+ }
+ 
+ s32 sceNpMatching2DestroyContext(u16 ctxId)
+ {
++    LOCK();
++    if (!s_init) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED; }
+     m2_ctx* c = ctx_get(ctxId);
+-    if (!c) return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
++    if (!c) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND; }
+     c->in_use = 0;
++    UNLOCK();
+     return CELL_OK;
+ }
+ 
+@@ -1219,6 +1241,15 @@ s32 sceNpMatching2KickoutRoomMember(u16 ctxId, u32 req, u32 opt, u32 reqId)
+     return send_simple(c, ctxId, EV_KickoutRoomMember, opt, reqId, PSNR_KICK_MEMBER, body, 10);
+ }
+ 
++/* Host transfer is not implemented in psnr; fail synchronously so callers never
++ * wait indefinitely on an unqueued async completion callback. */
++s32 sceNpMatching2GrantRoomOwner(u16 ctxId, u32 req, u32 opt, u32 reqId)
++{
++    REQUIRE_STARTED(c, ctxId);
++    (void)req; (void)opt; (void)reqId;
++    return (s32)SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE;
++}
++
+ /* SceNpMatching2SetRoomDataExternalRequest { u64 roomId; searchableInt*, num;
+  *   searchableBin*, num; binExternal*, num }. Attrs merge into what's there. */
+ s32 sceNpMatching2SetRoomDataExternal(u16 ctxId, u32 req, u32 opt, u32 reqId)
+@@ -1329,6 +1360,34 @@ s32 sceNpMatching2GetEventData(u16 ctxId, u32 eventKey, u32 buf, u32 bufLen)
+     return (s32)n;
+ }
+ 
++s32 sceNpMatching2ClearEventData(u16 ctxId, u32 eventKey)
++{
++    LOCK();
++    if (!s_init) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED; }
++    if (!ctx_get(ctxId)) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND; }
++    int slot = (int)(eventKey % EVENT_RING);
++    if (s_events[slot].key == eventKey) {
++        rb_free(&s_events[slot].img);
++        s_events[slot].key = 0;
++    }
++    UNLOCK();
++    return CELL_OK;
++}
++
++/* SceNpMatching2MemoryInfo { u32 totalMemSize; u32 curMemUsage; u32 maxMemUsage } */
++s32 sceNpMatching2GetMemoryInfo(u32 memInfo)
++{
++    LOCK();
++    if (!s_init) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED; }
++    UNLOCK();
++    if (!memInfo || (u64)memInfo + 12ULL > 0x100000000ULL)
++        return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
++    vm_write32(memInfo + 0, 131072u);
++    vm_write32(memInfo + 4, 4096u);
++    vm_write32(memInfo + 8, 8192u);
++    return CELL_OK;
++}
++
+ s32 sceNpMatching2AbortRequest(u16 ctxId, u32 reqId)
+ {
+     /* ponytail: the answer still arrives; titles abort on the way out. */
+diff --git a/libs/network/sceNpMatching2.h b/libs/network/sceNpMatching2.h
+index ae115bb1..5e789738 100644
+--- a/libs/network/sceNpMatching2.h
++++ b/libs/network/sceNpMatching2.h
+@@ -18,14 +18,14 @@
+ extern "C" {
+ #endif
+ 
+-#define SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED       0x80022C01
+-#define SCE_NP_MATCHING2_ERROR_ALREADY_INITIALIZED   0x80022C02
+-#define SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT      0x80022C03
+-#define SCE_NP_MATCHING2_ERROR_OUT_OF_MEMORY         0x80022C04
+-#define SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE  0x80022C05
+-#define SCE_NP_MATCHING2_ERROR_NOT_CONNECTED         0x80022C06
+-#define SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND     0x80022C07
+-#define SCE_NP_MATCHING2_ERROR_EVENT_DATA_NOT_FOUND  0x80022C08
++#define SCE_NP_MATCHING2_ERROR_OUT_OF_MEMORY         0x80022301
++#define SCE_NP_MATCHING2_ERROR_ALREADY_INITIALIZED   0x80022302
++#define SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED       0x80022303
++#define SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND     0x80022306
++#define SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT      0x8002230A
++#define SCE_NP_MATCHING2_ERROR_NOT_CONNECTED         0x80022322
++#define SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE  0x8002232D
++#define SCE_NP_MATCHING2_ERROR_EVENT_DATA_NOT_FOUND  0x80022339
+ 
+ /* Server-side errors delivered in callbacks. */
+ #define SCE_NP_MATCHING2_SERVER_ERROR_BAD_REQUEST    0x80022B01
+@@ -77,10 +77,13 @@ s32 sceNpMatching2CreateJoinRoom(u16 ctxId, u32 req, u32 opt, u32 reqId);
+ s32 sceNpMatching2JoinRoom(u16 ctxId, u32 req, u32 opt, u32 reqId);
+ s32 sceNpMatching2LeaveRoom(u16 ctxId, u32 req, u32 opt, u32 reqId);
+ s32 sceNpMatching2KickoutRoomMember(u16 ctxId, u32 req, u32 opt, u32 reqId);
++s32 sceNpMatching2GrantRoomOwner(u16 ctxId, u32 req, u32 opt, u32 reqId);
+ s32 sceNpMatching2SetRoomDataExternal(u16 ctxId, u32 req, u32 opt, u32 reqId);
+ s32 sceNpMatching2SetRoomDataInternal(u16 ctxId, u32 req, u32 opt, u32 reqId);
+ s32 sceNpMatching2SendRoomMessage(u16 ctxId, u32 req, u32 opt, u32 reqId);
+ s32 sceNpMatching2GetEventData(u16 ctxId, u32 eventKey, u32 buf, u32 bufLen);
++s32 sceNpMatching2ClearEventData(u16 ctxId, u32 eventKey);
++s32 sceNpMatching2GetMemoryInfo(u32 memInfo);
+ s32 sceNpMatching2AbortRequest(u16 ctxId, u32 reqId);
+ 
+ /* Signaling (mesh, established as members join) */
+diff --git a/libs/network/sceNpScore.c b/libs/network/sceNpScore.c
+index f9c3c507..c49cdf6a 100644
+--- a/libs/network/sceNpScore.c
++++ b/libs/network/sceNpScore.c
+@@ -18,8 +18,9 @@
+  *
+  * Layouts (SDK ABI):
+  *   SceNpScoreRankData                                             128 bytes
+- *     0 npId (36) | 36 onlineName (48) | 84 pcId | 88 serialRank | 92 rank
+- *     96 highestRank | 104 scoreValue s64 | 112 hasGameData | 120 recordDate u64
++ *     0 npId (36) | 36 onlineName (52: 48 data + term + pad[3]) | 88 pcId s32
++ *     92 serialRank | 96 rank | 100 highestRank | 104 hasGameData | 108 pad[4]
++ *     112 scoreValue s64 | 120 recordDate u64
+  *   SceNpScorePlayerRankData { s32 hasData; pad[4]; RankData }    136 bytes
+  *   SceNpScoreComment { char utf8Comment[64] }                     64 bytes
+  */
+@@ -30,6 +31,7 @@
+ #include "../../runtime/ppu/ppu_memory.h"
+ #include "../../include/ps3emu/nid.h"
+ 
++#include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -42,10 +44,20 @@ static void sleep_10ms(void) { Sleep(10); }
+ static void sleep_10ms(void) { struct timespec ts = { 0, 10000000L }; nanosleep(&ts, NULL); }
+ #endif
+ 
+-#define SCORE_ERROR_NO_SERVER      0x8002A1A1u   /* community server error: unavailable */
+-#define SCORE_ERROR_INVALID_ID     0x8002A106u
+-#define SCORE_ERROR_ABORTED        0x8002A10Au
+-
++#define SCORE_ERROR_OUT_OF_MEMORY          0x8002A103u
++#define SCORE_ERROR_INVALID_ARGUMENT       0x8002A104u
++#define SCORE_ERROR_ABORTED                0x8002A109u
++#define SCORE_ERROR_BAD_RESPONSE           0x8002A10Bu
++#define SCORE_ERROR_TIMEOUT                0x8002A10Fu
++#define SCORE_ERROR_INVALID_ID             0x8002A1A3u
++#define SCORE_ERROR_INSUFFICIENT_BUFFER    0x8002A1A7u
++#define SCORE_ERROR_BUSY                   0x8002A1ABu
++#define SCORE_ERROR_TOO_MANY_NPID          0x8002A1ADu
++#define SCORE_ERROR_TOO_LARGE_RANGE        0x8002A1AEu
++#define SCORE_ERROR_NO_SERVER              0x8002A409u   /* server error: service unavailable */
++#define SCORE_ERROR_GAME_RANKING_NOT_FOUND 0x8002A412u   /* no ranking records in requested range */
++
++#define SCORE_MAX_ARRAY_NUM 100u
+ #define TITLE_MAX 8
+ #define TRANS_MAX 32
+ 
+@@ -58,10 +70,17 @@ typedef struct {
+     /* where the reply goes */
+     u32 tmp_rank_ea;
+     u32 rank_ea, comment_ea, total_ea, last_sort_ea;
+-    u32 array_num;
++    u32 array_num, rank_cap, comment_cap;
+     int by_id;
+ } score_trans;
+ 
++static int guest_range_ok(u32 ea, u64 bytes)
++{
++    if (!bytes) return 1;
++    if (!ea) return 0;
++    return (u64)ea + bytes <= 0x100000000ULL;
++}
++
+ static int         s_titles[TITLE_MAX + 1];   /* 1-based ids */
+ static score_trans s_trans[TRANS_MAX + 1];
+ 
+@@ -87,7 +106,7 @@ s32 sceNpScoreCreateTitleCtx(u32 commId, u32 passphrase, u32 selfNpId)
+             }
+             return i;
+         }
+-    return (s32)SCE_NP_ERROR_OUT_OF_MEMORY;
++    return (s32)SCORE_ERROR_OUT_OF_MEMORY;
+ }
+ 
+ s32 sceNpScoreDestroyTitleCtx(s32 titleCtxId)
+@@ -109,7 +128,7 @@ s32 sceNpScoreCreateTransactionCtx(s32 titleCtxId)
+             s_trans[i].title = titleCtxId;
+             return i;
+         }
+-    return (s32)SCE_NP_ERROR_OUT_OF_MEMORY;
++    return (s32)SCORE_ERROR_OUT_OF_MEMORY;
+ }
+ 
+ static score_trans* trans_get(s32 id)
+@@ -155,7 +174,7 @@ s32 sceNpScoreWaitAsync(s32 transId, u32 result)
+         np_psnr_pump();
+         if (t->state == T_PENDING) sleep_10ms();
+     }
+-    if (t->state == T_PENDING) { t->state = T_DONE; t->result = (s32)SCORE_ERROR_NO_SERVER; }
++    if (t->state == T_PENDING) { t->state = T_DONE; t->result = (s32)SCORE_ERROR_TIMEOUT; }
+     if (result) vm_write32(result, (u32)t->result);
+     return t->result;
+ }
+@@ -226,32 +245,38 @@ s32 sceNpScoreRecordScore(s32 transId, u32 boardId, s64 score, u32 comment,
+     return r < 0 ? r : sceNpScoreWaitAsync(transId, 0);
+ }
+ 
+-/* Write one SceNpScoreRankData from a RANKING entry. */
+-static const u8* put_rank(u32 at, const u8* e, const u8* end, u32 comment_at)
++/* Write one SceNpScoreRankData from a pre-validated RANKING entry. */
++static const u8* put_rank(u32 at, const u8* e, size_t rem, size_t* consumed, u32 comment_at)
+ {
+-    if (e + 4 + 16 + 8 + 2 > end) return NULL;
++    if (rem < 30u) return NULL;
+     u32 rank = psnr_get32(e);
+     char id[17] = {0};
+     memcpy(id, e + 4, 16);
+     u64 score = psnr_get64(e + 20);
+     u16 cl = psnr_get16(e + 28);
++    if (rem - 30u < (size_t)cl + 8u) return NULL;
+     const u8* c = e + 30;
+-    if (c + cl + 8 > end) return NULL;
+     u64 when = psnr_get64(c + cl);
++    const u64 kEpochOffset = 62135596800ULL;
++    const u64 kMaxSec = (UINT64_MAX / 1000000ULL) - kEpochOffset;
++    u64 tick = (when && when <= kMaxSec) ? (when + kEpochOffset) * 1000000ULL : 0ULL;
+ 
+     memset(vm_ptr8(at), 0, 128);
+-    memcpy(vm_ptr8(at), id, strnlen(id, 16));           /* npId.handle */
+-    memcpy(vm_ptr8(at + 36), id, strnlen(id, 16));      /* onlineName */
+-    vm_write32(at + 88, rank);                          /* serialRank */
+-    vm_write32(at + 92, rank);                          /* rank */
+-    vm_write32(at + 96, rank);                          /* highestRank */
+-    vm_write64(at + 104, score);
+-    /* CellRtcTick: microseconds since 0001-01-01 */
+-    vm_write64(at + 120, when ? (when + 62135596800ull) * 1000000ull : 0);
++    memcpy(vm_ptr8(at), id, strnlen(id, 16));           /* npId.handle (0x00, 36 B) */
++    memcpy(vm_ptr8(at + 36), id, strnlen(id, 16));      /* onlineName (0x24, 52 B) */
++    vm_write32(at + 88, 0u);                            /* pcId (0x58) */
++    vm_write32(at + 92, rank);                          /* serialRank (0x5C) */
++    vm_write32(at + 96, rank);                          /* rank (0x60) */
++    vm_write32(at + 100, rank);                         /* highestRank (0x64) */
++    vm_write32(at + 104, 0u);                           /* hasGameData (0x68) */
++    vm_write64(at + 112, score);                        /* scoreValue (0x70) */
++    /* CellRtcTick: microseconds since 0001-01-01 (0x78) */
++    vm_write64(at + 120, tick);
+     if (comment_at) {
+         memset(vm_ptr8(comment_at), 0, 64);
+         memcpy(vm_ptr8(comment_at), c, cl < 63 ? cl : 63);
+     }
++    *consumed = 30u + (size_t)cl + 8u;
+     return c + cl + 8;
+ }
+ 
+@@ -260,22 +285,91 @@ static void on_ranking(void* user, const psnr_msg* m)
+     score_trans* t = trans_get((s32)(uintptr_t)user);
+     if (!t || t->state != T_PENDING) return;
+     t->state = T_DONE;
+-    if (m->type != PSNR_RANKING || m->len < 6) { t->result = (s32)SCORE_ERROR_NO_SERVER; return; }
++    if (m->type != PSNR_RANKING || m->len < 6) {
++        t->result = (s32)(m->type == PSNR_RANKING ? SCORE_ERROR_BAD_RESPONSE : SCORE_ERROR_NO_SERVER);
++        return;
++    }
+     u32 total = psnr_get32(m->data);
+     u16 n = psnr_get16(m->data + 4);
+-    const u8 *e = m->data + 6, *end = m->data + m->len;
++
++    /* Validate the entire advertised payload before publishing any guest output
++     * so truncated/malformed replies never masquerade as valid partial/empty data. */
++    size_t scan_off = 6u;
++    size_t msg_len = (size_t)m->len;
++    for (u16 i = 0; i < n; i++) {
++        if (msg_len - scan_off < 30u) {
++            t->result = (s32)SCORE_ERROR_BAD_RESPONSE;
++            return;
++        }
++        u16 cl = psnr_get16(m->data + scan_off + 28u);
++        size_t need = 30u + (size_t)cl + 8u;
++        if (msg_len - scan_off < need) {
++            t->result = (s32)SCORE_ERROR_BAD_RESPONSE;
++            return;
++        }
++        scan_off += need;
++    }
++
++    u32 stride = t->by_id ? 136u : 128u;
++    u32 rank_cap = t->array_num < t->rank_cap ? t->array_num : t->rank_cap;
++    u32 comment_cap = t->array_num < t->comment_cap ? t->array_num : t->comment_cap;
++    if (t->rank_ea && rank_cap) memset(vm_ptr8(t->rank_ea), 0, (size_t)rank_cap * stride);
++    if (t->comment_ea && comment_cap) memset(vm_ptr8(t->comment_ea), 0, (size_t)comment_cap * 64u);
++
++    const u8* e = m->data + 6;
++    size_t rem = msg_len - 6u;
+     u32 filled = 0;
+-    for (u16 i = 0; i < n && i < t->array_num && e; i++) {
+-        u32 stride = t->by_id ? 136 : 128;
+-        u32 at = t->rank_ea + i * stride;
+-        if (t->by_id) vm_write32(at, psnr_get32(e) ? 1 : 0);   /* hasData */
+-        e = put_rank(t->by_id ? at + 8 : at, e, end, t->comment_ea ? t->comment_ea + i * 64 : 0);
++    for (u16 i = 0; i < n && i < rank_cap && t->rank_ea; i++) {
++        u32 rank = psnr_get32(e);
++        u32 at = t->rank_ea + (u32)i * stride;
++        size_t step = 0;
++        u32 comment_at = (t->comment_ea && i < comment_cap) ? (t->comment_ea + (u32)i * 64u) : 0u;
++        const u8* next = put_rank(t->by_id ? at + 8u : at, e, rem, &step, comment_at);
++        if (!next) {
++            t->result = (s32)SCORE_ERROR_BAD_RESPONSE;
++            return;
++        }
++        if (t->by_id) vm_write32(at, rank ? 1u : 0u);   /* hasData */
++        e = next;
++        rem -= step;
+         filled++;
+     }
+     if (t->total_ea) vm_write32(t->total_ea, total);
+     if (t->last_sort_ea) vm_write64(t->last_sort_ea, 0);
+-    /* The SDK returns the number of entries written. */
+-    t->result = (s32)filled;
++    /* Real PSN returns GAME_RANKING_NOT_FOUND when a board has no records in
++     * the requested range (never 0, which causes titles that paginate with
++     * `got += ret; while (got < want)` to spin forever on an empty board). */
++    t->result = filled ? (s32)filled : (s32)SCORE_ERROR_GAME_RANKING_NOT_FOUND;
++}
++
++/* Comment profanity filter: validate bounded NUL-terminated comment & option,
++ * reject busy transactions cleanly without altering in-flight state. */
++static s32 censor_comment_impl(s32 transId, u32 comment, u32 option)
++{
++    score_trans* t = trans_get(transId);
++    if (!t) return (s32)SCORE_ERROR_INVALID_ID;
++    if (t->state == T_PENDING) return (s32)SCORE_ERROR_BUSY;
++    if (!comment || option != 0 || !guest_range_ok(comment, 64u))
++        return (s32)SCORE_ERROR_INVALID_ARGUMENT;
++    if (strnlen((const char*)vm_ptr8(comment), 64u) >= 64u)
++        return (s32)SCORE_ERROR_INVALID_ARGUMENT;
++    t->state = T_DONE;
++    t->result = CELL_OK;
++    return CELL_OK;
++}
++
++/* (transId, comment*, prio, option) */
++s32 sceNpScoreCensorCommentAsync(s32 transId, u32 comment, s32 prio, u32 option)
++{
++    (void)prio;
++    return censor_comment_impl(transId, comment, option);
++}
++
++/* (transId, comment*, option) */
++s32 sceNpScoreCensorComment(s32 transId, u32 comment, u32 option)
++{
++    s32 r = censor_comment_impl(transId, comment, option);
++    return r < 0 ? r : sceNpScoreWaitAsync(transId, 0);
+ }
+ 
+ static u64 stack_arg(ppu_context* ctx, int n)   /* n >= 9 */
+@@ -291,18 +385,57 @@ static void ranking_by_range(ppu_context* ctx)
+     score_trans* t = trans_get((s32)ctx->gpr[3]);
+     u8 body[10];
+     if (!t) { ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ID; return; }
++    if (t->state == T_PENDING) { ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_BUSY; return; }
++
++    u32 rank_ea      = (u32)ctx->gpr[6];
++    u32 rank_sz      = (u32)ctx->gpr[7];
++    u32 comment_ea   = (u32)ctx->gpr[8];
++    u32 comment_sz   = (u32)ctx->gpr[9];
++    u32 array_num    = (u32)stack_arg(ctx, 10);
++    u32 last_sort_ea = (u32)stack_arg(ctx, 11);
++    u32 total_ea     = (u32)stack_arg(ctx, 12);
++
++    if (array_num == 0u || !rank_ea) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ARGUMENT; return;
++    }
++    if (array_num > SCORE_MAX_ARRAY_NUM) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_TOO_LARGE_RANGE; return;
++    }
++    u64 need_rank = (u64)array_num * 128ULL;
++    if ((u64)rank_sz < need_rank) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INSUFFICIENT_BUFFER; return;
++    }
++    if (!guest_range_ok(rank_ea, need_rank)) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ARGUMENT; return;
++    }
++    if (comment_ea) {
++        u64 need_comment = (u64)array_num * 64ULL;
++        if ((u64)comment_sz < need_comment) {
++            ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INSUFFICIENT_BUFFER; return;
++        }
++        if (!guest_range_ok(comment_ea, need_comment)) {
++            ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ARGUMENT; return;
++        }
++    }
++    if ((last_sort_ea && !guest_range_ok(last_sort_ea, 8u)) ||
++        (total_ea && !guest_range_ok(total_ea, 4u))) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ARGUMENT; return;
++    }
++
+     t->state = T_PENDING;
+     t->by_id = 0;
+-    t->rank_ea = (u32)ctx->gpr[6];
+-    t->comment_ea = (u32)ctx->gpr[8];
+-    t->array_num = (u32)stack_arg(ctx, 10);
+-    t->last_sort_ea = (u32)stack_arg(ctx, 11);
+-    t->total_ea = (u32)stack_arg(ctx, 12);
++    t->rank_ea = rank_ea;
++    t->comment_ea = comment_ea;
++    t->array_num = array_num;
++    t->rank_cap = array_num;
++    t->comment_cap = comment_ea ? array_num : 0u;
++    t->last_sort_ea = last_sort_ea;
++    t->total_ea = total_ea;
+     ctx->gpr[3] = 0;
+     if (!np_psnr_connected()) { fail_now(t, (s32)SCORE_ERROR_NO_SERVER); return; }
+     u8* p = psnr_put32(body, (u32)ctx->gpr[4]);
+     p = psnr_put32(p, (u32)ctx->gpr[5] ? (u32)ctx->gpr[5] : 1);
+-    p = psnr_put16(p, (u16)(t->array_num > 100 ? 100 : t->array_num));
++    p = psnr_put16(p, (u16)array_num);
+     if (!np_psnr_request(PSNR_GET_RANKING, body, 10, on_ranking, (void*)(uintptr_t)trans_id_of(t)))
+         fail_now(t, (s32)SCORE_ERROR_NO_SERVER);
+ }
+@@ -315,29 +448,95 @@ static void hle_ranking_by_range(ppu_context* ctx)
+     if ((s32)ctx->gpr[3] == 0) ctx->gpr[3] = (u64)(s64)sceNpScoreWaitAsync(id, 0);
+ }
+ 
+-/* GetRankingByNpId[Async](transId, boardId, npIdArray*, npIdArraySize, rankArray*,
++/* GetRankingByNpId[PcId][Async](transId, boardId, idArray*, idArraySize, rankArray*,
+  *   rankArraySize, commentArray*, commentArraySize, infoArray*, infoArraySize,
+- *   arrayNum, lastSortDate*, totalRecord*, [prio,] option) */
+-static void ranking_by_npid(ppu_context* ctx)
++ *   arrayNum, lastSortDate*, totalRecord*, [prio,] option)
++ * SceNpId is 36 bytes; SceNpScoreNpIdPcId is 44 bytes (SceNpId + s32 pcId + u8 pad[4]);
++ * both lead with the 16-byte online handle at offset 0. */
++static void ranking_by_npid_impl(ppu_context* ctx, u32 id_stride)
+ {
+     score_trans* t = trans_get((s32)ctx->gpr[3]);
+     if (!t) { ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ID; return; }
++    if (t->state == T_PENDING) { ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_BUSY; return; }
++
++    u32 ids          = (u32)ctx->gpr[5];
++    u32 ids_sz       = (u32)ctx->gpr[6];
++    u32 rank_ea      = (u32)ctx->gpr[7];
++    u32 rank_sz      = (u32)ctx->gpr[8];
++    u32 comment_ea   = (u32)ctx->gpr[9];
++    u32 comment_sz   = (u32)ctx->gpr[10];
++    u32 array_num    = (u32)stack_arg(ctx, 11);
++    u32 last_sort_ea = (u32)stack_arg(ctx, 12);
++    u32 total_ea     = (u32)stack_arg(ctx, 13);
++
++    if (array_num == 0u || !ids || !rank_ea) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ARGUMENT; return;
++    }
++    if (array_num > SCORE_MAX_ARRAY_NUM) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_TOO_MANY_NPID; return;
++    }
++    u64 need_ids = (u64)array_num * (u64)id_stride;
++    if ((u64)ids_sz < need_ids) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INSUFFICIENT_BUFFER; return;
++    }
++    if (!guest_range_ok(ids, need_ids)) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ARGUMENT; return;
++    }
++    u64 need_rank = (u64)array_num * 136ULL;
++    if ((u64)rank_sz < need_rank) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INSUFFICIENT_BUFFER; return;
++    }
++    if (!guest_range_ok(rank_ea, need_rank)) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ARGUMENT; return;
++    }
++    if (comment_ea) {
++        u64 need_comment = (u64)array_num * 64ULL;
++        if ((u64)comment_sz < need_comment) {
++            ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INSUFFICIENT_BUFFER; return;
++        }
++        if (!guest_range_ok(comment_ea, need_comment)) {
++            ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ARGUMENT; return;
++        }
++    }
++    if ((last_sort_ea && !guest_range_ok(last_sort_ea, 8u)) ||
++        (total_ea && !guest_range_ok(total_ea, 4u))) {
++        ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ARGUMENT; return;
++    }
++
++    /* psnr's PSNR_GET_RANKING_BY_ID protocol keys solely by 16-byte online handle
++     * (pcId 0); reject nonzero pcId explicitly rather than silently aliasing characters. */
++    if (id_stride == 44u) {
++        for (u32 i = 0; i < array_num; i++) {
++            s32 pc_id = (s32)vm_read32(ids + i * 44u + 36u);
++            if (pc_id != 0) {
++                ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_INVALID_ARGUMENT; return;
++            }
++        }
++    }
++
++    u8* body = (u8*)malloc(6u + 16u * array_num);
++    if (!body) { ctx->gpr[3] = (u64)(s64)(s32)SCORE_ERROR_OUT_OF_MEMORY; return; }
++
+     t->state = T_PENDING;
+     t->by_id = 1;
+-    t->rank_ea = (u32)ctx->gpr[7];
+-    t->comment_ea = (u32)ctx->gpr[9];
+-    t->array_num = (u32)stack_arg(ctx, 11);
+-    t->last_sort_ea = (u32)stack_arg(ctx, 12);
+-    t->total_ea = (u32)stack_arg(ctx, 13);
++    t->rank_ea = rank_ea;
++    t->comment_ea = comment_ea;
++    t->array_num = array_num;
++    t->rank_cap = array_num;
++    t->comment_cap = comment_ea ? array_num : 0u;
++    t->last_sort_ea = last_sort_ea;
++    t->total_ea = total_ea;
+     ctx->gpr[3] = 0;
+-    if (!np_psnr_connected()) { fail_now(t, (s32)SCORE_ERROR_NO_SERVER); return; }
+-    u32 ids = (u32)ctx->gpr[5], n = t->array_num > 100 ? 100 : t->array_num;
+-    u8* body = (u8*)malloc(6 + 16 * n);
++    if (!np_psnr_connected()) {
++        free(body);
++        fail_now(t, (s32)SCORE_ERROR_NO_SERVER);
++        return;
++    }
+     u8* p = psnr_put32(body, (u32)ctx->gpr[4]);
+-    p = psnr_put16(p, (u16)n);
+-    for (u32 i = 0; i < n; i++, p += 16) {   /* SceNpId is 36 bytes; the handle leads */
++    p = psnr_put16(p, (u16)array_num);
++    for (u32 i = 0; i < array_num; i++, p += 16) {
+         memset(p, 0, 16);
+-        memcpy(p, vm_ptr8(ids + i * 36), strnlen((const char*)vm_ptr8(ids + i * 36), 16));
++        memcpy(p, vm_ptr8(ids + i * id_stride), strnlen((const char*)vm_ptr8(ids + i * id_stride), 16));
+     }
+     if (!np_psnr_request(PSNR_GET_RANKING_BY_ID, body, (u32)(p - body), on_ranking,
+                          (void*)(uintptr_t)trans_id_of(t)))
+@@ -345,11 +544,19 @@ static void ranking_by_npid(ppu_context* ctx)
+     free(body);
+ }
+ 
+-static void hle_ranking_by_npid_async(ppu_context* ctx) { ranking_by_npid(ctx); }
++static void hle_ranking_by_npid_async(ppu_context* ctx) { ranking_by_npid_impl(ctx, 36u); }
+ static void hle_ranking_by_npid(ppu_context* ctx)
+ {
+     s32 id = (s32)ctx->gpr[3];
+-    ranking_by_npid(ctx);
++    ranking_by_npid_impl(ctx, 36u);
++    if ((s32)ctx->gpr[3] == 0) ctx->gpr[3] = (u64)(s64)sceNpScoreWaitAsync(id, 0);
++}
++
++static void hle_ranking_by_npid_pcid_async(ppu_context* ctx) { ranking_by_npid_impl(ctx, 44u); }
++static void hle_ranking_by_npid_pcid(ppu_context* ctx)
++{
++    s32 id = (s32)ctx->gpr[3];
++    ranking_by_npid_impl(ctx, 44u);
+     if ((s32)ctx->gpr[3] == 0) ctx->gpr[3] = (u64)(s64)sceNpScoreWaitAsync(id, 0);
+ }
+ 
+@@ -365,4 +572,8 @@ void np_score_register_ctx(void)
+                          "sceNpScoreGetRankingByNpIdAsync", hle_ranking_by_npid_async);
+     ps3_hle_register_ctx(ps3_compute_nid("sceNpScoreGetRankingByNpId"),
+                          "sceNpScoreGetRankingByNpId", hle_ranking_by_npid);
++    ps3_hle_register_ctx(ps3_compute_nid("sceNpScoreGetRankingByNpIdPcIdAsync"),
++                         "sceNpScoreGetRankingByNpIdPcIdAsync", hle_ranking_by_npid_pcid_async);
++    ps3_hle_register_ctx(ps3_compute_nid("sceNpScoreGetRankingByNpIdPcId"),
++                         "sceNpScoreGetRankingByNpIdPcId", hle_ranking_by_npid_pcid);
+ }

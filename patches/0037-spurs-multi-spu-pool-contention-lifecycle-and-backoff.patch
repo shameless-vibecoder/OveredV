@@ -1,0 +1,1193 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 08a364ee..155a7775 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -110,6 +110,9 @@ typedef struct {
+      * on its "no PPU waiter" path), so the taskset round-completion notify
+      * cannot read it from guest memory and reads it from here instead. */
+     volatile unsigned short ppu_wait_mask;
++    /* Latched completions from one-shot task exits that finished before the
++     * PPU thread entered cellSpursEventFlagWait (guarded by ef_lock). */
++    int                 pending_exit_notify;
+ } EventFlagSync;
+ 
+ static EventFlagSync s_ef_sync[MAX_EVENT_FLAGS];
+@@ -195,6 +198,7 @@ static EventFlagSync* ef_sync_alloc_for(uint32_t ea, uint32_t taskset_ea)
+         if (s_ef_sync[i].initialized && s_ef_sync[i].ea == ea) {
+             s_ef_sync[i].taskset_ea = taskset_ea;
+             s_ef_sync[i].ppu_wait_mask = 0;
++            s_ef_sync[i].pending_exit_notify = 0;
+             s_ef_sync[i].last_use = ++s_ef_use_seq;
+             ef_table_unlock();
+             return &s_ef_sync[i];
+@@ -225,6 +229,7 @@ static EventFlagSync* ef_sync_alloc_for(uint32_t ea, uint32_t taskset_ea)
+     s->ea = ea;
+     s->taskset_ea = taskset_ea;
+     s->ppu_wait_mask = 0;
++    s->pending_exit_notify = 0;
+     s->last_use = ++s_ef_use_seq;
+     s->initialized = 1;
+     ef_bloom_add(ea, idx);
+@@ -526,34 +531,66 @@ void spurs_ef_set_from_spu(uint32_t flag_ea, uint16_t bits)
+  * in runtime/spu overrides with an explicit flag for bisecting. */
+ void spurs_ef_notify_taskset_round(uint32_t taskset_ea)
+ {
++    int is_exit = (int)(taskset_ea & 1u);
++    taskset_ea &= ~1u;
+     if (!taskset_ea) return;
+     static int s_off = -1;
+     PS3_KNOB(s_off, getenv("SPURS_NO_ROUND_NOTIFY") ? 1 : 0);
+     if (s_off) return;
+ 
++    static int s_sn = -1; static uint32_t s_sl[8];
++    if (s_sn < 0) {
++        int n = 0; const char* e = getenv("SPURS_ROUND_NOTIFY_SKIP");
++        for (const char* q = e; q && *q && n < 8; ) {
++            char* end; unsigned long v = strtoul(q, &end, 16);
++            if (end == q) { q++; continue; }
++            s_sl[n++] = (uint32_t)v; q = end;
++        }
++        s_sn = n;
++    }
++
+     for (int i = 0; i < MAX_EVENT_FLAGS; i++) {
+-        uint32_t ea = s_ef_sync[i].ea;
+-        if (!s_ef_sync[i].initialized || !ea) continue;
++        EventFlagSync* sync = &s_ef_sync[i];
++        if (!sync->initialized || !sync->sync_inited) continue;
++        uint32_t ea = sync->ea;
++        if (!ea) continue;
+         if ((uint32_t)vm_read64(ea + EF_ADDR) != taskset_ea) continue;
+         if (vm_read8(ea + EF_DIRECTION) != CELL_SPURS_EVENT_FLAG_SPU2PPU) continue;
+-        uint16_t mask = (uint16_t)s_ef_sync[i].ppu_wait_mask;
+-        if (!mask) continue;             /* nobody blocked on this flag */
+-        /* ACV diag: SPURS_ROUND_NOTIFY_SKIP=<hex ea>[,...] leaves the listed flags to the
+-         * SPU code that owns them (Edge zlib sets its flag itself when its work-to-do
+-         * counter reaches zero; a round notify from an idle popper fires too early). */
+-        { static int s_sn = -1; static uint32_t s_sl[8];
+-          if (s_sn < 0) { int n = 0; const char* e = getenv("SPURS_ROUND_NOTIFY_SKIP");
+-              for (const char* q = e; q && *q && n < 8; ) { char* end; unsigned long v = strtoul(q, &end, 16);
+-                  if (end == q) { q++; continue; } s_sl[n++] = (uint32_t)v; q = end; }
+-              s_sn = n; }
+-          int skip = 0; for (int k = 0; k < s_sn; k++) if (s_sl[k] == ea) skip = 1;
+-          if (ef_trace_ea(ea)) fprintf(stderr, "[EFTRACE] round-notify taskset=0x%08X flag=0x%08X mask=0x%04X events=0x%04X%s\n",
+-                                       taskset_ea, ea, (unsigned)mask, vm_read16(ea + EF_EVENTS), skip ? " SKIPPED" : "");
+-          if (skip) continue; }
+-        { static int _n = 0; if (_n < 12 && ++_n)
+-            fprintf(stderr, "[round-notify] taskset 0x%08X round done -> flag 0x%08X "
+-                    "bits=0x%04X (waiter mask)\n", taskset_ea, ea, (unsigned)mask); }
+-        spurs_ef_set_from_spu(ea, mask);
++        int skip = 0;
++        for (int k = 0; k < s_sn; k++) if (s_sl[k] == ea) { skip = 1; break; }
++        if (skip) {
++            if (ef_trace_ea(ea))
++                fprintf(stderr, "[EFTRACE] round-notify taskset=0x%08X flag=0x%08X events=0x%04X SKIPPED\n",
++                        taskset_ea, ea, vm_read16(ea + EF_EVENTS));
++            continue;
++        }
++        ef_lock(sync);
++        if (!sync->initialized || sync->ea != ea ||
++            (uint32_t)vm_read64(ea + EF_ADDR) != taskset_ea ||
++            vm_read8(ea + EF_DIRECTION) != CELL_SPURS_EVENT_FLAG_SPU2PPU) {
++            ef_unlock(sync);
++            continue;
++        }
++        uint16_t mask = (uint16_t)sync->ppu_wait_mask;
++        if (mask) {
++            if (ef_trace_ea(ea))
++                fprintf(stderr, "[EFTRACE] round-notify taskset=0x%08X flag=0x%08X mask=0x%04X events=0x%04X\n",
++                        taskset_ea, ea, (unsigned)mask, vm_read16(ea + EF_EVENTS));
++            { static int _n = 0; if (_n < 12 && ++_n)
++                fprintf(stderr, "[round-notify] taskset 0x%08X round done -> flag 0x%08X "
++                        "bits=0x%04X (waiter mask)\n", taskset_ea, ea, (unsigned)mask); }
++            spurs_ef_set_locked(ea, (u16)mask);
++            ef_broadcast(sync);
++        } else if (is_exit) {
++            /* Fast one-shot task (e.g. SpursTaskDmaCopy) finished before PPU
++             * entered EventFlagWait: latch so the imminent wait wakes instead
++             * of deadlocking with bits=0x0000. */
++            sync->pending_exit_notify++;
++            if (ef_trace_ea(ea))
++                fprintf(stderr, "[EFTRACE] exit-notify latched taskset=0x%08X flag=0x%08X pending=%d\n",
++                        taskset_ea, ea, sync->pending_exit_notify);
++        }
++        ef_unlock(sync);
+     }
+ }
+ 
+@@ -602,30 +639,95 @@ enum {
+ static struct SpursInst {
+     u32           ea;          /* 0 = free */
+     u32           nspus;
++    u32           nworkers;    /* spawned persistent virtual-SPU kernel threads */
++    u32           pool_mode;   /* 0 = none, 1 = spurs_kernel_thread, 2 = spurs_spu_thread pool */
++    int           has_kern_thread;
+     char          prefix[16];
+-    volatile long kernel_live; /* poll thread started */
++    volatile long kernel_live; /* poll thread(s) started */
++    volatile long wkl_curcont[16]; /* live contention per workload (guarded by curcont_lock) */
++    volatile int  curcont_lock[16];
+ } s_inst[MAX_SPURS_INST];
+ 
++struct SpursSpuArg {
++    struct SpursInst* si;
++    u32 spu_num;
++};
++static struct SpursSpuArg s_spu_args[MAX_SPURS_INST][CELL_SPURS_MAX_SPU];
++
+ static struct SpursInst* spurs_inst_find(u32 ea)
+ {
+     for (int i = 0; i < MAX_SPURS_INST; i++)
+-        if (s_inst[i].ea == ea) return &s_inst[i];
++        if (__atomic_load_n(&s_inst[i].ea, __ATOMIC_ACQUIRE) == ea && ea != 0)
++            return &s_inst[i];
+     return NULL;
+ }
+ 
++static int spurs_curcont_try_claim_n(struct SpursInst* si, u32 ea, u32 wid, u8 count, u8 maxcont)
++{
++    while (__atomic_test_and_set(&si->curcont_lock[wid], __ATOMIC_ACQUIRE)) {}
++    long cur = si->wkl_curcont[wid];
++    int ok = 0;
++    if (cur + (long)count <= (long)maxcont) {
++        cur += (long)count;
++        si->wkl_curcont[wid] = cur;
++        __atomic_store_n(vm_base + ea + SPURS_WKL_CURCONT + wid, (u8)cur, __ATOMIC_RELEASE);
++        ok = 1;
++    }
++    __atomic_clear(&si->curcont_lock[wid], __ATOMIC_RELEASE);
++    return ok;
++}
++
++static void spurs_curcont_release_n(struct SpursInst* si, u32 ea, u32 wid, u8 count)
++{
++    while (__atomic_test_and_set(&si->curcont_lock[wid], __ATOMIC_ACQUIRE)) {}
++    long cur = si->wkl_curcont[wid] - (long)count;
++    if (cur < 0) cur = 0;
++    si->wkl_curcont[wid] = cur;
++    __atomic_store_n(vm_base + ea + SPURS_WKL_CURCONT + wid, (u8)cur, __ATOMIC_RELEASE);
++    __atomic_clear(&si->curcont_lock[wid], __ATOMIC_RELEASE);
++}
++
++static long spurs_curcont_load(struct SpursInst* si, u32 wid)
++{
++    while (__atomic_test_and_set(&si->curcont_lock[wid], __ATOMIC_ACQUIRE)) {}
++    long cur = si->wkl_curcont[wid];
++    __atomic_clear(&si->curcont_lock[wid], __ATOMIC_RELEASE);
++    return cur;
++}
++
++static void spurs_curcont_reset(struct SpursInst* si, u32 ea, u32 wid)
++{
++    while (__atomic_test_and_set(&si->curcont_lock[wid], __ATOMIC_ACQUIRE)) {}
++    si->wkl_curcont[wid] = 0;
++    if (ea) __atomic_store_n(vm_base + ea + SPURS_WKL_CURCONT + wid, 0, __ATOMIC_RELEASE);
++    __atomic_clear(&si->curcont_lock[wid], __ATOMIC_RELEASE);
++}
++
+ static DWORD WINAPI spurs_kernel_thread(LPVOID p);
++static DWORD WINAPI spurs_spu_thread(LPVOID p);
++static void spurs_reset_wkl_pm(u32 wid);
+ 
+ static s32 spurs_initialize_common(u32 spurs_ea, u32 nspus, const char* prefix)
+ {
+     struct SpursInst* si = spurs_inst_find(spurs_ea);
+     if (!si) {
+         for (int i = 0; i < MAX_SPURS_INST; i++)
+-            if (!s_inst[i].ea) { si = &s_inst[i]; break; }
++            if (!__atomic_load_n(&s_inst[i].ea, __ATOMIC_ACQUIRE) && !s_inst[i].kernel_live) {
++                si = &s_inst[i]; break;
++            }
++    }
++    if (!si) {
++        for (int i = 0; i < MAX_SPURS_INST; i++)
++            if (!__atomic_load_n(&s_inst[i].ea, __ATOMIC_ACQUIRE)) {
++                si = &s_inst[i]; break;
++            }
+     }
+     if (!si) return CELL_SPURS_CORE_ERROR_NOMEM;
+ 
+-    si->ea    = spurs_ea;
+-    si->nspus = (nspus > 0 && nspus <= CELL_SPURS_MAX_SPU) ? nspus : 1;
++    u32 eff_nspus = (nspus > 0 && nspus <= CELL_SPURS_MAX_SPU) ? nspus : 1;
++    __atomic_store_n(&si->nspus, eff_nspus, __ATOMIC_RELAXED);
++    for (int w = 0; w < 16; w++)
++        spurs_curcont_reset(si, 0, (u32)w);
+     memset(si->prefix, 0, sizeof(si->prefix));
+     if (prefix) memcpy(si->prefix, prefix, 15);
+ 
+@@ -633,15 +735,47 @@ static s32 spurs_initialize_common(u32 spurs_ea, u32 nspus, const char* prefix)
+      * workload table is NOT wiped here — the title may init several SPURS
+      * instances before adding workloads to any of them.) */
+     memset(vm_base + spurs_ea, 0, SPURS_INST_SIZE);
+-    *(vm_base + spurs_ea + SPURS_NSPUS) = (u8)si->nspus;
++    *(vm_base + spurs_ea + SPURS_NSPUS) = (u8)eff_nspus;
+     vm_write64(spurs_ea + SPURS_WKL_FLAG, 0xFFFFFFFFFFFFFFFFull); /* no receiver */
+ 
+-    if (!si->kernel_live) {
+-        si->kernel_live = 1;
++    /* Persistent multi-SPU virtual-SPU worker pool for Sony ABI SPURS
++     * instances with nSpus > 1 (overridable via SPURS_MULTI_SPU=0..6).
++     * Mirrors hardware SPURS where each SPU runs its own scheduling loop
++     * claiming workloads up to each workload's maxContention. Reused slots
++     * grow their worker pool on demand if re-initialized with more SPUs. */
++    const char* ms_env = getenv("SPURS_MULTI_SPU");
++    int want_multi = ms_env ? atoi(ms_env)
++                            : ((getenv("SPURS_PM_SONY_ABI") && eff_nspus > 1)
++                                   ? (int)eff_nspus : 1);
++    if (want_multi < 1) want_multi = 1;
++    if (want_multi > (int)eff_nspus && !ms_env) want_multi = (int)eff_nspus;
++    if (want_multi > CELL_SPURS_MAX_SPU) want_multi = CELL_SPURS_MAX_SPU;
++
++    u32 desired_mode = (want_multi > 1) ? 2u : 1u;
++    __atomic_store_n(&si->pool_mode, desired_mode, __ATOMIC_RELEASE);
++
++    /* Publish ea AFTER guest instance memory, nspus, and pool_mode are ready so
++     * reused worker threads only observe a fully-formed instance. */
++    __atomic_store_n(&si->ea, spurs_ea, __ATOMIC_RELEASE);
++
++    si->kernel_live = 1;
++    if (desired_mode == 2u) {
++        int slot = (int)(si - s_inst);
++        for (u32 k = si->nworkers; k < (u32)want_multi; k++) {
++            s_spu_args[slot][k].si = si;
++            s_spu_args[slot][k].spu_num = k;
++            CreateThread(NULL, 1u << 20, spurs_spu_thread,
++                         &s_spu_args[slot][k], 0, NULL);
++        }
++        if ((u32)want_multi > si->nworkers)
++            si->nworkers = (u32)want_multi;
++    } else if (!si->has_kern_thread) {
++        si->has_kern_thread = 1;
+         CreateThread(NULL, 1u << 20, spurs_kernel_thread, si, 0, NULL);
+     }
+-    printf("[cellSpurs] Initialize \"%s\" ea=0x%08X nSpus=%u (real BE instance + kernel poll)\n",
+-           si->prefix, spurs_ea, si->nspus);
++    printf("[cellSpurs] Initialize \"%s\" ea=0x%08X nSpus=%u workers=%u (real BE instance + kernel poll)\n",
++           si->prefix, spurs_ea, eff_nspus,
++           desired_mode == 2u ? (u32)want_multi : 1u);
+     return CELL_OK;
+ }
+ 
+@@ -688,9 +822,49 @@ s32 cellSpursFinalize(CellSpurs* spurs)
+     if (!si)
+         return CELL_SPURS_CORE_ERROR_STAT;
+ 
+-    printf("[cellSpurs] Finalize(ea=0x%08X)\n", si->ea);
+-    memset(s_workloads, 0, sizeof(s_workloads));
+-    si->ea = 0;   /* kernel thread sees a dead instance and idles */
++    u32 dead_ea = __atomic_load_n(&si->ea, __ATOMIC_ACQUIRE);
++    printf("[cellSpurs] Finalize(ea=0x%08X)\n", dead_ea);
++    /* Mark all workloads on this instance as draining (state 2) so workers stop
++     * starting new dispatches and no new workload can reuse their slots until
++     * every active PM invocation has exited. */
++    for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++) {
++        int st = __atomic_load_n(&s_workloads[i].in_use, __ATOMIC_ACQUIRE);
++        if (st == 1 && s_workloads[i].spurs_ea == dead_ea) {
++            int exp = 1;
++            __atomic_compare_exchange_n(&s_workloads[i].in_use, &exp, 2, 0,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
++        }
++        if (st != 0 && s_workloads[i].spurs_ea == dead_ea && i < 16)
++            *(vm_base + dead_ea + SPURS_WKL_STATE1 + i) = 0;
++    }
++    vm_write32(dead_ea + SPURS_WKL_ENABLED, 0);
++
++    /* Wait for all in-flight PM invocations on this instance to drain. If any
++     * worker is still running after the timeout, return BUSY without wiping
++     * live workload/PM state or releasing the instance slot. */
++    int busy = 0;
++    for (int t = 0; t < 2000; t++) {
++        busy = 0;
++        for (u32 i = 0; i < 16; i++) {
++            if (spurs_curcont_load(si, i) > 0) { busy = 1; break; }
++        }
++        if (!busy) break;
++        Sleep(1);
++    }
++    if (busy) {
++        printf("[cellSpurs] Finalize(ea=0x%08X): workers still active -> BUSY\n", dead_ea);
++        return CELL_SPURS_CORE_ERROR_BUSY;
++    }
++
++    __atomic_store_n(&si->ea, 0, __ATOMIC_RELEASE); /* workers see dead instance */
++    for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++) {
++        if (s_workloads[i].spurs_ea == dead_ea &&
++            __atomic_load_n(&s_workloads[i].in_use, __ATOMIC_ACQUIRE) != 0) {
++            spurs_reset_wkl_pm(i);
++            memset(&s_workloads[i], 0, sizeof(s_workloads[i]));
++            __atomic_store_n(&s_workloads[i].in_use, 0, __ATOMIC_RELEASE);
++        }
++    }
+     return CELL_OK;
+ }
+ 
+@@ -717,13 +891,22 @@ s32 cellSpursAttributeInitialize(CellSpursAttribute* attr, s32 nSpus,
+ }
+ 
+ /* The SDK's cellSpursAttributeInitialize() macro imports this internal name
+- * (NID 0x95180230). Forward to the implementation above. */
+-s32 _cellSpursAttributeInitialize(CellSpursAttribute* attr, s32 nSpus,
++ * (NID 0x95180230) with (attr, revision, sdkVersion, nSpus, spuPriority,
++ * ppuPriority, exitIfNoWork). Guard against legacy 5-arg callers where
++ * sdkVersion is not an SDK version word (< 0x00100000). */
++s32 _cellSpursAttributeInitialize(CellSpursAttribute* attr, u32 revision,
++                                  u32 sdkVersion, s32 nSpus,
+                                   s32 spuPriority, s32 ppuPriority,
+                                   u8 exitIfNoWork)
+ {
+-    return cellSpursAttributeInitialize(attr, nSpus, spuPriority,
+-                                        ppuPriority, exitIfNoWork);
++    if (sdkVersion >= 0x00100000u) {
++        printf("[cellSpurs] _AttributeInitialize(rev=%u sdk=0x%X nSpus=%d)\n",
++               revision, sdkVersion, nSpus);
++        return cellSpursAttributeInitialize(attr, nSpus, spuPriority,
++                                            ppuPriority, exitIfNoWork);
++    }
++    return cellSpursAttributeInitialize(attr, (s32)revision, (s32)sdkVersion,
++                                        nSpus, (u8)spuPriority);
+ }
+ 
+ s32 cellSpursAttributeSetNamePrefix(CellSpursAttribute* attr,
+@@ -777,13 +960,15 @@ s32 cellSpursGetNumSpuThread(const CellSpurs* spurs, u32* nThreads)
+ s32 cellSpursSetMaxContention(CellSpurs* spurs, CellSpursWorkloadId wid,
+                               u32 maxContention)
+ {
+-    (void)maxContention;
+-
+     if (!spurs) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
+     if (wid >= CELL_SPURS_MAX_WORKLOAD) return CELL_SPURS_CORE_ERROR_INVAL;
+-    if (!s_workloads[wid].in_use) return CELL_SPURS_CORE_ERROR_SRCH;
++    if (__atomic_load_n(&s_workloads[wid].in_use, __ATOMIC_ACQUIRE) != 1)
++        return CELL_SPURS_CORE_ERROR_SRCH;
+ 
+-    s_workloads[wid].maxContention = maxContention;
++    u32 mc = (maxContention > 0 && maxContention <= CELL_SPURS_MAX_SPU)
++             ? maxContention : 1u;
++    s_workloads[wid].maxContention = mc;
++    *(vm_base + (u32)(uintptr_t)spurs + SPURS_WKL_MAXCONT + wid) = (u8)mc;
+     return CELL_OK;
+ }
+ 
+@@ -1620,8 +1805,9 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
+         return CELL_SPURS_CORE_ERROR_STAT;
+ 
+     for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++) {
+-        if (!s_workloads[i].in_use) {
+-            s_workloads[i].in_use = 1;
++        int exp = 0;
++        if (__atomic_compare_exchange_n(&s_workloads[i].in_use, &exp, 2, 0,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+             s_workloads[i].pm = pm;
+             s_workloads[i].sizePm = sizePm;
+             s_workloads[i].data = data;
+@@ -1648,6 +1834,9 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
+             *(vm_base + spurs_ea + SPURS_WKL_STATE1  + i) = 2;   /* runnable */
+             *(vm_base + spurs_ea + SPURS_WKL_MINCONT + i) = (u8)(minContention ? minContention : 1);
+             *(vm_base + spurs_ea + SPURS_WKL_MAXCONT + i) = (u8)(maxContention ? maxContention : 1);
++            spurs_reset_wkl_pm(i);
++            spurs_curcont_reset(si, spurs_ea, i);
++            __atomic_store_n(&s_workloads[i].in_use, 1, __ATOMIC_RELEASE);
+             vm_write32(spurs_ea + SPURS_WKL_ENABLED,
+                        vm_read32(spurs_ea + SPURS_WKL_ENABLED) | (0x80000000u >> i));
+             *(vm_base + spurs_ea + SPURS_SYSSRV_MSG) = 0xFF;
+@@ -1784,13 +1973,17 @@ s32 cellSpursAddWorkloadWithAttribute(CellSpurs* spurs,
+ }
+ 
+ /* The SDK-versioned workload-attribute initializer (the import the game links;
+- * NID differs from the non-underscore inline wrapper). Args arrive raw in
+- * r3..r10; writes the REAL BE layout so AddWorkloadWithAttribute round-trips. */
++ * NID 0xEFEB2679). Args 1..8 arrive in r3..r10; the 9th arg (maxContention) is
++ * passed from the caller's stack slot sp+0x70 by ppu_hle.cpp. Writes the REAL
++ * BE layout so AddWorkloadWithAttribute round-trips. */
+ s32 _cellSpursWorkloadAttributeInitialize(u64 attr_ea, u32 revision, u32 sdkVersion,
+                                           u64 pm_ea, u32 size, u64 data,
+-                                          u64 prio_ea, u32 minContention)
++                                          u64 prio_ea, u32 minContention,
++                                          u32 maxContention)
+ {
+     if (!attr_ea) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
++    u32 mc = (maxContention > 0 && maxContention <= CELL_SPURS_MAX_SPU)
++             ? maxContention : 1u;
+     vm_write32((u32)attr_ea + WKATTR_REVISION,   revision);
+     vm_write32((u32)attr_ea + WKATTR_SDKVERSION, sdkVersion);
+     vm_write32((u32)attr_ea + WKATTR_PM,         (u32)pm_ea);
+@@ -1800,13 +1993,13 @@ s32 _cellSpursWorkloadAttributeInitialize(u64 attr_ea, u32 revision, u32 sdkVers
+         *(vm_base + (u32)attr_ea + WKATTR_PRIORITY + i) =
+             prio_ea ? *(vm_base + (u32)prio_ea + i) : 0;
+     vm_write32((u32)attr_ea + WKATTR_MIN_CONT, minContention);
+-    vm_write32((u32)attr_ea + WKATTR_MAX_CONT, 1);   /* 9th arg is beyond the 8-GPR adapter */
++    vm_write32((u32)attr_ea + WKATTR_MAX_CONT, mc);
+     vm_write32((u32)attr_ea + WKATTR_NAME_CLASS, 0);
+     vm_write32((u32)attr_ea + WKATTR_NAME_INST,  0);
+     vm_write32((u32)attr_ea + WKATTR_HOOK,     0);
+     vm_write32((u32)attr_ea + WKATTR_HOOK_ARG, 0);
+-    printf("[cellSpurs] _WorkloadAttributeInitialize(attr=0x%08X pm=0x%08X size=%u data=0x%llX minC=%u)\n",
+-           (u32)attr_ea, (u32)pm_ea, size, (unsigned long long)data, minContention);
++    printf("[cellSpurs] _WorkloadAttributeInitialize(attr=0x%08X pm=0x%08X size=%u data=0x%llX minC=%u maxC=%u)\n",
++           (u32)attr_ea, (u32)pm_ea, size, (unsigned long long)data, minContention, mc);
+     return CELL_OK;
+ }
+ 
+@@ -1826,9 +2019,37 @@ s32 cellSpursRemoveWorkload(CellSpurs* spurs, CellSpursWorkloadId wid)
+ {
+     if (!spurs) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
+     if (wid >= CELL_SPURS_MAX_WORKLOAD) return CELL_SPURS_CORE_ERROR_INVAL;
+-    if (!s_workloads[wid].in_use) return CELL_SPURS_CORE_ERROR_SRCH;
+ 
+-    s_workloads[wid].in_use = 0;
++    u32 spurs_ea = (u32)(uintptr_t)spurs;
++    int st = __atomic_load_n(&s_workloads[wid].in_use, __ATOMIC_ACQUIRE);
++    if (st == 0) return CELL_SPURS_CORE_ERROR_SRCH;
++    if (st == 1) {
++        int exp = 1;
++        if (!__atomic_compare_exchange_n(&s_workloads[wid].in_use, &exp, 2, 0,
++                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++            return CELL_SPURS_CORE_ERROR_BUSY;
++    } else if (s_workloads[wid].spurs_ea != spurs_ea) {
++        return CELL_SPURS_CORE_ERROR_BUSY;
++    }
++
++    struct SpursInst* si = spurs_inst_find(spurs_ea);
++    if (si && wid < 16) {
++        vm_write32(spurs_ea + SPURS_WKL_ENABLED,
++                   vm_read32(spurs_ea + SPURS_WKL_ENABLED) & ~(0x80000000u >> wid));
++        *(vm_base + spurs_ea + SPURS_WKL_STATE1 + wid) = 0;
++        int drained = 0;
++        for (int t = 0; t < 2000; t++) {
++            if (spurs_curcont_load(si, wid) <= 0) { drained = 1; break; }
++            Sleep(1);
++        }
++        if (!drained) {
++            printf("[cellSpurs] RemoveWorkload(wid=%u): worker still active -> BUSY\n", wid);
++            return CELL_SPURS_CORE_ERROR_BUSY;
++        }
++    }
++    spurs_reset_wkl_pm(wid);
++    s_workloads[wid].spurs_ea = 0;
++    __atomic_store_n(&s_workloads[wid].in_use, 0, __ATOMIC_RELEASE);
+     printf("[cellSpurs] RemoveWorkload(wid=%u)\n", wid);
+     return CELL_OK;
+ }
+@@ -1875,37 +2096,86 @@ typedef struct {
+     int                 resolved;   /* 0=not tried, 1=found, -1=missing */
+ } WklPm;
+ static WklPm s_wkl_pm[CELL_SPURS_MAX_WORKLOAD];
++static volatile int s_wkl_pm_lock = 0;
++
++static void spurs_reset_wkl_pm(u32 wid)
++{
++    if (wid >= CELL_SPURS_MAX_WORKLOAD) return;
++    while (__atomic_test_and_set(&s_wkl_pm_lock, __ATOMIC_ACQUIRE)) {}
++    s_wkl_pm[wid].fn = NULL;
++    s_wkl_pm[wid].image_id = 0;
++    __atomic_store_n(&s_wkl_pm[wid].resolved, 0, __ATOMIC_RELEASE);
++    __atomic_clear(&s_wkl_pm_lock, __ATOMIC_RELEASE);
++}
++
++static long spurs_parse_force_spus(void)
++{
++    const char* e = getenv("SPURS_FORCE_SPUS");
++    if (!e || !*e) return 0;
++    long v = atol(e);
++    return v > 0 ? v : 0;
++}
+ 
+-static WklPm* spurs_resolve_pm(u32 wid)
++/* Resolve PM for `wid` and copy `(fn, image_id)` by value so callers never
++ * retain pointers into s_wkl_pm[] past their contention reference. */
++static int spurs_resolve_pm(u32 wid, spu_lifted_entry_fn* out_fn, int* out_image_id)
+ {
+     WklPm* r = &s_wkl_pm[wid];
+-    if (r->resolved) return r->resolved > 0 ? r : NULL;
++    int res = __atomic_load_n(&r->resolved, __ATOMIC_ACQUIRE);
++    if (res) {
++        if (res > 0) {
++            if (out_fn) *out_fn = r->fn;
++            if (out_image_id) *out_image_id = r->image_id;
++            return 1;
++        }
++        return 0;
++    }
++    while (__atomic_test_and_set(&s_wkl_pm_lock, __ATOMIC_ACQUIRE)) {}
++    res = __atomic_load_n(&r->resolved, __ATOMIC_RELAXED);
++    if (res) {
++        spu_lifted_entry_fn fn = r->fn;
++        int img = r->image_id;
++        __atomic_clear(&s_wkl_pm_lock, __ATOMIC_RELEASE);
++        if (res > 0) {
++            if (out_fn) *out_fn = fn;
++            if (out_image_id) *out_image_id = img;
++            return 1;
++        }
++        return 0;
++    }
+     SpursWorkload* w = &s_workloads[wid];
+     uint64_t fp = spu_workload_fingerprint(vm_base + (uint32_t)(uintptr_t)w->pm,
+                                            w->sizePm);
+-    r->fn = spu_workload_find_img(fp, &r->image_id);
+-    r->resolved = r->fn ? 1 : -1;
+-    if (r->fn)
++    int img = 0;
++    spu_lifted_entry_fn fn = spu_workload_find_img(fp, &img);
++    r->fn = fn;
++    r->image_id = img;
++    int out = fn ? 1 : -1;
++    __atomic_store_n(&r->resolved, out, __ATOMIC_RELEASE);
++    __atomic_clear(&s_wkl_pm_lock, __ATOMIC_RELEASE);
++    if (out > 0) {
+         printf("[cellSpurs] wid=%u PM resolved (fp=0x%016llX image=%d)\n",
+-               wid, (unsigned long long)fp, r->image_id);
+-    else {
+-        printf("[cellSpurs] wid=%u PM NOT LIFTED (fp=0x%016llX size=%u) -- workload will not run\n",
+-               wid, (unsigned long long)fp, w->sizePm);
+-        /* SPU_DUMP_MISS=<dir>: write the policy module exactly as it sits in guest
+-         * memory, so it can be lifted and registered (the same knob the job
+-         * dispatch honours). A PM inside a lifted firmware PRX is not the bytes
+-         * of the relocated image file: libspurs_jq patches its PM before it
+-         * adds the workload, so only this copy fingerprints right. */
+-        const char* dir = getenv("SPU_DUMP_MISS");
+-        if (dir && *dir) {
+-            char path[1024];
+-            snprintf(path, sizeof path, "%s/pm_%016llx_%u.bin", dir, (unsigned long long)fp, w->sizePm);
+-            FILE* f = fopen(path, "wb");
+-            if (f) { fwrite(vm_base + (uint32_t)(uintptr_t)w->pm, 1, w->sizePm, f); fclose(f);
+-                     printf("[cellSpurs] wid=%u PM written to %s\n", wid, path); }
+-        }
++               wid, (unsigned long long)fp, img);
++        if (out_fn) *out_fn = fn;
++        if (out_image_id) *out_image_id = img;
++        return 1;
++    }
++    printf("[cellSpurs] wid=%u PM NOT LIFTED (fp=0x%016llX size=%u) -- workload will not run\n",
++           wid, (unsigned long long)fp, w->sizePm);
++    /* SPU_DUMP_MISS=<dir>: write the policy module exactly as it sits in guest
++     * memory, so it can be lifted and registered (the same knob the job
++     * dispatch honours). A PM inside a lifted firmware PRX is not the bytes
++     * of the relocated image file: libspurs_jq patches its PM before it
++     * adds the workload, so only this copy fingerprints right. */
++    const char* dir = getenv("SPU_DUMP_MISS");
++    if (dir && *dir) {
++        char path[1024];
++        snprintf(path, sizeof path, "%s/pm_%016llx_%u.bin", dir, (unsigned long long)fp, w->sizePm);
++        FILE* f = fopen(path, "wb");
++        if (f) { fwrite(vm_base + (uint32_t)(uintptr_t)w->pm, 1, w->sizePm, f); fclose(f);
++                 printf("[cellSpurs] wid=%u PM written to %s\n", wid, path); }
+     }
+-    return r->fn ? r : NULL;
++    return 0;
+ }
+ 
+ /* Thread creation, waiting and Sleep come from runtime/platform/win32_compat.h
+@@ -1941,6 +2211,212 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
+     return 0;
+ }
+ 
++static DWORD WINAPI spurs_spu_thread(LPVOID p)
++{
++#ifdef _WIN32
++    { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
++#endif
++    struct SpursSpuArg* sa = (struct SpursSpuArg*)p;
++    struct SpursInst* si = sa->si;
++    const u32 spu_num = sa->spu_num;
++    static volatile long s_pm_off = -1;
++    PS3_KNOB(s_pm_off, getenv("PS3_NO_SPURS_PM") ? 1 : 0);
++
++    fprintf(stderr, "[spurs-kern] \"%s\" spu%u worker live: ea=0x%08X pm=%s\n",
++            si->prefix, spu_num, si->ea, s_pm_off ? "DISABLED (PS3_NO_SPURS_PM)" : "enabled");
++    fflush(stderr);
++
++    int prof = getenv("SPURS_PROF") ? 1 : 0;
++    const char* bn_env = getenv("SPURS_BUSY_NOSLEEP");
++    int busy_nosleep = bn_env ? (atoi(bn_env) != 0) : (getenv("SPURS_PM_SONY_ABI") ? 1 : 0);
++    int idle_passes = 0;
++    u8 idle[CELL_SPURS_MAX_WORKLOAD] = {0};
++    u32 pass_no = 0;
++    uint64_t prof_us[16] = {0};
++    uint64_t prof_cpu_us[16] = {0};
++    uint64_t prof_cnt[16] = {0};
++    uint64_t prof_jobs[16] = {0};
++    uint64_t prof_sleeps = 0;
++    uint64_t prof_t0 = 0;
++    if (prof) {
++#ifndef _WIN32
++        struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
++        prof_t0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++#endif
++    }
++
++    for (;;) {
++        if (!busy_nosleep || idle_passes >= 200) {
++            Sleep(1);
++            if (prof) prof_sleeps++;
++        } else if (idle_passes >= 64) {
++#ifndef _WIN32
++            struct timespec _st = { 0, 50000 }; /* 50 us short backoff */
++            nanosleep(&_st, NULL);
++#else
++            SwitchToThread();
++#endif
++        } else if (idle_passes > 0) {
++            SwitchToThread();
++        }
++        int any_work = 0;
++        int any_contended = 0;
++        u32 ea = __atomic_load_n(&si->ea, __ATOMIC_ACQUIRE);
++        u32 nspus = __atomic_load_n(&si->nspus, __ATOMIC_ACQUIRE);
++        u32 pmode = __atomic_load_n(&si->pool_mode, __ATOMIC_ACQUIRE);
++        if (!ea || s_pm_off || pmode != 2u || spu_num >= nspus) { idle_passes = 200; continue; }
++
++        u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
++        if (!enabled) { if (idle_passes < 200) idle_passes++; continue; }
++
++        static volatile long s_fs = -1;
++        PS3_KNOB(s_fs, spurs_parse_force_spus());
++
++        pass_no++;
++        for (u32 step = 0; step < 16; step++) {
++            u32 wid = step;
++            if (!(enabled & (0x80000000u >> wid))) continue;
++            if (*(vm_base + ea + SPURS_WKL_STATE1 + wid) != 2) continue;
++            if (__atomic_load_n(&s_workloads[wid].in_use, __ATOMIC_ACQUIRE) != 1 ||
++                s_workloads[wid].spurs_ea != ea)
++                continue;
++
++            /* Respect per-SPU priority mask when non-zero across the instance. */
++            u32 info_ea = ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ;
++            u8 my_prio = *(vm_base + info_ea + 0x18 + spu_num);
++            if (my_prio == 0) {
++                int any_prio = 0;
++                for (u32 b = 0; b < nspus && b < 8; b++)
++                    if (*(vm_base + info_ea + 0x18 + b)) { any_prio = 1; break; }
++                if (any_prio) continue;
++            }
++
++            /* Peek readyCount/signal before claiming a contention slot so a
++             * saturated workload never drops a readyCount unit or signal bit. */
++            u8* rdy_p = vm_base + ea + SPURS_WKL_READY1 + wid;
++            u8* sig_p = vm_base + ea + SPURS_WKL_SIGNAL1 + (wid >> 3);
++            u8 sig_bit = (u8)(0x80u >> (wid & 7));
++            int has_kick = (__atomic_load_n(rdy_p, __ATOMIC_RELAXED) != 0) ||
++                           ((__atomic_load_n(sig_p, __ATOMIC_RELAXED) & sig_bit) != 0);
++
++            if (has_kick) idle[wid] = 0;
++            u8 eff_idle = idle[wid];
++            if (eff_idle > 6) eff_idle = 6;
++            if (idle_passes >= 64 && eff_idle > 2) eff_idle = 2;
++            u32 cad = 1u << eff_idle;
++            if (!has_kick && (pass_no & (cad - 1)) != 0) continue;
++
++            u8 maxcont = *(vm_base + ea + SPURS_WKL_MAXCONT + wid);
++            if (maxcont < 1) maxcont = 1;
++            if (maxcont > CELL_SPURS_MAX_SPU) maxcont = CELL_SPURS_MAX_SPU;
++            if (s_fs > 0) maxcont = (u8)(s_fs > CELL_SPURS_MAX_SPU ? CELL_SPURS_MAX_SPU : s_fs);
++
++            /* Atomically claim a contention slot and mirror to guest RAM. */
++            if (!spurs_curcont_try_claim_n(si, ea, wid, 1, maxcont)) {
++                any_contended = 1;
++                continue;
++            }
++
++            /* Re-verify workload liveness after claiming so RemoveWorkload /
++             * Finalize drains cleanly without racing a PM invocation. */
++            if (__atomic_load_n(&s_workloads[wid].in_use, __ATOMIC_ACQUIRE) != 1 ||
++                s_workloads[wid].spurs_ea != ea ||
++                __atomic_load_n(&si->ea, __ATOMIC_ACQUIRE) != ea) {
++                spurs_curcont_release_n(si, ea, wid, 1);
++                continue;
++            }
++
++            spu_lifted_entry_fn pm_fn = NULL;
++            int pm_image_id = 0;
++            if (!spurs_resolve_pm(wid, &pm_fn, &pm_image_id)) {
++                spurs_curcont_release_n(si, ea, wid, 1);
++                continue;
++            }
++
++            /* Now that we hold a contention slot, atomically consume one ready
++             * unit / signal bit if present. */
++            u8 rdy_v = __atomic_load_n(rdy_p, __ATOMIC_RELAXED);
++            while (rdy_v != 0) {
++                if (__atomic_compare_exchange_n(rdy_p, &rdy_v, (u8)(rdy_v - 1u),
++                        0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++                    break;
++            }
++            if (__atomic_load_n(sig_p, __ATOMIC_RELAXED) & sig_bit)
++                __atomic_fetch_and(sig_p, (u8)~sig_bit, __ATOMIC_ACQ_REL);
++
++            u64 arg = vm_read64(info_ea + 8);
++            const uint8_t* pm = (const uint8_t*)vm_base + (uint32_t)(uintptr_t)s_workloads[wid].pm;
++            uint32_t sz = s_workloads[wid].sizePm;
++
++            uint64_t _dt0 = 0, _ct0 = 0;
++            if (prof) {
++#ifndef _WIN32
++                struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
++                _dt0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
++                _ct0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++#endif
++            }
++            spu_run_policy_module(pm_fn, pm_image_id, pm, sz, arg, wid, ea, spu_num);
++            unsigned agg_polls = 0, agg_work = 0, agg_jobs = 0;
++            spu_pm_last_counts(&agg_polls, &agg_work, &agg_jobs);
++            if (prof) {
++#ifndef _WIN32
++                struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
++                uint64_t _dt1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
++                uint64_t _ct1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++                prof_us[wid] += (_dt1 - _dt0);
++                prof_cpu_us[wid] += (_ct1 - _ct0);
++                prof_cnt[wid]++;
++                prof_jobs[wid] += agg_jobs;
++#endif
++            }
++
++            spurs_curcont_release_n(si, ea, wid, 1);
++
++            int did_work = (pm_image_id == 100) ? (agg_work != 0) : (agg_polls != 0);
++            if (!did_work) {
++                u8 max_idle = (pm_image_id == 100) ? 6 : 8;
++                if (idle[wid] < max_idle) idle[wid]++;
++            } else {
++                idle[wid] = 0;
++                any_work = 1;
++            }
++        }
++        if (any_work) idle_passes = 0;
++        else if (any_contended) idle_passes = 64;
++        else if (idle_passes < 200) idle_passes++;
++
++        if (prof) {
++#ifndef _WIN32
++            struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
++            uint64_t _now = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++            if (_now - prof_t0 >= 2000000ull) {
++                uint64_t tot_us = 0;
++                for (u32 w = 0; w < 16; w++) tot_us += prof_us[w];
++                fprintf(stderr, "[SPURS-PROF] \"%s\" spu%u win=%.1fms sleeps=%llu busy=%.1fms |",
++                        si->prefix, spu_num, (double)(_now - prof_t0) / 1000.0,
++                        (unsigned long long)prof_sleeps, (double)tot_us / 1000.0);
++                for (u32 w = 0; w < 16; w++) {
++                    if (prof_cnt[w]) {
++                        fprintf(stderr, " w%u:%llu/%.1fms(cpu=%.1fms,jobs=%llu)", w,
++                                (unsigned long long)prof_cnt[w], (double)prof_us[w] / 1000.0,
++                                (double)prof_cpu_us[w] / 1000.0,
++                                (unsigned long long)prof_jobs[w]);
++                    }
++                    prof_us[w] = 0; prof_cpu_us[w] = 0; prof_cnt[w] = 0; prof_jobs[w] = 0;
++                }
++                fprintf(stderr, "\n");
++                fflush(stderr);
++                prof_sleeps = 0;
++                prof_t0 = _now;
++            }
++#endif
++        }
++    }
++}
++
+ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+ {
+ #ifdef _WIN32
+@@ -1991,8 +2467,9 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+             if (prof) prof_sleeps++;
+         }
+         prev_busy = 0;
+-        u32 ea = si->ea;
+-        if (!ea || s_pm_off) continue;
++        u32 ea = __atomic_load_n(&si->ea, __ATOMIC_ACQUIRE);
++        u32 pmode = __atomic_load_n(&si->pool_mode, __ATOMIC_ACQUIRE);
++        if (!ea || s_pm_off || pmode != 1u) continue;
+ 
+         if (watch) {
+             const unsigned char* live = (const unsigned char*)vm_base + ea;
+@@ -2040,7 +2517,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+         for (u32 wid = 0; wid < 16; wid++) {
+             if (!(enabled & (0x80000000u >> wid))) continue;
+             if (*(vm_base + ea + SPURS_WKL_STATE1 + wid) != 2) continue;
+-            if (!s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea) continue;
++            if (__atomic_load_n(&s_workloads[wid].in_use, __ATOMIC_ACQUIRE) != 1 ||
++                s_workloads[wid].spurs_ea != ea) continue;
+ 
+             /* A SPURS policy module is a PERSISTENT SPU program. The real kernel
+              * schedules an ENABLED, runnable workload onto an SPU and the module
+@@ -2062,13 +2540,6 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+             volatile u8* rdy = vm_base + ea + SPURS_WKL_READY1 + wid;
+             u32 sig = vm_read32(ea + SPURS_WKL_SIGNAL1) >> 16;    /* be u16 @0x70 */
+             int kicked = (*rdy != 0) || ((sig & (0x8000u >> wid)) != 0);
+-            if (*rdy) (*rdy)--;
+-            if (sig & (0x8000u >> wid))
+-                vm_write32(ea + SPURS_WKL_SIGNAL1,
+-                           (vm_read32(ea + SPURS_WKL_SIGNAL1) & ~((0x8000u >> wid) << 16)));
+-
+-            WklPm* r = spurs_resolve_pm(wid);
+-            if (!r) continue;
+ 
+             /* Idle backoff: running EVERY enabled workload's module EVERY 1ms
+              * pass (x N instance threads) burned ~5 host cores on modules that
+@@ -2084,123 +2555,118 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                 if (kicked) s_idle[wid] = 0;
+                 u32 cad = 1u << (s_idle[wid] > 4 ? 4 : s_idle[wid]);
+                 if (!kicked && (s_pass_no & (cad - 1)) != 0) continue;
++
++                u8 maxcont = *(vm_base + ea + SPURS_WKL_MAXCONT + wid);
++                if (maxcont < 1) maxcont = 1;
++                if (maxcont > 6) maxcont = 6;
++                { static int s_fs = -2;
++                  if (s_fs == -2) { const char* e = getenv("SPURS_FORCE_SPUS");
++                    s_fs = e ? atoi(e) : -1; }
++                  if (s_fs > 0) maxcont = (u8)(s_fs > 6 ? 6 : s_fs); }
++
++                if (!spurs_curcont_try_claim_n(si, ea, wid, maxcont, maxcont))
++                    continue;
++                if (__atomic_load_n(&s_workloads[wid].in_use, __ATOMIC_ACQUIRE) != 1 ||
++                    s_workloads[wid].spurs_ea != ea ||
++                    __atomic_load_n(&si->ea, __ATOMIC_ACQUIRE) != ea) {
++                    spurs_curcont_release_n(si, ea, wid, maxcont);
++                    continue;
++                }
++
++                spu_lifted_entry_fn pm_fn = NULL;
++                int pm_image_id = 0;
++                if (!spurs_resolve_pm(wid, &pm_fn, &pm_image_id)) {
++                    spurs_curcont_release_n(si, ea, wid, maxcont);
++                    continue;
++                }
++
++                if (*rdy) (*rdy)--;
++                if (sig & (0x8000u >> wid))
++                    vm_write32(ea + SPURS_WKL_SIGNAL1,
++                               (vm_read32(ea + SPURS_WKL_SIGNAL1) & ~((0x8000u >> wid) << 16)));
++
+                 extern volatile unsigned g_spurs_pm_polls;
+                 u32 polls_before = g_spurs_pm_polls;   /* heuristic only */
+                 (void)polls_before;
+ 
+-            {   static int _n = 0;
+-                if (_n < 8) { _n++;
+-                    fprintf(stderr, "[spurs-kern] \"%s\" dispatch wid=%u (enabled, state=2) "
+-                                    "image=%d ready=%u\n", si->prefix, wid, r->image_id, *rdy);
+-                    fflush(stderr); } }
+-
+-            /* Live workload arg from the real wklInfo (the game may update it). */
+-            u64 arg = vm_read64(ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 8);
+-            /* Dispatch once per VIRTUAL SPU up to the workload's maxContention:
+-             * the WWS job manager keys its per-SPU ticket lane off the kernel
+-             * context's spuNum, and its command lists carry cross-lane BARRIER
+-             * commands -- with only spu 0 ever dispatched, lane 1 (pre-armed by
+-             * the PPU for a 2-SPU workload) never advanced and every barrier
+-             * deadlocked: LBP's post-intro loading froze with 8 ready jobs and
+-             * the lanes stuck at {1,0,...} against ticket 10+. Sequential
+-             * per-lane rounds converge where parallel SPUs would. */
+-            u8 maxcont = *(vm_base + ea + SPURS_WKL_MAXCONT + wid);
+-            if (maxcont < 1) maxcont = 1;
+-            if (maxcont > 6) maxcont = 6;
+-            /* Do NOT exceed the workload's own contention: per-SPU rows in
+-             * the WWS sync struct live at +0x40+16*spuNum, and dispatching
+-             * spuNum >= nSpus made virtual SPU 3 write its bookkeeping row
+-             * OVER the game's ticket row (row 3) -- observed as ticket values
+-             * jumping to garbage (141028, 9960...) during the savedata load.
+-             * The earlier "4 lanes drains the queue" result was partly that
+-             * scribble. Correct progress comes from PERSISTENT PM contexts
+-             * (spurs_policy.c), not extra lanes. */
+-            /* SPURS_FORCE_SPUS=<n>: dispatch every workload for n virtual SPUs
+-             * regardless of maxContention (A/B: LBP publishes its loading
+-             * tickets on sync row 3, and the PM's row index = spuNum).
+-             * 2026-07-23 FINDING: with the completion HLE (LBP_HLE_JOBDONE) in
+-             * place, forcing 2+ lanes is now COUNTERPRODUCTIVE -- two host
+-             * threads race on the shared jobIndex atomic in WwsJob_AllocateJob
+-             * (GETLLAR 0xD0/PUTLLC 0xB4 on the joblist header), making the boot
+-             * nondeterministic. Single-lane (leave SPURS_FORCE_SPUS unset) is
+-             * both correct (RPCS3 oracle: jobmanager runs one SPU at a time) and
+-             * far more stable -- it reaches the furthest boot yet (LBP renders to
+-             * finish#922: glyphthread+network+camera up). PREFER single-lane. */
+-            { static int s_fs = -2;
+-              if (s_fs == -2) { const char* e = getenv("SPURS_FORCE_SPUS");
+-                s_fs = e ? atoi(e) : -1; }
+-              if (s_fs > 0) maxcont = (u8)(s_fs > 6 ? 6 : s_fs); }
+-            *(vm_base + ea + SPURS_WKL_CURCONT + wid) = maxcont;
+-            {
+-                uint64_t _dt0 = 0, _ct0 = 0;
+-                if (prof) {
++                {   static int _n = 0;
++                    if (_n < 8) { _n++;
++                        fprintf(stderr, "[spurs-kern] \"%s\" dispatch wid=%u (enabled, state=2) "
++                                        "image=%d ready=%u\n", si->prefix, wid, pm_image_id, *rdy);
++                        fflush(stderr); } }
++
++                /* Live workload arg from the real wklInfo (the game may update it). */
++                u64 arg = vm_read64(ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 8);
++                {
++                    uint64_t _dt0 = 0, _ct0 = 0;
++                    if (prof) {
+ #ifndef _WIN32
+-                    struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+-                    _dt0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-                    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
+-                    _ct0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++                        struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
++                        _dt0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++                        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
++                        _ct0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+ #endif
+-                }
+-                const uint8_t* pm = (const uint8_t*)vm_base + (uint32_t)(uintptr_t)s_workloads[wid].pm;
+-                uint32_t sz = s_workloads[wid].sizePm;
+-                unsigned agg_polls = 0, agg_work = 0, agg_jobs = 0;
+-                if (maxcont <= 1) {
+-                    spu_run_policy_module(r->fn, r->image_id, pm, sz, arg, wid, ea, 0);
+-                    spu_pm_last_counts(&agg_polls, &agg_work, &agg_jobs);
+-                } else {
+-                    /* Run the workload's virtual SPUs CONCURRENTLY (see
+-                     * spurs_pm_worker): each lane advances in parallel so the
+-                     * cross-SPU barrier resolves. Spawn maxcont-1 workers for
+-                     * lanes 1..N-1 and run lane 0 on this thread, then join. */
+-                    HANDLE th[8]; struct spurs_pm_worker_arg wa[8];
+-                    unsigned nth = 0;
+-                    for (u32 sn = 1; sn < maxcont && nth < 7; sn++, nth++) {
+-                        wa[nth].fn = r->fn; wa[nth].image_id = r->image_id;
+-                        wa[nth].pm = pm; wa[nth].pm_size = sz;
+-                        wa[nth].arg = arg; wa[nth].wid = wid; wa[nth].ea = ea;
+-                        wa[nth].spu_num = sn;
+-                        wa[nth].polls = wa[nth].work_done = wa[nth].jobs_run = 0;
+-                        th[nth] = CreateThread(NULL, 1u << 20, spurs_pm_worker, &wa[nth], 0, NULL);
+                     }
+-                    spu_run_policy_module(r->fn, r->image_id, pm, sz, arg, wid, ea, 0);
+-                    spu_pm_last_counts(&agg_polls, &agg_work, &agg_jobs);
+-                    if (nth) {
+-                        WaitForMultipleObjects(nth, th, TRUE, INFINITE);
+-                        for (unsigned k = 0; k < nth; k++) {
+-                            agg_polls += wa[k].polls;
+-                            agg_work  |= wa[k].work_done;
+-                            agg_jobs  += wa[k].jobs_run;
+-                            CloseHandle(th[k]);
++                    const uint8_t* pm = (const uint8_t*)vm_base + (uint32_t)(uintptr_t)s_workloads[wid].pm;
++                    uint32_t sz = s_workloads[wid].sizePm;
++                    unsigned agg_polls = 0, agg_work = 0, agg_jobs = 0;
++                    if (maxcont <= 1) {
++                        spu_run_policy_module(pm_fn, pm_image_id, pm, sz, arg, wid, ea, 0);
++                        spu_pm_last_counts(&agg_polls, &agg_work, &agg_jobs);
++                    } else {
++                        /* Run the workload's virtual SPUs CONCURRENTLY (see
++                         * spurs_pm_worker): each lane advances in parallel so the
++                         * cross-SPU barrier resolves. Spawn maxcont-1 workers for
++                         * lanes 1..N-1 and run lane 0 on this thread, then join. */
++                        HANDLE th[8]; struct spurs_pm_worker_arg wa[8];
++                        unsigned nth = 0;
++                        for (u32 sn = 1; sn < maxcont && nth < 7; sn++, nth++) {
++                            wa[nth].fn = pm_fn; wa[nth].image_id = pm_image_id;
++                            wa[nth].pm = pm; wa[nth].pm_size = sz;
++                            wa[nth].arg = arg; wa[nth].wid = wid; wa[nth].ea = ea;
++                            wa[nth].spu_num = sn;
++                            wa[nth].polls = wa[nth].work_done = wa[nth].jobs_run = 0;
++                            th[nth] = CreateThread(NULL, 1u << 20, spurs_pm_worker, &wa[nth], 0, NULL);
++                        }
++                        spu_run_policy_module(pm_fn, pm_image_id, pm, sz, arg, wid, ea, 0);
++                        spu_pm_last_counts(&agg_polls, &agg_work, &agg_jobs);
++                        if (nth) {
++                            WaitForMultipleObjects(nth, th, TRUE, INFINITE);
++                            for (unsigned k = 0; k < nth; k++) {
++                                agg_polls += wa[k].polls;
++                                agg_work  |= wa[k].work_done;
++                                agg_jobs  += wa[k].jobs_run;
++                                CloseHandle(th[k]);
++                            }
+                         }
+                     }
+-                }
+-                if (prof) {
++                    if (prof) {
+ #ifndef _WIN32
+-                    struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+-                    uint64_t _dt1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-                    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
+-                    uint64_t _ct1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-                    prof_us[wid] += (_dt1 - _dt0);
+-                    prof_cpu_us[wid] += (_ct1 - _ct0);
+-                    prof_cnt[wid]++;
+-                    prof_jobs[wid] += agg_jobs;
++                        struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
++                        uint64_t _dt1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++                        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
++                        uint64_t _ct1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++                        prof_us[wid] += (_dt1 - _dt0);
++                        prof_cpu_us[wid] += (_ct1 - _ct0);
++                        prof_cnt[wid]++;
++                        prof_jobs[wid] += agg_jobs;
+ #endif
+-                }
+-                *(vm_base + ea + SPURS_WKL_CURCONT + wid) = 0;
+-                /* "Found work" heuristic: Sony libspurs_jq (image 100) polls
+-                 * selectWorkload even when empty, so use agg_work
+-                 * (streamed job run or post-poll DMA) for it; other PMs exit
+-                 * immediately with polls==0 when idle. */
+-                int did_work = (r->image_id == 100) ? (agg_work != 0) : (agg_polls != 0);
+-                if (!did_work) {
+-                    u8 max_idle = (r->image_id == 100) ? 2 : 8;
+-                    if (s_idle[wid] < max_idle) s_idle[wid]++;
+-                } else {
+-                    s_idle[wid] = 0;
+-                    prev_busy = 1;
++                    }
++                    spurs_curcont_release_n(si, ea, wid, maxcont);
++                    /* "Found work" heuristic: Sony libspurs_jq (image 100) polls
++                     * selectWorkload even when empty, so use agg_work
++                     * (streamed job run or post-poll DMA) for it; other PMs exit
++                     * immediately with polls==0 when idle. */
++                    int did_work = (pm_image_id == 100) ? (agg_work != 0) : (agg_polls != 0);
++                    if (!did_work) {
++                        u8 max_idle = (pm_image_id == 100) ? 2 : 8;
++                        if (s_idle[wid] < max_idle) s_idle[wid]++;
++                    } else {
++                        s_idle[wid] = 0;
++                        prev_busy = 1;
++                    }
+                 }
+             }
+-            }
+         }
+         if (prof) {
+ #ifndef _WIN32
+@@ -2236,7 +2702,8 @@ s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
+ {
+     if (!spurs) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
+     if (wid >= CELL_SPURS_MAX_WORKLOAD) return CELL_SPURS_CORE_ERROR_INVAL;
+-    if (!s_workloads[wid].in_use) return CELL_SPURS_CORE_ERROR_SRCH;
++    if (__atomic_load_n(&s_workloads[wid].in_use, __ATOMIC_ACQUIRE) != 1)
++        return CELL_SPURS_CORE_ERROR_SRCH;
+ 
+     s_workloads[wid].readyCount = value;
+     /* The real store: the instance byte the kernel (poll thread) watches. */
+@@ -2476,6 +2943,7 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
+     for (int i = 0; i < s_fea_n && !force_this; i++) if (s_fea[i] == (uint32_t)ea) force_this = 1;
+     unsigned waits = 0;
+     u16 current;
++    int used_pending = 0;
+     __atomic_add_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
+     LARGE_INTEGER ef_t0; QueryPerformanceCounter(&ef_t0);
+     for (;;) {
+@@ -2490,6 +2958,14 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
+                 break;
+         }
+ 
++        if (sync->pending_exit_notify > 0 && pattern != 0) {
++            sync->pending_exit_notify--;
++            used_pending = 1;
++            spurs_ef_set_locked(ea, pattern);
++            current = vm_read16(ea + EF_EVENTS);
++            break;
++        }
++
+         if (!ef_wait_timed(sync, 2)) {
+             /* Report the stall once per second, naming what would have to run. */
+             if (++waits % 500 == 0) {
+@@ -2536,6 +3012,8 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
+     }
+ 
+     if (ef_trace_ea(ea)) fprintf(stderr, "[EFTRACE] Wait EXIT flag=0x%08X got=0x%04X waits=%u events_after=0x%04X\n", ea, (unsigned)current, waits, vm_read16(ea + EF_EVENTS));
++    if (!used_pending && sync->pending_exit_notify > 0)
++        sync->pending_exit_notify--;
+     sync->ppu_wait_mask = 0;   /* no longer blocked: stop the round notify */
+     ef_unlock(sync);
+ 
+@@ -2559,18 +3037,23 @@ s32 cellSpursEventFlagTryWait(CellSpursEventFlag* eventFlag, u16* bits,
+     ef_lock(sync);
+ 
+     u16 current = vm_read16(ea + EF_EVENTS);
+-
+-    if (mode == CELL_SPURS_EVENT_FLAG_AND) {
+-        if ((current & pattern) != pattern) {
+-            ef_unlock(sync);
+-            return CELL_SPURS_TASK_ERROR_BUSY;
+-        }
+-    } else {
+-        if ((current & pattern) == 0) {
+-            ef_unlock(sync);
+-            return CELL_SPURS_TASK_ERROR_BUSY;
+-        }
++    int satisfied = (mode == CELL_SPURS_EVENT_FLAG_AND)
++                    ? ((current & pattern) == pattern)
++                    : ((current & pattern) != 0);
++    int used_pending = 0;
++    if (!satisfied && sync->pending_exit_notify > 0 && pattern != 0) {
++        sync->pending_exit_notify--;
++        used_pending = 1;
++        spurs_ef_set_locked(ea, pattern);
++        current = vm_read16(ea + EF_EVENTS);
++        satisfied = 1;
++    }
++    if (!satisfied) {
++        ef_unlock(sync);
++        return CELL_SPURS_TASK_ERROR_BUSY;
+     }
++    if (!used_pending && sync->pending_exit_notify > 0)
++        sync->pending_exit_notify--;
+ 
+     vm_write16(bits_ea, current);
+     u16 received = (mode == CELL_SPURS_EVENT_FLAG_AND) ? pattern
+@@ -2597,6 +3080,7 @@ s32 cellSpursEventFlagClear(CellSpursEventFlag* eventFlag, u16 bits)
+ 
+     ef_lock(sync);
+     if (ef_trace_ea(ea)) fprintf(stderr, "[EFTRACE] Clear flag=0x%08X bits=0x%04X events_before=0x%04X\n", ea, (unsigned)bits, vm_read16(ea + EF_EVENTS));
++    sync->pending_exit_notify = 0;
+     ef_line_begin(ea);
+     ef_w16(ea + EF_EVENTS, (u16)(ef_r16(ea + EF_EVENTS) & ~bits));
+     ef_line_end(ea);
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index 8714bb11..adbe7014 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -1014,9 +1014,21 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+                     (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],
+                     (uint32_t)ctx->gpr[6],(uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8]);
+     }
+-    hle_generic fn = (hle_generic)e->handler;
+-    uint64_t r = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
+-                    ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
++    typedef uint64_t (*hle_generic9)(uint64_t, uint64_t, uint64_t, uint64_t,
++                                     uint64_t, uint64_t, uint64_t, uint64_t,
++                                     uint64_t);
++    uint64_t r;
++    if (nid == 0xEFEB2679u /* _cellSpursWorkloadAttributeInitialize */) {
++        extern uint64_t vm_read64(uint64_t);
++        uint64_t arg9 = vm_read64(ctx->gpr[1] + 0x70);
++        hle_generic9 fn9 = (hle_generic9)e->handler;
++        r = fn9(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
++                ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10], arg9);
++    } else {
++        hle_generic fn = (hle_generic)e->handler;
++        r = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
++               ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
++    }
+     ctx->gpr[3] = r;   /* PPC return value */
+     /* PS3_HLE_PTRCHECK: the guest stores HLE return values as guest pointers, so
+      * an HLE returning a value outside guest RAM (>= 0x10000000) that is not a
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index f9eb0a31..ea72a974 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -1302,7 +1302,7 @@ static void spu_async_run(spu_async_job* j)
+              * finishes a round; the notify itself only fires for a flag this taskset
+              * owns that a PPU thread is genuinely blocked on. */
+             if (j->taskset_ea) { extern void spurs_ef_notify_taskset_round(uint32_t);
+-                                 spurs_ef_notify_taskset_round(j->taskset_ea); }
++                                 spurs_ef_notify_taskset_round(j->taskset_ea | 1u); }
+         }
+         /* Persistent LS is retained in its taskset slot for the next task; a
+          * per-dispatch LS is freed. */
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 55f46364..ba7e1b21 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -232,7 +232,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     static int s_trace = -1;
+     PS3_KNOB(s_trace, getenv("SPURS_PM_TRACE") ? 1 : 0);
+     static unsigned long s_runs = 0;
+-    unsigned long runno = ++s_runs;
++    unsigned long runno = __atomic_add_fetch(&s_runs, 1, __ATOMIC_RELAXED);
+     int log_this = s_trace && (runno <= 64 || (runno & 0xFFF) == 0);
+     if (log_this) {
+         fprintf(stderr, "[spurs-pm] RUN#%lu wid=%u data=0x%llX spurs=0x%08X image=%d entry=0xA00 size=%u\n",

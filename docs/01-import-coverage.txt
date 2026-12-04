@@ -1,0 +1,61 @@
+runtime candidate names in host binary: 1573
+
+== ACV 01.03: 366/476 imports have a matching name in the runtime (76%) ==
+  sys_net                      4/30    missing 26: 0x51ee3ee 0x10b81ed6 0x13efe7f5 0x1f953b9f 0x27fb339d 0x28e208bb ...
+  sceNp                       39/61    missing 22: 0x968aa36 0x481ce0e8 0x8297f1ec 0xa1709abd 0xad218faf 0xb66d1c46 ...
+  cellSpursJq                  3/13    missing 10: 0xf03f712 0x26fa81b4 0x8c97a96c 0x8ce4cffa 0x983be7fc 0xb53436e7 ...
+  cellJpgEnc                   1/7     missing 6: 0x2ae79be8 0x4262e880 0x636dc89e 0x969fc5f7 0x9b4e3a74 0xa4bfae51
+  cellPngEnc                   1/7     missing 6: 0x117cd726 0x19256dc5 0x585269bc 0x5b546ca4 0x662bd637 0x90ef2963
+  sceNp2                      29/35    missing 6: 0xb2218a3 0x196a06f9 0x9344d41f 0xaa6c2c43 0xefbd9357 0xfa0583c6
+  cellVoice                   10/15    missing 5: 0x2a01013e 0x30f0b5ab 0x35d84910 0xdd000886 0xff0fa43a
+  sysPrxForUser               35/40    missing 5: 0x26090058 0x42b23552 0xa330ad84 0xaa6d9bff 0xef68c17c
+  cellSail                    41/45    missing 4: 0x10298371 0xc09e2f23 0xcc3cca60 0xddebd2a5
+  cellSysutilAvconfExt         0/4     missing 4: 0x65bf9ea3 0xeb6c50fb 0xeb6fcff1 0xfa6bcc17
+  cellSysutilAvc2              7/11    missing 4: 0x16ff9ba0 0x178982d9 0x3447668a 0xccf0aeff
+  cellSysutil                 24/26    missing 2: 0x7f21c918 0xced17573
+  cellSpurs                   33/35    missing 2: 0x73e06f91 0x8a85674d
+  cellMic                      6/8     missing 2: 0x5709bbf 0x7903400e
+  sys_io                      18/19    missing 1: 0xff0a21b7
+  sys_fs                      21/22    missing 1: 0x6d3bb15b
+  cellGcmSys                  30/31    missing 1: 0x3a33c1fd
+  cellGame                     9/10    missing 1: 0xce4374f6
+  cellUserInfo                 2/3     missing 1: 0x3097cc1c
+  sceNpCommerce2               1/2     missing 1: 0xeef51be0
+  cellRtc                      6/6  
+  cellSysmodule                4/4  
+  cellPngDec                   7/7  
+  cellNetCtl                   9/9  
+  cellSync                     1/1  
+  sceNpTrophy                  9/9  
+  cellAudio                   12/12 
+  cellPamf                     4/4  
+
+== Demon's Souls (calibration): 331/389 imports have a matching name in the runtime (85%) ==
+  sys_net                      4/29    missing 25: 0x51ee3ee 0x10b81ed6 0x13efe7f5 0x1f953b9f 0x27fb339d 0x28e208bb ...
+  sceNp                       26/34    missing 8: 0x4ca5e6a 0x32c78a6a 0x36d0c2c5 0x3b02418d 0xaf505def 0xbdc07fd5 ...
+  cellSysutil                 21/27    missing 6: 0xf03cfb0 0x248bd1d8 0x39dd8425 0x40b34847 0x6e7264ed 0x8b8a2f48
+  cellSpurs                   33/37    missing 4: 0x39d70b7 0x73e06f91 0x8a85674d 0x91066667
+  cellSail                    41/45    missing 4: 0x10298371 0xc09e2f23 0xcc3cca60 0xddebd2a5
+  cellSysutilAvc2              7/10    missing 3: 0x16ff9ba0 0x178982d9 0xccf0aeff
+  sceNp2                      24/26    missing 2: 0x196a06f9 0x9344d41f
+  cellGcmSys                  20/21    missing 1: 0x3a33c1fd
+  cellL10n                     0/1     missing 1: 0x61fb9442
+  sys_io                      17/18    missing 1: 0xff0a21b7
+  cellSaveData                 0/1     missing 1: 0x7048a9ba
+  cellUserInfo                 2/3     missing 1: 0x3097cc1c
+  sysPrxForUser               28/29    missing 1: 0x42b23552
+  cellSysmodule                4/4  
+  cellHttp                    18/18 
+  cellHttpUtil                 3/3  
+  cellSync                     4/4  
+  sceNpTrophy                 10/10 
+  sys_fs                      20/20 
+  cellRtc                      6/6  
+  cellNetCtl                   8/8  
+  cellAudio                   12/12 
+  cellAtrac                   12/12 
+  cellPamf                     4/4  
+  cellPngDec                   7/7  
+
+libraries ACV uses that Demon's Souls does not: ['cellGame', 'cellJpgEnc', 'cellMic', 'cellPngEnc', 'cellSpursJq', 'cellSysutilAvconfExt', 'cellVoice', 'sceNpCommerce2']
+libraries Demon's Souls uses that ACV does not: ['cellAtrac', 'cellHttp', 'cellHttpUtil', 'cellL10n', 'cellSaveData']

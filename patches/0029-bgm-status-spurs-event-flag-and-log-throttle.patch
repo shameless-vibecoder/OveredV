@@ -1,0 +1,174 @@
+diff --git a/libs/system/cellSysutil.h b/libs/system/cellSysutil.h
+index 80ded61..d136084 100644
+--- a/libs/system/cellSysutil.h
++++ b/libs/system/cellSysutil.h
+@@ -79,10 +79,11 @@ extern "C" {
+ /* Maximum callback slots */
+ #define CELL_SYSUTIL_MAX_CALLBACKS  4
+ 
+-/* BGM playback */
+-#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP     0
+-#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_PLAY     1
+-#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_PAUSE    2
++/* BGM playback (PS3 SDK sysutil_bgmplayback.h: PLAY=0, STOP=1; ENABLE=0, DISABLE=1) */
++#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_PLAY     0
++#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP     1
++#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_ENABLE   0
++#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_DISABLE  1
+ 
+ /* System cache path size */
+ #define CELL_SYSCACHE_PATH_MAX  1055
+diff --git a/libs/system/cellSysutil.c b/libs/system/cellSysutil.c
+index 8440381..533436b 100644
+--- a/libs/system/cellSysutil.c
++++ b/libs/system/cellSysutil.c
+@@ -376,14 +376,15 @@ s32 cellSysutilDisableBgmPlayback(void)
+ 
+ s32 cellSysutilGetBgmPlaybackStatus(s32* status)
+ {
+-    /* `status` is a GUEST address (YDKJ's "FMOD BGM status query thread" passes its
+-     * own stack, e.g. 0xD011FF00) -- the old `*status = ...` dereferenced it as a
+-     * HOST pointer and segfaulted (same bug the GetSystemParamInt comment above
+-     * describes). It is also NOT an s32 out-param: the real API fills a
+-     * CellSysutilBgmPlaybackStatus (guest, big-endian):
+-     *   +0x00 u8  playerState        +0x01 u8 reserved[7]
+-     *   +0x08 char contentId[16]     +0x18 u8 reserved2[8]
+-     *   +0x20 s32 currentFadeRatio   +0x24 u8 reserved3[4]     (0x28 bytes)
++    /* `status` is a GUEST address (e.g. FMOD's "FMOD BGM status query thread"
++     * passes its own stack). The real API fills CellSysutilBgmPlaybackStatus
++     * (guest, big-endian, 0x28 bytes):
++     *   +0x00 u8  playerState        (0 = PLAY, 1 = STOP)
++     *   +0x01 u8  enableState        (0 = ENABLE, 1 = DISABLE)
++     *   +0x02 char contentId[16]     +0x12..0x1F reserved
++     *   +0x20 s32 currentFadeRatio   +0x24 u8 reserved3[4]
++     * Returning 0 for both playerState and enableState told FMOD that XMB
++     * custom music was playing, muting all in-game BGM.
+      */
+     uint32_t out_ea = (uint32_t)(uintptr_t)status;
+     if (!out_ea)
+@@ -391,7 +392,9 @@ s32 cellSysutilGetBgmPlaybackStatus(s32* status)
+ 
+     for (uint32_t o = 0; o < 0x28; o += 4)
+         vm_write32(out_ea + o, 0);
+-    vm_write8(out_ea + 0x00, (uint8_t)s_bgm_status);   /* playerState */
++    vm_write8(out_ea + 0x00, (uint8_t)s_bgm_status);   /* playerState: 1 = STOP */
++    vm_write8(out_ea + 0x01, (uint8_t)(s_bgm_enabled ? CELL_SYSUTIL_BGMPLAYBACK_STATUS_ENABLE
++                                                     : CELL_SYSUTIL_BGMPLAYBACK_STATUS_DISABLE));
+     vm_write32(out_ea + 0x20, 0);                      /* currentFadeRatio */
+     return CELL_OK;
+ }
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index b16f6bc..e5becc5 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -1651,6 +1651,26 @@ static int64_t sys_spu_thread_group_disconnect_event_all_threads_handler(ppu_con
+ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
+ {
+     unsigned code = value >> 24;
++    /* Task-exit / SPURS JobQueue handlers signal a global LV2 event flag, not
++     * an SPU user-event queue or SPU group port. Handle BEFORE the
++     * !spu->spu_group_id guard so SPURS policy modules (e.g. libspurs_jq's
++     * jq_pm, spu_group_id == 0) can set LV2 event flags via code 128/192.
++     * 128 acknowledges the result; 192 is the impatient, no-ack form. */
++    if (code == 128 || code == 192) {
++        uint32_t result = CELL_EINVAL;
++        if (spu->ch_out_mbox.count) {
++            uint32_t flag_id = spu_channel_read(&spu->ch_out_mbox);
++            uint32_t bit = value & 0xFFFFFFu;
++            if (bit < 64) {
++                ppu_context call = {0};
++                call.gpr[3] = flag_id;
++                call.gpr[4] = 1ull << bit;
++                result = (uint32_t)sys_event_flag_set(&call);
++            }
++        }
++        if (code == 128) spu_channel_write(&spu->ch_in_mbox, result);
++        return 1;
++    }
+     /* No lv2 group: SPU code under SPURS. Only its user events route, through
+      * the ports cellSpursAttachLv2EventQueue bound; the rest stays as it was. */
+     extern uint32_t spurs_port_queue(uint32_t port);
+@@ -1672,23 +1692,6 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
+         }
+         return 0;
+     }
+-    /* Task-exit handlers signal an LV2 flag, not an SPU user-event queue.
+-     * 128 acknowledges the result; 192 is the impatient, no-ack form. */
+-    if (code == 128 || code == 192) {
+-        uint32_t result = CELL_EINVAL;
+-        if (spu->ch_out_mbox.count) {
+-            uint32_t flag_id = spu_channel_read(&spu->ch_out_mbox);
+-            uint32_t bit = value & 0xFFFFFFu;
+-            if (bit < 64) {
+-                ppu_context call = {0};
+-                call.gpr[3] = flag_id;
+-                call.gpr[4] = 1ull << bit;
+-                result = (uint32_t)sys_event_flag_set(&call);
+-            }
+-        }
+-        if (code == 128) spu_channel_write(&spu->ch_in_mbox, result);
+-        return 1;
+-    }
+     if (code >= 128) return 0;
+     uint32_t result = CELL_EINVAL;
+     if (spu->ch_out_mbox.count) {
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 566b7a2..06da3bf 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2192,6 +2192,10 @@ s32 cellSpursWakeUp(CellSpurs* spurs)
+         if (!w->pm || !w->sizePm) continue;
+         const uint8_t* host = GUEST_PTR(w->pm, const uint8_t*);
+         if (!host) continue;
++        /* Raw SPURS policy modules (e.g. libspurs_jq) have no ELF header and
++         * are dispatched by spurs_kernel_thread; spu_workload_dispatch_async
++         * only loads SPU ELFs. */
++        if (w->sizePm < 4 || memcmp(host, "\x7f" "ELF", 4) != 0) continue;
+         w->started = 1;
+         fprintf(stderr, "[cellSpurs] WakeUp: starting workload %u pm=0x%08X size=%u\n",
+                 i, (uint32_t)(uintptr_t)w->pm, w->sizePm);
+diff --git a/libs/spurs/cellFiber.c b/libs/spurs/cellFiber.c
+index 21f68b3..8a73196 100644
+--- a/libs/spurs/cellFiber.c
++++ b/libs/spurs/cellFiber.c
+@@ -419,12 +419,20 @@ s32 cellFiberPpuWakeup(CellFiber fiber)
+ /* Offline compatibility stubs for titles that probe PPU fiber support. */
+ s32 cellFiberPpuSelf(void)
+ {
+-    printf("[cellFiber] cellFiberPpuSelf() -> 0 (stub)\n");
++    static int s_logged = 0;
++    if (!s_logged) {
++        s_logged = 1;
++        printf("[cellFiber] cellFiberPpuSelf() -> 0 (stub, further calls silenced)\n");
++    }
+     return 0;
+ }
+ 
+ s32 cellFiberPpuWaitSignal(void)
+ {
+-    printf("[cellFiber] cellFiberPpuWaitSignal() (stub)\n");
++    static int s_logged = 0;
++    if (!s_logged) {
++        s_logged = 1;
++        printf("[cellFiber] cellFiberPpuWaitSignal() (stub, further calls silenced)\n");
++    }
+     return CELL_OK;
+ }
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 31726f2..0c956f3 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -3216,9 +3216,10 @@ int spu_pm_kernel_service(spu_context* ctx)
+             static int s_yield = -1;
+             if (s_yield < 0) { const char* e = getenv("SPURS_PM_YIELD_AFTER"); s_yield = e ? atoi(e) : 0; }
+             unsigned status = (s_yield > 0 && n >= (unsigned)s_yield) ? 1u : 0u;
+-            if (n <= 4 || (n % 4096) == 0 || (status && n == (unsigned)s_yield))
+-                fprintf(stderr, "[spurs-pm] poll #%u (r3=0x%08X) -> %s\n",
+-                        n, ctx->gpr[3]._u32[0], status ? "contention (yield)" : "continue");
++            { static int s_pt = -1; PS3_KNOB(s_pt, getenv("SPURS_PM_TRACE") ? 1 : 0);
++              if (s_pt && (n <= 4 || (n % 4096) == 0 || (status && n == (unsigned)s_yield)))
++                  fprintf(stderr, "[spurs-pm] poll #%u (r3=0x%08X) -> %s\n",
++                          n, ctx->gpr[3]._u32[0], status ? "contention (yield)" : "continue"); }
+             /* Sony's selectWorkload returns a packed doubleword in r3: word 0 = the selected
+              * workload id, word 1 = the poll status (RPCS3 cellSpursSpu.cpp). libspurs_jq's PM
+              * compares word 0 with wklCurrentId (LS 0x1DC) to decide whether to yield; status

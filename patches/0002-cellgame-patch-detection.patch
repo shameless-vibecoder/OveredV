@@ -1,0 +1,89 @@
+diff --git a/libs/system/cellGame.c b/libs/system/cellGame.c
+index 4213d0c0..b5f3aa63 100644
+--- a/libs/system/cellGame.c
++++ b/libs/system/cellGame.c
+@@ -314,6 +314,25 @@ void cellGame_init_from_paramsfo(const char* sfo_path)
+ const char* cellGame_get_title_id(void) { return s_title_id; }
+ const char* cellGame_get_app_ver(void) { return s_app_ver; }
+ 
++/* A disc title's installed update ("patch"). The PS3 installs it as
++ * /dev_hdd0/game/<title>/USRDIR/EBOOT.BIN and boots that EBOOT; RPCS3 does the
++ * same. Booted that way, cellGameBootCheck reports CELL_GAME_ATTRIBUTE_PATCH and
++ * cellGameContentPermit names the update folder, and cellGamePatchCheck opens a
++ * session on it. Armored Core V 01.03 maps its "patch:" drive to that folder
++ * and reads its patched key guide, menu system and script archive from
++ * patch:/bind/; told "no patch" it reads the disc's older files and panics on
++ * their version (AppKeyGuide.cpp: expected 0x101). Detected by the EBOOT the
++ * update folder holds, under the same host root the VFS maps /dev_hdd0 to. */
++static int patch_installed(void)
++{
++    char p[CELL_GAME_PATH_MAX * 2];
++    snprintf(p, sizeof p, "%s/%s/USRDIR/EBOOT.BIN", content_root(), s_title_id);
++    FILE* f = fopen(p, "rb");
++    if (!f) return 0;
++    fclose(f);
++    return 1;
++}
++
+ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
+                        char* dirName)
+ {
+@@ -343,7 +362,10 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
+     uint32_t dir_ea  = (uint32_t)(uintptr_t)dirName;
+ 
+     if (type_ea) vm_write32(type_ea, (uint32_t)s_game_type);
+-    if (attr_ea) vm_write32(attr_ea, 0);
++    u32 attr = 0;
++    int patched = (s_game_type == CELL_GAME_GAMETYPE_DISC) && patch_installed();
++    if (patched) attr |= CELL_GAME_ATTRIBUTE_PATCH;
++    if (attr_ea) vm_write32(attr_ea, attr);
+ 
+     if (size_ea) {
+         vm_write32(size_ea + 0, (u32)content_free_kb());
+@@ -361,10 +383,32 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
+     s_boot_checked = 1;
+     /* Open a check session for the BOOT content (disc titles boot from
+      * /dev_bdvd, not from the game-data dir). */
+-    s_check_is_disc = (s_game_type == CELL_GAME_GAMETYPE_DISC);
++    s_check_is_disc = (s_game_type == CELL_GAME_GAMETYPE_DISC) && !patched;
++    strncpy(s_check_dir, s_title_id, sizeof(s_check_dir) - 1);
++    s_check_dir[sizeof(s_check_dir) - 1] = '\0';
++    printf("[cellGame] BootCheck: type=%u, titleId='%s'%s\n", s_game_type, s_title_id,
++           patched ? ", patch installed (/dev_hdd0/game)" : "");
++    return CELL_OK;
++}
++
++/* cellGamePatchCheck(size, reserved): the installed update of a disc title, as a
++ * content session whose ContentPermit names /dev_hdd0/game/<title>[/USRDIR].
++ * CELL_GAME_ERROR_NOTPATCH when there is none (RPCS3: category != "GD"). */
++s32 cellGamePatchCheck(CellGameContentSize* size, void* reserved)
++{
++    (void)reserved;
++    int patched = patch_installed();
++    printf("[cellGame] PatchCheck() -> %s\n", patched ? "/dev_hdd0/game/<title>" : "no patch");
++    if (!patched) return CELL_GAME_ERROR_NOTPATCH;
++    uint32_t size_ea = (uint32_t)(uintptr_t)size;
++    if (size_ea) {
++        vm_write32(size_ea + 0, (u32)content_free_kb());
++        vm_write32(size_ea + 4, (uint32_t)CELL_GAME_SIZEKB_NOTCALC);
++        vm_write32(size_ea + 8, 0);
++    }
++    s_check_is_disc = 0;
+     strncpy(s_check_dir, s_title_id, sizeof(s_check_dir) - 1);
+     s_check_dir[sizeof(s_check_dir) - 1] = '\0';
+-    printf("[cellGame] BootCheck: type=%u, titleId='%s'\n", s_game_type, s_title_id);
+     return CELL_OK;
+ }
+ 
+diff --git a/libs/system/cellGame.h b/libs/system/cellGame.h
+index 3e8bae93..ba058a02 100644
+--- a/libs/system/cellGame.h
++++ b/libs/system/cellGame.h
+@@ -152,6 +152,7 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
+ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath);
+ 
+ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size);
++s32 cellGamePatchCheck(CellGameContentSize* size, void* reserved);
+ 
+ s32 cellGameDataCheckCreate(u32 version, const char* dirName, u32 errDialog,
+                             void* funcStat, u32 container);
