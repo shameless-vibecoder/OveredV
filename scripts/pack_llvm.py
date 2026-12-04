@@ -216,6 +216,8 @@ def smoke_cmd(args: argparse.Namespace) -> int:
     src = work / "smoke.c"
     src.write_text(
         "#include <stdint.h>\n"
+        "#define __MM_MALLOC_H\n"
+        "#define _MM_MALLOC_H_INCLUDED\n"
         "#include <smmintrin.h>\n"
         "#ifdef _WIN32\n"
         "__declspec(dllexport)\n"
