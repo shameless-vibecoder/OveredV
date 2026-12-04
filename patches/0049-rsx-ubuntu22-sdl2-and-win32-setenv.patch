@@ -1,0 +1,28 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 4c8b698e..16cc6cb0 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1513,7 +1513,11 @@ static SDL_Window* create_window(u32 width, u32 height, const char* title)
+     if (ps3_no_user_input()) SDL_SetHint(SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN, "1");
+     /* The close button is the window's close event alone (the overlay can ask first); SDL_QUIT is then only a
+      * signal (Ctrl+C, SIGTERM), which closes at once. */
++#ifdef SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE
+     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
++#else
++    SDL_SetHint("SDL_QUIT_ON_LAST_WINDOW_CLOSE", "0");
++#endif
+     const Uint32 maximized = ps3_env_int("RSX_MAXIMIZED", 0) && !ps3_no_user_input() ? SDL_WINDOW_MAXIMIZED : 0;
+     SDL_Window* w = SDL_CreateWindow(title ? title : "ps3recomp (D3D12)", SDL_WINDOWPOS_CENTERED,
+                                      SDL_WINDOWPOS_CENTERED, cw, ch,
+@@ -14837,7 +14841,11 @@ skip_dump_consider: ;
+                   char dirbuf[300] = {0};
+                   if (fgets(dirbuf, sizeof dirbuf, tf)) { size_t l = strlen(dirbuf);
+                       while (l && (dirbuf[l-1] == '\n' || dirbuf[l-1] == '\r' || dirbuf[l-1] == ' ')) dirbuf[--l] = 0;
++#ifdef _WIN32
++                      if (l) _putenv_s("RSX_CAP_DIR", dirbuf); }
++#else
+                       if (l) setenv("RSX_CAP_DIR", dirbuf, 1); }
++#endif
+                   fclose(tf); remove(s_trig);
+                   fprintf(stderr, "[RSXCAP] trigger capture: draws=%u serial=%u\n", s_dbg_last_draws, s_rf_serial);
+                   rsx_capture_frame(fi, s_dbg_last_draws, s_trig_n++);
