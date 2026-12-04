@@ -214,12 +214,27 @@ jobs:
       - name: Setup MSVC Developer Shell
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Verify clang-cl, ninja, and Python
+      - name: Download & verify LLVM 22.1.8 (clang-cl 22+ required by MSVC 14.52 STL)
         run: |
           $ErrorActionPreference = "Stop"
-          clang-cl --version
+          $manifest = (Get-Content scripts\toolchain.json -Raw | ConvertFrom-Json).tools.'llvm-win64'
+          $zip = Join-Path $env:RUNNER_TEMP "llvm-win64.zip"
+          Invoke-WebRequest -Uri $manifest.url -OutFile $zip
+          $len = (Get-Item $zip).Length
+          if ($len -ne [int64]$manifest.size) { throw "LLVM zip size mismatch: $len" }
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($hash -ne $manifest.sha256) { throw "LLVM zip SHA-256 mismatch: $hash" }
+          $llvmRoot = Join-Path $env:RUNNER_TEMP "llvm-22"
+          New-Item -ItemType Directory -Force $llvmRoot | Out-Null
+          python -B -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" $zip $llvmRoot
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract LZMA LLVM zip" }
+          Copy-Item (Join-Path $llvmRoot "bin\clang.exe") (Join-Path $llvmRoot "bin\clang-cl.exe")
+          $clangCl = Join-Path $llvmRoot "bin\clang-cl.exe"
+          & $clangCl --version
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl 22 failed" }
           ninja --version
           python --version
+          "CLANG_CL_22=$clangCl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Download & verify official SDL2 VC package
         run: |
@@ -305,8 +320,8 @@ jobs:
           $repo = (Get-Location).Path
           cmake -S port -B work/build_host -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_C_COMPILER=clang-cl `
-            -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_C_COMPILER="$env:CLANG_CL_22" `
+            -DCMAKE_CXX_COMPILER="$env:CLANG_CL_22" `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             -DPS3RECOMP_STATIC_CRT=ON `
             -DPS3RECOMP_DIR="$repo\ps3recomp" `

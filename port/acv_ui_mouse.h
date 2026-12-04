@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -82,7 +83,7 @@ bool is_companion_strip_dialog(float dlg_w, float dlg_h);
 
 /* Filter unlinked sub_dlg==0 decorative labels strictly contained inside a real sub_dlg!=0
  * button on the same dialog (two-pass immutable comparison, then compaction). */
-void filter_contained_orphan_widgets(std::vector<UiWidgetHit>& out, size_t start_count,
+void filter_contained_orphan_widgets(std::vector<UiWidgetHit>& out, std::size_t start_count,
                                      const std::vector<bool>& is_orphan_cand,
                                      const std::vector<bool>& has_subdlg);
 
