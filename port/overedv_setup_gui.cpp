@@ -55,8 +55,8 @@
 
 namespace {
 
-constexpr int kWinW = 960;
-constexpr int kWinH = 640;
+constexpr int kWinW = 1020;
+constexpr int kWinH = 696;
 constexpr int kExitLaunch = 42;
 
 /* ACV-aligned palette (RGBA8888) */
@@ -442,9 +442,13 @@ std::string pick_os_path(bool pick_file, const std::string& title)
         return ok ? wide_to_utf8(buf) : "";
     }
 #else
-    auto run_dialog = [](const std::vector<std::string>& argv) -> std::string {
+    struct DialogResult {
+        bool launched = false;
+        std::string path;
+    };
+    auto run_dialog = [](const std::vector<std::string>& argv) -> DialogResult {
         int pipefd[2];
-        if (pipe(pipefd) != 0) return "";
+        if (pipe(pipefd) != 0) return {false, ""};
         pid_t pid = fork();
         if (pid == 0) {
             close(pipefd[0]);
@@ -463,30 +467,36 @@ std::string pick_os_path(bool pick_file, const std::string& title)
             _exit(127);
         }
         close(pipefd[1]);
+        if (pid < 0) {
+            close(pipefd[0]);
+            return {false, ""};
+        }
         std::string out;
-        if (pid > 0) {
-            char buf[512];
-            ssize_t n;
-            while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-                out.append(buf, static_cast<size_t>(n));
-            }
-            int st = 0;
-            waitpid(pid, &st, 0);
-            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) out.clear();
+        char buf[512];
+        ssize_t n;
+        while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+            out.append(buf, static_cast<size_t>(n));
         }
         close(pipefd[0]);
+        int st = 0;
+        waitpid(pid, &st, 0);
+        const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        /* Exit 127 means execvp could not find the dialog binary; allow fallback.
+         * Any other non-zero exit (e.g. 1 on Cancel) means the dialog ran and the user cancelled. */
+        if (code == 127) return {false, ""};
+        if (code != 0) return {true, ""};
         while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
-        return out;
+        return {true, out};
     };
 
     if (pick_file) {
-        std::string r = run_dialog({"kdialog", "--title", title, "--getopenfilename", "."});
-        if (!r.empty()) return r;
-        return run_dialog({"zenity", "--file-selection", "--title=" + title});
+        auto r = run_dialog({"kdialog", "--title", title, "--getopenfilename", "."});
+        if (r.launched) return r.path;
+        return run_dialog({"zenity", "--file-selection", "--title=" + title}).path;
     } else {
-        std::string r = run_dialog({"kdialog", "--title", title, "--getexistingdirectory", "."});
-        if (!r.empty()) return r;
-        return run_dialog({"zenity", "--file-selection", "--directory", "--title=" + title});
+        auto r = run_dialog({"kdialog", "--title", title, "--getexistingdirectory", "."});
+        if (r.launched) return r.path;
+        return run_dialog({"zenity", "--file-selection", "--directory", "--title=" + title}).path;
     }
 #endif
 }
@@ -986,7 +996,9 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         font.draw(tx, ty, sc, tc, label, static_cast<float>(w - 16));
     };
 
-    /* Background + ACV monitor bezel */
+    /* Clear full window (including letterbox margins when maximized) + ACV monitor bezel */
+    set_col(r, kColBg);
+    SDL_RenderClear(r);
     fill_rect(r, 0, 0, kWinW, kWinH, kColBg);
     fill_rect(r, 16, 16, kWinW - 32, kWinH - 32, kColBezel);
     draw_border(r, 16, 16, kWinW - 32, kWinH - 32, kColBorder);
@@ -1006,12 +1018,13 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     const bool busy = app.worker_running.load();
 
     if (app.mode == ViewMode::Configure) {
-        font.draw(36, 108, 1.0f, kColCyan, "1. VERIFY YOUR COPY OF ARMORED CORE V");
-        font.draw(36, 128, 0.85f, kColTextDim,
-                  "If you already have Armored Core V v01.03 set up in RPCS3, everything is auto-detected below.");
+        font.draw(36, 106, 1.0f, kColCyan, "1. VERIFY YOUR COPY OF ARMORED CORE V");
+        font.draw(36, 126, 0.84f, kColTextDim,
+                  "If you already have Armored Core V v01.03 installed in RPCS3, everything is auto-detected below.");
 
         struct RowCard {
             const char* title;
+            const char* expected;
             bool ok;
             bool warn;
             const char* badge;
@@ -1021,14 +1034,16 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         };
         RowCard rows[5] = {
             {
-                "Armored Core V Disc (BLUS30516)",
+                "Armored Core V Game Folder (US BLUS30516)",
+                "Expected: Folder containing PS3_GAME/ (US disc dump, BLUS30516)",
                 app.scan.disc_ok, false,
                 app.scan.disc_ok ? "READY" : "MISSING",
                 app.scan.disc_msg,
                 "BROWSE FOLDER", ACT_BROWSE_DISC
             },
             {
-                "Update 01.03 (EBOOT.BIN / EBOOT.elf)",
+                "Update 01.03 Patch Executable",
+                "Expected: EBOOT.BIN or decrypted EBOOT.elf (from BLUS30516 Update 01.03)",
                 app.scan.eboot_ok, app.scan.eboot_status == "encrypted",
                 app.scan.eboot_status == "decrypted" ? "VERIFIED"
                     : (app.scan.eboot_status == "encrypted" ? "AUTO-DECRYPT" : "MISSING"),
@@ -1036,7 +1051,8 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                 "BROWSE FILE", ACT_BROWSE_EBOOT
             },
             {
-                "PS3 Firmware (libsre & libspurs_jq)",
+                "PS3 System Firmware",
+                "Expected: dev_flash/ folder with libsre.sprx & libspurs_jq.sprx (or .prx)",
                 app.scan.fw_ok, app.scan.fw_status == "encrypted",
                 app.scan.fw_status == "decrypted" ? "READY"
                     : (app.scan.fw_status == "encrypted" ? "AUTO-DECRYPT" : "MISSING"),
@@ -1044,14 +1060,16 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                 "BROWSE FOLDER", ACT_BROWSE_FW
             },
             {
-                "RPCS3 Decryptor (Only if files are encrypted)",
+                "RPCS3 Emulator (Only if your files are still encrypted)",
+                "Expected: rpcs3.AppImage / rpcs3 (Linux) or rpcs3.exe (Windows)",
                 app.scan.rpcs3_ok, false,
                 !app.scan.rpcs3_needed ? "NOT NEEDED" : (app.scan.rpcs3_ok ? "READY" : "REQUIRED"),
                 app.scan.rpcs3_msg,
                 "BROWSE RPCS3", ACT_BROWSE_RPCS3
             },
             {
-                "Local Compiler (clang + lld)",
+                "Local C/C++ Compiler (clang + lld)",
+                "Expected: System clang & lld (pacman -S clang lld / apt install clang lld)",
                 app.scan.compiler_ok, false,
                 app.scan.compiler_ok ? "READY" : "MISSING",
                 app.scan.compiler_msg,
@@ -1060,28 +1078,29 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         };
 
         for (int i = 0; i < 5; ++i) {
-            const int ry = 154 + i * 66;
-            fill_rect(r, 36, ry, kWinW - 72, 58, kColCard);
-            draw_border(r, 36, ry, kWinW - 72, 58, rows[i].ok ? 0x2B4954FFu : 0x5B3538FFu);
+            const int ry = 148 + i * 74;
+            fill_rect(r, 36, ry, kWinW - 72, 68, kColCard);
+            draw_border(r, 36, ry, kWinW - 72, 68, rows[i].ok ? 0x2B4954FFu : 0x5B3538FFu);
             /* Status pill */
             uint32_t pill_col = rows[i].ok ? (rows[i].warn ? kColCyan : kColGreen) : kColRed;
-            fill_rect(r, 46, ry + 15, 114, 28, 0x0B1016FFu);
-            draw_border(r, 46, ry + 15, 114, 28, pill_col);
+            fill_rect(r, 46, ry + 20, 114, 28, 0x0B1016FFu);
+            draw_border(r, 46, ry + 20, 114, 28, pill_col);
             const float bw = font.measure(rows[i].badge, 0.80f);
-            font.draw(46.0f + (114.0f - std::min(bw, 106.0f)) * 0.5f, static_cast<float>(ry + 22),
+            font.draw(46.0f + (114.0f - std::min(bw, 106.0f)) * 0.5f, static_cast<float>(ry + 27),
                       0.80f, pill_col, rows[i].badge, 106.0f);
 
-            const float text_max = rows[i].btn ? 570.0f : 720.0f;
-            font.draw(176, static_cast<float>(ry + 11), 0.96f, kColText, rows[i].title, text_max);
-            font.draw(176, static_cast<float>(ry + 34), 0.82f, kColTextDim, rows[i].detail.c_str(), text_max);
+            const float text_max = rows[i].btn ? static_cast<float>(kWinW - 390) : static_cast<float>(kWinW - 230);
+            font.draw(176, static_cast<float>(ry + 8), 0.94f, kColText, rows[i].title, text_max);
+            font.draw(176, static_cast<float>(ry + 28), 0.78f, 0x7EC2D4FFu, rows[i].expected, text_max);
+            font.draw(176, static_cast<float>(ry + 47), 0.78f, kColTextDim, rows[i].detail.c_str(), text_max);
 
             if (rows[i].btn) {
-                add_button(kWinW - 186, ry + 12, 138, 34, rows[i].btn, rows[i].act, 0, !busy);
+                add_button(kWinW - 186, ry + 17, 138, 34, rows[i].btn, rows[i].act, 0, !busy);
             }
         }
 
         /* Options bar: RPCS3 save import + data dir */
-        const int oy = 492;
+        const int oy = 526;
         fill_rect(r, 36, oy, kWinW - 72, 42, kColPanel);
         draw_border(r, 36, oy, kWinW - 72, 42, kColBorder);
         if (!app.scan.rpcs3_save.empty()) {
@@ -1095,10 +1114,10 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                       "Optional: DLC .rap & saves are detected automatically from RPCS3.");
         }
         std::string dd = "Data folder: " + app.data_dir;
-        font.draw(380, static_cast<float>(oy + 14), 0.80f, kColTextDim, dd.c_str(), 530.0f);
+        font.draw(380, static_cast<float>(oy + 14), 0.80f, kColTextDim, dd.c_str(), static_cast<float>(kWinW - 430));
 
         /* Bottom primary actions */
-        const int by = 548;
+        const int by = 584;
         add_button(36, by, 136, 48, busy ? "SCANNING..." : "RE-SCAN", ACT_RESCAN, 0, !busy);
         add_button(184, by, 110, 48, "QUIT", ACT_QUIT, 0, true);
         if (app.scan.already_built) {
@@ -1116,8 +1135,8 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         static const char* kSteps[7] = {
             "Preparing Game Files",
             "Lifting PPU Code",
-            "Lifting SPU Programs",
             "Lifting Firmware Modules",
+            "Lifting SPU Programs",
             "Compiling Game Module",
             "Linking Game Module",
             "Finalizing Setup",
@@ -1175,45 +1194,45 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                       app.logs[static_cast<size_t>(i)].c_str(), static_cast<float>(kWinW - 414));
         }
 
-        add_button(kWinW - 216, 548, 180, 48, "CANCEL BUILD", ACT_CANCEL_BUILD, 2, true);
+        add_button(kWinW - 216, 584, 180, 48, "CANCEL BUILD", ACT_CANCEL_BUILD, 2, true);
     } else if (app.mode == ViewMode::Done) {
-        fill_rect(r, 64, 140, kWinW - 128, 340, kColCard);
-        draw_border(r, 64, 140, kWinW - 128, 340, kColGreen);
-        draw_brackets(r, 70, 146, kWinW - 140, 328, 22, kColGreen);
+        fill_rect(r, 64, 150, kWinW - 128, 360, kColCard);
+        draw_border(r, 64, 150, kWinW - 128, 360, kColGreen);
+        draw_brackets(r, 70, 156, kWinW - 140, 348, 22, kColGreen);
 
-        draw_acv_v_mark(r, (kWinW - 84) / 2, 168, 84, 0xF0F0F0FFu);
+        draw_acv_v_mark(r, (kWinW - 84) / 2, 178, 84, 0xF0F0F0FFu);
         const char* hdr = "OVEREDV IS READY TO PLAY";
-        font.draw((kWinW - font.measure(hdr, 1.45f)) * 0.5f, 274, 1.45f, kColGreen, hdr);
+        font.draw((kWinW - font.measure(hdr, 1.45f)) * 0.5f, 284, 1.45f, kColGreen, hdr);
         const char* sub = "Your local Armored Core V game module compiled and verified cleanly.";
-        font.draw((kWinW - font.measure(sub, 0.95f)) * 0.5f, 314, 0.95f, kColText, sub);
+        font.draw((kWinW - font.measure(sub, 0.95f)) * 0.5f, 324, 0.95f, kColText, sub);
         const char* sub2 = "Next time you double-click OveredV, it will skip setup and launch straight into the game.";
-        font.draw((kWinW - font.measure(sub2, 0.85f)) * 0.5f, 342, 0.85f, kColTextDim, sub2);
+        font.draw((kWinW - font.measure(sub2, 0.85f)) * 0.5f, 352, 0.85f, kColTextDim, sub2);
         if (!app.done_module.empty()) {
             std::string m = "Game module: " + app.done_module;
-            font.draw(96, 386, 0.80f, kColCyanDim, m.c_str(), static_cast<float>(kWinW - 192));
+            font.draw(96, 396, 0.80f, kColCyanDim, m.c_str(), static_cast<float>(kWinW - 192));
         }
-        add_button((kWinW - 280) / 2, 416, 280, 50, "LAUNCH OVEREDV", ACT_LAUNCH, 1, true);
-        add_button(64, 548, 180, 46, "BACK TO SETUP", ACT_BACK_TO_SETUP, 0, true);
-        add_button(kWinW - 184, 548, 120, 46, "CLOSE", ACT_QUIT, 0, true);
+        add_button((kWinW - 280) / 2, 432, 280, 50, "LAUNCH OVEREDV", ACT_LAUNCH, 1, true);
+        add_button(64, 584, 180, 48, "BACK TO SETUP", ACT_BACK_TO_SETUP, 0, true);
+        add_button(kWinW - 184, 584, 120, 48, "CLOSE", ACT_QUIT, 0, true);
     } else {
         /* ViewMode::Error */
-        fill_rect(r, 48, 130, kWinW - 96, 386, kColCard);
-        draw_border(r, 48, 130, kWinW - 96, 386, kColRed);
+        fill_rect(r, 48, 130, kWinW - 96, 424, kColCard);
+        draw_border(r, 48, 130, kWinW - 96, 424, kColRed);
         font.draw(72, 152, 1.25f, kColRed, "SETUP DID NOT FINISH");
         font.draw(72, 190, 0.95f, kColText, app.error_msg.c_str(), static_cast<float>(kWinW - 144));
         if (!app.error_detail.empty()) {
             font.draw(72, 220, 0.84f, kColAmber, app.error_detail.c_str(), static_cast<float>(kWinW - 144));
         }
-        fill_rect(r, 72, 256, kWinW - 144, 236, 0x080B0FFFu);
-        draw_border(r, 72, 256, kWinW - 144, 236, kColBorder);
-        const int max_lines = 10;
+        fill_rect(r, 72, 256, kWinW - 144, 274, 0x080B0FFFu);
+        draw_border(r, 72, 256, kWinW - 144, 274, kColBorder);
+        const int max_lines = 12;
         int start = std::max(0, static_cast<int>(app.logs.size()) - max_lines);
         for (int i = start; i < static_cast<int>(app.logs.size()); ++i) {
             font.draw(84, static_cast<float>(268 + (i - start) * 21), 0.76f, kColTextDim,
                       app.logs[static_cast<size_t>(i)].c_str(), static_cast<float>(kWinW - 168));
         }
-        add_button(48, 548, 180, 48, "BACK TO SETUP", ACT_BACK_TO_SETUP, 0, true);
-        add_button(kWinW - 248, 548, 200, 48, "RETRY BUILD", ACT_START_BUILD, 1, true);
+        add_button(48, 584, 180, 48, "BACK TO SETUP", ACT_BACK_TO_SETUP, 0, true);
+        add_button(kWinW - 248, 584, 200, 48, "RETRY BUILD", ACT_START_BUILD, 1, true);
     }
 
     SDL_RenderPresent(r);
@@ -1264,22 +1283,45 @@ int main(int argc, char** argv)
     }
 
     SDL_SetMainReady();
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::fprintf(stderr, "overedv-setup: SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
 
+    int init_w = kWinW;
+    int init_h = kWinH;
+    if (screenshot_path.empty()) {
+        SDL_Rect usable{};
+        if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0) {
+            const int max_w = (usable.w * 85) / 100;
+            const int max_h = (usable.h * 85) / 100;
+            /* Open at a comfortable size on high-res Wayland/multi-monitor setups,
+             * while staying cleanly within smaller displays like Steam Deck. */
+            const double scale = std::min(
+                std::min(static_cast<double>(max_w) / kWinW, static_cast<double>(max_h) / kWinH),
+                1.25);
+            if (scale > 0.5) {
+                init_w = static_cast<int>(std::round(kWinW * scale));
+                init_h = static_cast<int>(std::round(kWinH * scale));
+            }
+        }
+    }
+
     const Uint32 win_flags = screenshot_path.empty()
-        ? (SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI)
+        ? (SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI)
         : SDL_WINDOW_HIDDEN;
     SDL_Window* win = SDL_CreateWindow(
         "OveredV - Armored Core V Setup",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        kWinW, kWinH, win_flags);
+        init_w, init_h, win_flags);
     if (!win) {
         std::fprintf(stderr, "overedv-setup: SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
+    }
+    if (screenshot_path.empty()) {
+        SDL_SetWindowMinimumSize(win, 760, 520);
     }
 
     SDL_Renderer* renderer = SDL_CreateRenderer(
@@ -1356,6 +1398,12 @@ int main(int argc, char** argv)
             } else if (ev.type == SDL_MOUSEMOTION) {
                 mx = ev.motion.x;
                 my = ev.motion.y;
+            } else if (ev.type == SDL_KEYDOWN &&
+                       (ev.key.keysym.sym == SDLK_F11 ||
+                        (ev.key.keysym.sym == SDLK_RETURN && (ev.key.keysym.mod & KMOD_ALT)))) {
+                const Uint32 fl = SDL_GetWindowFlags(win);
+                if (fl & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(win);
+                else SDL_MaximizeWindow(win);
             } else if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) {
                 std::lock_guard<std::mutex> lk(app.mtx);
                 if (app.mode != ViewMode::Building) {
@@ -1372,16 +1420,16 @@ int main(int argc, char** argv)
                     }
                 }
                 if (act == ACT_BROWSE_DISC) {
-                    std::string p = pick_os_path(false, "Select Armored Core V Folder (contains PS3_GAME)");
+                    std::string p = pick_os_path(false, "Select Armored Core V Folder (contains PS3_GAME/)");
                     if (!p.empty()) { app.override_disc = p; app.start_scan(); }
                 } else if (act == ACT_BROWSE_EBOOT) {
-                    std::string p = pick_os_path(true, "Select BLUS30516 v01.03 EBOOT.BIN or EBOOT.elf");
+                    std::string p = pick_os_path(true, "Select Update 01.03 EBOOT.BIN or decrypted EBOOT.elf");
                     if (!p.empty()) { app.override_eboot = p; app.start_scan(); }
                 } else if (act == ACT_BROWSE_FW) {
-                    std::string p = pick_os_path(false, "Select PS3 dev_flash or Firmware Folder");
+                    std::string p = pick_os_path(false, "Select PS3 dev_flash Folder (contains libsre.sprx & libspurs_jq.sprx)");
                     if (!p.empty()) { app.override_fw = p; app.start_scan(); }
                 } else if (act == ACT_BROWSE_RPCS3) {
-                    std::string p = pick_os_path(true, "Select RPCS3 Executable or AppImage");
+                    std::string p = pick_os_path(true, "Select RPCS3 Emulator (rpcs3.AppImage / rpcs3 / rpcs3.exe)");
                     if (!p.empty()) { app.override_rpcs3 = p; app.start_scan(); }
                 } else if (act == ACT_TOGGLE_IMPORT_SAVE) {
                     std::lock_guard<std::mutex> lk(app.mtx);

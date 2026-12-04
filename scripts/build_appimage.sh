@@ -62,7 +62,8 @@ CACHE_FILE="$HOST_BUILD/CMakeCache.txt"
 SPLIT_CONFIRMED=0
 if [ -f "$CACHE_FILE" ] \
     && grep -qx "OVEREDV_SPLIT:BOOL=ON" "$CACHE_FILE" \
-    && grep -qx "PS3RECOMP_GAME_SPLIT:BOOL=ON" "$CACHE_FILE"; then
+    && grep -qx "PS3RECOMP_GAME_SPLIT:BOOL=ON" "$CACHE_FILE" \
+    && grep -qx "PS3RECOMP_FFMPEG_RUNTIME:BOOL=ON" "$CACHE_FILE"; then
     SPLIT_CONFIRMED=1
 fi
 if [ "$REBUILD" = "1" ] || [ "$SPLIT_CONFIRMED" != "1" ] || [ ! -x "$HOST_BIN" ] || [ ! -x "$SETUP_BIN" ]; then
@@ -81,8 +82,9 @@ fi
 
 if [ ! -f "$CACHE_FILE" ] \
     || ! grep -qx "OVEREDV_SPLIT:BOOL=ON" "$CACHE_FILE" \
-    || ! grep -qx "PS3RECOMP_GAME_SPLIT:BOOL=ON" "$CACHE_FILE"; then
-    echo "ERROR: Refusing to package $HOST_BUILD: CMakeCache.txt does not confirm OVEREDV_SPLIT=ON and PS3RECOMP_GAME_SPLIT=ON." >&2
+    || ! grep -qx "PS3RECOMP_GAME_SPLIT:BOOL=ON" "$CACHE_FILE" \
+    || ! grep -qx "PS3RECOMP_FFMPEG_RUNTIME:BOOL=ON" "$CACHE_FILE"; then
+    echo "ERROR: Refusing to package $HOST_BUILD: CMakeCache.txt must confirm OVEREDV_SPLIT=ON, PS3RECOMP_GAME_SPLIT=ON, and PS3RECOMP_FFMPEG_RUNTIME=ON." >&2
     exit 1
 fi
 
