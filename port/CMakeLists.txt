@@ -390,6 +390,7 @@ if(WIN32)
     )
     target_link_libraries(${PROJECT_NAME} PRIVATE
         dbghelp
+        dxguid
         user32
         gdi32
         winmm
@@ -397,8 +398,13 @@ if(WIN32)
     if(PS3RECOMP_STATIC_CRT)
         # Hybrid CRT: static VC++ runtime (/MT) + system UCRT (ucrt.lib) so no VC++
         # redistributable is needed and boot_main.cpp's getenv cache overrides cleanly.
-        target_link_options(${PROJECT_NAME} PRIVATE "/NODEFAULTLIB:libucrt.lib")
-        target_link_libraries(${PROJECT_NAME} PRIVATE ucrt)
+        target_link_options(${PROJECT_NAME} PRIVATE
+            "/NODEFAULTLIB:libucrt.lib"
+            "/DEFAULTLIB:ucrt.lib"
+            "/NODEFAULTLIB:msvcrt.lib"
+            "/NODEFAULTLIB:msvcprt.lib"
+            "/NODEFAULTLIB:vcruntime.lib"
+        )
     endif()
 endif()
 
@@ -476,6 +482,15 @@ if(OVEREDV_SPLIT OR NOT WIN32)
             target_link_libraries(overedv-setup PRIVATE comdlg32 shell32 ole32 user32)
             if(MSVC)
                 target_link_options(overedv-setup PRIVATE "/ENTRY:mainCRTStartup")
+                if(PS3RECOMP_STATIC_CRT)
+                    target_link_options(overedv-setup PRIVATE
+                        "/NODEFAULTLIB:libucrt.lib"
+                        "/DEFAULTLIB:ucrt.lib"
+                        "/NODEFAULTLIB:msvcrt.lib"
+                        "/NODEFAULTLIB:msvcprt.lib"
+                        "/NODEFAULTLIB:vcruntime.lib"
+                    )
+                endif()
             endif()
         else()
             target_link_libraries(overedv-setup PRIVATE pthread m)
