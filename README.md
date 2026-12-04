@@ -24,8 +24,8 @@ You need your own copy of the **US PlayStation 3 version (`BLUS30516`) with Upda
 - **Windows 10 / 11 (x64, DirectX 12):** Download **`OveredV-win64.zip`** from [Releases](https://github.com/shameless-vibecoder/OveredV/releases), extract it, and double-click **`OveredV.exe`**.
 
 1. On first launch, the built-in **Setup Wizard** opens:
-   - Automatically finds your *Armored Core V* (`BLUS30516` v01.03) dump, PS3 firmware (`libsre` / `libspurs_jq`), and RPCS3 install if you have one (and can import your RPCS3 save).
-   - Decrypts your copy using your own RPCS3 (or accepts files you already decrypted), downloads portable build tools automatically if not installed, compiles your local game module, and shows a live progress bar.
+   - Accepts either an extracted *Armored Core V* (`BLUS30516`) folder (`PS3_GAME/`) **or** a decrypted `.iso` / `.dec.iso` directly (and auto-detects RPCS3 / EmuDeck folders and saves).
+   - Automatically downloads & installs official **Update `01.03`** from Sony's PS3 update server (or accepts a local `.pkg` / `EBOOT.BIN`), decrypts via your RPCS3 if needed, downloads portable build tools automatically if not installed, and compiles your local game module with a live progress bar.
 2. Click **Launch OveredV**. Every time you open OveredV after that, it boots straight into the game.
 
 *(To re-open the setup wizard later, run OveredV with `--setup`.)*

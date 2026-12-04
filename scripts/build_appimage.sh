@@ -170,7 +170,7 @@ install -m 0755 "$HOST_BIN" "$APPDIR/usr/bin/OveredV"
 install -m 0755 "$SETUP_BIN" "$APPDIR/usr/bin/overedv-setup"
 
 # Stage clean-room Python scripts & manifests
-for f in overedv_builder.py acv_setup.py build_spu_jobs.py gen_prx_glue.py rap2rifkey.py spu_table.json toolchain.json; do
+for f in overedv_builder.py ps3_iso.py acv_setup.py build_spu_jobs.py gen_prx_glue.py rap2rifkey.py spu_table.json toolchain.json; do
     install -m 0644 "$DIR/scripts/$f" "$APPDIR/usr/share/overedv/scripts/$f"
 done
 
@@ -548,6 +548,8 @@ DATA_BASE="$(cd "$DATA_BASE" && pwd -P)" || {
     exit 1
 }
 
+export OVEREDV_HAS_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH+1}"
+export OVEREDV_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
 export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONDONTWRITEBYTECODE=1
 

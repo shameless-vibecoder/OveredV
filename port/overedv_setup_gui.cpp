@@ -509,10 +509,31 @@ struct BootstrapLock {
 #endif
 };
 
+#ifndef _WIN32
+/* Restore host LD_LIBRARY_PATH before execing external host tools (kdialog, zenity, curl, tar, python3)
+ * so AppImage-bundled libraries in $APPDIR/usr/lib never break host binaries on SteamOS/Arch/Fedora. */
+static void restore_host_ld_library_path()
+{
+    const char* has_orig = std::getenv("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH");
+    if (!has_orig) return;
+    const char* orig = std::getenv("OVEREDV_ORIG_LD_LIBRARY_PATH");
+    if (std::strcmp(has_orig, "1") == 0 && orig && *orig) {
+        setenv("LD_LIBRARY_PATH", orig, 1);
+    } else {
+        unsetenv("LD_LIBRARY_PATH");
+    }
+}
+#endif
+
 /* Native OS folder/file dialog (no shell interpolation!) */
-std::string pick_os_path(bool pick_file, const std::string& title)
+std::string pick_os_path(bool pick_file, const std::string& title,
+                         const std::string& filter_kdialog = "",
+                         const std::string& filter_zenity = "",
+                         const wchar_t* filter_win = nullptr)
 {
 #ifdef _WIN32
+    (void)filter_kdialog;
+    (void)filter_zenity;
     std::wstring wtitle = utf8_to_wide(title);
     if (pick_file) {
         std::vector<wchar_t> buf(32768, L'\0');
@@ -521,6 +542,10 @@ std::string pick_os_path(bool pick_file, const std::string& title)
         ofn.lpstrFile = buf.data();
         ofn.nMaxFile = static_cast<DWORD>(buf.size());
         ofn.lpstrTitle = wtitle.c_str();
+        if (filter_win && *filter_win) {
+            ofn.lpstrFilter = filter_win;
+            ofn.nFilterIndex = 1;
+        }
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if (GetOpenFileNameW(&ofn)) return wide_to_utf8(buf.data());
         return "";
@@ -540,6 +565,7 @@ std::string pick_os_path(bool pick_file, const std::string& title)
         return out;
     }
 #else
+    (void)filter_win;
     struct DialogResult {
         bool launched = false;
         std::string path;
@@ -549,6 +575,7 @@ std::string pick_os_path(bool pick_file, const std::string& title)
         if (pipe(pipefd) != 0) return {false, ""};
         pid_t pid = fork();
         if (pid == 0) {
+            restore_host_ld_library_path();
             close(pipefd[0]);
             dup2(pipefd[1], STDOUT_FILENO);
             int devnull = open("/dev/null", O_WRONLY);
@@ -588,9 +615,16 @@ std::string pick_os_path(bool pick_file, const std::string& title)
     };
 
     if (pick_file) {
-        auto r = run_dialog({"kdialog", "--title", title, "--getopenfilename", "."});
+        std::vector<std::string> kd = {"kdialog", "--title", title, "--getopenfilename", "."};
+        if (!filter_kdialog.empty()) kd.push_back(filter_kdialog);
+        auto r = run_dialog(kd);
         if (r.launched) return r.path;
-        return run_dialog({"zenity", "--file-selection", "--title=" + title}).path;
+        std::vector<std::string> zn = {"zenity", "--file-selection", "--title=" + title};
+        if (!filter_zenity.empty()) {
+            zn.push_back("--file-filter=" + filter_zenity);
+            zn.push_back("--file-filter=All files | *");
+        }
+        return run_dialog(zn).path;
     } else {
         auto r = run_dialog({"kdialog", "--title", title, "--getexistingdirectory", "."});
         if (r.launched) return r.path;
@@ -602,6 +636,7 @@ std::string pick_os_path(bool pick_file, const std::string& title)
 struct ScanState {
     bool loaded = false;
     bool disc_ok = false;
+    std::string disc_kind;
     std::string disc_path;
     std::string disc_msg = "Scanning...";
 
@@ -771,6 +806,7 @@ struct SetupApp {
             s.loaded = true;
             const std::string d = json_get_object(line, "disc");
             s.disc_ok = json_get_bool(d, "ok");
+            s.disc_kind = json_get_string(d, "kind");
             s.disc_path = json_get_string(d, "path");
             s.disc_msg = json_get_string(d, "message");
 
@@ -931,6 +967,7 @@ struct SetupApp {
             pid = fork();
             if (pid == 0) {
                 setsid();
+                restore_host_ld_library_path();
                 close(pipefd[0]);
                 dup2(pipefd[1], STDOUT_FILENO);
                 dup2(pipefd[1], STDERR_FILENO);
@@ -1126,6 +1163,7 @@ struct SetupApp {
         pid_t pid = fork();
         if (pid == 0) {
             setpgid(0, 0);
+            restore_host_ld_library_path();
             int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) {
                 dup2(dn, STDIN_FILENO);
@@ -1463,6 +1501,7 @@ struct HitBox {
 enum ActionId {
     ACT_NONE = 0,
     ACT_BROWSE_DISC,
+    ACT_BROWSE_DISC_ISO,
     ACT_BROWSE_EBOOT,
     ACT_BROWSE_FW,
     ACT_BROWSE_RPCS3,
@@ -1539,7 +1578,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         font.draw(36, 108, 1.0f, kColCyan, "1. VERIFY YOUR COPY OF ARMORED CORE V");
         const char* sub_hint = !app.bootstrap_status.empty()
             ? app.bootstrap_status.c_str()
-            : "If you already have Armored Core V v01.03 installed in RPCS3, everything is auto-detected below.";
+            : "Select your BLUS30516 folder or .dec.iso - Update 01.03 & build tools download automatically.";
         font.draw(36, 129, 0.85f, !app.bootstrap_status.empty() ? kColOrange : kColTextDim, sub_hint);
 
         struct RowCard {
@@ -1551,24 +1590,37 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             std::string detail;
             const char* btn;
             int act;
+            const char* btn2;
+            int act2;
         };
+        const char* eb_badge = "MISSING";
+        if (app.scan.eboot_status == "decrypted") eb_badge = "VERIFIED";
+        else if (app.scan.eboot_status == "encrypted") eb_badge = "AUTO-DECRYPT";
+        else if (app.scan.eboot_status == "pkg") eb_badge = "PKG READY";
+        else if (app.scan.eboot_status == "auto_download") eb_badge = "AUTO-DOWNLOAD";
+
+        const bool eb_cyan = (app.scan.eboot_status == "encrypted" ||
+                              app.scan.eboot_status == "pkg" ||
+                              app.scan.eboot_status == "auto_download");
+
         RowCard rows[4] = {
             {
-                "Armored Core V Game Folder (US BLUS30516)",
-                "Expected: Folder containing PS3_GAME/ (US disc dump, BLUS30516)",
-                app.scan.disc_ok, false,
-                app.scan.disc_ok ? "READY" : "MISSING",
+                "Armored Core V Game (US BLUS30516)",
+                "Expected: Extracted PS3_GAME/ folder OR decrypted .iso / .dec.iso",
+                app.scan.disc_ok, app.scan.disc_kind == "iso",
+                app.scan.disc_ok ? (app.scan.disc_kind == "iso" ? "ISO READY" : "READY") : "MISSING",
                 app.scan.disc_msg,
-                "BROWSE FOLDER", ACT_BROWSE_DISC
+                "FOLDER", ACT_BROWSE_DISC,
+                "ISO", ACT_BROWSE_DISC_ISO
             },
             {
-                "Update 01.03 Patch Executable",
-                "Expected: EBOOT.BIN or decrypted EBOOT.elf (from BLUS30516 Update 01.03)",
-                app.scan.eboot_ok, app.scan.eboot_status == "encrypted",
-                app.scan.eboot_status == "decrypted" ? "VERIFIED"
-                    : (app.scan.eboot_status == "encrypted" ? "AUTO-DECRYPT" : "MISSING"),
+                "Update 01.03 (Official PS3 Patch)",
+                "Expected: Auto-downloads from Sony CDN (or browse local .pkg / EBOOT.BIN)",
+                app.scan.eboot_ok, eb_cyan,
+                eb_badge,
                 app.scan.eboot_msg,
-                "BROWSE FILE", ACT_BROWSE_EBOOT
+                "BROWSE FILE", ACT_BROWSE_EBOOT,
+                nullptr, ACT_NONE
             },
             {
                 "PS3 System Firmware",
@@ -1577,7 +1629,8 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                 app.scan.fw_status == "decrypted" ? "READY"
                     : (app.scan.fw_status == "encrypted" ? "AUTO-DECRYPT" : "MISSING"),
                 app.scan.fw_msg,
-                "BROWSE FOLDER", ACT_BROWSE_FW
+                "BROWSE FOLDER", ACT_BROWSE_FW,
+                nullptr, ACT_NONE
             },
             {
                 "RPCS3 Emulator (Only if your files are still encrypted)",
@@ -1589,7 +1642,8 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                 app.scan.rpcs3_ok, false,
                 !app.scan.rpcs3_needed ? "NOT NEEDED" : (app.scan.rpcs3_ok ? "READY" : "REQUIRED"),
                 app.scan.rpcs3_msg,
-                "BROWSE RPCS3", ACT_BROWSE_RPCS3
+                "BROWSE RPCS3", ACT_BROWSE_RPCS3,
+                nullptr, ACT_NONE
             },
         };
 
@@ -1599,18 +1653,23 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             draw_border(r, 36, ry, kWinW - 72, 76, rows[i].ok ? 0x2B4954FFu : 0x5B3538FFu);
             /* Status pill */
             uint32_t pill_col = rows[i].ok ? (rows[i].warn ? kColCyan : kColGreen) : kColRed;
-            fill_rect(r, 46, ry + 24, 114, 28, 0x0B1016FFu);
-            draw_border(r, 46, ry + 24, 114, 28, pill_col);
-            const float bw = font.measure(rows[i].badge, 0.80f);
-            font.draw(46.0f + (114.0f - std::min(bw, 106.0f)) * 0.5f, static_cast<float>(ry + 31),
-                      0.80f, pill_col, rows[i].badge, 106.0f);
+            fill_rect(r, 46, ry + 24, 118, 28, 0x0B1016FFu);
+            draw_border(r, 46, ry + 24, 118, 28, pill_col);
+            const float bw = font.measure(rows[i].badge, 0.78f);
+            font.draw(46.0f + (118.0f - std::min(bw, 110.0f)) * 0.5f, static_cast<float>(ry + 31),
+                      0.78f, pill_col, rows[i].badge, 110.0f);
 
-            const float text_max = static_cast<float>(kWinW - 390);
-            font.draw(176, static_cast<float>(ry + 11), 0.96f, kColText, rows[i].title, text_max);
-            font.draw(176, static_cast<float>(ry + 32), 0.80f, 0x7EC2D4FFu, rows[i].expected, text_max);
-            font.draw(176, static_cast<float>(ry + 52), 0.78f, kColTextDim, rows[i].detail.c_str(), text_max);
+            const float text_max = static_cast<float>(kWinW - 404);
+            font.draw(178, static_cast<float>(ry + 11), 0.96f, kColText, rows[i].title, text_max);
+            font.draw(178, static_cast<float>(ry + 32), 0.80f, 0x7EC2D4FFu, rows[i].expected, text_max);
+            font.draw(178, static_cast<float>(ry + 52), 0.78f, kColTextDim, rows[i].detail.c_str(), text_max);
 
-            add_button(kWinW - 186, ry + 21, 138, 34, rows[i].btn, rows[i].act, 0, !busy);
+            if (rows[i].btn2 && rows[i].act2 != ACT_NONE) {
+                add_button(kWinW - 196, ry + 21, 76, 34, rows[i].btn, rows[i].act, 0, !busy);
+                add_button(kWinW - 112, ry + 21, 64, 34, rows[i].btn2, rows[i].act2, 0, !busy);
+            } else {
+                add_button(kWinW - 196, ry + 21, 148, 34, rows[i].btn, rows[i].act, 0, !busy);
+            }
         }
 
         /* Options & automatic toolchain bar */
@@ -2176,8 +2235,21 @@ int main(int argc, char** argv)
                 if (act == ACT_BROWSE_DISC) {
                     std::string p = pick_os_path(false, "Select Armored Core V Folder (contains PS3_GAME/)");
                     if (!p.empty()) { app.override_disc = p; app.start_scan(); }
+                } else if (act == ACT_BROWSE_DISC_ISO) {
+                    std::string p = pick_os_path(
+                        true,
+                        "Select Decrypted Armored Core V ISO (.iso / .dec.iso)",
+                        "PS3 Disc Images (*.iso *.ISO);;All Files (*)",
+                        "PS3 Disc Images (*.iso) | *.iso *.ISO",
+                        L"PS3 Disc Images (*.iso)\0*.iso\0All Files (*.*)\0*.*\0");
+                    if (!p.empty()) { app.override_disc = p; app.start_scan(); }
                 } else if (act == ACT_BROWSE_EBOOT) {
-                    std::string p = pick_os_path(true, "Select Update 01.03 EBOOT.BIN or decrypted EBOOT.elf");
+                    std::string p = pick_os_path(
+                        true,
+                        "Select Update 01.03 .pkg, EBOOT.BIN, or decrypted EBOOT.elf",
+                        "PS3 Update / EBOOT (*.pkg *.PKG *.BIN *.bin *.elf *.ELF);;All Files (*)",
+                        "PS3 Update / EBOOT (*.pkg, EBOOT) | *.pkg *.PKG *.BIN *.bin *.elf *.ELF",
+                        L"PS3 Update / EBOOT (*.pkg;*.BIN;*.elf)\0*.pkg;*.BIN;*.elf\0All Files (*.*)\0*.*\0");
                     if (!p.empty()) { app.override_eboot = p; app.start_scan(); }
                 } else if (act == ACT_BROWSE_FW) {
                     std::string p = pick_os_path(false, "Select PS3 dev_flash Folder (contains libsre.sprx & libspurs_jq.sprx)");

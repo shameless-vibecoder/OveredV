@@ -355,7 +355,7 @@ jobs:
           }
 
           # Clean-room scripts, glue & ps3recomp lifters/headers
-          foreach ($f in @("overedv_builder.py","acv_setup.py","build_spu_jobs.py","gen_prx_glue.py","rap2rifkey.py","spu_table.json","toolchain.json")) {
+          foreach ($f in @("overedv_builder.py","ps3_iso.py","acv_setup.py","build_spu_jobs.py","gen_prx_glue.py","rap2rifkey.py","spu_table.json","toolchain.json")) {
             Copy-Item "scripts\$f" "$stage\scripts\$f"
           }
           foreach ($f in @("acv_game_calls.h","acv_game_module.cpp","acv_spu_hooks.c","acv_edge_hooks.c")) {

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ctypes
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -48,8 +50,20 @@ def current_llvm_tool_key() -> str:
     return "llvm-win64" if os.name == "nt" else "llvm-linux-x64"
 
 
-def compiler_subprocess_env(clang_bin: str) -> dict[str, str]:
+def clean_host_env() -> dict[str, str]:
+    """Return process env with AppImage's LD_LIBRARY_PATH restored to host original."""
     env = os.environ.copy()
+    if os.name != "nt" and "OVEREDV_HAS_ORIG_LD_LIBRARY_PATH" in env:
+        orig = env.get("OVEREDV_ORIG_LD_LIBRARY_PATH", "")
+        if env.get("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH") == "1" and orig:
+            env["LD_LIBRARY_PATH"] = orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
+def compiler_subprocess_env(clang_bin: str) -> dict[str, str]:
+    env = clean_host_env()
     if os.name != "nt" and clang_bin:
         llvm_lib = Path(clang_bin).resolve().parent.parent / "lib"
         if llvm_lib.is_dir():
@@ -136,9 +150,15 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
         last_emit = 0.0
         with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
             while True:
+                if time.monotonic() - t0 > 600.0:
+                    raise RuntimeError(f"{label_prefix} download timed out after 600 seconds")
                 chunk = resp.read(256 * 1024)
                 if not chunk:
                     break
+                if got + len(chunk) > exp_size:
+                    raise RuntimeError(
+                        f"{label_prefix} download exceeded expected size ({exp_size} bytes)"
+                    )
                 out.write(chunk)
                 h.update(chunk)
                 got += len(chunk)
@@ -219,6 +239,457 @@ OVEREDV_MANIFEST_VERSION = 1
 EXPECTED_TITLE_ID = "BLUS30516"
 DLC_RAP_NAME = "UP0700-BLUS30516_00-ACVDLC0000010000.rap"
 SAVE_DIR_NAME = "BLUS30516GAMEDAT0C8"
+
+# Official Sony PS3 CDN Update 01.03 cumulative PKG for US Armored Core V (BLUS30516).
+# Matches Sony's official BLUS30516-ver.xml manifest; verified by exact size, SHA-1, and SHA-256.
+UPDATE_0103_PKG_NAME = "UP0700-BLUS30516_00-ACVPATCH00000103-A0103-V0101-PE.pkg"
+UPDATE_0103_PKG_URL = (
+    "http://b0.ww.np.dl.playstation.net/tppkg/np/BLUS30516/BLUS30516_T2/"
+    "edcaea5b3ac20e46/UP0700-BLUS30516_00-ACVPATCH00000103-A0103-V0101-PE.pkg"
+)
+UPDATE_0103_PKG_SIZE = 13913936
+UPDATE_0103_PKG_SHA256 = "e1328184afd610a9ed7af82d9dd3df52d3f3625414fec426a1f077d6b5a34372"
+
+_FAST_AES_FN = None
+_FAST_AES_PROBED = False
+
+
+def _make_fast_aes128_ecb():
+    """Return a fast OS-native AES-128-ECB(key, blocks) -> bytes function using OpenSSL
+    libcrypto (Linux/macOS) or Windows BCrypt (bcrypt.dll), verified against FIPS-197."""
+    global _FAST_AES_FN, _FAST_AES_PROBED
+    if _FAST_AES_PROBED:
+        return _FAST_AES_FN
+    _FAST_AES_PROBED = True
+
+    fips_key = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+    fips_pt = bytes.fromhex("00112233445566778899aabbccddeeff")
+    fips_ct = bytes.fromhex("69c4e0d86a7b0430d8cdb78070b4c55a")
+
+    fn = None
+    if os.name == "nt":
+        try:
+            bc = ctypes.windll.bcrypt
+            BCRYPT_ALG_HANDLE = ctypes.c_void_p
+            BCRYPT_KEY_HANDLE = ctypes.c_void_p
+
+            def _win_ecb(key: bytes, blocks: bytes) -> bytes:
+                if not blocks:
+                    return b""
+                alg = BCRYPT_ALG_HANDLE()
+                kh = BCRYPT_KEY_HANDLE()
+                if bc.BCryptOpenAlgorithmProvider(ctypes.byref(alg), ctypes.c_wchar_p("AES"), None, 0) != 0:
+                    raise OSError("BCryptOpenAlgorithmProvider failed")
+                try:
+                    mode = ctypes.create_unicode_buffer("ChainingModeECB")
+                    if bc.BCryptSetProperty(
+                        alg, ctypes.c_wchar_p("ChainingMode"),
+                        ctypes.byref(mode), ctypes.sizeof(mode), 0,
+                    ) != 0:
+                        raise OSError("BCryptSetProperty ECB failed")
+                    if bc.BCryptGenerateSymmetricKey(
+                        alg, ctypes.byref(kh), None, 0,
+                        ctypes.c_char_p(key), len(key), 0,
+                    ) != 0:
+                        raise OSError("BCryptGenerateSymmetricKey failed")
+                    try:
+                        out = ctypes.create_string_buffer(len(blocks))
+                        cb_res = ctypes.c_ulong(0)
+                        st = bc.BCryptEncrypt(
+                            kh, ctypes.c_char_p(blocks), len(blocks),
+                            None, None, 0, out, len(blocks), ctypes.byref(cb_res), 0,
+                        )
+                        if st != 0 or cb_res.value != len(blocks):
+                            raise OSError(f"BCryptEncrypt failed (status={st})")
+                        return out.raw[:len(blocks)]
+                    finally:
+                        bc.BCryptDestroyKey(kh)
+                finally:
+                    bc.BCryptCloseAlgorithmProvider(alg, 0)
+
+            fn = _win_ecb
+        except Exception:
+            fn = None
+    else:
+        for libname in ("libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so"):
+            try:
+                lc = ctypes.CDLL(libname)
+                lc.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+                lc.EVP_aes_128_ecb.restype = ctypes.c_void_p
+                lc.EVP_EncryptInit_ex.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p
+                ]
+                lc.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                lc.EVP_EncryptUpdate.argtypes = [
+                    ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int
+                ]
+                lc.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+
+                def _ossl_ecb(key: bytes, blocks: bytes, _lc=lc) -> bytes:
+                    if not blocks:
+                        return b""
+                    ctx = _lc.EVP_CIPHER_CTX_new()
+                    if not ctx:
+                        raise OSError("EVP_CIPHER_CTX_new failed")
+                    try:
+                        cipher = _lc.EVP_aes_128_ecb()
+                        if _lc.EVP_EncryptInit_ex(ctx, cipher, None, key, None) != 1:
+                            raise OSError("EVP_EncryptInit_ex failed")
+                        _lc.EVP_CIPHER_CTX_set_padding(ctx, 0)
+                        out = ctypes.create_string_buffer(len(blocks) + 16)
+                        out_len = ctypes.c_int(0)
+                        # Process in <= 64 MiB chunks to stay well inside c_int range
+                        pos = 0
+                        pieces: list[bytes] = []
+                        while pos < len(blocks):
+                            chunk = blocks[pos:pos + (64 << 20)]
+                            if _lc.EVP_EncryptUpdate(ctx, out, ctypes.byref(out_len), chunk, len(chunk)) != 1:
+                                raise OSError("EVP_EncryptUpdate failed")
+                            pieces.append(out.raw[:out_len.value])
+                            pos += len(chunk)
+                        return b"".join(pieces)
+                    finally:
+                        _lc.EVP_CIPHER_CTX_free(ctx)
+
+                if _ossl_ecb(fips_key, fips_pt) == fips_ct:
+                    fn = _ossl_ecb
+                    break
+            except Exception:
+                continue
+
+    if fn is not None:
+        try:
+            if fn(fips_key, fips_pt) == fips_ct:
+                _FAST_AES_FN = fn
+        except Exception:
+            _FAST_AES_FN = None
+    return _FAST_AES_FN
+
+
+def is_ps3_pkg_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == b"\x7fPKG"
+    except OSError:
+        return False
+
+
+def _load_ps3_iso_module(src_root: Path):
+    mod_path = src_root / "scripts" / "ps3_iso.py"
+    if not mod_path.is_file():
+        mod_path = Path(__file__).resolve().parent / "ps3_iso.py"
+    spec = importlib.util.spec_from_file_location("overedv_ps3_iso", str(mod_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load ISO helper: {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["overedv_ps3_iso"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def extract_ps3_pkg_fast(
+    pkg_path: Path,
+    dst_dir: Path,
+    ps3recomp_dir: Path,
+    em: Emitter,
+    validate_stage_cb=None,
+) -> Path:
+    """Extract a PS3 .pkg using ps3recomp/tools/pkg_extract.py accelerated with OS-native AES.
+
+    Extracts and validates completely inside a private staging directory (rejecting truncated
+    payloads and path escapes), then installs atomically with rollback and zero symlink following.
+    """
+    pkg_tool = ps3recomp_dir / "tools" / "pkg_extract.py"
+    if not pkg_tool.is_file():
+        raise RuntimeError(f"Missing ps3recomp PKG extractor: {pkg_tool}")
+
+    spec = importlib.util.spec_from_file_location("ps3recomp_pkg_extract", str(pkg_tool))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not import {pkg_tool}")
+    pe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pe)
+
+    fast_aes = _make_fast_aes128_ecb()
+    if fast_aes is not None:
+        pe._ecb_encrypt = fast_aes
+
+    pkg_file_size = pkg_path.stat().st_size
+    with pkg_path.open("rb") as f:
+        hdr = f.read(0xA0)
+        if len(hdr) < 0xA0 or hdr[:4] != b"\x7fPKG":
+            raise RuntimeError(f"Not a valid PS3 .pkg file: {pkg_path}")
+        rev = struct.unpack(">H", hdr[4:6])[0]
+        item_count = struct.unpack(">I", hdr[0x14:0x18])[0]
+        data_off = struct.unpack(">Q", hdr[0x20:0x28])[0]
+        data_size = struct.unpack(">Q", hdr[0x28:0x30])[0]
+        if data_off < 0xA0 or data_off + data_size > pkg_file_size:
+            raise RuntimeError(
+                f"Truncated PS3 .pkg data region (declared {data_off + data_size} bytes, file is {pkg_file_size} bytes)"
+            )
+        riv = hdr[0x70:0x80]
+        hdr60 = hdr[0x60:0xA0]
+
+        def decrypt_range(used: str, start: int, length: int) -> bytes:
+            if start < 0 or length < 0 or start + length > data_size:
+                raise RuntimeError(
+                    f"PS3 .pkg entry out of bounds (start={start}, length={length}, data_size={data_size})"
+                )
+            if length == 0:
+                return b""
+            sb = start // 16
+            off = start - sb * 16
+            nb = (off + length + 15) // 16
+            read_pos = data_off + sb * 16
+            read_len = min(nb * 16, pkg_file_size - read_pos)
+            if read_len < off + length:
+                raise RuntimeError(
+                    f"Truncated PS3 .pkg payload (wanted {off + length} bytes at {read_pos}, got {read_len})"
+                )
+            f.seek(read_pos)
+            chunk = f.read(read_len)
+            if len(chunk) < off + length:
+                raise RuntimeError(f"Short read from PS3 .pkg (wanted {off + length}, got {len(chunk)})")
+            ks = pe._keystream(used, riv, hdr60, sb, (len(chunk) + 15) // 16)
+            m = min(len(chunk), len(ks))
+            if m < off + length:
+                raise RuntimeError("Short keystream while decrypting PS3 .pkg")
+            a = int.from_bytes(chunk[:m], "big") ^ int.from_bytes(ks[:m], "big")
+            dec = a.to_bytes(m, "big")[off:off + length]
+            if len(dec) != length:
+                raise RuntimeError(f"Decrypted PS3 .pkg entry truncated ({len(dec)} != {length})")
+            return dec
+
+        def parse_table(used: str):
+            hdr_len = min(data_size, item_count * 0x20 + (1 << 20))
+            dec = decrypt_range(used, 0, hdr_len)
+            alt = {used: dec}
+
+            def with_key(k: str, off: int, n: int) -> bytes:
+                if off + n > hdr_len:
+                    return decrypt_range(k, off, n)
+                if k not in alt:
+                    alt[k] = decrypt_range(k, 0, hdr_len)
+                return alt[k][off:off + n]
+
+            names = []
+            for i in range(item_count):
+                e = dec[i * 0x20:(i + 1) * 0x20]
+                if len(e) < 0x20:
+                    return None
+                no, ns = struct.unpack(">II", e[:8])
+                fo, fs = struct.unpack(">QQ", e[8:0x18])
+                flags = struct.unpack(">I", e[0x18:0x1C])[0]
+                k = used if used == "debug" else ("psp" if flags & 0x10000000 else "finalized")
+                if no + ns > data_size or fo + fs > data_size:
+                    return None
+                nm = with_key(k, no, ns)
+                if not nm or any(c < 0x20 or c > 0x7E for c in nm):
+                    return None
+                names.append((nm.decode("ascii"), fo, fs, k))
+            return names
+
+        used = None
+        names = None
+        for cand in (("debug" if rev == 0 else "finalized"), "finalized", "psp", "debug"):
+            names = parse_table(cand)
+            if names:
+                used = cand
+                break
+        if not used or not names:
+            raise RuntimeError(f"Could not decrypt PS3 PKG file table: {pkg_path.name}")
+
+        # Refuse symlinked destination ancestors
+        dst_dir.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=f".pkg_extract_{os.getpid()}_", dir=str(dst_dir.parent)))
+        stage_real = stage.resolve()
+        try:
+            file_items = [(nm, fo, fs, k) for (nm, fo, fs, k) in names if fs > 0]
+            em.emit(
+                "log",
+                line=f"Extracting {pkg_path.name} ({len(file_items)} files, "
+                     f"{'native AES' if fast_aes else 'pure-Python AES'})...",
+            )
+            extracted_rels: set[Path] = set()
+            for idx, (nm, fo, fs, k) in enumerate(file_items):
+                op = Path(pe.out_path(str(stage_real), nm)).resolve()
+                try:
+                    rel = op.relative_to(stage_real)
+                except ValueError:
+                    raise RuntimeError(f"PKG entry escapes destination: {nm!r}")
+                op.parent.mkdir(parents=True, exist_ok=True)
+                op.write_bytes(decrypt_range(k, fo, fs))
+                extracted_rels.add(rel)
+                em.emit(
+                    "progress",
+                    fraction=0.65 + 0.30 * ((idx + 1) / max(1, len(file_items))),
+                    done=idx + 1,
+                    total=len(file_items),
+                    label=f"Extracting Update 01.03 ({idx + 1}/{len(file_items)}): {nm}",
+                )
+
+            if validate_stage_cb is not None:
+                validate_stage_cb(stage_real)
+
+            # Preserve any non-conflicting real regular files already in dst_dir (e.g. DLC assets)
+            # without ever following symlinks inside dst_dir.
+            if dst_dir.is_dir() and not dst_dir.is_symlink():
+                for root_s, dirnames, filenames in os.walk(dst_dir, followlinks=False):
+                    root_p = Path(root_s)
+                    # Do not descend into symlinked subdirectories
+                    dirnames[:] = [d for d in dirnames if not (root_p / d).is_symlink()]
+                    for fn in filenames:
+                        src_f = root_p / fn
+                        if src_f.is_symlink() or not src_f.is_file():
+                            continue
+                        rel_f = src_f.relative_to(dst_dir)
+                        if rel_f not in extracted_rels:
+                            dst_f = stage_real / rel_f
+                            dst_f.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src_f, dst_f)
+
+            # Atomic directory swap with rollback (never merges through existing descendant symlinks)
+            backup = dst_dir.parent / f".old_{dst_dir.name}.{os.getpid()}"
+            if backup.exists():
+                shutil.rmtree(backup)
+            moved_old = False
+            if dst_dir.is_symlink():
+                dst_dir.unlink()
+            elif dst_dir.exists():
+                os.replace(dst_dir, backup)
+                moved_old = True
+            try:
+                os.replace(stage_real, dst_dir)
+            except Exception:
+                if moved_old and backup.exists() and not dst_dir.exists():
+                    os.replace(backup, dst_dir)
+                raise
+            if moved_old and backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+        finally:
+            if stage_real.exists():
+                shutil.rmtree(stage_real, ignore_errors=True)
+    return dst_dir
+
+
+def ensure_update_0103_pkg(
+    data_dir: Path,
+    src_root: Path,
+    ps3recomp_dir: Path,
+    em: Emitter,
+    local_pkg: Path | None = None,
+) -> tuple[Path, Path]:
+    """Download (if needed), cryptographically verify, and extract BLUS30516 Update 01.03 PKG
+    into <data_dir>/gamedata/dev_hdd0/game/BLUS30516/."""
+    table = load_spu_table(src_root)
+    exp_bin = table["inputs"]["eboot_bin"]
+    exp_bin_sha = exp_bin["sha256"].lower()
+    exp_bin_sz = int(exp_bin["size"])
+
+    patch_dst = data_dir / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID
+    eboot_bin_dst = patch_dst / "USRDIR" / "EBOOT.BIN"
+    patch_bnd_dst = patch_dst / "USRDIR" / "bind" / "patch.bnd"
+
+    if (
+        local_pkg is None
+        and not patch_dst.is_symlink()
+        and eboot_bin_dst.is_file()
+        and patch_bnd_dst.is_file()
+        and eboot_bin_dst.stat().st_size == exp_bin_sz
+        and sha256_file(eboot_bin_dst) == exp_bin_sha
+    ):
+        em.emit("log", line="Update 01.03 already installed and verified.")
+        return eboot_bin_dst, patch_dst
+
+    if local_pkg is not None:
+        pkg_to_use = local_pkg
+        if not is_ps3_pkg_file(pkg_to_use):
+            raise RuntimeError(f"Selected file is not a valid PS3 .pkg: {pkg_to_use}")
+    else:
+        cache_dir = data_dir / "setup" / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached_pkg = cache_dir / UPDATE_0103_PKG_NAME
+        need_dl = True
+        if cached_pkg.is_file() and cached_pkg.stat().st_size == UPDATE_0103_PKG_SIZE:
+            if sha256_file(cached_pkg) == UPDATE_0103_PKG_SHA256:
+                need_dl = False
+                em.emit("log", line=f"Using cached Update 01.03 PKG ({UPDATE_0103_PKG_NAME}).")
+        if need_dl:
+            em.emit(
+                "log",
+                line=f"Downloading official BLUS30516 Update 01.03 from Sony PS3 CDN "
+                     f"({UPDATE_0103_PKG_SIZE / (1024 * 1024):.1f} MB)...",
+            )
+            dl_tmp = cache_dir / f".dl_update_{os.getpid()}.pkg.tmp"
+            try:
+                req = urllib.request.Request(
+                    UPDATE_0103_PKG_URL,
+                    headers={"User-Agent": "OveredV-Setup/0.1"},
+                )
+                h256 = hashlib.sha256()
+                got = 0
+                t0 = time.monotonic()
+                last_emit = 0.0
+                with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
+                    while True:
+                        if time.monotonic() - t0 > 300.0:
+                            raise RuntimeError("Update 01.03 PKG download timed out after 300 seconds")
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        if got + len(chunk) > UPDATE_0103_PKG_SIZE:
+                            raise RuntimeError(
+                                f"Update 01.03 PKG download exceeded expected size ({UPDATE_0103_PKG_SIZE} bytes)"
+                            )
+                        out.write(chunk)
+                        h256.update(chunk)
+                        got += len(chunk)
+                        now = time.monotonic()
+                        if now - last_emit >= 0.20 or got >= UPDATE_0103_PKG_SIZE:
+                            last_emit = now
+                            frac = min(1.0, got / float(UPDATE_0103_PKG_SIZE))
+                            elapsed = max(0.05, now - t0)
+                            eta = (elapsed / frac - elapsed) if frac > 0.02 else None
+                            em.emit(
+                                "progress",
+                                fraction=frac * 0.60,
+                                done=got,
+                                total=UPDATE_0103_PKG_SIZE,
+                                eta_s=eta,
+                                label=f"Downloading Update 01.03: {got / (1024*1024):.1f} / "
+                                      f"{UPDATE_0103_PKG_SIZE / (1024*1024):.1f} MB",
+                            )
+                got_sha256 = h256.hexdigest().lower()
+                if got != UPDATE_0103_PKG_SIZE or got_sha256 != UPDATE_0103_PKG_SHA256:
+                    raise RuntimeError(
+                        "Update 01.03 PKG download failed integrity verification!\n"
+                        f"Expected SHA-256: {UPDATE_0103_PKG_SHA256} ({UPDATE_0103_PKG_SIZE} bytes)\n"
+                        f"Got SHA-256:      {got_sha256} ({got} bytes)"
+                    )
+                os.replace(dl_tmp, cached_pkg)
+                em.emit("log", line=f"Verified Update 01.03 PKG SHA-256 ({got_sha256[:16]}...).")
+            finally:
+                dl_tmp.unlink(missing_ok=True)
+        pkg_to_use = cached_pkg
+
+    def _validate_stage(stage_root: Path) -> None:
+        eb = stage_root / "USRDIR" / "EBOOT.BIN"
+        pb = stage_root / "USRDIR" / "bind" / "patch.bnd"
+        if not eb.is_file() or not pb.is_file():
+            raise RuntimeError(
+                "Extracted PKG did not contain expected BLUS30516 Update 01.03 files "
+                "(USRDIR/EBOOT.BIN and USRDIR/bind/patch.bnd)."
+            )
+        got_eb_sha = sha256_file(eb)
+        if eb.stat().st_size != exp_bin_sz or got_eb_sha != exp_bin_sha:
+            raise RuntimeError(
+                "Extracted PKG EBOOT.BIN does not match US BLUS30516 Update 01.03!\n"
+                f"Expected: {exp_bin_sha} ({exp_bin_sz} bytes)\n"
+                f"Got:      {got_eb_sha} ({eb.stat().st_size} bytes)"
+            )
+
+    extract_ps3_pkg_fast(pkg_to_use, patch_dst, ps3recomp_dir, em, validate_stage_cb=_validate_stage)
+    em.emit("log", line=f"Installed Update 01.03 into {patch_dst}.")
+    return eboot_bin_dst, patch_dst
 
 
 class Emitter:
@@ -506,7 +977,22 @@ def find_rpcs3_dirs(extra_dirs: list[Path]) -> list[Path]:
         cands.extend([
             home / ".config" / "rpcs3",
             home / ".var" / "app" / "net.rpcs3.RPCS3" / "config" / "rpcs3",
+            home / "Emulation" / "storage" / "rpcs3",
         ])
+        for pat in (
+            "Applications/rpcs3*.AppImage.home/.config/rpcs3",
+            "Emulation/tools/rpcs3*.AppImage.home/.config/rpcs3",
+        ):
+            for m in home.glob(pat):
+                cands.append(m)
+        for root_m in (Path("/run/media"),):
+            if root_m.is_dir():
+                for pat in ("*/Emulation/storage/rpcs3", "*/*/Emulation/storage/rpcs3"):
+                    try:
+                        for m in root_m.glob(pat):
+                            cands.append(m)
+                    except OSError:
+                        pass
     seen: set[str] = set()
     out: list[Path] = []
     for p in cands:
@@ -527,18 +1013,27 @@ def find_rpcs3_binary(rpcs3_dirs: list[Path], explicit: str | None = None) -> st
             return str(p)
         if shutil.which(explicit):
             return shutil.which(explicit)
-    # Check beside portable .AppImage.home folders
+    # Check beside portable .AppImage.home folders and Steam Deck / EmuDeck Applications dir
+    home = Path.home()
+    extra_parents: list[Path] = []
     for rd in rpcs3_dirs:
-        for parent in (rd.parent, rd.parent.parent, rd.parent.parent.parent):
-            if not parent.is_dir():
-                continue
-            for name in parent.iterdir():
-                lname = name.name.lower()
-                if name.is_file() and (
-                    (os.name == "nt" and lname == "rpcs3.exe")
-                    or (os.name != "nt" and lname.startswith("rpcs3") and lname.endswith(".appimage"))
-                ):
-                    return str(name)
+        extra_parents.extend([rd.parent, rd.parent.parent, rd.parent.parent.parent])
+    if os.name != "nt":
+        extra_parents.extend([home / "Applications", home / "Emulation" / "tools"])
+    for parent in extra_parents:
+        if not parent.is_dir():
+            continue
+        try:
+            entries = list(parent.iterdir())
+        except OSError:
+            continue
+        for name in entries:
+            lname = name.name.lower()
+            if name.is_file() and (
+                (os.name == "nt" and lname == "rpcs3.exe")
+                or (os.name != "nt" and lname.startswith("rpcs3") and lname.endswith(".appimage"))
+            ):
+                return str(name)
     for exe in ("rpcs3.exe",) if os.name == "nt" else ("rpcs3",):
         hit = shutil.which(exe)
         if hit:
@@ -546,6 +1041,7 @@ def find_rpcs3_binary(rpcs3_dirs: list[Path], explicit: str | None = None) -> st
     if os.name != "nt" and shutil.which("flatpak"):
         r = subprocess.run(
             ["flatpak", "info", "net.rpcs3.RPCS3"],
+            env=clean_host_env(),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         if r.returncode == 0:
@@ -647,9 +1143,16 @@ def scan_environment(
     # 1. Disc dump (PS3_VFS_ROOT)
     # If the user explicitly browsed to a folder (--vfs-root), validate that folder directly
     # so picking a wrong region (e.g. BLES01440) immediately reports the error clearly.
+    # 1. Base disc folder (PS3_GAME/) OR decrypted PS3 ISO (.iso / .dec.iso)
+    ps3_iso_mod = _load_ps3_iso_module(src_root)
     disc_candidates: list[Path] = []
+    iso_candidates: list[Path] = []
     if vfs_root:
-        disc_candidates.append(Path(vfs_root))
+        vp = Path(vfs_root)
+        if vp.is_file() and vp.name.lower().endswith(".iso"):
+            iso_candidates.append(vp)
+        else:
+            disc_candidates.append(vp)
     else:
         if os.environ.get("PS3_VFS_ROOT"):
             disc_candidates.append(Path(os.environ["PS3_VFS_ROOT"]))
@@ -665,33 +1168,85 @@ def scan_environment(
             ])
             games_dir = rd / "games"
             if games_dir.is_dir():
-                for sub in sorted(games_dir.iterdir()):
-                    if sub.is_dir():
+                try:
+                    for sub in sorted(games_dir.iterdir()):
+                        if sub.is_dir():
+                            disc_candidates.append(sub)
+                        elif sub.is_file() and sub.name.lower().endswith(".iso"):
+                            iso_candidates.append(sub)
+                except OSError:
+                    pass
+        # Common Steam Deck / EmuDeck / desktop PS3 ROM locations (folders and .iso/.dec.iso)
+        home = Path.home()
+        rom_roots: list[Path] = [
+            home / "Emulation" / "roms" / "ps3",
+            home / "Games",
+            home / "Downloads",
+        ]
+        if os.name != "nt" and Path("/run/media").is_dir():
+            for pat in ("*/Emulation/roms/ps3", "*/*/Emulation/roms/ps3"):
+                try:
+                    rom_roots.extend(Path("/run/media").glob(pat))
+                except OSError:
+                    pass
+        for rdir in rom_roots:
+            if not rdir.is_dir():
+                continue
+            try:
+                for sub in sorted(rdir.iterdir()):
+                    if sub.is_dir() and (sub / "PS3_GAME" / "PARAM.SFO").is_file():
                         disc_candidates.append(sub)
+                    elif sub.is_file() and sub.name.lower().endswith(".iso"):
+                        iso_candidates.append(sub)
+            except OSError:
+                pass
 
     found_disc = None
-    disc_msg = "Not found - browse to your BLUS30516 folder containing PS3_GAME/"
+    disc_kind = "missing"
+    disc_msg = "Not found - select your BLUS30516 folder (PS3_GAME/) or decrypted .iso/.dec.iso"
     disc_ok = False
     for cand in disc_candidates:
         if not cand.exists():
             if vfs_root:
-                disc_msg = f"Folder does not exist: {cand}"
+                disc_msg = f"Path does not exist: {cand}"
             continue
         actual = cand.parent if cand.name == "PS3_GAME" else cand
         ok, tid, msg = validate_disc_dir(actual)
         if ok:
             found_disc = str(actual.resolve())
+            disc_kind = "dir"
             disc_ok = True
             disc_msg = msg
             break
         elif vfs_root:
             disc_msg = msg
+    if not disc_ok:
+        # Check up to 32 ISO candidates (<3 ms each; prefers filenames mentioning ACV/BLUS30516)
+        iso_candidates.sort(
+            key=lambda p: (
+                0 if any(k in p.name.lower() for k in ("blus30516", "armored", "acv")) else 1,
+                p.name.lower(),
+            )
+        )
+        for cand in iso_candidates[:32]:
+            res = ps3_iso_mod.inspect_ps3_iso(cand, expected_title_id=EXPECTED_TITLE_ID)
+            if res["ok"]:
+                found_disc = str(cand.resolve())
+                disc_kind = "iso"
+                disc_ok = True
+                disc_msg = res["message"]
+                break
+            elif vfs_root:
+                disc_msg = res["message"]
 
-    # 2. v01.03 EBOOT (decrypted EBOOT.elf OR encrypted EBOOT.BIN)
+    # 2. v01.03 Update (decrypted EBOOT.elf, encrypted EBOOT.BIN, local .pkg, OR auto-download from Sony CDN)
     eboot_cands: list[Path] = []
+    explicit_pkg: Path | None = None
     if eboot_path:
         ep = Path(eboot_path)
-        if ep.is_dir():
+        if ep.is_file() and ep.name.lower().endswith(".pkg"):
+            explicit_pkg = ep
+        elif ep.is_dir():
             eboot_cands.extend([
                 ep / "EBOOT.elf",
                 ep / "EBOOT.ELF",
@@ -718,38 +1273,50 @@ def scan_environment(
 
     found_eboot_elf = None
     found_eboot_bin = None
+    found_pkg_path = None
     eboot_status = "missing"
-    eboot_msg = "Not found - needs BLUS30516 Update 01.03 EBOOT.BIN or decrypted EBOOT.elf"
+    eboot_msg = "Will download & install official BLUS30516 v01.03 update (13.3 MB) automatically"
     exp_elf_sha = exp_inputs["eboot_elf"]["sha256"].lower()
     exp_bin_sha = exp_inputs["eboot_bin"]["sha256"].lower()
     saw_wrong_eboot = False
-    for cand in eboot_cands:
-        if not cand.is_file():
-            continue
-        if is_elf_file(cand):
-            if cand.stat().st_size == exp_inputs["eboot_elf"]["size"] and sha256_file(cand) == exp_elf_sha:
-                found_eboot_elf = str(cand.resolve())
-                eboot_status = "decrypted"
-                eboot_msg = "BLUS30516 v01.03 EBOOT.elf verified"
-                break
-            saw_wrong_eboot = True
-        elif is_sce_encrypted(cand):
-            if cand.stat().st_size == exp_inputs["eboot_bin"]["size"] and sha256_file(cand) == exp_bin_sha:
-                found_eboot_bin = str(cand.resolve())
-                if not found_eboot_elf:
-                    eboot_status = "encrypted"
-                    eboot_msg = "BLUS30516 v01.03 EBOOT.BIN verified (will auto-decrypt via RPCS3)"
+    if explicit_pkg is not None:
+        if is_ps3_pkg_file(explicit_pkg):
+            found_pkg_path = str(explicit_pkg.resolve())
+            eboot_status = "pkg"
+            if explicit_pkg.stat().st_size == UPDATE_0103_PKG_SIZE and sha256_file(explicit_pkg) == UPDATE_0103_PKG_SHA256:
+                eboot_msg = "Official BLUS30516 v01.03 PKG verified (will extract & decrypt automatically)"
             else:
-                saw_wrong_eboot = True
-    if not found_eboot_elf and not found_eboot_bin and eboot_path and saw_wrong_eboot:
-        eboot_msg = "Wrong EBOOT version or SHA-256 (needs BLUS30516 Update 01.03)"
-    if found_eboot_elf and not found_eboot_bin:
-        # Also record EBOOT.BIN if present next to it or in RPCS3
+                eboot_msg = f"Local PS3 PKG selected ({explicit_pkg.name}; will extract & verify v01.03)"
+        else:
+            saw_wrong_eboot = True
+            eboot_msg = f"Selected file is not a valid PS3 .pkg: {explicit_pkg.name}"
+    else:
         for cand in eboot_cands:
-            if cand.is_file() and is_sce_encrypted(cand) and cand.stat().st_size == exp_inputs["eboot_bin"]["size"]:
-                if sha256_file(cand) == exp_bin_sha:
-                    found_eboot_bin = str(cand.resolve())
+            if not cand.is_file():
+                continue
+            if is_elf_file(cand):
+                if cand.stat().st_size == exp_inputs["eboot_elf"]["size"] and sha256_file(cand) == exp_elf_sha:
+                    found_eboot_elf = str(cand.resolve())
+                    eboot_status = "decrypted"
+                    eboot_msg = "BLUS30516 v01.03 EBOOT.elf verified"
                     break
+                saw_wrong_eboot = True
+            elif is_sce_encrypted(cand):
+                if cand.stat().st_size == exp_inputs["eboot_bin"]["size"] and sha256_file(cand) == exp_bin_sha:
+                    found_eboot_bin = str(cand.resolve())
+                    if not found_eboot_elf:
+                        eboot_status = "encrypted"
+                        eboot_msg = "BLUS30516 v01.03 EBOOT.BIN verified (will auto-decrypt via RPCS3)"
+                else:
+                    saw_wrong_eboot = True
+        if not found_eboot_elf and not found_eboot_bin and eboot_path and saw_wrong_eboot:
+            eboot_msg = "Wrong EBOOT version or SHA-256 (needs BLUS30516 Update 01.03)"
+        if found_eboot_elf and not found_eboot_bin:
+            for cand in eboot_cands:
+                if cand.is_file() and is_sce_encrypted(cand) and cand.stat().st_size == exp_inputs["eboot_bin"]["size"]:
+                    if sha256_file(cand) == exp_bin_sha:
+                        found_eboot_bin = str(cand.resolve())
+                        break
 
     # Also detect v01.03 patch data directory (dev_hdd0/game/BLUS30516)
     patch_game_dir = None
@@ -767,9 +1334,19 @@ def scan_environment(
         if (cand / "USRDIR" / "bind" / "patch.bnd").is_file():
             patch_game_dir = str(cand.resolve())
             break
-    if eboot_status in ("decrypted", "encrypted") and not patch_game_dir:
-        eboot_status = "missing"
-        eboot_msg = "Update 01.03 data (USRDIR/bind/patch.bnd) not found - install v01.03 PKG in RPCS3"
+
+    # Auto-download official BLUS30516 Update 01.03 PKG from Sony CDN if missing (unless user
+    # explicitly picked a wrong/invalid file). Even if EBOOT.elf is already decrypted but patch
+    # data (patch.bnd) is missing, we will auto-download the PKG to install patch data while
+    # preserving their decrypted EBOOT.elf.
+    if eboot_status == "missing" and not (eboot_path and saw_wrong_eboot):
+        eboot_status = "auto_download"
+        eboot_msg = "Will download & install official BLUS30516 v01.03 update (13.3 MB) automatically"
+    elif eboot_status == "encrypted" and not patch_game_dir:
+        eboot_status = "auto_download"
+        eboot_msg = "Patch data missing - will download & install official v01.03 update (13.3 MB)"
+    elif eboot_status == "decrypted" and not patch_game_dir:
+        eboot_msg = "EBOOT.elf verified (will auto-download official v01.03 patch data, 13.3 MB)"
 
     # 3. PS3 Firmware modules (libsre & libspurs_jq — decrypted .prx or encrypted .sprx)
     fw_dirs: list[Path] = []
@@ -886,11 +1463,12 @@ def scan_environment(
         except Exception:
             pass
 
-    needs_decrypt = (eboot_status == "encrypted") or (fw_status == "encrypted")
+    needs_decrypt = (eboot_status in ("encrypted", "pkg", "auto_download")) or (fw_status == "encrypted")
     decrypt_ok = (not needs_decrypt) or bool(rpcs3_exe)
+    eboot_ok = eboot_status in ("decrypted", "encrypted", "pkg", "auto_download")
     can_build = bool(
         disc_ok
-        and eboot_status in ("decrypted", "encrypted")
+        and eboot_ok
         and fw_status in ("decrypted", "encrypted")
         and decrypt_ok
         and comp_ok
@@ -898,12 +1476,13 @@ def scan_environment(
 
     return {
         "data_dir": str(data_dir),
-        "disc": {"ok": disc_ok, "path": found_disc, "message": disc_msg},
+        "disc": {"ok": disc_ok, "kind": disc_kind, "path": found_disc, "message": disc_msg},
         "eboot": {
-            "ok": eboot_status in ("decrypted", "encrypted"),
+            "ok": eboot_ok,
             "status": eboot_status,
             "elf_path": found_eboot_elf,
             "bin_path": found_eboot_bin,
+            "pkg_path": found_pkg_path,
             "patch_game_dir": patch_game_dir,
             "message": eboot_msg,
         },
@@ -973,11 +1552,20 @@ def decrypt_with_rpcs3(
 
     if rpcs3_bin.startswith("flatpak:"):
         app_id = rpcs3_bin.split(":", 1)[1]
-        cmd = ["flatpak", "run", f"--filesystem={unlock_dir}", app_id, *cmd_args]
+        cmd = [
+            "flatpak", "run",
+            f"--filesystem={unlock_dir}",
+            "--env=QT_QPA_PLATFORM=offscreen",
+            "--env=QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES=1",
+            f"--env=RPCS3_CONFIG_DIR={cfg_dir}",
+            f"--env=XDG_CONFIG_HOME={cfg_dir}",
+            app_id,
+            *cmd_args,
+        ]
     else:
         cmd = [rpcs3_bin, *cmd_args]
 
-    env = os.environ.copy()
+    env = clean_host_env()
     env["QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES"] = "1"
     env["RPCS3_CONFIG_DIR"] = str(cfg_dir)
     env["XDG_CONFIG_HOME"] = str(cfg_dir)
@@ -1395,12 +1983,60 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     (data_dir / "gamedata" / "dev_hdd1").mkdir(parents=True, exist_ok=True)
     (data_dir / "gamedata" / "savedata").mkdir(parents=True, exist_ok=True)
 
-    # Step 0: Decrypt / Stage inputs
+    # Step 0: Extract ISO (if .iso/.dec.iso), Download/Install Update 01.03 PKG (if needed), Decrypt & Stage inputs
     em.emit("step", index=0, total=total_steps, name="Preparing Game Files",
-            detail="Staging and verifying BLUS30516 v01.03 + PS3 firmware...")
+            detail="Preparing BLUS30516 game files, Update 01.03, and PS3 firmware...")
+
+    vfs_root_final = info["disc"]["path"] or ""
+    if info["disc"].get("kind") == "iso":
+        ps3_iso_mod = _load_ps3_iso_module(src_root)
+        iso_src = Path(info["disc"]["path"])
+        em.emit("log", line=f"Extracting PS3_GAME/ from decrypted ISO: {iso_src.name}...")
+        t_iso = time.monotonic()
+        last_iso_emit = 0.0
+
+        def _iso_prog(done_b: int, total_b: int, cur_rel: str) -> None:
+            nonlocal last_iso_emit
+            now = time.monotonic()
+            if now - last_iso_emit >= 0.25 or done_b >= total_b:
+                last_iso_emit = now
+                frac = min(1.0, done_b / float(max(1, total_b)))
+                elapsed = max(0.05, now - t_iso)
+                eta = (elapsed / frac - elapsed) if frac > 0.02 else None
+                em.emit(
+                    "progress",
+                    fraction=frac * 0.50,
+                    done=done_b,
+                    total=total_b,
+                    eta_s=eta,
+                    label=f"Extracting ISO ({done_b / (1024**3):.2f} / {total_b / (1024**3):.2f} GB): {cur_rel}",
+                )
+
+        extracted_root = ps3_iso_mod.extract_ps3_game_from_iso(
+            iso_src,
+            data_dir / "gamedata",
+            expected_title_id=EXPECTED_TITLE_ID,
+            progress_cb=_iso_prog,
+        )
+        vfs_root_final = str(extracted_root.resolve())
+        em.emit("log", line=f"ISO extracted cleanly to {vfs_root_final}/PS3_GAME")
+
+    eboot_bin_resolved = Path(info["eboot"]["bin_path"]) if info["eboot"]["bin_path"] else None
+    patch_dir_resolved = Path(info["eboot"]["patch_game_dir"]) if info["eboot"]["patch_game_dir"] else None
+    if info["eboot"]["status"] in ("auto_download", "pkg") or (
+        info["eboot"]["status"] == "decrypted" and not patch_dir_resolved
+    ):
+        local_pkg = Path(info["eboot"]["pkg_path"]) if info["eboot"].get("pkg_path") else None
+        pkg_eboot_bin, pkg_patch_dir = ensure_update_0103_pkg(
+            data_dir, src_root, ps3recomp_dir, em, local_pkg=local_pkg
+        )
+        patch_dir_resolved = pkg_patch_dir
+        if not info["eboot"]["elf_path"]:
+            eboot_bin_resolved = pkg_eboot_bin
+
     to_decrypt: list[Path] = []
-    if info["eboot"]["status"] == "encrypted" and info["eboot"]["bin_path"]:
-        to_decrypt.append(Path(info["eboot"]["bin_path"]))
+    if not info["eboot"]["elf_path"] and eboot_bin_resolved:
+        to_decrypt.append(eboot_bin_resolved)
     if not info["firmware"]["libsre_prx"] and info["firmware"]["libsre_sprx"]:
         to_decrypt.append(Path(info["firmware"]["libsre_sprx"]))
     if not info["firmware"]["libspurs_jq_prx"] and info["firmware"]["libspurs_jq_sprx"]:
@@ -1426,7 +2062,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     eboot_elf_src = (
         Path(info["eboot"]["elf_path"])
         if info["eboot"]["elf_path"]
-        else decrypted_map[Path(info["eboot"]["bin_path"])]
+        else decrypted_map[eboot_bin_resolved]
     )
     libsre_src = (
         Path(info["firmware"]["libsre_prx"])
@@ -1474,8 +2110,8 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
 
     # Stage v01.03 patch data (dev_hdd0/game/BLUS30516) if found in RPCS3 and not already in data_dir
     patch_dst = data_dir / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID
-    if info["eboot"]["patch_game_dir"]:
-        patch_src = Path(info["eboot"]["patch_game_dir"])
+    if patch_dir_resolved:
+        patch_src = patch_dir_resolved
         if patch_src.resolve() != patch_dst.resolve() and not (patch_dst / "USRDIR" / "bind" / "patch.bnd").is_file():
             em.emit("log", line=f"Staging v01.03 patch data from {patch_src}...")
             patch_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1729,7 +2365,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     em.emit("step", index=6, total=total_steps, name="Finalizing Setup",
             detail="Writing local configuration and manifest...")
     env_kv = {
-        "PS3_VFS_ROOT": info["disc"]["path"] or "",
+        "PS3_VFS_ROOT": vfs_root_final,
         "ACV_EBOOT": str(eboot_elf),
         "PS3_GAME_MODULE": str(game_mod),
         "PS3_LIBSRE_IMAGE": str(work / "libsre" / "libsre_image.bin"),
@@ -1748,7 +2384,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         "game_module": str(game_mod),
         "game_module_sha256": sha256_file(game_mod),
         "eboot_elf": str(eboot_elf),
-        "vfs_root": info["disc"]["path"],
+        "vfs_root": vfs_root_final,
         "built_at": int(time.time()),
     }
     mf_path = data_dir / "build_manifest.json"
@@ -1762,7 +2398,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         game_module=str(game_mod),
         data_dir=str(data_dir),
         eboot_elf=str(eboot_elf),
-        vfs_root=info["disc"]["path"],
+        vfs_root=vfs_root_final,
     )
     return 0
 
