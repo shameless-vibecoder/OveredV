@@ -394,6 +394,12 @@ if(WIN32)
         gdi32
         winmm
     )
+    if(PS3RECOMP_STATIC_CRT)
+        # Hybrid CRT: static VC++ runtime (/MT) + system UCRT (ucrt.lib) so no VC++
+        # redistributable is needed and boot_main.cpp's getenv cache overrides cleanly.
+        target_link_options(${PROJECT_NAME} PRIVATE "/NODEFAULTLIB:libucrt.lib")
+        target_link_libraries(${PROJECT_NAME} PRIVATE ucrt)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
