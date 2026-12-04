@@ -396,6 +396,94 @@ class TestOveredvBuilder(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     rd.find_entry("CUT.BIN")
 
+    def test_steam_deck_ram_cap_build_log_and_rpcs3_fallbacks(self) -> None:
+        import os
+        from unittest import mock
+
+        # 1. RAM-aware job cap keeps Steam Deck (~11-12 GB available) at 3-4 workers
+        with mock.patch.object(ob, "available_memory_mb", return_value=11000), mock.patch.object(os, "cpu_count", return_value=8):
+            self.assertEqual(ob.recommended_jobs(0), 3)
+        with mock.patch.object(ob, "available_memory_mb", return_value=12000), mock.patch.object(os, "cpu_count", return_value=8):
+            self.assertEqual(ob.recommended_jobs(0), 4)
+        with mock.patch.object(ob, "available_memory_mb", return_value=60000), mock.patch.object(os, "cpu_count", return_value=16):
+            self.assertEqual(ob.recommended_jobs(0), 16)
+
+        # 2. clean_host_env(strip_appimage=True) restores LD_LIBRARY_PATH & strips AppImage vars on POSIX
+        if os.name != "nt":
+            with mock.patch.dict(os.environ, {
+                "LD_LIBRARY_PATH": "/tmp/.mount_Overed/usr/lib:/orig/lib",
+                "OVEREDV_HAS_ORIG_LD_LIBRARY_PATH": "1",
+                "OVEREDV_ORIG_LD_LIBRARY_PATH": "/orig/lib",
+                "APPIMAGE": "/opt/overedv/OveredV-x86_64.AppImage",
+                "APPDIR": "/tmp/.mount_Overed",
+                "ARGV0": "./OveredV-x86_64.AppImage",
+            }, clear=False):
+                env = ob.clean_host_env(strip_appimage=True)
+                self.assertEqual(env.get("LD_LIBRARY_PATH"), "/orig/lib")
+                self.assertNotIn("APPIMAGE", env)
+                self.assertNotIn("APPDIR", env)
+                self.assertNotIn("ARGV0", env)
+
+        # 3. Emitter writes persistent build.log and attaches log_path to error JSON
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "setup" / "build.log"
+            em = ob.Emitter(json_mode=True, log_path=lp)
+            buf = []
+            with mock.patch("sys.stdout.write", side_effect=buf.append):
+                em.emit("step", index=0, total=7, name="Preparing", detail="Test")
+                em.emit("log", line="steam deck log check")
+                em.emit("error", message="Failed step", detail="detail line 2")
+            em.close()
+            err_obj = json.loads(buf[-1])
+            self.assertEqual(err_obj["type"], "error")
+            self.assertEqual(err_obj["log_path"], str(lp))
+            txt = lp.read_text(encoding="utf-8")
+            self.assertIn("steam deck log check", txt)
+            self.assertIn("ERROR: Failed step", txt)
+            self.assertIn("detail line 2", txt)
+
+        # 4. decrypt_with_rpcs3 falls back across sequential FUSE -> temporary-location -> offscreen -> single-file
+        #    even when DISPLAY/WAYLAND_DISPLAY are unset (e.g. Windows or headless fallback)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f1 = root / "EBOOT.BIN"
+            f2 = root / "libsre.sprx"
+            f1.write_bytes(b"SCE\x00" + b"\x00" * 32)
+            f2.write_bytes(b"SCE\x00" + b"\x00" * 32)
+            calls = []
+
+            def fake_run(cmd, env=None, **_kw):
+                e = dict(env or {})
+                calls.append((list(cmd), e))
+                if e.get("APPIMAGE_EXTRACT_AND_RUN") != "1":
+                    return mock.Mock(returncode=127, stdout="", stderr="dlopen(): error loading libfuse.so.2")
+                if "--allow-any-location" not in cmd:
+                    return mock.Mock(returncode=1, stdout="", stderr="RPCS3 should never be run from a temporary location!")
+                if e.get("QT_QPA_PLATFORM") == "offscreen":
+                    return mock.Mock(returncode=1, stdout="", stderr='qt.qpa.plugin: Could not find "offscreen"')
+                # Simulate older RPCS3 that only decrypts the LAST --decrypt arg per invocation
+                last_arg = None
+                for i, a in enumerate(cmd):
+                    if a == "--decrypt" and i + 1 < len(cmd):
+                        last_arg = Path(cmd[i + 1])
+                if last_arg is not None:
+                    if last_arg.name == "EBOOT.BIN":
+                        (last_arg.parent / "EBOOT.elf").write_bytes(b"\x7fELF\x02\x02\x01\x00")
+                    elif last_arg.name == "libsre.sprx":
+                        (last_arg.parent / "libsre.prx").write_bytes(b"\x7fELF\x02\x02\x01\x00")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+            with mock.patch.dict(os.environ, clean_env, clear=True), \
+                 mock.patch.object(ob.subprocess, "run", side_effect=fake_run):
+                em = ob.Emitter(json_mode=False)
+                res = ob.decrypt_with_rpcs3("rpcs3.AppImage", [f1, f2], root / "unlock", em)
+                self.assertIn(f1, res)
+                self.assertIn(f2, res)
+                self.assertEqual(res[f1].name, "EBOOT.elf")
+                self.assertEqual(res[f2].name, "libsre.prx")
+                self.assertGreaterEqual(len(calls), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

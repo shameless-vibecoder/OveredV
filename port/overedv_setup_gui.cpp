@@ -22,6 +22,7 @@
 #endif
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #else
 #include <fcntl.h>
@@ -184,7 +185,7 @@ public:
                 for (int cx = 0; cx < ACV_FONT_CELL_W; ++cx) {
                     const uint8_t sdf = g_acv_font_sdf[g][cy * ACV_FONT_CELL_W + cx];
                     /* Crisp smoothstep around edge=128 */
-                    float t = (static_cast<float>(sdf) - 121.0f) / 14.0f;
+                    float t = (static_cast<float>(sdf) - 122.0f) / 12.0f;
                     t = std::clamp(t, 0.0f, 1.0f);
                     float a = t * t * (3.0f - 2.0f * t);
                     const uint8_t alpha = static_cast<uint8_t>(std::round(a * 255.0f));
@@ -217,6 +218,97 @@ public:
             w += (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * scale;
         }
         return w;
+    }
+
+    /* Word-wrap text into crisp lines that never shrink below `scale`, preserving '\n'. */
+    std::vector<std::string> wrap(const std::string& text, float scale, float max_w) const
+    {
+        std::vector<std::string> out;
+        if (max_w <= 16.0f) {
+            out.push_back(text);
+            return out;
+        }
+        auto emit_paragraph = [&](const std::string& para) {
+            if (para.empty()) {
+                out.emplace_back();
+                return;
+            }
+            size_t pos = 0;
+            const size_t n = para.size();
+            while (pos < n) {
+                while (pos < n && para[pos] == ' ' && pos > 0) ++pos;
+                if (pos >= n) break;
+                size_t best_end = pos;
+                size_t last_break = std::string::npos;
+                float cur_w = 0.0f;
+                for (size_t i = pos; i < n; ++i) {
+                    unsigned char ch = static_cast<unsigned char>(para[i]);
+                    int idx = static_cast<int>(ch) - ACV_FONT_FIRST;
+                    if (idx < 0 || idx >= ACV_FONT_COUNT) idx = 0;
+                    const float adv = (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * scale;
+                    if (cur_w + adv > max_w && i > pos) {
+                        break;
+                    }
+                    cur_w += adv;
+                    best_end = i + 1;
+                    if (ch == ' ' || ch == '/' || ch == '\\' || ch == '-' || ch == ':' || ch == ',') {
+                        last_break = (ch == ' ') ? i : (i + 1);
+                    }
+                }
+                if (best_end < n && last_break != std::string::npos && last_break > pos) {
+                    best_end = last_break;
+                }
+                if (best_end <= pos) best_end = pos + 1;
+                std::string seg = para.substr(pos, best_end - pos);
+                while (!seg.empty() && seg.back() == ' ') seg.pop_back();
+                out.push_back(std::move(seg));
+                pos = best_end;
+            }
+        };
+
+        size_t start = 0;
+        for (size_t i = 0; i <= text.size(); ++i) {
+            if (i == text.size() || text[i] == '\n') {
+                size_t end = i;
+                if (end > start && text[end - 1] == '\r') --end;
+                emit_paragraph(text.substr(start, end - start));
+                start = i + 1;
+            }
+        }
+        return out;
+    }
+
+    /* Draw single line, gently scaling down at most to 80% then truncating cleanly with "...". */
+    void draw_clipped(float x, float y, float scale, uint32_t rgba, const std::string& text, float max_w) const
+    {
+        if (text.empty()) return;
+        std::string flat = text;
+        for (char& c : flat) {
+            if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        }
+        const float mw = measure(flat.c_str(), scale);
+        if (max_w <= 0.0f || mw <= max_w) {
+            draw(x, y, scale, rgba, flat.c_str());
+            return;
+        }
+        const float min_scale = scale * 0.82f;
+        if (measure(flat.c_str(), min_scale) <= max_w) {
+            draw(x, y, scale, rgba, flat.c_str(), max_w);
+            return;
+        }
+        const float ell_w = measure("...", min_scale);
+        std::string trimmed;
+        float w = 0.0f;
+        for (unsigned char ch : flat) {
+            int idx = static_cast<int>(ch) - ACV_FONT_FIRST;
+            if (idx < 0 || idx >= ACV_FONT_COUNT) idx = 0;
+            const float adv = (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * min_scale;
+            if (w + adv + ell_w > max_w) break;
+            w += adv;
+            trimmed.push_back(static_cast<char>(ch));
+        }
+        trimmed += "...";
+        draw(x, y, min_scale, rgba, trimmed.c_str());
     }
 
     void draw(float x, float y, float scale, uint32_t rgba, const char* text, float max_w = 0.0f) const
@@ -633,6 +725,41 @@ std::string pick_os_path(bool pick_file, const std::string& title,
 #endif
 }
 
+/* Open a file in the host desktop viewer without inheriting AppImage LD_LIBRARY_PATH
+ * or leaving unreaped zombie child processes on Linux. */
+void open_file_in_os(const std::string& path)
+{
+    if (path.empty()) return;
+#ifdef _WIN32
+    std::wstring wp = utf8_to_wide(path);
+    ShellExecuteW(nullptr, L"open", wp.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        pid_t grand = fork();
+        if (grand == 0) {
+            restore_host_ld_library_path();
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, STDIN_FILENO);
+                dup2(dn, STDOUT_FILENO);
+                dup2(dn, STDERR_FILENO);
+                close(dn);
+            }
+            const char* argv[] = {"xdg-open", path.c_str(), nullptr};
+            execvp("xdg-open", const_cast<char* const*>(argv));
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (pid > 0) {
+        int st = 0;
+        waitpid(pid, &st, 0);
+    }
+#endif
+}
+
 struct ScanState {
     bool loaded = false;
     bool disc_ok = false;
@@ -701,6 +828,10 @@ struct SetupApp {
     std::string bootstrap_status;
     std::string error_msg;
     std::string error_detail;
+    std::string error_log_path;
+    int error_scroll = 0;
+    int error_max_scroll = 0;
+    std::chrono::steady_clock::time_point copied_until{};
     std::string done_module;
     std::atomic<bool> worker_running{false};
     std::atomic<bool> cancel_requested{false};
@@ -861,6 +992,20 @@ struct SetupApp {
         } else if (kind == "error") {
             error_msg = json_get_string(line, "message", "Setup failed");
             error_detail = json_get_string(line, "detail");
+            std::string lp = json_get_string(line, "log_path");
+            if (!lp.empty()) error_log_path = lp;
+            if (!error_msg.empty()) push_log_locked("ERROR: " + error_msg);
+            if (!error_detail.empty()) {
+                size_t p = 0;
+                while (p < error_detail.size()) {
+                    size_t nl = error_detail.find('\n', p);
+                    std::string seg = (nl == std::string::npos) ? error_detail.substr(p) : error_detail.substr(p, nl - p);
+                    if (!seg.empty()) push_log_locked("  " + seg);
+                    if (nl == std::string::npos) break;
+                    p = nl + 1;
+                }
+            }
+            error_scroll = 1000000; /* auto-scroll to latest error lines */
             if (!cancel_requested.load()) {
                 mode = ViewMode::Error;
             }
@@ -1475,6 +1620,9 @@ struct SetupApp {
             logs.clear();
             error_msg.clear();
             error_detail.clear();
+            error_log_path = path_u8(u8_path(data_dir) / "setup" / "build.log");
+            error_scroll = 0;
+            error_max_scroll = 0;
         }
         auto argv = base_builder_argv("--build");
         worker_thread = std::thread([this, argv]() {
@@ -1485,11 +1633,28 @@ struct SetupApp {
                     mode = ViewMode::Configure;
                 } else if (rc != 0 && mode != ViewMode::Error) {
                     mode = ViewMode::Error;
+                    error_scroll = 1000000;
                     if (error_msg.empty()) error_msg = "Build stopped with exit code " + std::to_string(rc);
                 }
             }
             worker_running.store(false);
         });
+    }
+
+    std::string build_clipboard_error_text()
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        std::string out = "OveredV Setup Error\n";
+        out += "Step: " + step_name + "\n";
+        if (!error_msg.empty()) out += "Error: " + error_msg + "\n";
+        if (!error_detail.empty()) out += error_detail + "\n";
+        if (!error_log_path.empty()) out += "Log file: " + error_log_path + "\n";
+        out += "\n--- Recent Build Log ---\n";
+        int start = std::max(0, static_cast<int>(logs.size()) - 40);
+        for (int i = start; i < static_cast<int>(logs.size()); ++i) {
+            out += logs[static_cast<size_t>(i)] + "\n";
+        }
+        return out;
     }
 };
 
@@ -1511,6 +1676,10 @@ enum ActionId {
     ACT_LAUNCH,
     ACT_CANCEL_BUILD,
     ACT_BACK_TO_SETUP,
+    ACT_COPY_ERROR,
+    ACT_OPEN_LOG,
+    ACT_SCROLL_UP,
+    ACT_SCROLL_DOWN,
     ACT_QUIT,
 };
 
@@ -1660,9 +1829,9 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                       0.78f, pill_col, rows[i].badge, 110.0f);
 
             const float text_max = static_cast<float>(kWinW - 404);
-            font.draw(178, static_cast<float>(ry + 11), 0.96f, kColText, rows[i].title, text_max);
-            font.draw(178, static_cast<float>(ry + 32), 0.80f, 0x7EC2D4FFu, rows[i].expected, text_max);
-            font.draw(178, static_cast<float>(ry + 52), 0.78f, kColTextDim, rows[i].detail.c_str(), text_max);
+            font.draw_clipped(178, static_cast<float>(ry + 10), 0.98f, kColText, rows[i].title, text_max);
+            font.draw_clipped(178, static_cast<float>(ry + 32), 0.84f, 0x7EC2D4FFu, rows[i].expected, text_max);
+            font.draw_clipped(178, static_cast<float>(ry + 52), 0.84f, kColTextDim, rows[i].detail, text_max);
 
             if (rows[i].btn2 && rows[i].act2 != ACT_NONE) {
                 add_button(kWinW - 196, ry + 21, 76, 34, rows[i].btn, rows[i].act, 0, !busy);
@@ -1687,10 +1856,10 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                       "Optional: DLC .rap & saves are detected automatically from RPCS3.");
         }
         std::string dd = "Data folder: " + app.data_dir;
-        font.draw(380, static_cast<float>(oy + 13), 0.80f, kColTextDim, dd.c_str(), static_cast<float>(kWinW - 430));
+        font.draw_clipped(380, static_cast<float>(oy + 13), 0.84f, kColTextDim, dd, static_cast<float>(kWinW - 430));
         std::string cinfo = "Build tools: " + app.scan.compiler_msg;
-        font.draw(50, static_cast<float>(oy + 39), 0.78f,
-                  app.scan.compiler_ok ? 0x7EC2D4FFu : kColAmber, cinfo.c_str(), static_cast<float>(kWinW - 100));
+        font.draw_clipped(50, static_cast<float>(oy + 39), 0.84f,
+                          app.scan.compiler_ok ? 0x7EC2D4FFu : kColAmber, cinfo, static_cast<float>(kWinW - 100));
 
         /* Bottom primary actions */
         const int by = 584;
@@ -1758,16 +1927,26 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         const float pw = font.measure(pct_buf, 0.86f);
         font.draw(static_cast<float>(bar_x + bar_w) - pw - 6.0f, 170.0f, 0.86f, kColCyan, pct_buf);
 
-        /* Log box */
-        fill_rect(r, 352, 278, kWinW - 388, 194, 0x080B0FFFu);
-        draw_border(r, 352, 278, kWinW - 388, 194, kColBorder);
-        font.draw(364, 286, 0.80f, kColCyanDim, "BUILD LOG");
-        const int max_lines = 8;
-        int start = std::max(0, static_cast<int>(app.logs.size()) - max_lines);
-        for (int i = start; i < static_cast<int>(app.logs.size()); ++i) {
-            const int ly = 308 + (i - start) * 19;
-            font.draw(364, static_cast<float>(ly), 0.76f, kColTextDim,
-                      app.logs[static_cast<size_t>(i)].c_str(), static_cast<float>(kWinW - 414));
+        /* Log box (word-wrapped & crisp for small handheld displays) */
+        fill_rect(r, 352, 276, kWinW - 388, 290, 0x080B0FFFu);
+        draw_border(r, 352, 276, kWinW - 388, 290, kColBorder);
+        font.draw(364, 285, 0.86f, kColCyan, "BUILD LOG");
+        std::vector<std::string> wrapped_build_log;
+        const float blog_w = static_cast<float>(kWinW - 418);
+        const int tail_raw = std::max(0, static_cast<int>(app.logs.size()) - 24);
+        for (int i = tail_raw; i < static_cast<int>(app.logs.size()); ++i) {
+            auto segs = font.wrap(app.logs[static_cast<size_t>(i)], 0.86f, blog_w);
+            for (auto& s : segs) wrapped_build_log.push_back(std::move(s));
+        }
+        const int max_lines = 11;
+        int start = std::max(0, static_cast<int>(wrapped_build_log.size()) - max_lines);
+        for (int i = start; i < static_cast<int>(wrapped_build_log.size()); ++i) {
+            const int ly = 310 + (i - start) * 22;
+            const std::string& ln = wrapped_build_log[static_cast<size_t>(i)];
+            uint32_t lcol = kColTextDim;
+            if (ln.rfind("==>", 0) == 0) lcol = kColCyan;
+            else if (ln.rfind("ERROR:", 0) == 0) lcol = kColRed;
+            font.draw(364, static_cast<float>(ly), 0.86f, lcol, ln.c_str());
         }
 
         add_button(kWinW - 216, 584, 180, 48, "CANCEL BUILD", ACT_CANCEL_BUILD, 2, true);
@@ -1785,30 +1964,115 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         font.draw((kWinW - font.measure(sub2, 0.85f)) * 0.5f, 352, 0.85f, kColTextDim, sub2);
         if (!app.done_module.empty()) {
             std::string m = "Game module: " + app.done_module;
-            font.draw(96, 396, 0.80f, kColCyanDim, m.c_str(), static_cast<float>(kWinW - 192));
+            font.draw_clipped(96, 396, 0.86f, kColCyanDim, m, static_cast<float>(kWinW - 192));
         }
         add_button((kWinW - 280) / 2, 432, 280, 50, "LAUNCH OVEREDV", ACT_LAUNCH, 1, true);
         add_button(64, 584, 180, 48, "BACK TO SETUP", ACT_BACK_TO_SETUP, 0, true);
         add_button(kWinW - 184, 584, 120, 48, "CLOSE", ACT_QUIT, 0, true);
     } else {
-        /* ViewMode::Error */
-        fill_rect(r, 48, 130, kWinW - 96, 424, kColCard);
-        draw_border(r, 48, 130, kWinW - 96, 424, kColRed);
-        font.draw(72, 152, 1.25f, kColRed, "SETUP DID NOT FINISH");
-        font.draw(72, 190, 0.95f, kColText, app.error_msg.c_str(), static_cast<float>(kWinW - 144));
-        if (!app.error_detail.empty()) {
-            font.draw(72, 220, 0.84f, kColAmber, app.error_detail.c_str(), static_cast<float>(kWinW - 144));
+        /* ViewMode::Error — large, word-wrapped, scrollable diagnostics for Steam Deck & desktop */
+        const int card_x = 36, card_y = 108, card_w = kWinW - 72, card_h = 172;
+        fill_rect(r, card_x, card_y, card_w, card_h, kColCard);
+        draw_border(r, card_x, card_y, card_w, card_h, kColRed);
+        fill_rect(r, card_x, card_y, 6, card_h, kColRed);
+
+        font.draw(static_cast<float>(card_x + 20), static_cast<float>(card_y + 12), 1.22f, kColRed, "SETUP DID NOT FINISH");
+        if (!app.step_name.empty()) {
+            std::string st_lbl = "Failed during: " + app.step_name;
+            const float sw = font.measure(st_lbl.c_str(), 0.90f);
+            font.draw_clipped(static_cast<float>(card_x + card_w) - std::min(sw, 440.0f) - 18.0f,
+                              static_cast<float>(card_y + 16), 0.90f, kColAmber, st_lbl, 440.0f);
         }
-        fill_rect(r, 72, 256, kWinW - 144, 274, 0x080B0FFFu);
-        draw_border(r, 72, 256, kWinW - 144, 274, kColBorder);
-        const int max_lines = 12;
-        int start = std::max(0, static_cast<int>(app.logs.size()) - max_lines);
-        for (int i = start; i < static_cast<int>(app.logs.size()); ++i) {
-            font.draw(84, static_cast<float>(268 + (i - start) * 21), 0.76f, kColTextDim,
-                      app.logs[static_cast<size_t>(i)].c_str(), static_cast<float>(kWinW - 168));
+
+        const float err_wrap_w = static_cast<float>(card_w - 40);
+        int ey = card_y + 44;
+        const int ey_limit = card_y + card_h - 14;
+        auto msg_lines = font.wrap(app.error_msg.empty() ? std::string("Build failed.") : app.error_msg, 1.02f, err_wrap_w);
+        for (size_t i = 0; i < msg_lines.size() && ey + 22 <= ey_limit && i < 3; ++i) {
+            font.draw(static_cast<float>(card_x + 20), static_cast<float>(ey), 1.02f, kColText, msg_lines[i].c_str());
+            ey += 23;
         }
-        add_button(48, 584, 180, 48, "BACK TO SETUP", ACT_BACK_TO_SETUP, 0, true);
-        add_button(kWinW - 248, 584, 200, 48, "RETRY BUILD", ACT_START_BUILD, 1, true);
+        if (!app.error_detail.empty() && ey + 20 <= ey_limit) {
+            ey += 3;
+            auto det_lines = font.wrap(app.error_detail, 0.90f, err_wrap_w);
+            for (size_t i = 0; i < det_lines.size() && ey + 20 <= ey_limit; ++i) {
+                font.draw(static_cast<float>(card_x + 20), static_cast<float>(ey), 0.90f, kColAmber, det_lines[i].c_str());
+                ey += 20;
+            }
+        }
+
+        /* Scrollable Build Log viewport */
+        const int log_x = 36, log_y = 292, log_w = kWinW - 72, log_h = 278;
+        fill_rect(r, log_x, log_y, log_w, log_h, 0x080B0FFFu);
+        draw_border(r, log_x, log_y, log_w, log_h, kColBorder);
+
+        font.draw(static_cast<float>(log_x + 14), static_cast<float>(log_y + 9), 0.88f, kColCyan, "BUILD LOG");
+        if (!app.error_log_path.empty()) {
+            std::string lp = "Saved to: " + app.error_log_path;
+            font.draw_clipped(static_cast<float>(log_x + 116), static_cast<float>(log_y + 10),
+                              0.82f, kColTextDim, lp, static_cast<float>(log_w - 220));
+        }
+
+        const float log_text_w = static_cast<float>(log_w - 70);
+        std::vector<std::pair<std::string, uint32_t>> wrapped_lines;
+        wrapped_lines.reserve(app.logs.size() * 2 + 8);
+        for (const auto& raw_ln : app.logs) {
+            uint32_t col = kColText;
+            if (raw_ln.rfind("ERROR:", 0) == 0) col = kColRed;
+            else if (raw_ln.rfind("  ", 0) == 0) col = kColAmber;
+            else if (raw_ln.rfind("==>", 0) == 0) col = kColCyan;
+            else col = 0xB6C6D6FFu;
+            auto segs = font.wrap(raw_ln, 0.88f, log_text_w);
+            for (auto& s : segs) wrapped_lines.emplace_back(std::move(s), col);
+        }
+        if (wrapped_lines.empty()) {
+            auto segs = font.wrap(app.error_msg + (app.error_detail.empty() ? "" : ("\n" + app.error_detail)),
+                                  0.88f, log_text_w);
+            for (auto& s : segs) wrapped_lines.emplace_back(std::move(s), kColAmber);
+        }
+
+        const int vis_lines = 10;
+        const int total_lines = static_cast<int>(wrapped_lines.size());
+        app.error_max_scroll = std::max(0, total_lines - vis_lines);
+        app.error_scroll = std::clamp(app.error_scroll, 0, app.error_max_scroll);
+
+        if (total_lines > vis_lines) {
+            char sc_buf[32];
+            std::snprintf(sc_buf, sizeof(sc_buf), "%d-%d/%d",
+                          app.error_scroll + 1, std::min(total_lines, app.error_scroll + vis_lines), total_lines);
+            const float scw = font.measure(sc_buf, 0.80f);
+            font.draw(static_cast<float>(log_x + log_w - 52) - scw, static_cast<float>(log_y + 10),
+                      0.80f, kColCyanDim, sc_buf);
+        }
+
+        fill_rect(r, log_x + 12, log_y + 32, log_w - 58, 1, 0x22303EFFu);
+        for (int i = 0; i < vis_lines && (app.error_scroll + i) < total_lines; ++i) {
+            const auto& entry = wrapped_lines[static_cast<size_t>(app.error_scroll + i)];
+            font.draw(static_cast<float>(log_x + 14), static_cast<float>(log_y + 40 + i * 23),
+                      0.88f, entry.second, entry.first.c_str());
+        }
+
+        /* Touch / trackpad friendly scroll buttons + scrollbar */
+        const int sb_x = log_x + log_w - 40;
+        add_button(sb_x, log_y + 34, 32, 34, "^", ACT_SCROLL_UP, 0, app.error_scroll > 0);
+        add_button(sb_x, log_y + log_h - 42, 32, 34, "v", ACT_SCROLL_DOWN, 0, app.error_scroll < app.error_max_scroll);
+        const int trk_y = log_y + 74;
+        const int trk_h = log_h - 122;
+        fill_rect(r, sb_x + 12, trk_y, 8, trk_h, 0x151D27FFu);
+        if (total_lines > 0 && trk_h > 16) {
+            const float frac_vis = std::min(1.0f, static_cast<float>(vis_lines) / static_cast<float>(total_lines));
+            const int th_h = std::max(18, static_cast<int>(std::round(trk_h * frac_vis)));
+            const float pos_f = (app.error_max_scroll > 0)
+                ? (static_cast<float>(app.error_scroll) / static_cast<float>(app.error_max_scroll)) : 0.0f;
+            const int th_y = trk_y + static_cast<int>(std::round((trk_h - th_h) * pos_f));
+            fill_rect(r, sb_x + 11, th_y, 10, th_h, kColCyanDim);
+        }
+
+        const bool show_copied = (std::chrono::steady_clock::now() < app.copied_until);
+        add_button(36, 586, 176, 48, "BACK TO SETUP", ACT_BACK_TO_SETUP, 0, true);
+        add_button(224, 586, 156, 48, show_copied ? "COPIED!" : "COPY ERROR", ACT_COPY_ERROR, 0, true);
+        add_button(392, 586, 144, 48, "OPEN LOG", ACT_OPEN_LOG, 0, !app.error_log_path.empty());
+        add_button(kWinW - 226, 586, 190, 48, "RETRY BUILD", ACT_START_BUILD, 1, true);
     }
 
     SDL_RenderPresent(r);
@@ -2107,10 +2371,12 @@ int main(int argc, char** argv)
     if (screenshot_path.empty()) {
         SDL_Rect usable{};
         if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0) {
-            const int max_w = (usable.w * 85) / 100;
-            const int max_h = (usable.h * 85) / 100;
-            /* Open at a comfortable size on high-res Wayland/multi-monitor setups,
-             * while staying cleanly within smaller displays like Steam Deck. */
+            /* Fill handheld / Steam Deck displays (1280x800) cleanly at >= 1.0x so text
+             * stays large and sharp; keep desktop windows comfortably sized at <= 1.25x. */
+            const bool compact_display = (usable.w <= 1366 || usable.h <= 840);
+            const int pct = compact_display ? 96 : 86;
+            const int max_w = (usable.w * pct) / 100;
+            const int max_h = (usable.h * pct) / 100;
             const double scale = std::min(
                 std::min(static_cast<double>(max_w) / kWinW, static_cast<double>(max_h) / kWinH),
                 1.25);
@@ -2177,6 +2443,23 @@ int main(int argc, char** argv)
         } else if (mock_state == "done") {
             app.mode = ViewMode::Done;
             app.done_module = "~/.local/share/OveredV/overedv_game.so";
+        } else if (mock_state == "error") {
+            app.mode = ViewMode::Error;
+            app.step_index = 0;
+            app.step_name = "Preparing Game Files";
+            app.error_msg = "RPCS3 did not produce decrypted output for: EBOOT.BIN, libsre.sprx, libspurs_jq.sprx";
+            app.error_detail = "Command: flatpak run --filesystem=~/.local/share/OveredV/setup/unlock net.rpcs3.RPCS3 (exit 1)\n"
+                               "qt.qpa.plugin: Could not find the Qt platform plugin \"offscreen\" in \"\"\n"
+                               "Close RPCS3 if already open or check build.log for full details.";
+            app.error_log_path = "~/.local/share/OveredV/setup/build.log";
+            app.logs.push_back("==> Preparing Game Files: Preparing BLUS30516 game files, Update 01.03, and PS3 firmware...");
+            app.logs.push_back("Verified Update 01.03 PKG SHA-256 (e1328184afd610a9...).");
+            app.logs.push_back("Extracting UP0700-BLUS30516_00-ACVPATCH00000103-A0103-V0101-PE.pkg (10 files, native AES)...");
+            app.logs.push_back("Installed Update 01.03 into ~/.local/share/OveredV/gamedata/dev_hdd0/game/BLUS30516.");
+            app.logs.push_back("Running RPCS3 decrypt (headless) on 3 file(s)...");
+            app.logs.push_back("ERROR: RPCS3 did not produce decrypted output for: EBOOT.BIN, libsre.sprx, libspurs_jq.sprx");
+            app.logs.push_back("  qt.qpa.plugin: Could not find the Qt platform plugin \"offscreen\" in \"\"");
+            app.error_scroll = 1000000;
         } else {
             auto argv_scan = app.base_builder_argv("--scan");
             app.run_builder_sync(argv_scan);
@@ -2211,6 +2494,23 @@ int main(int argc, char** argv)
             } else if (ev.type == SDL_MOUSEMOTION) {
                 mx = ev.motion.x;
                 my = ev.motion.y;
+            } else if (ev.type == SDL_MOUSEWHEEL) {
+                std::lock_guard<std::mutex> lk(app.mtx);
+                if (app.mode == ViewMode::Error) {
+                    app.error_scroll = std::clamp(app.error_scroll - ev.wheel.y * 3, 0, app.error_max_scroll);
+                }
+            } else if (ev.type == SDL_KEYDOWN &&
+                       (ev.key.keysym.sym == SDLK_UP || ev.key.keysym.sym == SDLK_DOWN ||
+                        ev.key.keysym.sym == SDLK_PAGEUP || ev.key.keysym.sym == SDLK_PAGEDOWN)) {
+                std::lock_guard<std::mutex> lk(app.mtx);
+                if (app.mode == ViewMode::Error) {
+                    int delta = 0;
+                    if (ev.key.keysym.sym == SDLK_UP) delta = -2;
+                    else if (ev.key.keysym.sym == SDLK_DOWN) delta = 2;
+                    else if (ev.key.keysym.sym == SDLK_PAGEUP) delta = -8;
+                    else if (ev.key.keysym.sym == SDLK_PAGEDOWN) delta = 8;
+                    app.error_scroll = std::clamp(app.error_scroll + delta, 0, app.error_max_scroll);
+                }
             } else if (ev.type == SDL_KEYDOWN &&
                        (ev.key.keysym.sym == SDLK_F11 ||
                         (ev.key.keysym.sym == SDLK_RETURN && (ev.key.keysym.mod & KMOD_ALT)))) {
@@ -2272,6 +2572,24 @@ int main(int argc, char** argv)
                         app.mode = ViewMode::Configure;
                     }
                     app.start_scan();
+                } else if (act == ACT_COPY_ERROR) {
+                    std::string clip = app.build_clipboard_error_text();
+                    SDL_SetClipboardText(clip.c_str());
+                    std::lock_guard<std::mutex> lk(app.mtx);
+                    app.copied_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+                } else if (act == ACT_OPEN_LOG) {
+                    std::string lp;
+                    {
+                        std::lock_guard<std::mutex> lk(app.mtx);
+                        lp = app.error_log_path;
+                    }
+                    open_file_in_os(lp);
+                } else if (act == ACT_SCROLL_UP) {
+                    std::lock_guard<std::mutex> lk(app.mtx);
+                    app.error_scroll = std::clamp(app.error_scroll - 4, 0, app.error_max_scroll);
+                } else if (act == ACT_SCROLL_DOWN) {
+                    std::lock_guard<std::mutex> lk(app.mtx);
+                    app.error_scroll = std::clamp(app.error_scroll + 4, 0, app.error_max_scroll);
                 } else if (act == ACT_LAUNCH) {
                     exit_code = kExitLaunch;
                     running = false;

@@ -32,7 +32,7 @@ You need your own copy of the **US PlayStation 3 version (`BLUS30516`) with Upda
 
 ## Features
 
-Press **`F1`** in-game at any time to adjust settings live.
+Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) in-game at any time to adjust settings live.
 
 - **Graphics & Performance**
   - Native **30 FPS** gameplay (`60 FPS` menus/garage) with an optional offline-only **60 FPS (SP Test)** mode.

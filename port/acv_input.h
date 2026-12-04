@@ -5,7 +5,7 @@
 namespace acv {
 
 /* Default ACV Type-A Keyboard + Mouse bindings for ps3recomp's PAD_KEYS parser.
- * Zero collisions with F1 (overlay), F2 (mouse-look capture toggle), or Esc (release capture / back).
+ * Zero collisions with Esc / L3+R3 / F1 (in-game overlay) or F2 (mouse-look capture toggle).
  * Every key name matches cellPad.c s_key_names / s_pad_names / s_pad_key_targets (<= 4 alts/target). */
 inline constexpr const char* kDefaultPadKeys =
     "ls_up=w,ls_down=s,ls_left=a,ls_right=d,walk=lalt,"
@@ -112,7 +112,7 @@ public:
     void set_config(const MouseLookConfig& cfg);
     MouseLookConfig config() const;
 
-    /* Called when the pre-boot launcher or F1 in-game overlay opens or closes.
+    /* Called when the pre-boot launcher or in-game overlay (Esc / L3+R3) opens or closes.
      * Window thread passes hwnd != nullptr so OS mouse capture is released synchronously. */
     void set_overlay_visible(bool visible, void* hwnd = nullptr);
     bool overlay_visible() const;
@@ -201,6 +201,27 @@ private:
  * hardware mouse cursor (hotspot at (2, 2), RGBA byte order). */
 void generate_chevron_cursor_rgba(uint8_t* out_rgba, int size = 32);
 
+/* Edge-triggered L3+R3 (both sticks clicked together) chord detector with debounce. */
+struct StickChordState {
+    bool     latched = false;
+    uint64_t last_toggle_us = 0;
+
+    bool update(bool both_pressed, uint64_t now_us)
+    {
+        if (!both_pressed) {
+            latched = false;
+            return false;
+        }
+        if (latched) return false;
+        latched = true;
+        if (last_toggle_us != 0 && now_us >= last_toggle_us && (now_us - last_toggle_us) < 250000ull) {
+            return false;
+        }
+        last_toggle_us = now_us;
+        return true;
+    }
+};
+
 /* Global runtime API used by acv_config.cpp and acv_menu.cpp. */
 struct LauncherConfig;
 void            input_init(const LauncherConfig& cfg);
@@ -210,6 +231,10 @@ bool            input_is_mouse_captured();
 AimReticleState input_get_aim_reticle();
 int             input_handle_window_msg(void* hwnd, unsigned msg, unsigned long long wp, long long lp);
 bool            input_query_window_size(void* hwnd, unsigned* out_w, unsigned* out_h);
+/* Poll physical gamepads for L3+R3 (both sticks clicked simultaneously); returns true once per press. */
+bool            input_poll_stick_chord_toggle();
+/* Post an overlay toggle event safely onto the window thread (Linux SDL / Windows Win32). */
+void            input_post_overlay_toggle(void* hwnd);
 /* Install / apply the custom ACV orange chevron cursor on the window thread.
  * Returns 1 if a WM_SETCURSOR message was handled (Windows), 0 otherwise. */
 int             input_apply_custom_cursor(void* hwnd, unsigned msg, long long lp, long long* result);

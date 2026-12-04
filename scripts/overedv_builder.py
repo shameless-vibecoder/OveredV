@@ -25,6 +25,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -50,7 +51,7 @@ def current_llvm_tool_key() -> str:
     return "llvm-win64" if os.name == "nt" else "llvm-linux-x64"
 
 
-def clean_host_env() -> dict[str, str]:
+def clean_host_env(strip_appimage: bool = False) -> dict[str, str]:
     """Return process env with AppImage's LD_LIBRARY_PATH restored to host original."""
     env = os.environ.copy()
     if os.name != "nt" and "OVEREDV_HAS_ORIG_LD_LIBRARY_PATH" in env:
@@ -59,6 +60,18 @@ def clean_host_env() -> dict[str, str]:
             env["LD_LIBRARY_PATH"] = orig
         else:
             env.pop("LD_LIBRARY_PATH", None)
+    if strip_appimage:
+        for k in (
+            "APPIMAGE",
+            "APPDIR",
+            "ARGV0",
+            "OWD",
+            "APPIMAGE_EXTRACT_AND_RUN",
+            "OVEREDV_HAS_ORIG_LD_LIBRARY_PATH",
+            "OVEREDV_ORIG_LD_LIBRARY_PATH",
+            "PYTHONDONTWRITEBYTECODE",
+        ):
+            env.pop(k, None)
     return env
 
 
@@ -143,41 +156,60 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
     unpack_tmp = dst_dir.parent / f".unpack_{dst_dir.name}.{os.getpid()}"
     try:
         em.emit("log", line=f"Downloading {label_prefix} ({exp_size / (1024 * 1024):.1f} MB)...")
-        req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.1"})
-        h = hashlib.sha256()
+        last_dl_err: Exception | None = None
         got = 0
-        t0 = time.monotonic()
-        last_emit = 0.0
-        with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
-            while True:
-                if time.monotonic() - t0 > 600.0:
-                    raise RuntimeError(f"{label_prefix} download timed out after 600 seconds")
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                if got + len(chunk) > exp_size:
-                    raise RuntimeError(
-                        f"{label_prefix} download exceeded expected size ({exp_size} bytes)"
-                    )
-                out.write(chunk)
-                h.update(chunk)
-                got += len(chunk)
-                now = time.monotonic()
-                if now - last_emit >= 0.25 or got >= exp_size:
-                    last_emit = now
-                    frac = min(1.0, got / float(exp_size))
-                    elapsed = max(0.05, now - t0)
-                    eta = (elapsed / frac - elapsed) if frac > 0.02 else None
-                    em.emit(
-                        "progress",
-                        fraction=frac * 0.85,
-                        done=got,
-                        total=exp_size,
-                        eta_s=eta,
-                        label=f"Downloading {label_prefix}: {got / (1024*1024):.1f} / {exp_size / (1024*1024):.1f} MB",
-                    )
+        got_sha = ""
+        for attempt in range(1, 4):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.1"})
+                h = hashlib.sha256()
+                got = 0
+                t0 = time.monotonic()
+                last_emit = 0.0
+                with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
+                    while True:
+                        if time.monotonic() - t0 > 600.0:
+                            raise RuntimeError(f"{label_prefix} download timed out after 600 seconds")
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        if got + len(chunk) > exp_size:
+                            raise RuntimeError(
+                                f"{label_prefix} download exceeded expected size ({exp_size} bytes)"
+                            )
+                        out.write(chunk)
+                        h.update(chunk)
+                        got += len(chunk)
+                        now = time.monotonic()
+                        if now - last_emit >= 0.25 or got >= exp_size:
+                            last_emit = now
+                            frac = min(1.0, got / float(exp_size))
+                            elapsed = max(0.05, now - t0)
+                            eta = (elapsed / frac - elapsed) if frac > 0.02 else None
+                            em.emit(
+                                "progress",
+                                fraction=frac * 0.85,
+                                done=got,
+                                total=exp_size,
+                                eta_s=eta,
+                                label=f"Downloading {label_prefix}: {got / (1024*1024):.1f} / {exp_size / (1024*1024):.1f} MB",
+                            )
+                got_sha = h.hexdigest().lower()
+                if got < exp_size and attempt < 3:
+                    raise OSError(f"Incomplete download ({got} / {exp_size} bytes)")
+                last_dl_err = None
+                break
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                last_dl_err = exc
+                dl_tmp.unlink(missing_ok=True)
+                if attempt < 3:
+                    em.emit("log", line=f"{label_prefix} download attempt {attempt}/3 failed ({exc}); retrying...")
+                    time.sleep(2.0 * attempt)
+                else:
+                    raise RuntimeError(f"Failed downloading {label_prefix} from {url}:\n{exc}") from exc
+        if last_dl_err is not None:
+            raise RuntimeError(f"Failed downloading {label_prefix}: {last_dl_err}")
 
-        got_sha = h.hexdigest().lower()
         if got != exp_size or got_sha != exp_sha:
             raise RuntimeError(
                 f"{label_prefix} download integrity check failed!\n"
@@ -621,44 +653,61 @@ def ensure_update_0103_pkg(
             )
             dl_tmp = cache_dir / f".dl_update_{os.getpid()}.pkg.tmp"
             try:
-                req = urllib.request.Request(
-                    UPDATE_0103_PKG_URL,
-                    headers={"User-Agent": "OveredV-Setup/0.1"},
-                )
-                h256 = hashlib.sha256()
                 got = 0
-                t0 = time.monotonic()
-                last_emit = 0.0
-                with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
-                    while True:
-                        if time.monotonic() - t0 > 300.0:
-                            raise RuntimeError("Update 01.03 PKG download timed out after 300 seconds")
-                        chunk = resp.read(256 * 1024)
-                        if not chunk:
-                            break
-                        if got + len(chunk) > UPDATE_0103_PKG_SIZE:
+                got_sha256 = ""
+                for attempt in range(1, 4):
+                    try:
+                        req = urllib.request.Request(
+                            UPDATE_0103_PKG_URL,
+                            headers={"User-Agent": "OveredV-Setup/0.1"},
+                        )
+                        h256 = hashlib.sha256()
+                        got = 0
+                        t0 = time.monotonic()
+                        last_emit = 0.0
+                        with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
+                            while True:
+                                if time.monotonic() - t0 > 300.0:
+                                    raise RuntimeError("Update 01.03 PKG download timed out after 300 seconds")
+                                chunk = resp.read(256 * 1024)
+                                if not chunk:
+                                    break
+                                if got + len(chunk) > UPDATE_0103_PKG_SIZE:
+                                    raise RuntimeError(
+                                        f"Update 01.03 PKG download exceeded expected size ({UPDATE_0103_PKG_SIZE} bytes)"
+                                    )
+                                out.write(chunk)
+                                h256.update(chunk)
+                                got += len(chunk)
+                                now = time.monotonic()
+                                if now - last_emit >= 0.20 or got >= UPDATE_0103_PKG_SIZE:
+                                    last_emit = now
+                                    frac = min(1.0, got / float(UPDATE_0103_PKG_SIZE))
+                                    elapsed = max(0.05, now - t0)
+                                    eta = (elapsed / frac - elapsed) if frac > 0.02 else None
+                                    em.emit(
+                                        "progress",
+                                        fraction=frac * 0.60,
+                                        done=got,
+                                        total=UPDATE_0103_PKG_SIZE,
+                                        eta_s=eta,
+                                        label=f"Downloading Update 01.03: {got / (1024*1024):.1f} / "
+                                              f"{UPDATE_0103_PKG_SIZE / (1024*1024):.1f} MB",
+                                    )
+                        got_sha256 = h256.hexdigest().lower()
+                        if got < UPDATE_0103_PKG_SIZE and attempt < 3:
+                            raise OSError(f"Incomplete PKG download ({got} / {UPDATE_0103_PKG_SIZE} bytes)")
+                        break
+                    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                        dl_tmp.unlink(missing_ok=True)
+                        if attempt < 3:
+                            em.emit("log", line=f"Update 01.03 download attempt {attempt}/3 failed ({exc}); retrying...")
+                            time.sleep(2.0 * attempt)
+                        else:
                             raise RuntimeError(
-                                f"Update 01.03 PKG download exceeded expected size ({UPDATE_0103_PKG_SIZE} bytes)"
-                            )
-                        out.write(chunk)
-                        h256.update(chunk)
-                        got += len(chunk)
-                        now = time.monotonic()
-                        if now - last_emit >= 0.20 or got >= UPDATE_0103_PKG_SIZE:
-                            last_emit = now
-                            frac = min(1.0, got / float(UPDATE_0103_PKG_SIZE))
-                            elapsed = max(0.05, now - t0)
-                            eta = (elapsed / frac - elapsed) if frac > 0.02 else None
-                            em.emit(
-                                "progress",
-                                fraction=frac * 0.60,
-                                done=got,
-                                total=UPDATE_0103_PKG_SIZE,
-                                eta_s=eta,
-                                label=f"Downloading Update 01.03: {got / (1024*1024):.1f} / "
-                                      f"{UPDATE_0103_PKG_SIZE / (1024*1024):.1f} MB",
-                            )
-                got_sha256 = h256.hexdigest().lower()
+                                f"Failed downloading BLUS30516 Update 01.03 from Sony PS3 CDN:\n{exc}\n"
+                                "Check internet connection, or click BROWSE FILE on Card 2 to select a local .pkg."
+                            ) from exc
                 if got != UPDATE_0103_PKG_SIZE or got_sha256 != UPDATE_0103_PKG_SHA256:
                     raise RuntimeError(
                         "Update 01.03 PKG download failed integrity verification!\n"
@@ -693,12 +742,62 @@ def ensure_update_0103_pkg(
 
 
 class Emitter:
-    def __init__(self, json_mode: bool = False):
+    def __init__(self, json_mode: bool = False, log_path: Path | None = None):
         self.json_mode = json_mode
+        self.log_path = log_path
         self._lock = threading.Lock()
+        self._log_fp = None
+        if log_path is not None:
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._log_fp = open(log_path, "w", encoding="utf-8")
+                self._log_fp.write(
+                    f"=== OveredV Setup Build Log ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n"
+                    f"Platform: {platform.platform()} ({platform.machine()})\n"
+                    f"Python:   {sys.executable} ({platform.python_version()})\n"
+                    f"CPUs:     {os.cpu_count()}  AvailRAM: {available_memory_mb()} MB\n\n"
+                )
+                self._log_fp.flush()
+            except OSError:
+                self._log_fp = None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._log_fp is not None:
+                try:
+                    self._log_fp.flush()
+                    self._log_fp.close()
+                except OSError:
+                    pass
+                self._log_fp = None
+
+    def _write_log_locked(self, kind: str, payload: dict) -> None:
+        if self._log_fp is None:
+            return
+        try:
+            ts = time.strftime("%H:%M:%S")
+            if kind == "step":
+                self._log_fp.write(
+                    f"[{ts}] STEP {payload.get('index', 0) + 1}/{payload.get('total', 1)} "
+                    f"{payload.get('name', '')}: {payload.get('detail', '')}\n"
+                )
+            elif kind == "log":
+                self._log_fp.write(f"[{ts}] {payload.get('line', '')}\n")
+            elif kind == "error":
+                self._log_fp.write(f"[{ts}] ERROR: {payload.get('message', '')}\n")
+                if payload.get("detail"):
+                    self._log_fp.write(f"{payload['detail']}\n")
+            elif kind == "done":
+                self._log_fp.write(f"[{ts}] DONE: {payload.get('game_module', '')}\n")
+            self._log_fp.flush()
+        except OSError:
+            pass
 
     def emit(self, kind: str, **payload) -> None:
         with self._lock:
+            if kind == "error" and self.log_path is not None and not payload.get("log_path"):
+                payload["log_path"] = str(self.log_path)
+            self._write_log_locked(kind, payload)
             if self.json_mode:
                 obj = {"type": kind, **payload}
                 sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
@@ -946,8 +1045,9 @@ def available_memory_mb() -> int:
 
 def recommended_jobs(requested: int | None = None) -> int:
     cpus = os.cpu_count() or 4
-    # Each large lifted PPU TU takes ~0.7-1.4 GB RAM at -O1; keep a safe ceiling
-    mem_cap = max(1, (available_memory_mb() - 2048) // 1200)
+    # Large lifted PPU TUs peak at ~1.6-1.8 GB RSS each under clang -O1; keep >=3 GB
+    # headroom for OS/GPU VRAM (especially Steam Deck's 16 GB unified memory).
+    mem_cap = max(1, (available_memory_mb() - 3072) // 2000)
     auto = max(1, min(cpus, mem_cap))
     if requested and requested > 0:
         return max(1, min(requested, cpus))
@@ -1041,7 +1141,7 @@ def find_rpcs3_binary(rpcs3_dirs: list[Path], explicit: str | None = None) -> st
     if os.name != "nt" and shutil.which("flatpak"):
         r = subprocess.run(
             ["flatpak", "info", "net.rpcs3.RPCS3"],
-            env=clean_host_env(),
+            env=clean_host_env(strip_appimage=True),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         if r.returncode == 0:
@@ -1530,14 +1630,32 @@ def decrypt_with_rpcs3(
     unlock_dir: Path,
     em: Emitter,
 ) -> dict[Path, Path]:
-    """Run the player's own RPCS3 --decrypt on isolated copies inside a unique temp subdir."""
+    """Run the player's own RPCS3 --decrypt on isolated copies inside a unique temp subdir.
+
+    Includes automatic fallbacks for Steam Deck / Flatpak / AppImage / older RPCS3 quirks:
+    - cleans OveredV AppImage env vars (APPIMAGE/APPDIR/LD_LIBRARY_PATH)
+    - retries with --allow-any-location if RPCS3 complains about temporary paths
+    - retries with APPIMAGE_EXTRACT_AND_RUN=1 if an RPCS3 AppImage hits a FUSE error
+    - retries without QT_QPA_PLATFORM=offscreen (using --no-gui on active display) if Qt offscreen fails
+    - falls back to one-file-at-a-time decryption if batch --decrypt only handles one file
+    """
+    unlock_dir = unlock_dir.resolve()
     unlock_dir.mkdir(parents=True, exist_ok=True)
-    in_dir = Path(tempfile.mkdtemp(prefix=f"in_{os.getpid()}_", dir=str(unlock_dir)))
-    cfg_dir = unlock_dir / f"rpcs3_cfg_{os.getpid()}"
+    in_dir = Path(tempfile.mkdtemp(prefix=f"in_{os.getpid()}_", dir=str(unlock_dir))).resolve()
+    cfg_dir = (unlock_dir / f"rpcs3_cfg_{os.getpid()}").resolve()
     cfg_dir.mkdir(parents=True, exist_ok=True)
 
+    is_flatpak = rpcs3_bin.startswith("flatpak:")
+    is_appimage = (not is_flatpak) and rpcs3_bin.lower().endswith(".appimage")
+    if os.name != "nt" and not is_flatpak:
+        p_bin = Path(rpcs3_bin)
+        if p_bin.is_file() and not os.access(p_bin, os.X_OK):
+            raise RuntimeError(
+                f"RPCS3 binary is not marked executable: {rpcs3_bin}\n"
+                "Right-click the RPCS3 AppImage -> Properties -> Permissions -> Is Executable (or run chmod +x)."
+            )
+
     copies: list[tuple[Path, Path, Path]] = []
-    cmd_args: list[str] = []
     for src in files:
         dst = in_dir / src.name
         shutil.copy2(src, dst)
@@ -1548,63 +1666,164 @@ def decrypt_with_rpcs3(
         else:
             expected_out = dst.with_suffix(".dec")
         copies.append((src, dst, expected_out))
-        cmd_args.extend(["--decrypt", str(dst)])
-
-    if rpcs3_bin.startswith("flatpak:"):
-        app_id = rpcs3_bin.split(":", 1)[1]
-        cmd = [
-            "flatpak", "run",
-            f"--filesystem={unlock_dir}",
-            "--env=QT_QPA_PLATFORM=offscreen",
-            "--env=QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES=1",
-            f"--env=RPCS3_CONFIG_DIR={cfg_dir}",
-            f"--env=XDG_CONFIG_HOME={cfg_dir}",
-            app_id,
-            *cmd_args,
-        ]
-    else:
-        cmd = [rpcs3_bin, *cmd_args]
-
-    env = clean_host_env()
-    env["QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES"] = "1"
-    env["RPCS3_CONFIG_DIR"] = str(cfg_dir)
-    env["XDG_CONFIG_HOME"] = str(cfg_dir)
-    env["QT_QPA_PLATFORM"] = env.get("QT_QPA_PLATFORM", "offscreen")
-
-    em.emit("log", line=f"Running RPCS3 decrypt on {len(copies)} file(s)...")
-    try:
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("RPCS3 decryption timed out after 120 seconds")
 
     results: dict[Path, Path] = {}
-    missing: list[str] = []
-    for src, _dst, exp in copies:
-        # RPCS3 may write EBOOT.elf or EBOOT.ELF depending on platform/version
-        hit = None
-        if exp.is_file() and is_elf_file(exp):
-            hit = exp
-        else:
-            for cand in in_dir.iterdir():
-                if cand.name.lower() == exp.name.lower() and is_elf_file(cand):
-                    hit = cand
-                    break
-        if hit:
-            results[src] = hit
-        else:
-            missing.append(src.name)
+    last_rc = 0
+    last_out = ""
+    last_cmd_desc = rpcs3_bin
 
-    if missing:
-        tail = (proc.stderr or proc.stdout or "")[-600:].strip()
+    def _collect_outputs(subset: list[tuple[Path, Path, Path]]) -> list[tuple[Path, Path, Path]]:
+        still_missing: list[tuple[Path, Path, Path]] = []
+        for src, dst, exp in subset:
+            if src in results:
+                continue
+            hit = None
+            if exp.is_file() and is_elf_file(exp):
+                hit = exp
+            else:
+                for cand in in_dir.iterdir():
+                    if cand.name.lower() == exp.name.lower() and is_elf_file(cand):
+                        hit = cand
+                        break
+            if hit:
+                results[src] = hit
+            else:
+                still_missing.append((src, dst, exp))
+        return still_missing
+
+    def _invoke(
+        subset: list[tuple[Path, Path, Path]],
+        *,
+        use_offscreen: bool,
+        allow_any_loc: bool = False,
+        extract_and_run: bool = False,
+        tag: str = "",
+    ) -> list[tuple[Path, Path, Path]]:
+        nonlocal last_rc, last_out, last_cmd_desc
+        cmd_args: list[str] = []
+        if allow_any_loc:
+            cmd_args.append("--allow-any-location")
+        if not use_offscreen:
+            cmd_args.append("--no-gui")
+        for _src, dst, _exp in subset:
+            cmd_args.extend(["--decrypt", str(dst)])
+
+        env = clean_host_env(strip_appimage=True)
+        env["QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES"] = "1"
+        env["RPCS3_CONFIG_DIR"] = str(cfg_dir)
+        env["XDG_CONFIG_HOME"] = str(cfg_dir)
+        if use_offscreen:
+            env["QT_QPA_PLATFORM"] = "offscreen"
+        else:
+            if env.get("QT_QPA_PLATFORM") == "offscreen":
+                env.pop("QT_QPA_PLATFORM", None)
+        if extract_and_run and is_appimage:
+            env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+
+        if is_flatpak:
+            app_id = rpcs3_bin.split(":", 1)[1]
+            cmd = [
+                "flatpak", "run",
+                f"--filesystem={unlock_dir}",
+                "--env=QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES=1",
+                f"--env=RPCS3_CONFIG_DIR={cfg_dir}",
+                f"--env=XDG_CONFIG_HOME={cfg_dir}",
+            ]
+            if use_offscreen:
+                cmd.append("--env=QT_QPA_PLATFORM=offscreen")
+            cmd.extend([app_id, *cmd_args])
+        else:
+            cmd = [rpcs3_bin, *cmd_args]
+
+        last_cmd_desc = " ".join(cmd[:6]) + (" ..." if len(cmd) > 6 else "")
+        em.emit("log", line=f"Running RPCS3 decrypt ({tag or 'batch'}) on {len(subset)} file(s)...")
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"Could not launch RPCS3 ({cmd[0]}): {exc}") from exc
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("RPCS3 decryption timed out after 120 seconds")
+
+        last_rc = proc.returncode
+        combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+        if combined:
+            last_out = combined
+        missing_now = _collect_outputs(subset)
+        if missing_now and combined:
+            em.emit("log", line=f"RPCS3 ({tag or 'batch'}) exit={proc.returncode}, tail: {combined[-300:].replace(chr(10), ' | ')}")
+        return missing_now
+
+    # Strategy loop: adapt reactively to newly exposed RPCS3/FUSE/Qt/temp-path errors
+    allow_loc = False
+    extract_run = False
+    use_offscreen = True
+    has_display = (os.name == "nt") or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+    rem = _invoke(copies, use_offscreen=use_offscreen, tag="headless")
+    for _ in range(4):
+        if not rem:
+            break
+        lo = last_out.lower()
+        changed = False
+        tag = "retry"
+        if not allow_loc and "temporary location" in lo:
+            allow_loc = True
+            changed = True
+            tag = "allow-any-location"
+        elif not extract_run and is_appimage and any(k in lo for k in ("fuse", "libfuse", "appimage", "mount")):
+            extract_run = True
+            changed = True
+            tag = "extract-and-run"
+        elif use_offscreen and (
+            has_display or any(k in lo for k in ("offscreen", "platform plugin", "qpa", "xcb", "wayland"))
+        ):
+            use_offscreen = False
+            changed = True
+            tag = "no-gui-display"
+        if not changed:
+            break
+        rem = _invoke(
+            rem,
+            use_offscreen=use_offscreen,
+            allow_any_loc=allow_loc,
+            extract_and_run=extract_run,
+            tag=tag,
+        )
+
+    # Single-file fallback: older RPCS3 builds only process one --decrypt argument per launch.
+    # Reuse the working strategy (allow_loc / extract_run / use_offscreen) discovered above.
+    if rem and len(copies) > 1:
+        for item in list(rem):
+            still = _invoke(
+                [item],
+                use_offscreen=use_offscreen,
+                allow_any_loc=allow_loc,
+                extract_and_run=extract_run,
+                tag=f"single:{item[0].name}",
+            )
+            if still and use_offscreen and has_display:
+                _invoke(
+                    [item],
+                    use_offscreen=False,
+                    allow_any_loc=allow_loc,
+                    extract_and_run=extract_run,
+                    tag=f"single-gui:{item[0].name}",
+                )
+        rem = _collect_outputs(copies)
+
+    if rem:
+        missing_names = [src.name for src, _dst, _exp in rem]
+        tail = last_out[-900:].strip()
         raise RuntimeError(
-            f"RPCS3 did not produce decrypted output for: {', '.join(missing)}"
+            f"RPCS3 did not produce decrypted output for: {', '.join(missing_names)}\n"
+            f"Command: {last_cmd_desc} (exit {last_rc})"
             + (f"\n{tail}" if tail else "")
         )
     return results
@@ -1822,6 +2041,7 @@ def compile_freestanding_game_module(
     done_bytes = 0
     cancel_ev = threading.Event()
     err_box: list[str] = []
+    oom_retry_items: list[tuple[str, Path, list[str]]] = []
 
     toolkit_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, clang_bin)
     comp_env = compiler_subprocess_env(clang_bin)
@@ -1831,7 +2051,12 @@ def compile_freestanding_game_module(
         else [clang_bin, "/nologo"]
     )
 
-    def compile_one(item: tuple[str, Path, list[str]]) -> tuple[Path, int]:
+    class _OomRetrySignal(Exception):
+        def __init__(self, rc: int) -> None:
+            super().__init__(f"Compiler killed (exit {rc})")
+            self.rc = rc
+
+    def compile_one(item: tuple[str, Path, list[str]], allow_oom_defer: bool = True) -> tuple[Path, int]:
         name, src, flags = item
         if cancel_ev.is_set():
             return obj_dir / f"{name}.o", 0
@@ -1854,19 +2079,28 @@ def compile_freestanding_game_module(
             cmd = [clang_bin, *flags, "-c", str(src), "-o", str(tmp_o)]
         r = subprocess.run(cmd, capture_output=True, text=True, env=comp_env)
         if r.returncode != 0:
-            cancel_ev.set()
             try:
                 tmp_o.unlink(missing_ok=True)
             except OSError:
                 pass
             msg = (r.stderr or r.stdout or "")[-1500:].strip()
+            # On Linux (e.g. Steam Deck 16 GB unified RAM), OOM killer sends SIGKILL (-9 / 137)
+            if allow_oom_defer and jobs > 1 and not is_win and (r.returncode == -9 or r.returncode == 137):
+                raise _OomRetrySignal(r.returncode)
+            cancel_ev.set()
+            if not msg and r.returncode < 0:
+                sig_num = -r.returncode
+                hint = " (likely out of memory — close other apps and retry)" if sig_num == 9 else ""
+                msg = f"Killed by signal {sig_num}{hint}"
+            elif not msg and r.returncode == 137:
+                msg = "Killed by SIGKILL / exit 137 (likely out of memory — close other apps and retry)"
             raise RuntimeError(f"Failed compiling {src.name} (exit {r.returncode}):\n{msg}")
         os.replace(tmp_o, out_o)
         stamp.write_text(key, encoding="utf-8")
         return out_o, src_size
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futs = {pool.submit(compile_one, item): item for item in tasks}
+        futs = {pool.submit(compile_one, item, True): item for item in tasks}
         for fut in concurrent.futures.as_completed(futs):
             item = futs[fut]
             try:
@@ -1885,12 +2119,32 @@ def compile_freestanding_game_module(
                     eta_s=eta,
                     label=f"Compiled {completed}/{len(tasks)} ({item[1].name})",
                 )
+            except _OomRetrySignal as oom_e:
+                em.emit("log", line=f"Low memory on {item[1].name} (exit {oom_e.rc}); deferring for single-threaded retry...")
+                oom_retry_items.append(item)
             except Exception as e:
                 err_box.append(str(e))
                 cancel_ev.set()
 
     if err_box:
         raise RuntimeError(err_box[0])
+
+    if oom_retry_items:
+        em.emit("log", line=f"Retrying {len(oom_retry_items)} unit(s) one at a time to stay within available RAM...")
+        for item in oom_retry_items:
+            out_o, sz = compile_one(item, allow_oom_defer=False)
+            obj_paths.append(out_o)
+            completed += 1
+            done_bytes += sz
+            frac = min(1.0, done_bytes / total_bytes)
+            em.emit(
+                "progress",
+                fraction=frac,
+                done=completed,
+                total=len(tasks),
+                eta_s=None,
+                label=f"Compiled {completed}/{len(tasks)} ({item[1].name})",
+            )
 
     # Link freestanding shared module
     em.emit(
@@ -2434,10 +2688,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--import-save", action="store_true", help="import RPCS3 ACV save if present")
     args = ap.parse_args(argv)
 
-    em = Emitter(json_mode=args.json)
     data_dir = Path(args.data_dir).resolve()
     src_root = Path(args.src_root).resolve()
     ps3recomp_dir = Path(args.ps3recomp).resolve() if args.ps3recomp else (src_root / "ps3recomp")
+    write_log = bool(args.build or args.compile_only or args.ensure_compiler)
+    log_path = (data_dir / "setup" / "build.log") if write_log else None
+    em = Emitter(json_mode=args.json, log_path=log_path)
 
     try:
         if args.ensure_compiler:
@@ -2476,8 +2732,19 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(info, indent=2))
         return 0
     except Exception as e:
-        em.emit("error", message=str(e))
+        raw = str(e).strip() or e.__class__.__name__
+        lines = [ln for ln in raw.splitlines() if ln.strip()]
+        msg = lines[0] if lines else raw
+        detail = "\n".join(lines[1:]) if len(lines) > 1 else ""
+        em.emit(
+            "error",
+            message=msg,
+            detail=detail,
+            log_path=str(log_path) if log_path else "",
+        )
         return 1
+    finally:
+        em.close()
 
 
 if __name__ == "__main__":

@@ -39,8 +39,19 @@ void cellPad_host_mouse_buttons(unsigned mask);
 void cellPad_host_mouse_wheel(int notches);
 void cellPad_host_stick(int stick, unsigned char x, unsigned char y, unsigned reads);
 int  cellPad_host_keys_out(void);
+int  cellPad_host_pads_on(void);
 int  cellPad_host_controllers(char* out, int n);
 extern unsigned (*g_pad_title_hook)(void);
+#ifdef _WIN32
+/* Matches ps3recomp/libs/input/pad_hid_sony.h for native USB/BT DualShock 4 & DualSense on Windows. */
+struct PadHidSonyState {
+    uint16_t buttons;
+    uint8_t  lx, ly, rx, ry;
+    uint8_t  l2, r2;
+    uint8_t  slot;
+};
+int pad_hid_sony_poll(PadHidSonyState* out, int max);
+#endif
 }
 #endif
 
@@ -1424,6 +1435,92 @@ bool host_query_window_size(void* hwnd, unsigned* out_w, unsigned* out_h)
 #endif
 }
 
+#ifdef _WIN32
+struct XInputGamepadRaw {
+    WORD  wButtons;
+    BYTE  bLeftTrigger;
+    BYTE  bRightTrigger;
+    SHORT sThumbLX;
+    SHORT sThumbLY;
+    SHORT sThumbRX;
+    SHORT sThumbRY;
+};
+struct XInputStateRaw {
+    DWORD           dwPacketNumber;
+    XInputGamepadRaw Gamepad;
+};
+using FnXInputGetStateRaw = DWORD (WINAPI*)(DWORD, XInputStateRaw*);
+
+FnXInputGetStateRaw get_xinput_get_state()
+{
+    static FnXInputGetStateRaw s_fn = []() -> FnXInputGetStateRaw {
+        const char* dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
+        for (const char* name : dlls) {
+            HMODULE mod = GetModuleHandleA(name);
+            if (!mod) mod = LoadLibraryA(name);
+            if (mod) {
+                auto fn = reinterpret_cast<FnXInputGetStateRaw>(GetProcAddress(mod, "XInputGetState"));
+                if (fn) return fn;
+            }
+        }
+        return nullptr;
+    }();
+    return s_fn;
+}
+#endif
+
+bool poll_physical_both_sticks_pressed()
+{
+    if (host_no_user_input() || !cellPad_host_pads_on()) {
+        return false;
+    }
+#ifndef _WIN32
+    if (!(SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER)) {
+        return false;
+    }
+    bool both = false;
+    SDL_LockJoysticks();
+    const int njoy = SDL_NumJoysticks();
+    for (int i = 0; i < njoy && !both; i++) {
+        if (!SDL_IsGameController(i)) continue;
+        const SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(i);
+        if (jid < 0) continue;
+        SDL_GameController* gc = SDL_GameControllerFromInstanceID(jid);
+        if (!gc) continue;
+        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSTICK) &&
+            SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSTICK)) {
+            both = true;
+        }
+    }
+    SDL_UnlockJoysticks();
+    return both;
+#else
+    auto fn = get_xinput_get_state();
+    if (fn) {
+        constexpr WORD kBothThumbs = 0x0040u | 0x0080u; /* XINPUT_GAMEPAD_LEFT_THUMB | RIGHT_THUMB */
+        for (DWORD u = 0; u < 4; u++) {
+            XInputStateRaw xs{};
+            if (fn(u, &xs) == ERROR_SUCCESS && (xs.Gamepad.wButtons & kBothThumbs) == kBothThumbs) {
+                return true;
+            }
+        }
+    }
+    /* Native Sony DualShock 4 / DualSense over raw HID on Windows (CELL_PAD_CTRL_L3=0x0002 | R3=0x0004). */
+    PadHidSonyState hid[4]{};
+    const int nhid = pad_hid_sony_poll(hid, 4);
+    constexpr uint16_t kSonyBothSticks = 0x0002u | 0x0004u;
+    for (int k = 0; k < nhid; k++) {
+        if ((hid[k].buttons & kSonyBothSticks) == kSonyBothSticks) {
+            return true;
+        }
+    }
+    return false;
+#endif
+}
+
+std::mutex      g_stick_chord_mtx;
+StickChordState g_stick_chord;
+
 bool poll_physical_gamepad_activity(GlyphScheme* out_scheme)
 {
     static std::atomic<uint64_t> s_last_check_us{0};
@@ -1479,36 +1576,11 @@ bool poll_physical_gamepad_activity(GlyphScheme* out_scheme)
     if (active && out_scheme) *out_scheme = detected;
     return active;
 #else
-    struct XInputGamepad {
-        WORD  wButtons;
-        BYTE  bLeftTrigger;
-        BYTE  bRightTrigger;
-        SHORT sThumbLX;
-        SHORT sThumbLY;
-        SHORT sThumbRX;
-        SHORT sThumbRY;
-    };
-    struct XInputState {
-        DWORD         dwPacketNumber;
-        XInputGamepad Gamepad;
-    };
-    using FnXInputGetState = DWORD (WINAPI*)(DWORD, XInputState*);
-    static FnXInputGetState s_xinput_get_state = []() -> FnXInputGetState {
-        const char* dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
-        for (const char* name : dlls) {
-            HMODULE mod = GetModuleHandleA(name);
-            if (!mod) mod = LoadLibraryA(name);
-            if (mod) {
-                auto fn = reinterpret_cast<FnXInputGetState>(GetProcAddress(mod, "XInputGetState"));
-                if (fn) return fn;
-            }
-        }
-        return nullptr;
-    }();
-    if (!s_xinput_get_state) return false;
+    auto fn = get_xinput_get_state();
+    if (!fn) return false;
     for (DWORD u = 0; u < 4; u++) {
-        XInputState xs{};
-        if (s_xinput_get_state(u, &xs) != ERROR_SUCCESS) continue;
+        XInputStateRaw xs{};
+        if (fn(u, &xs) != ERROR_SUCCESS) continue;
         if (xs.Gamepad.wButtons != 0 ||
             xs.Gamepad.bLeftTrigger > 60 || xs.Gamepad.bRightTrigger > 60 ||
             xs.Gamepad.sThumbLX > 10000 || xs.Gamepad.sThumbLX < -10000 ||
@@ -1672,6 +1744,33 @@ int input_handle_window_msg(void* hwnd, unsigned msg, unsigned long long wp, lon
 bool input_query_window_size(void* hwnd, unsigned* out_w, unsigned* out_h)
 {
     return host_query_window_size(hwnd, out_w, out_h);
+}
+
+bool input_poll_stick_chord_toggle()
+{
+    const bool both = poll_physical_both_sticks_pressed();
+    std::lock_guard<std::mutex> lk(g_stick_chord_mtx);
+    return g_stick_chord.update(both, host_now_us());
+}
+
+void input_post_overlay_toggle(void* hwnd)
+{
+    if (host_no_user_input()) return;
+#ifndef _WIN32
+    SDL_Event ev{};
+    ev.type = SDL_KEYDOWN;
+    ev.key.windowID = hwnd ? SDL_GetWindowID(static_cast<SDL_Window*>(hwnd)) : 0u;
+    ev.key.state = SDL_PRESSED;
+    ev.key.repeat = 0;
+    ev.key.keysym.scancode = SDL_SCANCODE_F1;
+    ev.key.keysym.sym = SDLK_F1;
+    ev.key.keysym.mod = KMOD_NONE;
+    SDL_PushEvent(&ev);
+#else
+    if (hwnd) {
+        PostMessageW(static_cast<HWND>(hwnd), WM_KEYDOWN, 0x70u /* VK_F1 */, 1);
+    }
+#endif
 }
 
 int input_apply_custom_cursor(void* /*hwnd*/, unsigned msg, long long lp, long long* result)

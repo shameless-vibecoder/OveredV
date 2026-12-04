@@ -726,7 +726,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         g_menu.cfg.skip_menu_on_boot = !g_menu.cfg.skip_menu_on_boot;
         save_config_locked();
         set_status_locked(g_menu.cfg.skip_menu_on_boot
-            ? "Boot menu will be skipped (F1 opens overlay in-game)"
+            ? "Boot menu will be skipped (ESC / L3+R3 opens overlay in-game)"
             : "Boot menu enabled on startup");
         break;
     case ACT_TOGGLE_KBM:
@@ -943,25 +943,29 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
         return 0; /* let backend close the window */
     }
 
-    /* F1 toggles in-game overlay when gameplay is running (serialized with OSK lifecycle). */
-    if (msg == kMsgKeyDown && wp == kVkF1 && !(lp & (1LL << 30))) {
+    /* ESC (primary), L3+R3 synthetic chord, or F1 (fallback) toggles the in-game settings overlay
+     * when gameplay is running. In PrebootMenu / InGameOsk, ESC falls through to cancel/quit. */
+    if (msg == kMsgKeyDown && (wp == kVkEscape || wp == kVkF1) && !(lp & (1LL << 30))) {
         std::lock_guard<std::mutex> life_lk(g_menu.osk_lifecycle_mtx);
-        int toggled_to = -1; /* 1 = shown, 0 = hidden, -1 = ignored */
+        int toggled_to = -1; /* 1 = shown, 0 = hidden, -1 = not in-game */
+        bool consume = false;
         {
             std::lock_guard<std::mutex> lk(g_menu.mtx);
             if (g_menu.mode == Mode::InGameOsk) {
-                return 1;
-            }
-            if (g_menu.mode == Mode::InGameHidden) {
+                /* Let ESC cancel OSK below; ignore F1/L3+R3 while OSK is active. */
+                if (wp == kVkF1) return 1;
+            } else if (g_menu.mode == Mode::InGameHidden) {
                 g_menu.mode = Mode::InGameOverlay;
                 g_menu.hits.clear();
                 g_menu.visible_fast.store(1, std::memory_order_release);
                 toggled_to = 1;
+                consume = true;
             } else if (g_menu.mode == Mode::InGameOverlay) {
                 g_menu.mode = Mode::InGameHidden;
                 g_menu.hits.clear();
                 g_menu.visible_fast.store(0, std::memory_order_release);
                 toggled_to = 0;
+                consume = true;
             }
         }
         if (toggled_to == 1) {
@@ -972,7 +976,7 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
             acv::input_set_overlay_visible(false, hwnd);
             rsx_d3d12_overlay_repaint(0);
         }
-        return 1;
+        if (consume) return 1;
     }
 
     /* Fast path when hidden in-game: route mouse-look / capture / mouse buttons to ACV input */
@@ -1438,9 +1442,9 @@ struct DrawCtx {
         rect(45, 23, 1190, 1, 0x000000CCu);
         text(62, 31, 1.35f, kColTitleOrange, title);
         text(308, 36, 0.92f, 0x62B8CCFFu, "// OVEREDV v0.1  |  BLUS30516 v01.03");
-        float kx = 770.0f;
+        float kx = 708.0f;
         kx += acv_keycap(kx, 33, "TAB", "Section");
-        kx += acv_keycap(kx, 33, "F1", "Overlay");
+        kx += acv_keycap(kx, 33, "ESC / L3+R3", "Overlay");
         acv_keycap(kx, 33, "ENT", "Launch");
 
         /* Main Inner Screen Display Viewport */
@@ -1674,9 +1678,9 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     const char* default_help =
         (g_menu.tab == Tab::Profiles)   ? "Select or manage isolated save profiles. Default preserves gamedata/savedata untouched."
       : (g_menu.tab == Tab::Server)     ? "Offline solo play, or experimental online play via a custom psnr server."
-      : (g_menu.tab == Tab::Settings)   ? "Configure display, anti-aliasing, FSR/CAS upscaler, 60 FPS SP test, and audio (live via F1)."
+      : (g_menu.tab == Tab::Settings)   ? "Configure display, anti-aliasing, FSR/CAS upscaler, 60 FPS SP test, and audio (live via ESC / L3+R3)."
       : (g_menu.tab == Tab::Controls)   ? "Configure Keyboard & Mouse preset, in-game menu mouse, and button glyphs."
-      : "Tune Chase Reticle elasticity, optics color/opacity, micro-aim deadzone compensation & response curve (live via F1).";
+      : "Tune Chase Reticle elasticity, optics color/opacity, micro-aim deadzone compensation & response curve (live via ESC / L3+R3).";
     const char* footer_txt = g_menu.status_msg.empty() ? default_help : g_menu.status_msg.c_str();
     d.draw_acv_monitor_bezel(win_w, win_h, "ARMORED CORE V", footer_txt,
                              g_menu.status_is_err, !g_menu.status_msg.empty() && !g_menu.status_is_err);
@@ -1822,7 +1826,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
         d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
         d.text(rx + 14, 101, 1.05f, kColTitleOrange, "DISPLAY, FILTERS & AUDIO");
-        d.text(rx + 290, 102, 0.90f, kColTextDim, "All rendering & audio knobs apply live in-game via F1 (no restart)");
+        d.text(rx + 290, 102, 0.90f, kColTextDim, "All rendering & audio knobs apply live in-game via ESC / L3+R3 (no restart)");
 
         /* Group 1: Display, Post-Processing & SP Frame Rate Test (6 rows) */
         d.acv_bracket_group(rx, 134, rw, 266);
@@ -1849,7 +1853,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.acv_setting_row(rx + 14, 488, rw - 28, 44, "SPU Multi-Core Boost (EdgeGeometry)",
                           g_menu.cfg.spurs_boost > 0 ? "4 SPUs (ON)" : "1 SPU (OFF)", ACT_TOGGLE_SPURS);
         d.acv_setting_row(rx + 14, 546, rw - 28, 44, "Skip Launcher Menu on Startup",
-                          g_menu.cfg.skip_menu_on_boot ? "YES (F1 in-game)" : "NO", ACT_TOGGLE_SKIP_MENU);
+                          g_menu.cfg.skip_menu_on_boot ? "YES (ESC / L3+R3 in-game)" : "NO", ACT_TOGGLE_SKIP_MENU);
     } else if (g_menu.tab == Tab::Controls) {
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
         d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
@@ -1874,7 +1878,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.rect(rx, 302, rw, 318, 0x090E14CCu);
         d.acv_bracket_group(rx, 302, rw, 318);
         d.text(rx + 16, 314, 0.94f, kColTitleOrange,
-               "QUICK REFERENCE (TYPE A)  --  CLICK / F2: LOCK MOUSE  |  ESC / F1: UNLOCK");
+               "QUICK REFERENCE (TYPE A)  --  CLICK / F2: LOCK MOUSE  |  ESC / L3+R3: OVERLAY");
         d.rect(rx + 16, 336, rw - 32, 1, 0x3A4858AAu);
 
         struct BindLine { const char* key; const char* desc; };
@@ -1898,8 +1902,8 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             { "P / F4",      "Freeze Pause / Guide (START)" },
             { "Tab",         "Mission Pause / View (SELECT)" },
             { "Click / F2",  "Capture / Release Mouse" },
-            { "Esc",         "Release Mouse Capture" },
-            { "F1",          "In-Game Settings Overlay" },
+            { "Esc / L3+R3", "In-Game Settings Overlay" },
+            { "F1",          "Settings Overlay (Alt)" },
             { "Alt + Enter", "Borderless Fullscreen" },
         };
         for (int i = 0; i < 10; i++) {
@@ -1914,7 +1918,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
         d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
         d.text(rx + 14, 101, 1.05f, kColTitleOrange, "AIM & RETICLE CALIBRATION");
-        d.text(rx + 312, 102, 0.90f, kColTextDim, "All optics, elasticity & micro-aim knobs apply live via F1 in-game");
+        d.text(rx + 312, 102, 0.90f, kColTextDim, "All optics, elasticity & micro-aim knobs apply live via ESC / L3+R3 in-game");
 
         const float lw = 562.0f;
         const float pv_x = rx + lw + 14.0f;
@@ -1990,9 +1994,9 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     d.border(px + 22, py + 14, pw - 44, 38, 1.0f, 0x364452FFu);
     d.text(px + 38, py + 23, 1.25f, kColTitleOrange, "ARMORED CORE V");
     d.text(px + 258, py + 27, 0.92f, kColCyanSoft, "// OVEREDV LIVE SETTINGS");
-    float kx = px + pw - 462.0f;
+    float kx = px + pw - 524.0f;
     kx += d.acv_keycap(kx, py + 23, "TAB", "Page");
-    kx += d.acv_keycap(kx, py + 23, "F1", "Close");
+    kx += d.acv_keycap(kx, py + 23, "ESC / L3+R3", "Close");
     d.acv_keycap(kx, py + 23, "F2", "Mouse-Look");
 
     /* Top Page Switcher + Live Telemetry Strip */
@@ -2122,7 +2126,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
            "LShift:HiBoost  C/Bksp:Scan/Back  R:Bay  Ctrl:Glide  V:Recon  Tab:Pause/View  P:Guide  Alt+Enter:Borderless", pw - 72.0f);
 
     /* Bottom Action Buttons */
-    d.acv_button(px + 22,  py + 550, 396, 48, "RESUME GAME  (F1 / ESC)", ACT_INGAME_RESUME, 0, 1, 1.05f);
+    d.acv_button(px + 22,  py + 550, 396, 48, "RESUME GAME  (ESC / L3+R3)", ACT_INGAME_RESUME, 0, 1, 1.05f);
     d.acv_button(px + 434, py + 550, 420, 48, "MAIN MENU / SWITCH PROFILE (RESTART)", ACT_INGAME_RESTART_MENU, 0, 0, 0.95f);
     d.acv_button(px + 870, py + 550, 236, 48, "QUIT GAME", ACT_QUIT, 0, 2, 1.0f);
 }
@@ -2256,6 +2260,11 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
 {
     if (!back_buffer || !width || !height) return;
 
+    /* Clicking both analog sticks (L3 + R3) toggles the in-game overlay on the window thread. */
+    if (acv::input_poll_stick_chord_toggle()) {
+        acv::input_post_overlay_toggle(rsx_d3d12_hwnd());
+    }
+
     if (!g_menu.visible_fast.load(std::memory_order_acquire)) {
         const acv::AimReticleState ret = acv::input_get_aim_reticle();
         const acv::UiHoverOverlay  hov = ui_mouse_debug_on()
@@ -2371,7 +2380,7 @@ extern "C" void acv_launcher_prework(void)
         return acv::should_skip_boot_menu(g_menu.cfg);
     }();
 
-    /* Register overlay hooks in both cases so F1 in-game overlay always works. */
+    /* Register overlay hooks in both cases so ESC / L3+R3 in-game overlay always works. */
     rsx_d3d12_overlay ov{};
     ov.wndproc = overlay_wndproc;
     ov.frame   = overlay_frame;

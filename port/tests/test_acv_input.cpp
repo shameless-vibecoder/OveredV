@@ -928,6 +928,30 @@ void test_default_pad_keys_format()
     std::printf("  [PASS] test_default_pad_keys_format\n");
 }
 
+void test_stick_chord_detector()
+{
+    acv::StickChordState st{};
+    /* Idle / single stick never triggers */
+    assert(!st.update(false, 100000));
+    assert(!st.update(false, 200000));
+    /* First press of both sticks triggers once */
+    assert(st.update(true, 300000));
+    /* Holding both sticks stays latched (no flicker) */
+    assert(!st.update(true, 316000));
+    assert(!st.update(true, 600000));
+    /* Quick release + re-press within 250 ms debounce window is ignored */
+    assert(!st.update(false, 650000));
+    assert(!st.update(true, 450000)); /* < 250ms from 300000 */
+    assert(!st.update(false, 460000));
+    /* After >= 250 ms and release, second press triggers cleanly (closes overlay) */
+    assert(st.update(true, 700000));
+    assert(!st.update(true, 750000));
+    assert(!st.update(false, 780000));
+    /* Third press after another >= 250 ms triggers cleanly */
+    assert(st.update(true, 1000000));
+    std::printf("  [PASS] test_stick_chord_detector\n");
+}
+
 } // namespace
 
 int main()
@@ -943,6 +967,7 @@ int main()
     test_direct_stick_and_capture_buttons();
     test_tier1_menu_handoff();
     test_default_pad_keys_format();
+    test_stick_chord_detector();
     std::printf("ALL acv_input TESTS PASSED\n");
     return 0;
 }
