@@ -18,6 +18,7 @@ import (
 type Config struct {
 	Name                string
 	RelayOnly           bool
+	Unranked            bool
 	DataDir             string
 	GeoIPCSV            string
 	WebDir              string

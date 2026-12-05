@@ -121,6 +121,10 @@ func (s *Server) scoreRequest(c *client, t byte, req uint32, p []byte) {
 	b := s.scores[key]
 	fail := func(n uint32) { s.send(c, Error, req, code(n)) }
 	if t == RecordScore {
+		if s.cfg.Unranked {
+			fail(ERefused)
+			return
+		}
 		order := d.b8()
 		value := int64(d.n64())
 		comment := d.blob()
@@ -169,6 +173,9 @@ func (s *Server) scoreRequest(c *client, t byte, req uint32, p []byte) {
 		}
 	}
 	all := ordered(b)
+	if s.cfg.Unranked {
+		all = nil
+	}
 	var entries enc
 	count := 0
 	if t == GetRanking {

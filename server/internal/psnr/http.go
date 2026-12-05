@@ -183,6 +183,7 @@ type stats struct {
 	ServerName        string       `json:"server_name"`
 	Version           string       `json:"version"`
 	RelayOnly         bool         `json:"relay_only"`
+	Unranked          bool         `json:"unranked,omitempty"`
 	UptimeSec         int64        `json:"uptime_sec"`
 	OnlinePilots      int          `json:"online_pilots"`
 	OpenRooms         int          `json:"open_rooms"`
@@ -207,7 +208,11 @@ type mapStatus struct {
 func (s *Server) snapshot() (stats, mapStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := stats{ServerName: s.cfg.Name, Version: "1.0.0", RelayOnly: s.cfg.RelayOnly, UptimeSec: int64(time.Since(s.start).Seconds()), OnlinePilots: len(s.users), Rooms: make([]roomStatus, 0), LeaderboardsCount: len(s.scores)}
+	lbCount := len(s.scores)
+	if s.cfg.Unranked {
+		lbCount = 0
+	}
+	st := stats{ServerName: s.cfg.Name, Version: "1.0.0", RelayOnly: s.cfg.RelayOnly, Unranked: s.cfg.Unranked, UptimeSec: int64(time.Since(s.start).Seconds()), OnlinePilots: len(s.users), Rooms: make([]roomStatus, 0), LeaderboardsCount: lbCount}
 	mp := mapStatus{UpdatedUnix: time.Now().Unix(), TotalPilots: len(s.users), Regions: make([]regionStatus, 0)}
 	regions := make(map[location]*regionStatus)
 	matches := make(map[uint32]bool)

@@ -334,6 +334,30 @@ func TestPresenceAndInvites(t *testing.T) {
 	miss.blob(nil)
 	assertError(t, a, SendInvite, miss, ENotFound)
 }
+func TestUnrankedModeDisablesScores(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Unranked = true
+	s := launch(t, cfg)
+	a := dial(t, s, "GuestPilot")
+	var rec enc
+	rec.n32(1)
+	rec.b(0)
+	rec.n64(12345)
+	rec.blob([]byte("hi"))
+	assertError(t, a, RecordScore, rec, ERefused)
+	var get enc
+	get.n32(1)
+	get.n32(1)
+	get.n16(10)
+	resp := a.call(GetRanking, get, Ranking)
+	if u32(resp) != 0 || u16(resp[4:]) != 0 {
+		t.Fatalf("expected empty ranking in unranked mode, got %x", resp)
+	}
+	st, _ := s.snapshot()
+	if !st.Unranked || st.LeaderboardsCount != 0 {
+		t.Fatalf("unexpected unranked stats: %+v", st)
+	}
+}
 func TestErrorsAndIsolation(t *testing.T) {
 	s := launch(t, DefaultConfig())
 	a := dial(t, s, "A")

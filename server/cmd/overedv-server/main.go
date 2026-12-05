@@ -30,6 +30,7 @@ func run() error {
 	key := flag.String("tls-key", "", "PEM private key")
 	flag.StringVar(&cfg.Name, "server-name", "OveredV", "public server name")
 	flag.BoolVar(&cfg.RelayOnly, "relay-only", true, "publish synthetic endpoints")
+	flag.BoolVar(&cfg.Unranked, "unranked", false, "disable ranked leaderboards and score recording (no-account mode)")
 	flag.StringVar(&cfg.DataDir, "data-dir", "data", "atomic score storage")
 	flag.StringVar(&cfg.GeoIPCSV, "geoip-csv", "", "optional coarse region CSV")
 	flag.StringVar(&cfg.WebDir, "web-dir", "", "override embedded web files")
