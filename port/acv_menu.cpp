@@ -975,6 +975,27 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
     switch (cmd.kind) {
     case acv::MenuNavCmdKind::None:
         break;
+    case acv::MenuNavCmdKind::FocusChanged:
+        if (g_menu.mode == Mode::PrebootMenu && g_menu.modal == ModalKind::None &&
+            cmd.action == ACT_TAB && g_menu.nav.focused_zone() == acv::kNavZoneLeftRail) {
+            const Tab next_tab = static_cast<Tab>(std::clamp(cmd.param, 0, 4));
+            if (next_tab != g_menu.tab) {
+                g_menu.tab = next_tab;
+                g_menu.hits.clear();
+                g_menu.focus_items.clear();
+                g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+            }
+        } else if (g_menu.mode == Mode::InGameOverlay && cmd.action == ACT_OVERLAY_PAGE &&
+                   g_menu.nav.focused_zone() == acv::kNavZoneTopTabs) {
+            const int next_page = std::clamp(cmd.param, 0, 1);
+            if (next_page != g_menu.overlay_page) {
+                g_menu.overlay_page = next_page;
+                g_menu.hits.clear();
+                g_menu.focus_items.clear();
+                g_menu.nav.focus_target(ACT_OVERLAY_PAGE, g_menu.overlay_page, acv::kNavZoneTopTabs);
+            }
+        }
+        break;
     case acv::MenuNavCmdKind::Activate: {
         const bool is_osk_act = (cmd.action == ACT_OSK_OK || cmd.action == ACT_OSK_CLEAR ||
                                  cmd.action == ACT_OSK_CANCEL);
@@ -989,15 +1010,50 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
                 execute_action_locked(cmd.action, cmd.param, nullptr, nullptr, resume_req);
                 if (g_menu.modal != prev_modal) {
                     clear_nav_targets_locked(true);
+                    g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
                 }
             }
         } else if (!is_osk_act && !is_modal_act) {
+            /* Pressing A on an active sidebar / overlay tab steps straight into its content pane. */
+            if (g_menu.mode == Mode::PrebootMenu && cmd.action == ACT_TAB &&
+                g_menu.nav.focused_zone() == acv::kNavZoneLeftRail) {
+                const Tab target_tab = static_cast<Tab>(std::clamp(cmd.param, 0, 4));
+                if (target_tab == g_menu.tab) {
+                    g_menu.nav.focus_first_in_zone(acv::kNavZoneContent, g_menu.focus_items);
+                } else {
+                    g_menu.tab = target_tab;
+                    g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                }
+                break;
+            }
+            if (g_menu.mode == Mode::InGameOverlay && cmd.action == ACT_OVERLAY_PAGE &&
+                g_menu.nav.focused_zone() == acv::kNavZoneTopTabs) {
+                const int target_page = std::clamp(cmd.param, 0, 1);
+                if (target_page == g_menu.overlay_page) {
+                    g_menu.nav.focus_first_in_zone(acv::kNavZoneContent, g_menu.focus_items);
+                } else {
+                    g_menu.overlay_page = target_page;
+                    g_menu.nav.focus_target(ACT_OVERLAY_PAGE, g_menu.overlay_page, acv::kNavZoneTopTabs);
+                }
+                break;
+            }
             const ModalKind prev_modal = g_menu.modal;
             const Tab prev_tab = g_menu.tab;
             const int prev_page = g_menu.overlay_page;
             execute_action_locked(cmd.action, cmd.param, nullptr, nullptr, resume_req);
-            if (g_menu.modal != prev_modal || g_menu.tab != prev_tab || g_menu.overlay_page != prev_page) {
+            if (g_menu.modal != prev_modal) {
                 clear_nav_targets_locked(true);
+            } else if (g_menu.tab != prev_tab) {
+                clear_nav_targets_locked(true);
+                if (g_menu.tab == Tab::AimReticle) {
+                    g_menu.nav.focus_target(ACT_TOGGLE_MOUSE_AIM_MODE, +1);
+                } else {
+                    g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                }
+            } else if (g_menu.overlay_page != prev_page) {
+                clear_nav_targets_locked(true);
+                g_menu.nav.focus_target(g_menu.overlay_page == 0 ? ACT_CYCLE_SCALE
+                                                                 : ACT_TOGGLE_MOUSE_AIM_MODE, +1);
             }
         }
         break;
@@ -1006,18 +1062,24 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
         if (g_menu.mode == Mode::PrebootMenu && g_menu.modal == ModalKind::None) {
             g_menu.tab = static_cast<Tab>((static_cast<int>(g_menu.tab) + 4) % 5);
             clear_nav_targets_locked(true);
+            g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
         } else if (g_menu.mode == Mode::InGameOverlay) {
             g_menu.overlay_page = (g_menu.overlay_page + 1) % 2;
             clear_nav_targets_locked(true);
+            g_menu.nav.focus_target(g_menu.overlay_page == 0 ? ACT_CYCLE_SCALE
+                                                             : ACT_TOGGLE_MOUSE_AIM_MODE, +1);
         }
         break;
     case acv::MenuNavCmdKind::NextTab:
         if (g_menu.mode == Mode::PrebootMenu && g_menu.modal == ModalKind::None) {
             g_menu.tab = static_cast<Tab>((static_cast<int>(g_menu.tab) + 1) % 5);
             clear_nav_targets_locked(true);
+            g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
         } else if (g_menu.mode == Mode::InGameOverlay) {
             g_menu.overlay_page = (g_menu.overlay_page + 1) % 2;
             clear_nav_targets_locked(true);
+            g_menu.nav.focus_target(g_menu.overlay_page == 0 ? ACT_CYCLE_SCALE
+                                                             : ACT_TOGGLE_MOUSE_AIM_MODE, +1);
         }
         break;
     case acv::MenuNavCmdKind::Cancel:
@@ -1026,11 +1088,17 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
         } else if (g_menu.mode == Mode::PrebootMenu && g_menu.modal != ModalKind::None) {
             execute_action_locked(ACT_MODAL_CANCEL, 0);
             clear_nav_targets_locked(true);
+            g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
         } else if (g_menu.mode == Mode::InGameOverlay) {
             execute_action_locked(ACT_INGAME_RESUME, 0, nullptr, nullptr, resume_req);
         } else if (g_menu.mode == Mode::PrebootMenu) {
-            /* In Preboot top-level, B focuses QUIT rather than exiting immediately on one tap. */
-            g_menu.nav.focus_target(ACT_QUIT, 0);
+            /* From right content pane, B returns to the active left-rail section button;
+             * from the left rail, B focuses QUIT rather than exiting immediately on one tap. */
+            if (g_menu.nav.focused_zone() == acv::kNavZoneContent) {
+                g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+            } else {
+                g_menu.nav.focus_target(ACT_QUIT, 0);
+            }
             g_menu.nav.set_pad_focus_active(true);
         }
         break;
@@ -1038,8 +1106,12 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
         if (g_menu.mode == Mode::InGameOsk) {
             execute_action_locked(ACT_OSK_OK, 0, osk_finish_req, osk_finish_gen, nullptr);
         } else if (g_menu.mode == Mode::PrebootMenu && g_menu.modal != ModalKind::None) {
+            const ModalKind prev_modal = g_menu.modal;
             execute_action_locked(ACT_MODAL_OK, 0);
-            clear_nav_targets_locked(true);
+            if (g_menu.modal != prev_modal) {
+                clear_nav_targets_locked(true);
+                g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+            }
         } else if (g_menu.mode == Mode::PrebootMenu) {
             execute_action_locked(ACT_LAUNCH, 0);
         } else if (g_menu.mode == Mode::InGameOverlay) {
@@ -1098,6 +1170,8 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 g_menu.hits.clear();
                 g_menu.focus_items.clear();
                 g_menu.nav.reset(wp == kVkF1);
+                g_menu.nav.focus_target(g_menu.overlay_page == 0 ? ACT_CYCLE_SCALE
+                                                                 : ACT_TOGGLE_MOUSE_AIM_MODE, +1);
                 g_menu.pad_repeater.arm_suppress_on_next_poll();
                 g_menu.visible_fast.store(1, std::memory_order_release);
                 toggled_to = 1;
@@ -1187,6 +1261,7 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                             execute_action_locked(h.action, h.param, nullptr, nullptr, &resume_overlay_req);
                             if (g_menu.modal != prev_modal) {
                                 clear_nav_targets_locked(false);
+                                g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
                             }
                         }
                     } else if (!is_osk_act && !is_modal_act) {
@@ -1197,8 +1272,14 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                             g_menu.nav.focus_target(h.action, h.param < 0 ? +1 : h.param);
                         }
                         execute_action_locked(h.action, h.param, nullptr, nullptr, &resume_overlay_req);
-                        if (g_menu.modal != prev_modal || g_menu.tab != prev_tab || g_menu.overlay_page != prev_page) {
+                        if (g_menu.modal != prev_modal) {
                             clear_nav_targets_locked(false);
+                        } else if (g_menu.tab != prev_tab) {
+                            clear_nav_targets_locked(false);
+                            g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                        } else if (g_menu.overlay_page != prev_page) {
+                            clear_nav_targets_locked(false);
+                            g_menu.nav.focus_target(ACT_OVERLAY_PAGE, g_menu.overlay_page, acv::kNavZoneTopTabs);
                         }
                     }
                     break;
@@ -1255,9 +1336,14 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 if (wp == kVkEscape) {
                     execute_action_locked(ACT_MODAL_CANCEL, 0);
                     clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+                    g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
                 } else if (wp == kVkReturn) {
+                    const ModalKind prev_modal = g_menu.modal;
                     execute_action_locked(ACT_MODAL_OK, 0);
-                    clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+                    if (g_menu.modal != prev_modal) {
+                        clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+                        g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                    }
                 } else if (wp == kVkBack && g_menu.modal != ModalKind::DeleteConfirm) {
                     if (!g_menu.modal_input.empty()) g_menu.modal_input.pop_back();
                     g_menu.modal_err.clear();
@@ -1267,6 +1353,7 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                     int nt = (static_cast<int>(g_menu.tab) + 1) % 5;
                     g_menu.tab = static_cast<Tab>(nt);
                     clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+                    g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
                 } else if (wp == kVkReturn) {
                     if (g_menu.nav.pad_focus_active()) {
                         apply_menu_nav_locked(acv::kMenuPadAccept, nullptr, nullptr, &resume_overlay_req);
@@ -1275,6 +1362,10 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                     }
                 } else if (wp == kVkEscape) {
                     execute_action_locked(ACT_QUIT, 0);
+                } else if (wp == kVkBack) {
+                    if (g_menu.nav.pad_focus_active()) {
+                        apply_menu_nav_locked(acv::kMenuPadStepBack, nullptr, nullptr, &resume_overlay_req);
+                    }
                 } else if (wp == kVkUp) {
                     apply_menu_nav_locked(acv::kMenuPadUp, nullptr, nullptr, &resume_overlay_req);
                 } else if (wp == kVkDown) {
@@ -1296,6 +1387,12 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 } else if (wp == kVkTab) {
                     g_menu.overlay_page = (g_menu.overlay_page + 1) % 2;
                     clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+                    g_menu.nav.focus_target(g_menu.overlay_page == 0 ? ACT_CYCLE_SCALE
+                                                                     : ACT_TOGGLE_MOUSE_AIM_MODE, +1);
+                } else if (wp == kVkBack) {
+                    if (g_menu.nav.pad_focus_active()) {
+                        apply_menu_nav_locked(acv::kMenuPadStepBack, nullptr, nullptr, &resume_overlay_req);
+                    }
                 } else if (wp == kVkUp) {
                     apply_menu_nav_locked(acv::kMenuPadUp, nullptr, nullptr, &resume_overlay_req);
                 } else if (wp == kVkDown) {
@@ -1345,6 +1442,7 @@ struct DrawCtx {
     std::vector<acv::MenuFocusItem>* focus_items;
     const acv::MenuNavState*        nav;
     mutable bool                    suppress_focus = false;
+    mutable uint8_t                 focus_zone     = acv::kNavZoneDefault;
 
     float px(float vx) const { return std::floor(ox + vx * s); }
     float py(float vy) const { return std::floor(oy + vy * s); }
@@ -1385,12 +1483,14 @@ struct DrawCtx {
         return mx >= x && mx <= (x + w) && my >= y && my <= (y + h);
     }
     bool add_focus_hit(float x, float y, float w, float h, int action, int param = 0,
-                       int group = 0, bool is_stepper = false, bool* out_pad_focused = nullptr) const
+                       int group = 0, bool is_stepper = false, bool* out_pad_focused = nullptr,
+                       bool is_active_tab = false) const
     {
         const bool mouse_hov = add_hit(x, y, w, h, action, param);
-        const bool pad_foc = (!suppress_focus && nav && nav->is_focused(action, param));
+        const bool pad_foc = (!suppress_focus && nav && nav->is_focused(action, param, focus_zone));
         if (!suppress_focus && focus_items) {
-            focus_items->push_back(acv::MenuFocusItem{ x, y, w, h, action, param, group, is_stepper });
+            focus_items->push_back(acv::MenuFocusItem{
+                x, y, w, h, action, param, group, is_stepper, focus_zone, is_active_tab });
         }
         if (out_pad_focused) *out_pad_focused = pad_foc;
         return (nav && nav->pad_focus_active()) ? pad_foc : mouse_hov;
@@ -1400,7 +1500,7 @@ struct DrawCtx {
         /* Crisp glowing ACV ice-cyan outer frame + left-edge orange chevron for controller focus. */
         border(x - 2.0f, y - 2.0f, w + 4.0f, h + 4.0f, 2.0f, 0x9CF8FFFFu);
         const float cy = y + h * 0.5f;
-        tri(x + 4.0f, cy - 5.0f, x + 4.0f, cy + 5.0f, x + 10.0f, cy, kColTitleOrange);
+        tri(x + 3.0f, cy - 5.0f, x + 3.0f, cy + 5.0f, x + 8.5f, cy, kColTitleOrange);
     }
 
     /* ACV Options-style cyan top & bottom bracket rules with short vertical end-ticks. */
@@ -1463,8 +1563,10 @@ struct DrawCtx {
     void acv_sidebar_tab(float x, float y, float w, float h, const char* label,
                          bool active, int action, int param) const
     {
-        const bool hov = add_hit(x, y, w, h, action, param);
+        bool pad_foc = false;
+        const bool hov = add_focus_hit(x, y, w, h, action, param, 0, false, &pad_foc, active);
         acv_gloss_bar(x, y, w, h, active, hov, true);
+        if (pad_foc) draw_focus_frame(x, y, w, h);
         /* Crisp inner top-right diagonal HUD accent matching ACV's Workshop rail */
         const float ch = 7.0f;
         line(x + w - ch - 1.0f, y + 1.0f, x + w - 1.0f, y + ch + 1.0f, 1.3f,
@@ -1637,10 +1739,11 @@ struct DrawCtx {
         rect(45, 23, 1190, 1, 0x000000CCu);
         text(62, 31, 1.35f, kColTitleOrange, title);
         text(308, 36, 0.92f, 0x62B8CCFFu, "// OVEREDV v0.1  |  BLUS30516 v01.03");
-        float kx = 640.0f;
-        kx += acv_keycap(kx, 33, "L1/R1", "Section");
-        kx += acv_keycap(kx, 33, "D-PAD / A", "Navigate");
-        acv_keycap(kx, 33, "START / ENT", "Launch");
+        float kx = 620.0f;
+        kx += acv_keycap(kx, 33, "D-PAD", "Move");
+        kx += acv_keycap(kx, 33, "A / X", "Select/Step");
+        kx += acv_keycap(kx, 33, "L1/R1", "Tab");
+        acv_keycap(kx, 33, "START", "Play");
 
         /* Main Inner Screen Display Viewport */
         grad(44, 74, 1192, 570, kColScreenTop, kColScreenBot);
@@ -1880,7 +1983,11 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     d.draw_acv_monitor_bezel(win_w, win_h, "ARMORED CORE V", footer_txt,
                              g_menu.status_is_err, !g_menu.status_msg.empty() && !g_menu.status_is_err);
 
+    /* When a modal is open, suppress ALL background items (including left-rail tabs) from focus. */
+    d.suppress_focus = (g_menu.modal != ModalKind::None);
+
     /* Left Workshop-style sidebar (5 sections) */
+    d.focus_zone = acv::kNavZoneLeftRail;
     static const char* kTabLabels[5] = {
         "Save Profiles", "Online (Exp.)", "Display & Audio", "Controls (KB+M)", "Aim & Reticle"
     };
@@ -1927,10 +2034,8 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.text(vx, iy + 14.0f, 0.90f, info[i].c, info[i].v.c_str(), 214.0f);
     }
 
-    /* When a modal is open, suppress background items from controller focus so focus stays in modal. */
-    d.suppress_focus = (g_menu.modal != ModalKind::None);
-
-    /* Right Content Area (registered BEFORE LAUNCH/QUIT so controller focus starts on active tab!) */
+    /* Right Content Area */
+    d.focus_zone = acv::kNavZoneContent;
     const float rx = 324.0f;
     const float rw = 894.0f;
 
@@ -1946,7 +2051,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         int max_scroll = std::max(0, total - visible_rows);
         if (g_menu.nav.pad_focus_active()) {
             for (int idx = 0; idx < total; ++idx) {
-                if (g_menu.nav.is_focused(ACT_SELECT_PROFILE, idx)) {
+                if (g_menu.nav.is_focused(ACT_SELECT_PROFILE, idx, acv::kNavZoneContent)) {
                     if (idx < g_menu.profile_scroll) g_menu.profile_scroll = idx;
                     else if (idx >= g_menu.profile_scroll + visible_rows)
                         g_menu.profile_scroll = idx - visible_rows + 1;
@@ -1960,8 +2065,21 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             const bool visible = (idx >= g_menu.profile_scroll && idx < g_menu.profile_scroll + visible_rows);
             if (!visible) {
                 if (!d.suppress_focus && d.focus_items) {
+                    float off_y = 140.0f;
+                    if (idx < g_menu.profile_scroll) {
+                        const float frac = static_cast<float>(idx + 1) /
+                                           static_cast<float>(g_menu.profile_scroll + 1);
+                        off_y = 136.0f + frac * 10.0f;
+                    } else {
+                        const int below_idx = idx - (g_menu.profile_scroll + visible_rows);
+                        const int below_cnt = total - (g_menu.profile_scroll + visible_rows);
+                        const float frac = static_cast<float>(below_idx + 1) /
+                                           static_cast<float>(below_cnt + 1);
+                        off_y = 532.0f + frac * 28.0f;
+                    }
                     d.focus_items->push_back(acv::MenuFocusItem{
-                        rx + 14, 148.0f, rw - 28, 46, ACT_SELECT_PROFILE, idx, 0, false });
+                        rx + 14, off_y, rw - 28, 0.25f, ACT_SELECT_PROFILE, idx, 0, false,
+                        d.focus_zone, false });
                 }
                 continue;
             }
@@ -2150,13 +2268,15 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         draw_aim_reticle_preview(d, pv_x, 134.0f, pv_w, 486.0f, g_menu.cfg);
     }
 
-    /* Primary LAUNCH & QUIT buttons (drawn on left rail; registered after active tab items for focus flow) */
+    /* Primary LAUNCH & QUIT buttons (left rail below ACTIVE CONFIG card) */
+    d.focus_zone = acv::kNavZoneLeftRail;
     d.acv_button(60, 508, 244, 58, "LAUNCH GAME", ACT_LAUNCH, 0, 1, 1.45f);
     d.acv_button(60, 578, 244, 44, "QUIT", ACT_QUIT, 0, 0, 1.0f);
 
     /* Modal dialog (ACV Basic Guide chamfered cyan HUD dialog) */
     if (g_menu.modal != ModalKind::None) {
         d.suppress_focus = false;
+        d.focus_zone = acv::kNavZoneDefault;
         d.rect(0, 0, 1280, 720, kColBackdrop);
         d.add_hit(0, 0, 1280, 720, ACT_NONE, 0);
 
@@ -2217,20 +2337,28 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     d.border(px + 22, py + 14, pw - 44, 38, 1.0f, 0x364452FFu);
     d.text(px + 38, py + 23, 1.25f, kColTitleOrange, "ARMORED CORE V");
     d.text(px + 258, py + 27, 0.92f, kColCyanSoft, "// OVEREDV LIVE SETTINGS");
-    float kx = px + pw - 580.0f;
+    float kx = px + pw - 600.0f;
+    kx += d.acv_keycap(kx, py + 23, "D-PAD", "Move");
+    kx += d.acv_keycap(kx, py + 23, "A / X", "Adjust");
     kx += d.acv_keycap(kx, py + 23, "L1/R1", "Page");
-    kx += d.acv_keycap(kx, py + 23, "D-PAD / A", "Edit");
     d.acv_keycap(kx, py + 23, "B / ESC / L3+R3", "Close");
 
     /* Top Page Switcher + Live Telemetry Strip */
+    d.focus_zone = acv::kNavZoneTopTabs;
     const float tab_w = 276.0f;
-    const bool hov_p0 = d.add_hit(px + 22.0f, py + 58.0f, tab_w, 32.0f, ACT_OVERLAY_PAGE, 0);
+    bool pad_p0 = false;
+    const bool hov_p0 = d.add_focus_hit(px + 22.0f, py + 58.0f, tab_w, 32.0f, ACT_OVERLAY_PAGE, 0,
+                                        0, false, &pad_p0, g_menu.overlay_page == 0);
     d.acv_gloss_bar(px + 22.0f, py + 58.0f, tab_w, 32.0f, g_menu.overlay_page == 0, hov_p0, true);
+    if (pad_p0) d.draw_focus_frame(px + 22.0f, py + 58.0f, tab_w, 32.0f);
     d.text(px + 40.0f, py + 66.0f, 0.95f, (g_menu.overlay_page == 0 || hov_p0) ? 0xF8FDFFFFu : 0xD2E2F0FFu,
            "DISPLAY, FPS & CONTROLS");
 
-    const bool hov_p1 = d.add_hit(px + 308.0f, py + 58.0f, tab_w, 32.0f, ACT_OVERLAY_PAGE, 1);
+    bool pad_p1 = false;
+    const bool hov_p1 = d.add_focus_hit(px + 308.0f, py + 58.0f, tab_w, 32.0f, ACT_OVERLAY_PAGE, 1,
+                                        0, false, &pad_p1, g_menu.overlay_page == 1);
     d.acv_gloss_bar(px + 308.0f, py + 58.0f, tab_w, 32.0f, g_menu.overlay_page == 1, hov_p1, true);
+    if (pad_p1) d.draw_focus_frame(px + 308.0f, py + 58.0f, tab_w, 32.0f);
     d.text(px + 332.0f, py + 66.0f, 0.95f, (g_menu.overlay_page == 1 || hov_p1) ? 0xF8FDFFFFu : 0xD2E2F0FFu,
            "AIM & RETICLE CALIBRATION");
 
@@ -2253,6 +2381,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     d.text(tx_bar + tw_bar - 84.0f, py + 66.0f, 0.88f,
            acv::effective_sp_60fps(g_menu.cfg) ? kColAccent : kColCyanSoft, fps_chip, 76.0f);
 
+    d.focus_zone = acv::kNavZoneContent;
     const float top_y = py + 100.0f;
     const float grp_h = 376.0f;
 
@@ -2349,6 +2478,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
            "LShift:HiBoost  C/Bksp:Scan/Back  R:Bay  Ctrl:Glide  V:Recon  Tab:Pause/View  P:Guide  Alt+Enter:Borderless", pw - 72.0f);
 
     /* Bottom Action Buttons */
+    d.focus_zone = acv::kNavZoneBottomBar;
     d.acv_button(px + 22,  py + 550, 396, 48, "RESUME GAME  (B / ESC / L3+R3)", ACT_INGAME_RESUME, 0, 1, 1.05f, 30);
     d.acv_button(px + 434, py + 550, 420, 48, "MAIN MENU / SWITCH PROFILE (RESTART)", ACT_INGAME_RESTART_MENU, 0, 0, 0.95f, 30);
     d.acv_button(px + 870, py + 550, 236, 48, "QUIT GAME", ACT_QUIT, 0, 2, 1.0f, 30);
@@ -2670,6 +2800,8 @@ extern "C" void acv_launcher_prework(void)
         return;
     }
 
+    acv::input_set_preboot_gamepad_active(true);
+    const bool has_pad = acv::input_has_connected_gamepad(true);
     {
         std::lock_guard<std::mutex> lk(g_menu.mtx);
         acv::profiles_refresh(g_menu.cfg);
@@ -2677,13 +2809,13 @@ extern "C" void acv_launcher_prework(void)
         g_menu.mode = Mode::PrebootMenu;
         g_menu.launch_requested = false;
         g_menu.quit_requested = false;
-        g_menu.nav.reset(false);
+        g_menu.nav.reset(has_pad);
+        g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
         g_menu.pad_repeater.arm_suppress_on_next_poll();
         g_menu.visible_fast.store(1, std::memory_order_release);
         acv::input_set_overlay_visible(true, nullptr);
         if (g_menu.cfg.borderless) rsx_d3d12_set_borderless(1);
     }
-    acv::input_set_preboot_gamepad_active(true);
     rsx_d3d12_set_overlay(&ov);
     rsx_d3d12_overlay_repaint(1);
     rsx_d3d12_overlay_wake();

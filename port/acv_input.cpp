@@ -2029,6 +2029,7 @@ uint32_t read_sdl_gc_menu_bits(SDL_GameController* gc)
     if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_RIGHT))     bits |= kMenuPadRight;
     if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_A))              bits |= kMenuPadAccept;
     if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_B))              bits |= kMenuPadCancel;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_X))              bits |= kMenuPadStepBack;
     if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))   bits |= kMenuPadPrevTab;
     if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER))  bits |= kMenuPadNextTab;
     if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_START))          bits |= kMenuPadStart;
@@ -2063,6 +2064,62 @@ void input_set_preboot_gamepad_active(bool active)
     }
 #else
     (void)active;
+#endif
+}
+
+bool input_has_connected_gamepad(bool is_preboot)
+{
+    if (host_no_user_input() || !cellPad_host_pads_on()) {
+        return false;
+    }
+#ifndef _WIN32
+    if (is_preboot) {
+        std::lock_guard<std::mutex> lk(g_preboot_gc_mtx);
+        if (!g_preboot_gc_active) return false;
+        sync_preboot_gcs_locked();
+        if (!(SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER)) {
+            return false;
+        }
+        SDL_LockJoysticks();
+        bool found = false;
+        for (int s = 0; s < 4; ++s) {
+            if (g_preboot_gcs[s] && SDL_GameControllerGetAttached(g_preboot_gcs[s])) {
+                found = true;
+                break;
+            }
+        }
+        SDL_UnlockJoysticks();
+        return found;
+    }
+    if (!(SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER)) {
+        return false;
+    }
+    SDL_LockJoysticks();
+    bool found = false;
+    const int njoy = SDL_NumJoysticks();
+    for (int i = 0; i < njoy; ++i) {
+        if (!SDL_IsGameController(i)) continue;
+        const SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(i);
+        if (jid < 0) continue;
+        SDL_GameController* gc = SDL_GameControllerFromInstanceID(jid);
+        if (gc && SDL_GameControllerGetAttached(gc)) {
+            found = true;
+            break;
+        }
+    }
+    SDL_UnlockJoysticks();
+    return found;
+#else
+    (void)is_preboot;
+    auto fn = get_xinput_get_state();
+    if (fn) {
+        for (DWORD u = 0; u < 4; ++u) {
+            XInputStateRaw xs{};
+            if (fn(u, &xs) == ERROR_SUCCESS) return true;
+        }
+    }
+    PadHidSonyState hid[4]{};
+    return pad_hid_sony_poll(hid, 4) > 0;
 #endif
 }
 
@@ -2120,6 +2177,7 @@ uint32_t input_poll_menu_gamepad_raw(bool is_preboot)
             if (w & 0x0200u) bits |= kMenuPadNextTab;
             if (w & 0x1000u) bits |= kMenuPadAccept;
             if (w & 0x2000u) bits |= kMenuPadCancel;
+            if (w & 0x4000u) bits |= kMenuPadStepBack;
             bits |= menu_stick_to_dir_bits(
                 static_cast<int32_t>(xs.Gamepad.sThumbLX),
                 -static_cast<int32_t>(xs.Gamepad.sThumbLY));
@@ -2135,6 +2193,7 @@ uint32_t input_poll_menu_gamepad_raw(bool is_preboot)
         if (b & 0x0020u) bits |= kMenuPadRight;
         if (b & 0x4000u) bits |= kMenuPadAccept;
         if (b & 0x2000u) bits |= kMenuPadCancel;
+        if (b & 0x8000u) bits |= kMenuPadStepBack;
         if (b & 0x0400u) bits |= kMenuPadPrevTab;
         if (b & 0x0800u) bits |= kMenuPadNextTab;
         if (b & 0x0008u) bits |= kMenuPadStart;

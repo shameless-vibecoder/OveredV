@@ -6,6 +6,9 @@
 
 </div>
 
+> [!NOTE]
+> **Platform Testing Disclaimer:** OveredV has been developed and tested primarily on **CachyOS** and **SteamOS (Steam Deck)**, with very little testing on **Windows**. Windows builds are provided and CI-compiled, but expect untested issues on Windows.
+
 OveredV is a static recompilation of *Armored Core V* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp).
 
 You need your own copy of the **US PlayStation 3 version (`BLUS30516`) with Update `01.03`**. This repository contains **no game files, no assets, no keys, and no Sony firmware**.
@@ -57,6 +60,7 @@ Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) 
 
 For developers, manual CLI setup, controls reference, and the `GPROG.DAT` save editor (`scripts/acv_save_edit.py`), see:
 
+- [`CHANGELOG.md`](CHANGELOG.md) — Version patch notes.
 - [`docs/setup-guide.md`](docs/setup-guide.md) — Building from source, AppImage packaging, and CLI options.
 - [`docs/03-boot-status.md`](docs/03-boot-status.md) — Detailed feature & compatibility notes.
 - [`docs/07-resume.md`](docs/07-resume.md) — Engineering changelog.

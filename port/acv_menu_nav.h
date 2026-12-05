@@ -1,6 +1,7 @@
 /*
- * acv_menu_nav.h - Pure, platform-independent controller & keyboard navigation
- *                  for OveredV's Pre-Boot Menu, In-Game Overlay, Modals, and OSK.
+ * acv_menu_nav.h - Pure, platform-independent 2D spatial controller & keyboard
+ *                  navigation for OveredV's Pre-Boot Menu, In-Game Overlay,
+ *                  Modals, and In-Game OSK.
  *
  * Designed as header-only C++20 so it compiles cleanly under both Linux/Clang
  * (with ASan/UBSan) and Windows/MSVC without pulling in SDL2 or Win32 headers.
@@ -10,21 +11,23 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace acv {
 
 enum MenuPadBits : uint32_t {
-    kMenuPadNone    = 0u,
-    kMenuPadUp      = 1u << 0,
-    kMenuPadDown    = 1u << 1,
-    kMenuPadLeft    = 1u << 2,
-    kMenuPadRight   = 1u << 3,
-    kMenuPadAccept  = 1u << 4,   /* A (Xbox/Deck) / Cross (PS) */
-    kMenuPadCancel  = 1u << 5,   /* B (Xbox/Deck) / Circle (PS) */
-    kMenuPadPrevTab = 1u << 6,   /* LB / L1 */
-    kMenuPadNextTab = 1u << 7,   /* RB / R1 */
-    kMenuPadStart   = 1u << 8,   /* Start / Menu / Options */
+    kMenuPadNone     = 0u,
+    kMenuPadUp       = 1u << 0,
+    kMenuPadDown     = 1u << 1,
+    kMenuPadLeft     = 1u << 2,
+    kMenuPadRight    = 1u << 3,
+    kMenuPadAccept   = 1u << 4,   /* A (Xbox/Deck) / Cross (PS) */
+    kMenuPadCancel   = 1u << 5,   /* B (Xbox/Deck) / Circle (PS) */
+    kMenuPadPrevTab  = 1u << 6,   /* LB / L1 */
+    kMenuPadNextTab  = 1u << 7,   /* RB / R1 */
+    kMenuPadStart    = 1u << 8,   /* Start / Menu / Options */
+    kMenuPadStepBack = 1u << 9,   /* X (Xbox/Deck) / Square (PS): step < Value > backward */
 };
 
 constexpr uint32_t kMenuPadDirMask =
@@ -57,8 +60,9 @@ inline uint32_t menu_stick_u8_to_dir_bits(uint8_t lx, uint8_t ly, int32_t deadzo
 }
 
 /* Edge detector + smooth directional auto-repeater with opening-hold guard.
- * Non-directional buttons (Accept, Cancel, PrevTab, NextTab, Start) trigger on
- * rising edge only. Directions repeat after kRepeatInitialUs at kRepeatIntervalUs. */
+ * Non-directional buttons (Accept, Cancel, StepBack, PrevTab, NextTab, Start)
+ * trigger on rising edge only. Directions repeat after kRepeatInitialUs at
+ * kRepeatIntervalUs. */
 class MenuPadRepeater {
 public:
     static constexpr uint64_t kRepeatInitialUs  = 340000ull; /* 340 ms */
@@ -72,6 +76,7 @@ public:
         suppress_       = currently_held;
         repeat_dir_     = 0u;
         next_repeat_us_ = 0u;
+        arm_suppress_   = false;
     }
 
     /* Suppress ALL buttons until seen released (when opening from a thread
@@ -144,25 +149,37 @@ private:
     bool     arm_suppress_   = false;
 };
 
+/* Spatial layout zone for zone-aware 2D D-pad navigation. */
+enum MenuNavZone : uint8_t {
+    kNavZoneDefault   = 0, /* Single-zone dialogs (Modals, In-Game OSK) */
+    kNavZoneLeftRail  = 1, /* Pre-boot left rail (5 section tabs + LAUNCH + QUIT) */
+    kNavZoneContent   = 2, /* Main content area (Pre-boot right pane, Overlay body) */
+    kNavZoneTopTabs   = 3, /* In-Game Overlay top page tabs */
+    kNavZoneBottomBar = 4, /* In-Game Overlay bottom action buttons */
+};
+
 /* Focusable widget registered during a frame's draw pass (virtual 1280x720 coords). */
 struct MenuFocusItem {
-    float x          = 0.0f;
-    float y          = 0.0f;
-    float w          = 0.0f;
-    float h          = 0.0f;
-    int   action     = 0;
-    int   param      = 0;
-    int   group      = 0;     /* 0 = standalone vertical row; >0 = horizontal button bar */
-    bool  is_stepper = false; /* true = Left/Right adjusts value (-1/+1) instead of moving focus */
+    float   x             = 0.0f;
+    float   y             = 0.0f;
+    float   w             = 0.0f;
+    float   h             = 0.0f;
+    int     action        = 0;
+    int     param         = 0;
+    int     group         = 0;     /* >0 = horizontal button bar (wide-row entry snaps to leftmost) */
+    bool    is_stepper    = false; /* true = supports A (+1) and X (-1) stepping */
+    uint8_t zone          = kNavZoneDefault;
+    bool    is_active_tab = false; /* true = currently active tab in its tab bar */
 };
 
 enum class MenuNavCmdKind {
     None,
-    Activate,  /* Execute (action, param) */
-    PrevTab,   /* L1 / LB */
-    NextTab,   /* R1 / RB */
-    Cancel,    /* B / Circle */
-    Start,     /* Start / Menu */
+    FocusChanged, /* Directional movement landed on (action, param) */
+    Activate,     /* Execute (action, param) */
+    PrevTab,      /* L1 / LB */
+    NextTab,      /* R1 / RB */
+    Cancel,       /* B / Circle */
+    Start,        /* Start / Menu */
 };
 
 struct MenuNavCommand {
@@ -171,15 +188,17 @@ struct MenuNavCommand {
     int            param  = 0;
 };
 
-/* Tracks controller/keyboard focus over the current frame's MenuFocusItem list. */
+/* Tracks 2D spatial controller/keyboard focus over the current frame's MenuFocusItem list. */
 class MenuNavState {
 public:
     void reset(bool activate_pad_focus = false)
     {
         focus_idx_       = 0;
         has_target_      = false;
+        has_zone_target_ = false;
         focused_action_  = 0;
         focused_param_   = 0;
+        focused_zone_    = kNavZoneDefault;
         if (activate_pad_focus) {
             pad_focus_active_ = true;
         }
@@ -187,13 +206,20 @@ public:
 
     void set_pad_focus_active(bool active) { pad_focus_active_ = active; }
     bool pad_focus_active() const { return pad_focus_active_; }
+    uint8_t focused_zone() const { return focused_zone_; }
+    int focused_action() const { return focused_action_; }
+    int focused_param() const { return focused_param_; }
 
-    /* Remember focus on a specific (action, param) pair (e.g. after mouse click). */
-    void focus_target(int action, int param)
+    /* Remember focus on a specific (action, param[, zone]) target. */
+    void focus_target(int action, int param, int zone = -1)
     {
-        has_target_     = true;
-        focused_action_ = action;
-        focused_param_  = param;
+        has_target_      = true;
+        focused_action_  = action;
+        focused_param_   = param;
+        has_zone_target_ = (zone >= 0);
+        if (zone >= 0) {
+            focused_zone_ = static_cast<uint8_t>(zone);
+        }
     }
 
     /* Synchronize focus index against the newly built frame's focusable items. */
@@ -205,17 +231,34 @@ public:
         }
         if (has_target_) {
             for (size_t i = 0; i < items.size(); ++i) {
-                if (items[i].action == focused_action_ && items[i].param == focused_param_) {
-                    focus_idx_ = static_cast<int>(i);
+                if (items[i].action == focused_action_ && items[i].param == focused_param_ &&
+                    (!has_zone_target_ || items[i].zone == focused_zone_)) {
+                    focus_idx_       = static_cast<int>(i);
+                    focused_zone_    = items[i].zone;
+                    has_zone_target_ = true;
                     return;
                 }
             }
-            /* Fallback: match by action for steppers/rows whose param may vary. */
+            /* Fallback 1: match by action in the same zone (for steppers whose param may vary). */
             for (size_t i = 0; i < items.size(); ++i) {
-                if (items[i].action == focused_action_) {
-                    focus_idx_     = static_cast<int>(i);
-                    focused_param_ = items[i].param;
+                if (items[i].action == focused_action_ &&
+                    (!has_zone_target_ || items[i].zone == focused_zone_)) {
+                    focus_idx_       = static_cast<int>(i);
+                    focused_param_   = items[i].param;
+                    focused_zone_    = items[i].zone;
+                    has_zone_target_ = true;
                     return;
+                }
+            }
+            /* Fallback 2: match by (action, param) across zones if zone changed. */
+            if (has_zone_target_) {
+                for (size_t i = 0; i < items.size(); ++i) {
+                    if (items[i].action == focused_action_ && items[i].param == focused_param_) {
+                        focus_idx_       = static_cast<int>(i);
+                        focused_zone_    = items[i].zone;
+                        has_zone_target_ = true;
+                        return;
+                    }
                 }
             }
         }
@@ -224,18 +267,30 @@ public:
         } else if (focus_idx_ >= static_cast<int>(items.size())) {
             focus_idx_ = static_cast<int>(items.size()) - 1;
         }
-        const auto& cur = items[static_cast<size_t>(focus_idx_)];
-        has_target_     = true;
-        focused_action_ = cur.action;
-        focused_param_  = cur.param;
+        const auto& cur  = items[static_cast<size_t>(focus_idx_)];
+        has_target_      = true;
+        has_zone_target_ = true;
+        focused_action_  = cur.action;
+        focused_param_   = cur.param;
+        focused_zone_    = cur.zone;
     }
 
     int focus_index() const { return focus_idx_; }
 
-    bool is_focused(int action, int param) const
+    bool is_focused(int action, int param, int zone = -1) const
     {
         return pad_focus_active_ && has_target_ &&
-               focused_action_ == action && focused_param_ == param;
+               focused_action_ == action && focused_param_ == param &&
+               (zone < 0 || !has_zone_target_ || focused_zone_ == static_cast<uint8_t>(zone));
+    }
+
+    /* Move focus to the first item in a given zone (e.g., entering content from a tab). */
+    bool focus_first_in_zone(uint8_t zone, const std::vector<MenuFocusItem>& items)
+    {
+        const int idx = find_first_in_zone(zone, items);
+        if (idx < 0) return false;
+        select_index(idx, items);
+        return true;
     }
 
     /* Process one frame's triggered MenuPadBits and return the resulting command. */
@@ -244,6 +299,9 @@ public:
         if (triggered_bits == kMenuPadNone) {
             return {};
         }
+
+        const bool was_active = pad_focus_active_;
+        const bool had_target = has_target_;
         pad_focus_active_ = true;
 
         /* High-level navigation shortcuts take precedence cleanly. */
@@ -269,92 +327,335 @@ public:
         if (focus_idx_ < 0 || focus_idx_ >= static_cast<int>(items.size())) {
             focus_idx_ = 0;
         }
-        const int n = static_cast<int>(items.size());
         const MenuFocusItem& cur = items[static_cast<size_t>(focus_idx_)];
 
+        /* When focus was hidden, pressing A/X or a direction with no known target
+         * reveals the focus frame first rather than firing an unseen button. */
+        if (!was_active && !had_target) {
+            return { MenuNavCmdKind::FocusChanged, cur.action, cur.param };
+        }
+
         if (triggered_bits & kMenuPadAccept) {
+            if (!was_active) {
+                return { MenuNavCmdKind::FocusChanged, cur.action, cur.param };
+            }
             return { MenuNavCmdKind::Activate, cur.action, cur.param };
         }
 
-        if (triggered_bits & (kMenuPadLeft | kMenuPadRight)) {
-            const bool is_left = (triggered_bits & kMenuPadLeft) != 0u;
+        if (triggered_bits & kMenuPadStepBack) {
+            if (!was_active) {
+                return { MenuNavCmdKind::FocusChanged, cur.action, cur.param };
+            }
             if (cur.is_stepper) {
-                return { MenuNavCmdKind::Activate, cur.action, is_left ? -1 : +1 };
-            }
-            if (cur.group > 0) {
-                int lo = focus_idx_;
-                int hi = focus_idx_;
-                while (lo > 0 && items[static_cast<size_t>(lo - 1)].group == cur.group) --lo;
-                while (hi + 1 < n && items[static_cast<size_t>(hi + 1)].group == cur.group) ++hi;
-                const int span = hi - lo + 1;
-                if (span > 1) {
-                    const int rel = focus_idx_ - lo;
-                    const int next_rel = is_left ? ((rel + span - 1) % span) : ((rel + 1) % span);
-                    select_index(lo + next_rel, items);
-                }
+                return { MenuNavCmdKind::Activate, cur.action, -1 };
             }
             return {};
         }
 
-        if (triggered_bits & kMenuPadDown) {
-            int next = focus_idx_;
-            if (cur.group > 0) {
-                /* Skip past the entire horizontal button bar to the next row below. */
-                while (next < n && items[static_cast<size_t>(next)].group == cur.group) {
-                    ++next;
-                }
-                if (next >= n) next = 0;
-            } else {
-                next = (focus_idx_ + 1) % n;
-            }
+        /* Pick one canonical direction bit if multiple arrived on the same frame. */
+        uint32_t dir = kMenuPadNone;
+        if (triggered_bits & kMenuPadUp)         dir = kMenuPadUp;
+        else if (triggered_bits & kMenuPadDown)  dir = kMenuPadDown;
+        else if (triggered_bits & kMenuPadLeft)  dir = kMenuPadLeft;
+        else if (triggered_bits & kMenuPadRight) dir = kMenuPadRight;
+        if (dir == kMenuPadNone) {
+            return {};
+        }
+
+        const int next = find_next_index(focus_idx_, dir, items);
+        if (next >= 0 && next != focus_idx_) {
             select_index(next, items);
-            return {};
+            const auto& dst = items[static_cast<size_t>(focus_idx_)];
+            return { MenuNavCmdKind::FocusChanged, dst.action, dst.param };
         }
-
-        if (triggered_bits & kMenuPadUp) {
-            int prev = focus_idx_;
-            if (cur.group > 0) {
-                /* Jump to the item immediately before this horizontal button bar. */
-                while (prev > 0 && items[static_cast<size_t>(prev - 1)].group == cur.group) {
-                    --prev;
-                }
-                prev = (prev + n - 1) % n;
-            } else {
-                prev = (focus_idx_ + n - 1) % n;
-            }
-            /* When landing inside a horizontal button bar from below, snap to its first item. */
-            const int dst_group = items[static_cast<size_t>(prev)].group;
-            if (dst_group > 0) {
-                while (prev > 0 && items[static_cast<size_t>(prev - 1)].group == dst_group) {
-                    --prev;
-                }
-            }
-            select_index(prev, items);
-            return {};
-        }
-
         return {};
     }
 
 private:
+    static int find_first_in_zone(uint8_t zone, const std::vector<MenuFocusItem>& items)
+    {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].zone == zone) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    static int find_active_tab(uint8_t zone, const std::vector<MenuFocusItem>& items)
+    {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].zone == zone && items[i].is_active_tab) {
+                return static_cast<int>(i);
+            }
+        }
+        return find_first_in_zone(zone, items);
+    }
+
+    static bool has_zone(uint8_t zone, const std::vector<MenuFocusItem>& items)
+    {
+        return find_first_in_zone(zone, items) >= 0;
+    }
+
+    static float interval_gap(float a0, float a1, float b0, float b1)
+    {
+        const float lo = std::max(a0, b0);
+        const float hi = std::min(a1, b1);
+        return (hi >= lo) ? 0.0f : (lo - hi);
+    }
+
+    /* Spatial nearest-neighbor search in a given direction and zone.
+     * require_perp_overlap=true restricts Up/Down to horizontally overlapping items
+     * (keeping multi-column panels strictly inside their column). */
+    static int find_best_in_dir(int cur_idx, uint32_t dir,
+                                const std::vector<MenuFocusItem>& items,
+                                int zone_filter, bool require_perp_overlap)
+    {
+        const MenuFocusItem& cur = items[static_cast<size_t>(cur_idx)];
+        const float cx = cur.x + cur.w * 0.5f;
+        const float cy = cur.y + cur.h * 0.5f;
+
+        int   best_idx   = -1;
+        float best_score = std::numeric_limits<float>::infinity();
+
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (static_cast<int>(i) == cur_idx) continue;
+            const MenuFocusItem& c = items[i];
+            if (zone_filter >= 0 && c.zone != static_cast<uint8_t>(zone_filter)) continue;
+
+            const float nx = c.x + c.w * 0.5f;
+            const float ny = c.y + c.h * 0.5f;
+
+            float primary     = 0.0f;
+            float perp_gap    = 0.0f;
+            float perp_center = 0.0f;
+
+            if (dir == kMenuPadUp) {
+                if (c.y + c.h > cur.y + 1.0f || ny >= cy - 0.25f) continue;
+                primary     = std::max(0.0f, cur.y - (c.y + c.h)) + (cy - ny) * 0.01f;
+                perp_gap    = interval_gap(cur.x, cur.x + cur.w, c.x, c.x + c.w);
+                perp_center = std::fabs(nx - cx);
+            } else if (dir == kMenuPadDown) {
+                if (c.y < cur.y + cur.h - 1.0f || ny <= cy + 0.25f) continue;
+                primary     = std::max(0.0f, c.y - (cur.y + cur.h)) + (ny - cy) * 0.01f;
+                perp_gap    = interval_gap(cur.x, cur.x + cur.w, c.x, c.x + c.w);
+                perp_center = std::fabs(nx - cx);
+            } else if (dir == kMenuPadLeft) {
+                if (c.x + c.w > cur.x + 1.0f || nx >= cx - 0.25f) continue;
+                primary     = std::max(0.0f, cur.x - (c.x + c.w)) + (cx - nx) * 0.01f;
+                perp_gap    = interval_gap(cur.y, cur.y + cur.h, c.y, c.y + c.h);
+                perp_center = std::fabs(ny - cy);
+            } else { /* kMenuPadRight */
+                if (c.x < cur.x + cur.w - 1.0f || nx <= cx + 0.25f) continue;
+                primary     = std::max(0.0f, c.x - (cur.x + cur.w)) + (nx - cx) * 0.01f;
+                perp_gap    = interval_gap(cur.y, cur.y + cur.h, c.y, c.y + c.h);
+                perp_center = std::fabs(ny - cy);
+            }
+
+            if (require_perp_overlap && perp_gap > 0.0f) continue;
+
+            const float score = primary + perp_gap * 4.0f + perp_center * 0.35f;
+            if (score < best_score) {
+                best_score = score;
+                best_idx   = static_cast<int>(i);
+            }
+        }
+        return best_idx;
+    }
+
+    /* Extreme item along an axis within a zone for clean wrap-around. */
+    static int find_extreme_in_zone(int cur_idx, uint32_t dir, uint8_t zone,
+                                    const std::vector<MenuFocusItem>& items,
+                                    bool require_perp_overlap)
+    {
+        const MenuFocusItem& cur = items[static_cast<size_t>(cur_idx)];
+        const float cx = cur.x + cur.w * 0.5f;
+        const float cy = cur.y + cur.h * 0.5f;
+        int   best_idx = -1;
+        float best_key = std::numeric_limits<float>::infinity();
+
+        for (size_t i = 0; i < items.size(); ++i) {
+            const MenuFocusItem& c = items[i];
+            if (c.zone != zone) continue;
+            const float nx = c.x + c.w * 0.5f;
+            const float ny = c.y + c.h * 0.5f;
+            if (require_perp_overlap) {
+                const float pg = (dir == kMenuPadUp || dir == kMenuPadDown)
+                    ? interval_gap(cur.x, cur.x + cur.w, c.x, c.x + c.w)
+                    : interval_gap(cur.y, cur.y + cur.h, c.y, c.y + c.h);
+                if (pg > 0.0f) continue;
+            }
+            float key = 0.0f;
+            if (dir == kMenuPadDown)       key = ny + std::fabs(nx - cx) * 0.001f;  /* topmost */
+            else if (dir == kMenuPadUp)    key = -ny + std::fabs(nx - cx) * 0.001f; /* bottommost */
+            else if (dir == kMenuPadRight) key = nx + std::fabs(ny - cy) * 0.001f;  /* leftmost */
+            else                           key = -nx + std::fabs(ny - cy) * 0.001f; /* rightmost */
+            if (key < best_key) {
+                best_key = key;
+                best_idx = static_cast<int>(i);
+            }
+        }
+        return best_idx;
+    }
+
+    /* When moving vertically from a wide row into a horizontal button bar (e.g.
+     * Profiles list -> [+ NEW] [CLONE] [DELETE]), snap to the leftmost button. */
+    static int snap_wide_to_group_left(int cur_idx, int dst_idx,
+                                       const std::vector<MenuFocusItem>& items)
+    {
+        if (dst_idx < 0) return dst_idx;
+        const MenuFocusItem& cur = items[static_cast<size_t>(cur_idx)];
+        const MenuFocusItem& dst = items[static_cast<size_t>(dst_idx)];
+        if (dst.group <= 0 || cur.group == dst.group || cur.w <= dst.w * 1.5f) {
+            return dst_idx;
+        }
+        int best = dst_idx;
+        float best_x = dst.x;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].zone == dst.zone && items[i].group == dst.group && items[i].x < best_x) {
+                best_x = items[i].x;
+                best   = static_cast<int>(i);
+            }
+        }
+        return best;
+    }
+
+    static int find_next_index(int cur_idx, uint32_t dir, const std::vector<MenuFocusItem>& items)
+    {
+        const MenuFocusItem& cur = items[static_cast<size_t>(cur_idx)];
+
+        if (cur.zone == kNavZoneLeftRail) {
+            if (dir == kMenuPadUp || dir == kMenuPadDown) {
+                int n = find_best_in_dir(cur_idx, dir, items, kNavZoneLeftRail, false);
+                if (n < 0) n = find_extreme_in_zone(cur_idx, dir, kNavZoneLeftRail, items, false);
+                return n;
+            }
+            if (dir == kMenuPadRight) {
+                if (cur.is_active_tab) {
+                    return find_first_in_zone(kNavZoneContent, items);
+                }
+                int n = find_best_in_dir(cur_idx, kMenuPadRight, items, kNavZoneContent, false);
+                if (n < 0) n = find_first_in_zone(kNavZoneContent, items);
+                return n;
+            }
+            return -1; /* Left on leftmost rail */
+        }
+
+        if (cur.zone == kNavZoneTopTabs) {
+            if (dir == kMenuPadLeft || dir == kMenuPadRight) {
+                int n = find_best_in_dir(cur_idx, dir, items, kNavZoneTopTabs, false);
+                if (n < 0) n = find_extreme_in_zone(cur_idx, dir, kNavZoneTopTabs, items, false);
+                return n;
+            }
+            if (dir == kMenuPadDown) {
+                int n = find_best_in_dir(cur_idx, kMenuPadDown, items, kNavZoneContent, true);
+                if (n < 0) n = find_best_in_dir(cur_idx, kMenuPadDown, items, kNavZoneContent, false);
+                if (n < 0) n = find_first_in_zone(kNavZoneContent, items);
+                return n;
+            }
+            if (dir == kMenuPadUp && has_zone(kNavZoneBottomBar, items)) {
+                int n = find_best_in_dir(cur_idx, kMenuPadDown, items, kNavZoneBottomBar, false);
+                return (n >= 0) ? n : find_first_in_zone(kNavZoneBottomBar, items);
+            }
+            return -1;
+        }
+
+        if (cur.zone == kNavZoneBottomBar) {
+            if (dir == kMenuPadLeft || dir == kMenuPadRight) {
+                int n = find_best_in_dir(cur_idx, dir, items, kNavZoneBottomBar, false);
+                if (n < 0) n = find_extreme_in_zone(cur_idx, dir, kNavZoneBottomBar, items, false);
+                return n;
+            }
+            if (dir == kMenuPadUp) {
+                int n = find_best_in_dir(cur_idx, kMenuPadUp, items, kNavZoneContent, true);
+                if (n < 0) n = find_best_in_dir(cur_idx, kMenuPadUp, items, kNavZoneContent, false);
+                return n;
+            }
+            if (dir == kMenuPadDown) {
+                if (has_zone(kNavZoneTopTabs, items)) {
+                    return find_active_tab(kNavZoneTopTabs, items);
+                }
+                return find_first_in_zone(kNavZoneContent, items);
+            }
+            return -1;
+        }
+
+        if (cur.zone == kNavZoneContent) {
+            if (dir == kMenuPadUp || dir == kMenuPadDown) {
+                int n = find_best_in_dir(cur_idx, dir, items, kNavZoneContent, true);
+                if (n >= 0) {
+                    return snap_wide_to_group_left(cur_idx, n, items);
+                }
+                if (dir == kMenuPadUp && has_zone(kNavZoneTopTabs, items)) {
+                    return find_active_tab(kNavZoneTopTabs, items);
+                }
+                if (dir == kMenuPadDown && has_zone(kNavZoneBottomBar, items)) {
+                    int b = find_best_in_dir(cur_idx, kMenuPadDown, items, kNavZoneBottomBar, true);
+                    if (b < 0) b = find_best_in_dir(cur_idx, kMenuPadDown, items, kNavZoneBottomBar, false);
+                    return b;
+                }
+                /* Pre-boot content wraps smoothly within the same column. */
+                int wrap = find_extreme_in_zone(cur_idx, dir, kNavZoneContent, items, true);
+                return snap_wide_to_group_left(cur_idx, wrap, items);
+            }
+            if (dir == kMenuPadLeft || dir == kMenuPadRight) {
+                int n = find_best_in_dir(cur_idx, dir, items, kNavZoneContent, false);
+                if (n >= 0) return n;
+                if (dir == kMenuPadLeft && has_zone(kNavZoneLeftRail, items)) {
+                    /* Crossing back to Pre-boot left rail: bottom items align with LAUNCH/QUIT,
+                     * upper/middle items snap cleanly to the currently active section tab so
+                     * leaving a section never accidentally switches tabs. */
+                    const float cy = cur.y + cur.h * 0.5f;
+                    if (cy >= 496.0f) {
+                        int best_non_tab = -1;
+                        float best_dy = std::numeric_limits<float>::infinity();
+                        for (size_t i = 0; i < items.size(); ++i) {
+                            const auto& c = items[i];
+                            if (c.zone == kNavZoneLeftRail && !c.is_active_tab && c.y >= 496.0f) {
+                                const float dy = std::fabs((c.y + c.h * 0.5f) - cy);
+                                if (dy < best_dy) {
+                                    best_dy = dy;
+                                    best_non_tab = static_cast<int>(i);
+                                }
+                            }
+                        }
+                        if (best_non_tab >= 0) return best_non_tab;
+                    }
+                    return find_active_tab(kNavZoneLeftRail, items);
+                }
+                return -1;
+            }
+        }
+
+        /* Default zone (Modals, In-Game OSK): pure spatial with horizontal/vertical wrap. */
+        int n = find_best_in_dir(cur_idx, dir, items, kNavZoneDefault, false);
+        if (n < 0 && (dir == kMenuPadLeft || dir == kMenuPadRight)) {
+            n = find_extreme_in_zone(cur_idx, dir, kNavZoneDefault, items, false);
+        }
+        return n;
+    }
+
     void select_index(int idx, const std::vector<MenuFocusItem>& items)
     {
         if (items.empty()) {
             focus_idx_ = -1;
             has_target_ = false;
+            has_zone_target_ = false;
             return;
         }
-        focus_idx_      = std::clamp(idx, 0, static_cast<int>(items.size()) - 1);
-        has_target_     = true;
-        focused_action_ = items[static_cast<size_t>(focus_idx_)].action;
-        focused_param_  = items[static_cast<size_t>(focus_idx_)].param;
+        focus_idx_       = std::clamp(idx, 0, static_cast<int>(items.size()) - 1);
+        has_target_      = true;
+        has_zone_target_ = true;
+        focused_action_  = items[static_cast<size_t>(focus_idx_)].action;
+        focused_param_   = items[static_cast<size_t>(focus_idx_)].param;
+        focused_zone_    = items[static_cast<size_t>(focus_idx_)].zone;
     }
 
-    int  focus_idx_        = 0;
-    bool has_target_       = false;
-    int  focused_action_   = 0;
-    int  focused_param_    = 0;
-    bool pad_focus_active_ = false;
+    int     focus_idx_        = 0;
+    bool    has_target_       = false;
+    bool    has_zone_target_  = false;
+    int     focused_action_   = 0;
+    int     focused_param_    = 0;
+    uint8_t focused_zone_     = kNavZoneDefault;
+    bool    pad_focus_active_ = false;
 };
 
 } // namespace acv

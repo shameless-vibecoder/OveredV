@@ -251,6 +251,8 @@ bool            input_query_window_size(void* hwnd, unsigned* out_w, unsigned* o
 bool            input_poll_stick_chord_toggle();
 /* Enable/disable pre-boot SDL2 game controller polling (before cellPadInit runs on Linux). */
 void            input_set_preboot_gamepad_active(bool active);
+/* Returns true if at least one physical gamepad is currently attached/connected. */
+bool            input_has_connected_gamepad(bool is_preboot);
 /* Poll physical gamepads (SDL2 on Linux/Deck; XInput + Sony HID on Windows) into MenuPadBits. */
 uint32_t        input_poll_menu_gamepad_raw(bool is_preboot);
 /* Monotonic host microsecond clock for menu input repeaters. */

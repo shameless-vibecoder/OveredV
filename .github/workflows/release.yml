@@ -404,7 +404,7 @@ jobs:
             4. Click "LAUNCH OVEREDV". Every launch after that opens the game directly.
 
           TIPS:
-            - Press F1 in-game to change resolution (720p-4K), AA, upscaling, and controls.
+            - Press ESC (or click both sticks L3+R3 on controller / F1) in-game to change resolution (720p-4K), AA, upscaling, and controls.
             - To re-open the Setup Wizard later, run: OveredV.exe --setup
             - For portable saves/data beside the exe, create an empty "portable.txt" here.
             - Game log (if needed for troubleshooting): %LOCALAPPDATA%\OveredV\overedv.log
@@ -457,6 +457,10 @@ jobs:
     if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           name: release-linux
@@ -474,28 +478,16 @@ jobs:
           IS_PRE: ${{ github.event_name == 'push' && 'true' || inputs.prerelease }}
         run: |
           set -euo pipefail
+          python3 -B scripts/extract_release_notes.py \
+            --tag "$REL_TAG" \
+            --changelog CHANGELOG.md \
+            --repo . \
+            --out dist/release_notes.md
+          cat dist/release_notes.md
+
           cd dist
           sha256sum OveredV-x86_64.AppImage OveredV-win64.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
-
-          cat > release_notes.md <<'NOTES'
-          ## OveredV — Armored Core V Static Recompilation (Alpha)
-
-          Play **Armored Core V** (`BLUS30516` US v01.03) natively on Linux and Windows — **no Python, compiler, or terminal setup required.**
-
-          ### Downloads
-          - **Linux (x86-64, Ubuntu 22.04+ / Steam Deck / Fedora / Arch / Bazzite):** Download **`OveredV-x86_64.AppImage`**, mark executable (`chmod +x` or right-click -> Properties -> Executable), and double-click it.
-          - **Windows 10 / 11 (x64, DirectX 12):** Download **`OveredV-win64.zip`**, extract it, and double-click **`OveredV.exe`**.
-
-          ### First-Time Setup
-          1. Launch OveredV — the built-in graphical **Setup Wizard** opens automatically.
-          2. Point it at your own legally dumped PS3 copy of **Armored Core V (`BLUS30516`)**, **Update `01.03`**, and **PS3 firmware** (auto-detected automatically if you already have RPCS3 installed).
-          3. Click **Start Setup & Build** — OveredV downloads portable build tools automatically if needed, compiles your local game module, and launches straight into the game.
-          4. Every launch after that skips setup and boots straight into Armored Core V (pass `--setup` anytime to re-open the wizard).
-
-          ### Clean-Room Notice
-          These release binaries contain **zero copyrighted game files, game code, encryption keys, or Sony PS3 firmware**.
-          NOTES
 
           # Verify an existing tag points at the exact built commit ($GITHUB_SHA)
           if tag_obj=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$REL_TAG" 2>/dev/null); then
