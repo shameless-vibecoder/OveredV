@@ -35,19 +35,44 @@ namespace acv {
 
 namespace {
 
+#ifdef _WIN32
+std::wstring utf8_to_wide_cfg(const std::string& s)
+{
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::string wide_to_utf8_cfg(const std::wstring& w)
+{
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+#endif
+
 std::string path_to_u8(const fs::path& p)
 {
-    try {
-        const auto u8 = p.u8string();
-        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
-    } catch (...) {
-        return {};
-    }
+#ifdef _WIN32
+    return wide_to_utf8_cfg(p.native());
+#else
+    return p.native();
+#endif
 }
 
 fs::path u8_to_path(const std::string& s)
 {
-    return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+#ifdef _WIN32
+    return fs::path(utf8_to_wide_cfg(s));
+#else
+    return fs::path(s);
+#endif
 }
 
 bool is_ascii_alpha(unsigned char c)
@@ -59,18 +84,6 @@ bool is_ascii_alnum(unsigned char c)
 {
     return is_ascii_alpha(c) || (c >= '0' && c <= '9');
 }
-
-#ifdef _WIN32
-std::wstring utf8_to_wide_cfg(const std::string& s)
-{
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-#endif
 
 std::string to_lower_ascii(const std::string& s)
 {

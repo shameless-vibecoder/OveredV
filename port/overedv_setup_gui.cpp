@@ -1643,7 +1643,7 @@ struct SetupApp {
 
 #ifdef _WIN32
         auto win_sys32_tool = [&](const char* exe_name) -> std::string {
-            std::string sr = get_env_str("SystemRoot");
+            std::string sr = env_u8("SystemRoot");
             if (sr.empty()) sr = "C:\\Windows";
             fs::path p = fs::path(utf8_to_wide(sr)) / "System32" / exe_name;
             std::error_code tec;
