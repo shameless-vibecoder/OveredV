@@ -204,23 +204,23 @@ void init_default_servers(LauncherConfig& cfg)
         NetMode::Offline,
         "",
         0,
-        "Single-player, local saves only (60 FPS SP test allowed)",
+        "Zero network traffic · Local saves (60 FPS SP OK)",
         true
     });
     cfg.servers.push_back({
-        "OVERED (OveredV RPCN)",
+        "OVERED (Account · Ranked)",
         NetMode::Overed,
         "v.overed.link",
         31313,
-        "v.overed.link:31313 | Accounts, Ranked, Friends & RPCS3 Crossplay",
+        "Accounts · Ranked · Friends · RPCS3 Crossplay",
         true
     });
     cfg.servers.push_back({
-        "UNRANKED (No-Account Relay)",
+        "UNRANKED (No Account · Relay)",
         NetMode::Unranked,
         "v.overed.link",
         36100,
-        "v.overed.link:36100 | Instant Free Battle, IP Privacy (no ranked)",
+        "Instant Free Battle · IP-private forced relay",
         true
     });
     cfg.servers.push_back({
@@ -228,7 +228,7 @@ void init_default_servers(LauncherConfig& cfg)
         NetMode::Local,
         cfg.local_server_host,
         cfg.local_server_port,
-        "Local testing or LAN server (PSNR or RPCN)",
+        "Local testing or LAN server (RPCN or PSNR)",
         true
     });
     cfg.servers.push_back({
@@ -236,7 +236,7 @@ void init_default_servers(LauncherConfig& cfg)
         NetMode::Custom,
         cfg.custom_server_host,
         cfg.custom_server_port,
-        "Connect to any custom RPCN or PSNR server",
+        "Any custom self-hosted RPCN or PSNR server",
         true
     });
 }
@@ -406,6 +406,8 @@ void load_rpcn_account_file(LauncherConfig& cfg)
             if (val.empty() || validate_rpcn_token(val)) cfg.rpcn_token = val;
         } else if (key == "rpcn_cred_host") {
             if (!val.empty() && validate_server_host(val)) cfg.rpcn_cred_host = val;
+        } else if (key == "rpcn_verified") {
+            cfg.rpcn_verified = (val == "1" || val == "true" || val == "yes");
         }
     }
 }
@@ -428,6 +430,7 @@ bool save_rpcn_account_file(const LauncherConfig& cfg, std::string* err)
     oss << "rpcn_email=" << cfg.rpcn_email << "\n";
     oss << "rpcn_token=" << cfg.rpcn_token << "\n";
     oss << "rpcn_cred_host=" << (cfg.rpcn_cred_host.empty() ? "v.overed.link" : cfg.rpcn_cred_host) << "\n";
+    oss << "rpcn_verified=" << (cfg.rpcn_verified ? "1" : "0") << "\n";
     return write_file_atomic(cfg.rpcn_ini_path, oss.str(), err, /*private_file=*/true);
 }
 

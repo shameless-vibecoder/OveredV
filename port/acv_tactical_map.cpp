@@ -172,7 +172,8 @@ class Json {
             std::string key;
             if (!string(key) || !take(':')) return false;
             unsigned bit = key == "region" ? 1 : key == "lat" ? 2 : key == "lon" ? 4 :
-                key == "pilots" ? 8 : key == "open_rooms" ? 16 : key == "in_match" ? 32 : 0;
+                key == "pilots" ? 8 : key == "open_rooms" ? 16 : key == "in_match" ? 32 :
+                key == "overed_pilots" ? 64 : key == "unranked_pilots" ? 128 : 0;
             if (!bit || (seen & bit)) return false;
             seen |= bit;
             bool ok = false;
@@ -183,9 +184,11 @@ class Json {
             case 8: ok = count(dot.pilots); break;
             case 16: ok = count(dot.open_rooms); break;
             case 32: ok = count(dot.in_match); break;
+            case 64: ok = count(dot.overed_pilots); break;
+            case 128: ok = count(dot.unranked_pilots); break;
             }
             if (!ok) return false;
-            if (take('}')) return seen == 63;
+            if (take('}')) return (seen & 63u) == 63u;
         } while (take(','));
         return false;
     }
@@ -210,7 +213,8 @@ public:
             std::string key;
             if (!string(key) || !take(':')) return false;
             unsigned bit = key == "updated_unix" ? 1 : key == "total_pilots" ? 2 :
-                key == "open_rooms" ? 4 : key == "in_match" ? 8 : key == "regions" ? 16 : 0;
+                key == "open_rooms" ? 4 : key == "in_match" ? 8 : key == "regions" ? 16 :
+                key == "overed_pilots" ? 32 : key == "unranked_pilots" ? 64 : 0;
             if (!bit || (seen & bit)) return false;
             seen |= bit;
             bool ok = false;
@@ -220,9 +224,11 @@ public:
             case 4: ok = count(out.open_rooms); break;
             case 8: ok = count(out.in_match); break;
             case 16: ok = regions(out.regions); break;
+            case 32: ok = count(out.overed_pilots); break;
+            case 64: ok = count(out.unranked_pilots); break;
             }
             if (!ok) return false;
-            if (take('}')) { whitespace(); return seen == 31 && pos_ == text_.size(); }
+            if (take('}')) { whitespace(); return (seen & 31u) == 31u && pos_ == text_.size(); }
         } while (take(','));
         return false;
     }
@@ -281,7 +287,8 @@ bool fetch(const std::string& url, std::string& body, const std::atomic<bool>& s
     const auto completion = std::make_shared<HttpCompletion>();
     if (!completion->event) return false;
     // Declared after completion, so it closes before the worker's state reference.
-    InternetHandle request(WinHttpOpenRequest(connection.handle, L"GET", L"/api/map", nullptr,
+    const wchar_t* req_path = (url.ends_with("?v=2")) ? L"/api/map?v=2" : L"/api/map";
+    InternetHandle request(WinHttpOpenRequest(connection.handle, L"GET", req_path, nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
         parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
     if (!request.handle) return false;
@@ -550,9 +557,10 @@ void tactical_map_project(float lon, float lat, float x, float y, float w, float
     out_y = axis(y, h, (90.0 - std::clamp(double(lat), -90.0, 90.0)) / 180.0);
 }
 
-void tactical_map_start_fetch(const std::string& host, int port, bool https) {
+void tactical_map_start_fetch(const std::string& host, int port, bool https, bool use_v2) {
     std::string url;
     const bool valid = tactical_map_build_url(host, port, https, url);
+    if (valid && use_v2) url += "?v=2";
     auto& state = client();
     std::lock_guard lock(state.mutex);
     if (!valid) {

@@ -10,6 +10,8 @@ struct MapRegionDot {
     float lat = 0.0f;
     float lon = 0.0f;
     int pilots = 0;
+    int overed_pilots = 0;
+    int unranked_pilots = 0;
     int open_rooms = 0;
     int in_match = 0;
 };
@@ -22,6 +24,8 @@ struct TacticalMapSnapshot {
     bool relay_only = true;
     int64_t updated_unix = 0;
     int total_pilots = 0;
+    int overed_pilots = 0;
+    int unranked_pilots = 0;
     int open_rooms = 0;
     int in_match = 0;
     std::vector<MapRegionDot> regions;
@@ -42,7 +46,7 @@ const MapPolyline* tactical_map_world_outlines(size_t& out_count);
 // One background worker, latest requested URL wins. Never joins on UI calls.
 // Same-URL attempts (including failures) are limited to once per 15 seconds.
 void tactical_map_start_fetch(const std::string& host, int http_port = 36101,
-                             bool use_https = false);
+                             bool use_https = false, bool use_v2 = false);
 // Immediately hides results and invalidates pending/in-flight publication.
 // Does not reset throttling. Worker is stopped and joined at normal exit.
 void tactical_map_clear();

@@ -619,7 +619,7 @@ func TestHTTPMapCoarsePrivacy(t *testing.T) {
 	r := httptest.NewRequest("GET", "/", nil)
 	r.RemoteAddr = "127.0.0.1:12345"
 	handler.ServeHTTP(rec, r)
-	if !bytes.Contains(rec.Body.Bytes(), []byte("LIVE PILOT MAP")) {
+	if !bytes.Contains(rec.Body.Bytes(), []byte("PILOT MAP")) {
 		t.Fatal("embedded UI")
 	}
 	s2 := launch(t, DefaultConfig())

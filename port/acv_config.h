@@ -102,6 +102,7 @@ struct LauncherConfig {
     std::string    rpcn_email;
     std::string    rpcn_token;
     std::string    rpcn_cred_host = "v.overed.link"; // server host these credentials belong to
+    bool           rpcn_verified = false;            // true after sign-in succeeded on rpcn_cred_host
 
     // Display & runtime settings
     int         rsx_scale = 100;         // 100 (720p), 150 (1080p), 200 (1440p), 300 (4K)

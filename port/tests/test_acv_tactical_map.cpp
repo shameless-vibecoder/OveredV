@@ -99,6 +99,13 @@ void parser_tests() {
     reject(replaced(document(dot), "\"open_rooms\":1", "\"open_rooms\":-1"));
     assert(tactical_map_parse_json(replaced(document(""), "1796460000", "9223372036854775807"), out));
     assert(tactical_map_parse_json(replaced(document(""), "\"total_pilots\":7", "\"total_pilots\":2147483647"), out));
+    // Extended v2 unified OVERED + UNRANKED fields are accepted cleanly while preserving strict validation.
+    const std::string v2_doc =
+        R"({"updated_unix":1796460000,"total_pilots":5,"overed_pilots":3,"unranked_pilots":2,"open_rooms":1,"in_match":2,)"
+        R"("regions":[{"region":"JP / Tokyo","lat":36,"lon":140,"pilots":5,"overed_pilots":3,"unranked_pilots":2,"open_rooms":1,"in_match":2}]})";
+    assert(tactical_map_parse_json(v2_doc, out));
+    assert(out.valid && out.total_pilots == 5 && out.overed_pilots == 3 && out.unranked_pilots == 2);
+    assert(out.regions.size() == 1 && out.regions[0].overed_pilots == 3 && out.regions[0].unranked_pilots == 2);
     reject(std::string(128 * 1024 + 1, ' '));
     const auto valid = document(dot);
     for (size_t n = 0; n < valid.size(); ++n) reject(valid.substr(0, n));
