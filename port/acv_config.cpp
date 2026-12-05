@@ -25,6 +25,10 @@
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <sddl.h>
+#if defined(_MSC_VER)
+#  pragma comment(lib, "advapi32.lib")
+#endif
 #endif
 
 extern "C" void ps3_setenv(const char* name, const char* value);
@@ -249,7 +253,41 @@ void sync_custom_server_preset(LauncherConfig& cfg)
     }
 }
 
-bool write_file_atomic(const std::string& target_path, const std::string& data, std::string* err)
+#ifdef _WIN32
+struct WinOwnerOnlySA {
+    SECURITY_ATTRIBUTES sa{};
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    WinOwnerOnlySA() {
+        HANDLE tok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return;
+        DWORD need = 0;
+        GetTokenInformation(tok, TokenUser, nullptr, 0, &need);
+        if (need > 0 && need < 4096) {
+            std::vector<unsigned char> buf(need);
+            if (GetTokenInformation(tok, TokenUser, buf.data(), need, &need)) {
+                auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+                LPWSTR sid_str = nullptr;
+                if (ConvertSidToStringSidW(tu->User.Sid, &sid_str) && sid_str) {
+                    std::wstring sddl = L"D:P(A;;GA;;;" + std::wstring(sid_str) + L")(A;;GA;;;SY)";
+                    LocalFree(sid_str);
+                    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                            sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+                        sa.nLength = sizeof(sa);
+                        sa.lpSecurityDescriptor = sd;
+                        sa.bInheritHandle = FALSE;
+                    }
+                }
+            }
+        }
+        CloseHandle(tok);
+    }
+    ~WinOwnerOnlySA() { if (sd) LocalFree(sd); }
+    LPSECURITY_ATTRIBUTES ptr() { return sd ? &sa : nullptr; }
+};
+#endif
+
+bool write_file_atomic(const std::string& target_path, const std::string& data, std::string* err,
+                       bool private_file = false)
 {
     std::error_code ec;
     fs::path p = u8_to_path(target_path);
@@ -261,6 +299,7 @@ bool write_file_atomic(const std::string& target_path, const std::string& data, 
     std::string tmp_path;
 
 #ifndef _WIN32
+    (void)private_file; /* POSIX always creates atomic temp files with mode 0600 */
     const unsigned long pid = static_cast<unsigned long>(getpid());
     int fd = -1;
     for (int attempt = 0; attempt < 32; attempt++) {
@@ -300,12 +339,14 @@ bool write_file_atomic(const std::string& target_path, const std::string& data, 
     const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
     const std::wstring dst_w = utf8_to_wide_cfg(target_path);
     std::wstring tmp_w;
+    WinOwnerOnlySA owner_sa;
+    LPSECURITY_ATTRIBUTES sa_ptr = private_file ? owner_sa.ptr() : nullptr;
     HANDLE h = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 32; attempt++) {
         uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
         tmp_path = target_path + "." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp";
         tmp_w = utf8_to_wide_cfg(tmp_path);
-        h = CreateFileW(tmp_w.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
+        h = CreateFileW(tmp_w.c_str(), GENERIC_WRITE, 0, sa_ptr, CREATE_NEW,
                         FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         if (GetLastError() != ERROR_FILE_EXISTS) break;
@@ -362,7 +403,9 @@ void load_rpcn_account_file(LauncherConfig& cfg)
         } else if (key == "rpcn_email") {
             if (val.empty() || validate_email_basic(val)) cfg.rpcn_email = val;
         } else if (key == "rpcn_token") {
-            if (val.size() <= 64) cfg.rpcn_token = val;
+            if (val.empty() || validate_rpcn_token(val)) cfg.rpcn_token = val;
+        } else if (key == "rpcn_cred_host") {
+            if (!val.empty() && validate_server_host(val)) cfg.rpcn_cred_host = val;
         }
     }
 }
@@ -384,7 +427,8 @@ bool save_rpcn_account_file(const LauncherConfig& cfg, std::string* err)
     oss << "rpcn_password=" << cfg.rpcn_password << "\n";
     oss << "rpcn_email=" << cfg.rpcn_email << "\n";
     oss << "rpcn_token=" << cfg.rpcn_token << "\n";
-    return write_file_atomic(cfg.rpcn_ini_path, oss.str(), err);
+    oss << "rpcn_cred_host=" << (cfg.rpcn_cred_host.empty() ? "v.overed.link" : cfg.rpcn_cred_host) << "\n";
+    return write_file_atomic(cfg.rpcn_ini_path, oss.str(), err, /*private_file=*/true);
 }
 
 } // namespace
@@ -508,6 +552,37 @@ const char* server_protocol_label(ServerProtocol proto)
     return (proto == ServerProtocol::Rpcn) ? "RPCN (TLS)" : "PSNR (Relay)";
 }
 
+bool validate_rpcn_token(const std::string& tok, std::string* err)
+{
+    if (tok.size() > 64) {
+        if (err) *err = "Token must be at most 64 characters";
+        return false;
+    }
+    for (unsigned char c : tok) {
+        if (c <= 0x20 || c >= 0x7f) {
+            if (err) *err = "Token must contain printable non-whitespace ASCII only";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_local_or_rfc1918_host(const std::string& host)
+{
+    std::string h = to_lower_ascii(trim_ascii(host));
+    if (h == "localhost" || h == "::1" || h == "[::1]") return true;
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    char extra = '\0';
+    if (std::sscanf(h.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) == 4 &&
+        a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+        if (a == 127 || a == 10) return true;
+        if (a == 192 && b == 168) return true;
+        if (a == 172 && b >= 16 && b <= 31) return true;
+        if (a == 169 && b == 254) return true;
+    }
+    return false;
+}
+
 ActiveServerEndpoint active_server_endpoint(const LauncherConfig& cfg)
 {
     ActiveServerEndpoint ep;
@@ -537,7 +612,8 @@ ActiveServerEndpoint active_server_endpoint(const LauncherConfig& cfg)
         ep.port = (cfg.local_server_port >= 1 && cfg.local_server_port <= 65535)
                       ? cfg.local_server_port
                       : (cfg.local_server_proto == ServerProtocol::Rpcn ? 31313 : 36100);
-        ep.insecure_tls = true; /* self-signed certs permitted on local/LAN dev servers */
+        /* Only allow self-signed certs on loopback / RFC1918 LAN addresses. */
+        ep.insecure_tls = is_local_or_rfc1918_host(ep.host);
         break;
     case NetMode::Custom:
         ep.protocol = cfg.custom_server_proto;
@@ -546,7 +622,9 @@ ActiveServerEndpoint active_server_endpoint(const LauncherConfig& cfg)
         ep.port = (cfg.custom_server_port >= 1 && cfg.custom_server_port <= 65535)
                       ? cfg.custom_server_port
                       : (cfg.custom_server_proto == ServerProtocol::Rpcn ? 31313 : 36100);
-        ep.insecure_tls = cfg.custom_insecure_tls;
+        ep.insecure_tls = (to_lower_ascii(ep.host) == "v.overed.link" || to_lower_ascii(ep.host) == "overed.link")
+                              ? false
+                              : cfg.custom_insecure_tls;
         break;
     case NetMode::Offline:
     default:
@@ -744,7 +822,7 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
         if (validate_rpcn_password(e)) cfg.rpcn_password = e;
     }
     if (const char* e = std::getenv("RPCN_TOKEN"); e && *e) {
-        if (std::strlen(e) <= 64) cfg.rpcn_token = e;
+        if (validate_rpcn_token(e)) cfg.rpcn_token = e;
     }
     const char* env_online = std::getenv("PS3_NET_ONLINE");
     const bool explicit_offline = (env_online && std::strcmp(env_online, "0") == 0);
@@ -1315,8 +1393,10 @@ void config_apply_env(const LauncherConfig& cfg)
         ps3_setenv("PSNR_SERVER", "");
         ps3_setenv("RPCN_SERVER", endpoint.c_str());
         ps3_setenv("RPCN_USERNAME", cfg.rpcn_username.c_str());
-        ps3_setenv("RPCN_PASSWORD", cfg.rpcn_password.c_str());
-        ps3_setenv("RPCN_TOKEN", cfg.rpcn_token.c_str());
+        /* Never export plaintext password/token into OS process environ (leaks to child processes).
+         * Callers hand credentials in-memory via np_rpcn_set_credentials(). */
+        ps3_setenv("RPCN_PASSWORD", "");
+        ps3_setenv("RPCN_TOKEN", "");
         ps3_setenv("RPCN_INSECURE_TLS", ep.insecure_tls ? "1" : "0");
         ps3_setenv("PS3_NET_ONLINE", "1");
     } else {

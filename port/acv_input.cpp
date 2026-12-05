@@ -20,8 +20,12 @@
 #    include <fcntl.h>
 #    include <poll.h>
 #    include <signal.h>
+#    include <string_view>
+#    include <sys/syscall.h>
 #    include <sys/wait.h>
 #    include <unistd.h>
+#    include <vector>
+extern char** environ;
 #    if defined(__has_include)
 #      if __has_include(<SDL.h>)
 #        include <SDL.h>
@@ -2415,11 +2419,113 @@ bool on_sdl_window_thread()
     return std::this_thread::get_id() == g_window_thread_id;
 }
 
+std::string resolve_safe_tool(const char* name)
+{
+    static const char* const kDirs[] = {"/usr/bin/", "/usr/local/bin/", "/bin/"};
+    for (const char* d : kDirs) {
+        std::string full = std::string(d) + name;
+        if (access(full.c_str(), X_OK) == 0) return full;
+    }
+    return {};
+}
+
+struct CleanChildEnv {
+    std::vector<std::string> entries;
+    std::vector<char*> ptrs;
+    CleanChildEnv() {
+        const char* marker = std::getenv("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH");
+        const char* orig_ld = std::getenv("OVEREDV_ORIG_LD_LIBRARY_PATH");
+        if (environ) {
+            for (char** e = environ; *e; ++e) {
+                std::string_view sv(*e);
+                if (marker && sv.starts_with("LD_LIBRARY_PATH=")) continue;
+                if (sv.starts_with("RPCN_PASSWORD=") || sv.starts_with("RPCN_TOKEN=")) continue;
+                entries.emplace_back(*e);
+            }
+        }
+        if (marker && std::strcmp(marker, "1") == 0 && orig_ld && *orig_ld) {
+            entries.emplace_back(std::string("LD_LIBRARY_PATH=") + orig_ld);
+        }
+        for (auto& s : entries) ptrs.push_back(s.data());
+        ptrs.push_back(nullptr);
+    }
+};
+
+bool make_private_pipe(int (&fds)[2])
+{
+#ifdef __linux__
+    if (pipe2(fds, O_CLOEXEC) != 0) return false;
+#else
+    if (pipe(fds) != 0) return false;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#endif
+    for (int i = 0; i < 2; ++i) {
+        if (fds[i] <= STDERR_FILENO) {
+            int moved = fcntl(fds[i], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            close(fds[i]);
+            fds[i] = moved;
+        }
+    }
+    if (fds[0] < 0 || fds[1] < 0) {
+        if (fds[0] >= 0) close(fds[0]);
+        if (fds[1] >= 0) close(fds[1]);
+        return false;
+    }
+    return true;
+}
+
+void close_fds_above_stderr()
+{
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, 3u, ~0u, 0u) == 0) return;
+#endif
+    int max_fd = 1024;
+    long sc = sysconf(_SC_OPEN_MAX);
+    if (sc > 3 && sc < 4096) max_fd = static_cast<int>(sc);
+    for (int fd = 3; fd < max_fd; ++fd) close(fd);
+}
+
+bool reap_bounded(pid_t pid, int max_wait_ms, int& out_st)
+{
+    out_st = 0;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_wait_ms);
+    for (;;) {
+        pid_t r = waitpid(pid, &out_st, WNOHANG);
+        if (r == pid) return true;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        usleep(5000);
+    }
+    kill(pid, SIGTERM);
+    auto kill_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+    for (;;) {
+        pid_t r = waitpid(pid, &out_st, WNOHANG);
+        if (r == pid) return false;
+        if (r < 0 && errno != EINTR) return false;
+        if (std::chrono::steady_clock::now() >= kill_dl) break;
+        usleep(5000);
+    }
+    kill(pid, SIGKILL);
+    for (;;) {
+        pid_t r = waitpid(pid, &out_st, 0);
+        if (r == pid || (r < 0 && errno != EINTR)) break;
+    }
+    return false;
+}
+
 bool linux_exec_clipboard_write(const char* const argv[], const char* text, size_t len)
 {
+    std::string tool = resolve_safe_tool(argv[0]);
+    if (tool.empty()) return false;
+    CleanChildEnv env;
+
     if (len > 4096) len = 4096;
     int pfd[2] = {-1, -1};
-    if (pipe(pfd) != 0) return false;
+    if (!make_private_pipe(pfd)) return false;
     /* Write into kernel pipe buffer while both ends are open: never blocks (<=4KB < 64KB) and never SIGPIPEs. */
     size_t off = 0;
     while (off < len) {
@@ -2441,37 +2547,29 @@ bool linux_exec_clipboard_write(const char* const argv[], const char* text, size
     }
     if (pid == 0) {
         dup2(pfd[0], STDIN_FILENO);
-        close(pfd[0]);
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             dup2(devnull, STDOUT_FILENO);
             dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
         }
-        execvp(argv[0], const_cast<char* const*>(argv));
+        close_fds_above_stderr();
+        execve(tool.c_str(), const_cast<char* const*>(argv), env.ptrs.data());
         _exit(127);
     }
     close(pfd[0]);
-    for (int i = 0; i < 30; ++i) {
-        int st = 0;
-        pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid) {
-            return WIFEXITED(st) && WEXITSTATUS(st) == 0;
-        }
-        if (r < 0) return false;
-        usleep(10000);
-    }
-    /* Still running (rare non-daemonizing helper): don't hang the UI thread. */
-    kill(pid, SIGTERM);
-    waitpid(pid, nullptr, 0);
-    return false;
+    int st = 0;
+    return reap_bounded(pid, 300, st) && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
 bool linux_exec_clipboard_read(const char* const argv[], std::string& out)
 {
     out.clear();
+    std::string tool = resolve_safe_tool(argv[0]);
+    if (tool.empty()) return false;
+    CleanChildEnv env;
+
     int pfd[2] = {-1, -1};
-    if (pipe(pfd) != 0) return false;
+    if (!make_private_pipe(pfd)) return false;
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -2480,16 +2578,14 @@ bool linux_exec_clipboard_read(const char* const argv[], std::string& out)
         return false;
     }
     if (pid == 0) {
-        close(pfd[0]);
         dup2(pfd[1], STDOUT_FILENO);
-        close(pfd[1]);
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
             dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
         }
-        execvp(argv[0], const_cast<char* const*>(argv));
+        close_fds_above_stderr();
+        execve(tool.c_str(), const_cast<char* const*>(argv), env.ptrs.data());
         _exit(127);
     }
     close(pfd[1]);
@@ -2502,27 +2598,17 @@ bool linux_exec_clipboard_read(const char* const argv[], std::string& out)
         int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
         struct pollfd fds{pfd[0], POLLIN, 0};
         int pr = poll(&fds, 1, ms > 0 ? ms : 1);
+        if (pr < 0 && errno == EINTR) continue;
         if (pr <= 0) break;
         ssize_t n = read(pfd[0], buf, std::min(sizeof(buf), 4096 - out.size()));
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         out.append(buf, static_cast<size_t>(n));
     }
     close(pfd[0]);
 
     int st = 0;
-    bool reaped = false;
-    for (int i = 0; i < 10; ++i) {
-        pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid) { reaped = true; break; }
-        if (r < 0) { reaped = true; break; }
-        usleep(5000);
-    }
-    if (!reaped) {
-        kill(pid, SIGTERM);
-        waitpid(pid, &st, 0);
-        return false;
-    }
-    return WIFEXITED(st) && WEXITSTATUS(st) == 0 && !out.empty();
+    return reap_bounded(pid, 100, st) && WIFEXITED(st) && WEXITSTATUS(st) == 0 && !out.empty();
 }
 
 } // namespace
@@ -2588,7 +2674,8 @@ std::string input_get_clipboard_text()
     if (on_sdl_window_thread()) {
         char* raw = SDL_GetClipboardText();
         if (raw) {
-            std::string out(raw);
+            size_t n = strnlen(raw, 4096);
+            std::string out(raw, n);
             SDL_free(raw);
             if (!out.empty()) return out;
         }
@@ -2617,10 +2704,14 @@ std::string input_get_clipboard_text()
     if (hdata) {
         const wchar_t* wstr = static_cast<const wchar_t*>(GlobalLock(hdata));
         if (wstr) {
-            int n = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
-            if (n > 1) {
-                out.resize(static_cast<size_t>(n - 1));
-                WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), n, nullptr, nullptr);
+            size_t wlen = wcsnlen(wstr, 4096);
+            if (wlen > 0) {
+                int n = WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(wlen), nullptr, 0, nullptr, nullptr);
+                if (n > 0) {
+                    out.resize(static_cast<size_t>(n));
+                    WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(wlen), out.data(), n, nullptr, nullptr);
+                    if (out.size() > 4096) out.resize(4096);
+                }
             }
             GlobalUnlock(hdata);
         }

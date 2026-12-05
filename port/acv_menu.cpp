@@ -330,7 +330,8 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
         auto should_drop = [&](const std::string& kv) -> bool {
             const size_t eq = kv.find('=');
             const std::string k = (eq == std::string::npos) ? kv : kv.substr(0, eq);
-            if (k == "ACV_SKIP_MENU" || k == "PAD_FILE" || k == "ACV_AUTOPAD") return true;
+            if (k == "ACV_SKIP_MENU" || k == "PAD_FILE" || k == "ACV_AUTOPAD" ||
+                k == "RPCN_PASSWORD" || k == "RPCN_TOKEN") return true;
             if (!default_savedata_dir.empty() &&
                 (k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT")) return true;
             if (clear_launcher_pad_keys && (k == "PAD_KEYS" || k == "ACV_LAUNCHER_PAD_KEYS")) return true;
@@ -616,10 +617,66 @@ size_t modal_max_len_locked(ModalKind mk)
     return 32;
 }
 
+struct ScopedMutexUnlock {
+    std::mutex& m;
+    explicit ScopedMutexUnlock(std::mutex& mu) : m(mu) { m.unlock(); }
+    ~ScopedMutexUnlock() { m.lock(); }
+};
+
+void scrub_string(std::string& s)
+{
+    if (!s.empty()) {
+        volatile char* p = s.data();
+        for (size_t i = 0; i < s.size(); ++i) p[i] = '\0';
+        s.clear();
+    }
+}
+
+void close_modal_locked()
+{
+    g_menu.modal = ModalKind::None;
+    scrub_string(g_menu.modal_input);
+    g_menu.modal_err.clear();
+}
+
+void apply_runtime_env_and_creds_locked(const acv::LauncherConfig& cfg)
+{
+    acv::config_apply_env(cfg);
+    const auto ep = acv::active_server_endpoint(cfg);
+    if (ep.mode != acv::NetMode::Offline && ep.protocol == acv::ServerProtocol::Rpcn) {
+        /* Scope credentials to the host they were saved for so switching from OVERED
+         * to an untrusted CUSTOM/LOCAL server never leaks the player's OVERED password. */
+        auto eq_ci_str = [](const std::string& a, const std::string& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                char ca = a[i], cb = b[i];
+                if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+                if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+                if (ca != cb) return false;
+            }
+            return true;
+        };
+        const std::string scope = cfg.rpcn_cred_host.empty() ? std::string("v.overed.link") : cfg.rpcn_cred_host;
+        if (eq_ci_str(ep.host, scope)) {
+            np_rpcn_set_credentials(cfg.rpcn_username.c_str(), cfg.rpcn_password.c_str(), cfg.rpcn_token.c_str());
+        } else {
+            np_rpcn_set_credentials("", "", "");
+        }
+    } else {
+        np_rpcn_set_credentials("", "", "");
+    }
+}
+
 void paste_clipboard_into_modal_locked()
 {
-    if (g_menu.modal == ModalKind::None || g_menu.modal == ModalKind::DeleteConfirm) return;
-    std::string clip = acv::input_get_clipboard_text();
+    const ModalKind mk = g_menu.modal;
+    if (mk == ModalKind::None || mk == ModalKind::DeleteConfirm) return;
+    std::string clip;
+    {
+        ScopedMutexUnlock unlock(g_menu.mtx);
+        clip = acv::input_get_clipboard_text();
+    }
+    if (g_menu.modal != mk) return;
     if (clip.empty()) {
         g_menu.modal_err = "Clipboard is empty";
         return;
@@ -645,6 +702,7 @@ void paste_clipboard_into_modal_locked()
         g_menu.modal_input.push_back(static_cast<char>(ch));
         added++;
     }
+    scrub_string(clip);
     if (added > 0) {
         g_menu.modal_err.clear();
     } else if (g_menu.modal_input.size() >= max_len) {
@@ -657,18 +715,32 @@ void paste_clipboard_into_modal_locked()
 void paste_clipboard_into_osk_locked()
 {
     if (!g_menu.osk.active) return;
-    std::string clip = acv::input_get_clipboard_text();
-    if (clip.empty()) return;
+    const uint64_t gen = g_menu.osk.generation;
+    std::string clip;
+    {
+        ScopedMutexUnlock unlock(g_menu.mtx);
+        clip = acv::input_get_clipboard_text();
+    }
+    if (!g_menu.osk.active || g_menu.osk.generation != gen || clip.empty()) return;
     const unsigned char* s = reinterpret_cast<const unsigned char*>(clip.data());
     const unsigned char* end = s + clip.size();
     while (s < end) {
         unsigned c = *s++;
         if (c == '\r' || c == '\n') break;
-        if (c < 0x20) continue;
-        if (c >= 0x80) {
-            int more = (c >= 0xF0) ? 3 : (c >= 0xE0) ? 2 : (c >= 0xC0) ? 1 : 0;
-            c &= (more == 3) ? 0x07u : (more == 2) ? 0x0Fu : (more == 1) ? 0x1Fu : 0x7Fu;
-            while (more-- > 0 && s < end && (*s & 0xC0) == 0x80) c = (c << 6) | (*s++ & 0x3Fu);
+        if (c < 0x20 || c == 0x7Fu) continue;
+        if (c >= 0x80u) {
+            /* Skip invalid/lone UTF-8 continuation bytes (0x80..0xBF) or invalid lead bytes. */
+            if (c < 0xC2u || c > 0xF4u) continue;
+            int more = (c >= 0xF0u) ? 3 : (c >= 0xE0u) ? 2 : 1;
+            if (end - s < more) break;
+            c &= (more == 3) ? 0x07u : (more == 2) ? 0x0Fu : 0x1Fu;
+            bool valid = true;
+            for (int k = 0; k < more; ++k) {
+                if ((s[k] & 0xC0u) != 0x80u) { valid = false; break; }
+                c = (c << 6) | (s[k] & 0x3Fu);
+            }
+            if (!valid || c < 0x80u || c > 0x10FFFFu || (c >= 0xD800u && c <= 0xDFFFu)) continue;
+            s += more;
         }
         g_menu.osk.on_char(static_cast<uint32_t>(c));
     }
@@ -779,6 +851,8 @@ void commit_modal_locked()
     case ModalKind::EditRpcnUser:
         if (g_menu.modal_input.empty() || acv::validate_online_id(g_menu.modal_input, &err)) {
             g_menu.cfg.rpcn_username = g_menu.modal_input;
+            const auto ep = acv::active_server_endpoint(g_menu.cfg);
+            if (!ep.host.empty()) g_menu.cfg.rpcn_cred_host = ep.host;
             if (!g_menu.cfg.rpcn_username.empty()) {
                 acv::social_set_self_online_id(g_menu.cfg.rpcn_username);
             }
@@ -789,8 +863,7 @@ void commit_modal_locked()
             set_status_locked(g_menu.cfg.rpcn_username.empty()
                                   ? "Cleared RPCN username"
                                   : ("RPCN username set to '" + g_menu.cfg.rpcn_username + "'"));
-            g_menu.modal = ModalKind::None;
-            g_menu.modal_err.clear();
+            close_modal_locked();
         } else {
             g_menu.modal_err = err;
         }
@@ -798,6 +871,8 @@ void commit_modal_locked()
     case ModalKind::EditRpcnPass:
         if (g_menu.modal_input.empty() || acv::validate_rpcn_password(g_menu.modal_input, &err)) {
             g_menu.cfg.rpcn_password = g_menu.modal_input;
+            const auto ep = acv::active_server_endpoint(g_menu.cfg);
+            if (!ep.host.empty()) g_menu.cfg.rpcn_cred_host = ep.host;
             g_menu.rpcn_auth_ok = false;
             g_menu.rpcn_auth_err = false;
             g_menu.rpcn_auth_msg.clear();
@@ -805,8 +880,7 @@ void commit_modal_locked()
             set_status_locked(g_menu.cfg.rpcn_password.empty()
                                   ? "Cleared RPCN password"
                                   : "RPCN password saved privately to rpcn_account.ini");
-            g_menu.modal = ModalKind::None;
-            g_menu.modal_err.clear();
+            close_modal_locked();
         } else {
             g_menu.modal_err = err;
         }
@@ -818,23 +892,23 @@ void commit_modal_locked()
             set_status_locked(g_menu.cfg.rpcn_email.empty()
                                   ? "Cleared RPCN account email"
                                   : "Account email saved privately to rpcn_account.ini");
-            g_menu.modal = ModalKind::None;
-            g_menu.modal_err.clear();
+            close_modal_locked();
         } else {
             g_menu.modal_err = err;
         }
         break;
     case ModalKind::EditRpcnToken:
-        if (g_menu.modal_input.size() <= 64) {
+        if (g_menu.modal_input.empty() || acv::validate_rpcn_token(g_menu.modal_input, &err)) {
             g_menu.cfg.rpcn_token = g_menu.modal_input;
+            const auto ep = acv::active_server_endpoint(g_menu.cfg);
+            if (!ep.host.empty()) g_menu.cfg.rpcn_cred_host = ep.host;
             save_config_locked();
             set_status_locked(g_menu.cfg.rpcn_token.empty()
                                   ? "Cleared optional RPCN token"
                                   : "RPCN token saved privately to rpcn_account.ini");
-            g_menu.modal = ModalKind::None;
-            g_menu.modal_err.clear();
+            close_modal_locked();
         } else {
-            g_menu.modal_err = "Token must be at most 64 characters";
+            g_menu.modal_err = err;
         }
         break;
     case ModalKind::AddFriend: {
@@ -1523,12 +1597,11 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         paste_clipboard_into_modal_locked();
         break;
     case ACT_MODAL_CLEAR:
-        g_menu.modal_input.clear();
+        scrub_string(g_menu.modal_input);
         g_menu.modal_err.clear();
         break;
     case ACT_MODAL_CANCEL:
-        g_menu.modal = ModalKind::None;
-        g_menu.modal_err.clear();
+        close_modal_locked();
         break;
     case ACT_INGAME_RESUME:
         if (resume_req) *resume_req = true;
@@ -1648,7 +1721,12 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         std::string txt = acv::social_format_room_share_text(
             snap.room, snap.self_online_id.empty() ? effective_pilot_name(g_menu.cfg) : snap.self_online_id,
             host, port);
-        if (acv::input_set_clipboard_text(txt.c_str())) {
+        bool copied = false;
+        {
+            ScopedMutexUnlock unlock(g_menu.mtx);
+            copied = acv::input_set_clipboard_text(txt.c_str());
+        }
+        if (copied) {
             set_status_locked("Copied room info to clipboard: " + txt);
         } else {
             set_status_locked(txt);
@@ -2110,7 +2188,9 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 if (is_paste_key) {
                     paste_clipboard_into_osk_locked();
                 } else if (is_copy_key) {
-                    acv::input_set_clipboard_text(g_menu.osk.display_text_ascii().c_str());
+                    std::string text = g_menu.osk.display_text_ascii();
+                    ScopedMutexUnlock unlock(g_menu.mtx);
+                    acv::input_set_clipboard_text(text.c_str());
                 } else if (wp == kVkEscape && !(lp & (1LL << 30)) && g_menu.osk.active) {
                     osk_finish_req = -1;
                     osk_finish_gen = g_menu.osk.generation;
@@ -2126,8 +2206,11 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 if (is_paste_key && g_menu.modal != ModalKind::DeleteConfirm) {
                     paste_clipboard_into_modal_locked();
                 } else if (is_copy_key && g_menu.modal != ModalKind::DeleteConfirm &&
-                           g_menu.modal != ModalKind::EditRpcnPass) {
-                    acv::input_set_clipboard_text(g_menu.modal_input.c_str());
+                           g_menu.modal != ModalKind::EditRpcnPass &&
+                           g_menu.modal != ModalKind::EditRpcnToken) {
+                    std::string text = g_menu.modal_input;
+                    ScopedMutexUnlock unlock(g_menu.mtx);
+                    acv::input_set_clipboard_text(text.c_str());
                 } else if (wp == kVkEscape) {
                     execute_action_locked(ACT_MODAL_CANCEL, 0);
                     clear_nav_targets_locked(g_menu.nav.pad_focus_active());
@@ -3371,7 +3454,7 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.text(mx + 28, my + 70, 0.90f, kColTextDim, "Type or Ctrl+V Paste  |  Del: Clear  |  Enter: Confirm  |  Esc: Cancel", mw - 56.0f);
         d.rect(mx + 28, my + 100, mw - 56, 46, kColInsetBg);
         d.border(mx + 28, my + 100, mw - 56, 46, 1.5f, kColCyan);
-        std::string disp = (g_menu.modal == ModalKind::EditRpcnPass)
+        std::string disp = (g_menu.modal == ModalKind::EditRpcnPass || g_menu.modal == ModalKind::EditRpcnToken)
                                ? (std::string(g_menu.modal_input.size(), '*') + "_")
                                : (g_menu.modal_input + "_");
         d.text(mx + 42, my + 115, 1.0f, kColText, disp.c_str(), mw - 84.0f);
@@ -4197,7 +4280,7 @@ extern "C" void acv_launcher_options_init(void)
         acv::social_init(gamedata_dir, g_menu.cfg.online_id);
     }
     /* Apply persisted env BEFORE ppu_sysprx_register() selects host/offline socket handlers. */
-    acv::config_apply_env(g_menu.cfg);
+    apply_runtime_env_and_creds_locked(g_menu.cfg);
     acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, is_online_60fps_locked(g_menu.cfg));
     acv::welcome_set_skip_boot_nags(g_menu.cfg.skip_boot_nags);
     acv::visual_clarity_set_modes(
@@ -4261,7 +4344,7 @@ extern "C" void acv_launcher_prework(void)
         }
         /* Headless / non-D3D12 fallback: just apply persisted env and boot. */
         std::lock_guard<std::mutex> lk(g_menu.mtx);
-        acv::config_apply_env(g_menu.cfg);
+        apply_runtime_env_and_creds_locked(g_menu.cfg);
         return;
     }
 
@@ -4282,7 +4365,7 @@ extern "C" void acv_launcher_prework(void)
             std::lock_guard<std::mutex> lk(g_menu.mtx);
             g_menu.mode = Mode::InGameHidden;
             g_menu.visible_fast.store(0, std::memory_order_release);
-            acv::config_apply_env(g_menu.cfg);
+            apply_runtime_env_and_creds_locked(g_menu.cfg);
             acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, is_online_60fps_locked(g_menu.cfg));
             acv::input_apply_config(g_menu.cfg);
             acv::input_set_overlay_visible(false, nullptr);
@@ -4331,7 +4414,7 @@ extern "C" void acv_launcher_prework(void)
                                (ep_now.protocol != g_menu.boot_server_proto);
             restart_savedata_dir = g_menu.cfg.default_savedata_dir;
             restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
-            acv::config_apply_env(g_menu.cfg);
+            apply_runtime_env_and_creds_locked(g_menu.cfg);
             acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, is_online_60fps_locked(g_menu.cfg));
             acv::input_apply_config(g_menu.cfg);
             g_menu.mode = Mode::InGameHidden;

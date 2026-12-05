@@ -96,11 +96,12 @@ struct LauncherConfig {
     std::string    online_id = "PS3Player";
 
     // Private RPCN account credentials (persisted separately in chmod-0600 rpcn_account.ini,
-    // NEVER written to acv_launcher.ini or logged).
+    // NEVER written to acv_launcher.ini, logged, or exported via OS process environment).
     std::string    rpcn_username;
     std::string    rpcn_password;
     std::string    rpcn_email;
     std::string    rpcn_token;
+    std::string    rpcn_cred_host = "v.overed.link"; // server host these credentials belong to
 
     // Display & runtime settings
     int         rsx_scale = 100;         // 100 (720p), 150 (1080p), 200 (1440p), 300 (4K)
@@ -151,6 +152,12 @@ bool validate_online_id(const std::string& id, std::string* err = nullptr);
 
 // Strict validation for RPCN password: 4..64 printable ASCII chars (no CR/LF/NUL/control chars).
 bool validate_rpcn_password(const std::string& pass, std::string* err = nullptr);
+
+// Strict validation for RPCN token: <=64 printable non-whitespace ASCII chars (no CR/LF/NUL).
+bool validate_rpcn_token(const std::string& tok, std::string* err = nullptr);
+
+// True only for loopback / RFC1918 LAN literal addresses or "localhost".
+bool is_local_or_rfc1918_host(const std::string& host);
 
 // Basic syntax check for email address (used for RPCN verification & password recovery).
 bool validate_email_basic(const std::string& email, std::string* err = nullptr);

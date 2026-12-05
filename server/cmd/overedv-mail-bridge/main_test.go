@@ -114,4 +114,24 @@ func TestSMTPAuthAndResendDelivery(t *testing.T) {
 	if !ok || u != "rpcn" || p != "local-secret-42" {
 		t.Fatalf("parseAuthPlain failed: %v %q %q", ok, u, p)
 	}
+
+	// Verify bare LF SMTP smuggling is rejected and bad addresses are rejected
+	if extractAddr("<a@b.com,c@d.com>") != "" || extractAddr("a@b.com\r\n") != "" {
+		t.Fatal("extractAddr accepted malformed recipient")
+	}
+	if extractAddr("<pilot@example.com>") != "pilot@example.com" {
+		t.Fatal("extractAddr rejected valid recipient")
+	}
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	buf := make([]byte, 256)
+	_, _ = c.Read(buf) // banner
+	_, _ = c.Write([]byte("EHLO localhost\n")) // bare LF (no CR) must be rejected
+	n, _ := c.Read(buf)
+	if !strings.HasPrefix(string(buf[:n]), "500") {
+		t.Fatalf("expected 500 on bare LF, got %q", string(buf[:n]))
+	}
 }

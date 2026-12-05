@@ -23,9 +23,11 @@ type Config struct {
 	GeoIPCSV            string
 	WebDir              string
 	RPCNStatsURL        string
+	RPCNPeersURL        string
 	RPCNAddr            string
 	RPCNTLSName         string
 	RPCNInsecureTLS     bool
+	TrustedProxyCIDRs   string
 	TLSConfig           *tls.Config
 	IdleTimeout         time.Duration
 	MaxConnections      int
@@ -94,11 +96,17 @@ type Server struct {
 	geo            []geoBlock
 	geoLocs        []location
 	geoDisjoint    bool
-	rpcnMu         sync.Mutex
-	rpcnCached     *rpcnStats
-	rpcnCachedAt   time.Time
-	rpcnWeb        *rpcnWebStore
-	nextUser       uint32
+	rpcnMu          sync.Mutex
+	rpcnCached      *rpcnStats
+	rpcnCachedAt    time.Time
+	rpcnPeersCached []net.IP
+	rpcnPeersAt     time.Time
+	rpcnWeb         *rpcnWebStore
+	trustedProxies  []*net.IPNet
+	httpMu          sync.Mutex
+	httpLimits      map[[32]byte]*bucket
+	lastHTTPSweep   time.Time
+	nextUser        uint32
 	nextRoom       uint64
 	nextStream     uint32
 	start          time.Time
@@ -124,7 +132,8 @@ func New(cfg Config) (*Server, error) {
 	if cfg.UDPPacketsPerSecond <= 0 {
 		cfg.UDPPacketsPerSecond = 1200
 	}
-	s := &Server{cfg: cfg, users: make(map[uint32]*client), rooms: make(map[uint64]*room), scores: make(map[string]*board), streams: make(map[uint32]*stream), sockets: make(map[net.Conn]bool), limits: make(map[[32]byte]*bucket), rpcnWeb: newRPCNWebStore(), start: time.Now()}
+	s := &Server{cfg: cfg, users: make(map[uint32]*client), rooms: make(map[uint64]*room), scores: make(map[string]*board), streams: make(map[uint32]*stream), sockets: make(map[net.Conn]bool), limits: make(map[[32]byte]*bucket), httpLimits: make(map[[32]byte]*bucket), rpcnWeb: newRPCNWebStore(), start: time.Now()}
+	s.trustedProxies = parseTrustedProxies(cfg.TrustedProxyCIDRs)
 	if _, err := rand.Read(s.salt[:]); err != nil {
 		return nil, err
 	}
@@ -314,7 +323,7 @@ func (s *Server) serve(raw net.Conn, k [32]byte) {
 		return
 	}
 	if t == StreamConnect || t == StreamAccept {
-		s.streamLeg(c, t, req, p)
+		s.streamLeg(c, k, t, req, p)
 		return
 	}
 	if s.cfg.TLSConfig != nil && !secure {

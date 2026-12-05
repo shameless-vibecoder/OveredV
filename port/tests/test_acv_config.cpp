@@ -662,8 +662,9 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         assert(g_set_env["PS3_NET_ONLINE"] == "1");
         assert(g_set_env["RPCN_SERVER"] == "v.overed.link:31313");
         assert(g_set_env["RPCN_USERNAME"] == "EnkiduV");
-        assert(g_set_env["RPCN_PASSWORD"] == "My Secret Pass! 99");
-        assert(g_set_env["RPCN_TOKEN"] == "tok_abc123");
+        /* Secrets must NEVER be exported into OS process environ (in-memory C setter only). */
+        assert(g_set_env["RPCN_PASSWORD"] == "");
+        assert(g_set_env["RPCN_TOKEN"] == "");
         assert(g_set_env["RPCN_INSECURE_TLS"] == "0");
         assert(g_set_env["PSNR_SERVER"] == "");
         assert(g_set_env["PS3_NP_ONLINE_ID"] == "EnkiduV");
@@ -678,13 +679,20 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         assert(g_set_env["RPCN_PASSWORD"] == "");
         assert(g_set_env["ACV_SP_60FPS"] == "0");
 
-        /* LOCAL with RPCN enables insecure_tls=1 for self-signed dev servers */
+        /* LOCAL with RPCN enables insecure_tls=1 ONLY for loopback/RFC1918 hosts */
         cfg.active_server_idx = static_cast<int>(acv::NetMode::Local);
         cfg.local_server_proto = acv::ServerProtocol::Rpcn;
+        cfg.local_server_host = "127.0.0.1";
         cfg.local_server_port = 31313;
         acv::config_apply_env(cfg);
         assert(g_set_env["RPCN_SERVER"] == "127.0.0.1:31313");
         assert(g_set_env["RPCN_INSECURE_TLS"] == "1");
+
+        /* Editing LOCAL host to a public domain must NOT disable TLS verification */
+        cfg.local_server_host = "v.overed.link";
+        assert(!acv::active_server_endpoint(cfg).insecure_tls);
+        assert(!acv::validate_rpcn_token("bad\ntoken"));
+        assert(acv::validate_rpcn_token("valid_tok-123"));
     }
 
     /* 3. Pre-v0.2 INI migration (active_server_idx=1 without net_mode) */

@@ -349,7 +349,9 @@ struct HostEnvironment {
         const char* marker = std::getenv("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH");
         const char* original = std::getenv("OVEREDV_ORIG_LD_LIBRARY_PATH");
         for (char** e = environ; *e; ++e) {
-            if (marker && std::string_view(*e).starts_with("LD_LIBRARY_PATH=")) continue;
+            std::string_view sv(*e);
+            if (marker && sv.starts_with("LD_LIBRARY_PATH=")) continue;
+            if (sv.starts_with("RPCN_PASSWORD=") || sv.starts_with("RPCN_TOKEN=")) continue;
             entries.emplace_back(*e);
         }
         if (marker && std::strcmp(marker, "1") == 0 && original && *original)

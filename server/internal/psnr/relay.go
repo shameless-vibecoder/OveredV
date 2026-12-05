@@ -3,6 +3,8 @@ package psnr
 
 import (
 	"bytes"
+	"crypto/subtle"
+	"encoding/binary"
 	"io"
 	"net"
 	"time"
@@ -63,7 +65,7 @@ func (s *Server) udpLoop() {
 		s.mu.Unlock()
 	}
 }
-func (s *Server) streamLeg(c net.Conn, t byte, req uint32, p []byte) {
+func (s *Server) streamLeg(c net.Conn, k [32]byte, t byte, req uint32, p []byte) {
 	fail := func(n uint32) { writeAll(c, frame(Error, req, code(n))) }
 	if (t == StreamConnect && len(p) != 14) || (t == StreamAccept && len(p) != 12) {
 		fail(EBadRequest)
@@ -71,7 +73,13 @@ func (s *Server) streamLeg(c net.Conn, t byte, req uint32, p []byte) {
 	}
 	s.mu.Lock()
 	user := s.users[u32(p)]
-	if user == nil || user.token != u32(p[4:]) {
+	var wantTok [4]byte
+	if user != nil {
+		binary.BigEndian.PutUint32(wantTok[:], user.token)
+	}
+	tokMatch := user != nil && subtle.ConstantTimeCompare(wantTok[:], p[4:8]) == 1
+	ipMatch := user != nil && subtle.ConstantTimeCompare(user.key[:], k[:]) == 1
+	if !tokMatch || !ipMatch {
 		s.mu.Unlock()
 		fail(ENoHello)
 		return

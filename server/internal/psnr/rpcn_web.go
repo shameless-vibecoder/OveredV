@@ -3,6 +3,7 @@ package psnr
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
@@ -12,28 +13,32 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	rpcnHeaderSize      = 15
-	rpcnProtoVersion    = 34
-	rpcnPktRequest      = 0
-	rpcnPktReply        = 1
-	rpcnPktServerInfo   = 3
-	rpcnCmdLogin        = 0
-	rpcnCmdTerminate    = 1
-	rpcnCmdCreate       = 2
-	rpcnCmdDelete       = 3
-	rpcnCmdSendToken    = 4
-	rpcnCmdSendReset    = 5
-	rpcnCmdResetPass    = 6
-	rpcnMaxPacketBytes  = 512 * 1024
-	rpcnSessionCookie   = "overedv_session"
-	rpcnSessionTTL      = 24 * time.Hour
-	rpcnMaxWebSessions  = 4096
+	rpcnHeaderSize       = 15
+	rpcnProtoVersion     = 34
+	rpcnPktRequest       = 0
+	rpcnPktReply         = 1
+	rpcnPktServerInfo    = 3
+	rpcnCmdLogin         = 0
+	rpcnCmdTerminate     = 1
+	rpcnCmdCreate        = 2
+	rpcnCmdDelete        = 3
+	rpcnCmdSendToken     = 4
+	rpcnCmdSendReset     = 5
+	rpcnCmdResetPass     = 6
+	rpcnMaxPacketBytes   = 512 * 1024
+	rpcnSessionCookie    = "overedv_session"
+	rpcnSessionTTL       = 24 * time.Hour
+	rpcnMaxWebSessions   = 4096
+	rpcnMaxUserSessions  = 4
+	rpcnMaxLimitEntries  = 4096
+	rpcnMaxInflightDials = 16
 )
 
 type rpcnFriendView struct {
@@ -51,6 +56,7 @@ type rpcnWebSession struct {
 	ReqSent      []string         `json:"requests_sent"`
 	ReqReceived  []string         `json:"requests_received"`
 	BlockedCount int              `json:"blocked_count"`
+	CreatedAt    time.Time        `json:"-"`
 	ExpiresAt    time.Time        `json:"-"`
 }
 
@@ -60,15 +66,21 @@ type rpcnAuthBucket struct {
 }
 
 type rpcnWebStore struct {
-	mu       sync.Mutex
-	sessions map[string]rpcnWebSession
-	limits   map[[32]byte]*rpcnAuthBucket
+	mu           sync.Mutex
+	sessions     map[string]rpcnWebSession
+	limits       map[[32]byte]*rpcnAuthBucket
+	userLimits   map[string]*rpcnAuthBucket
+	lastIPSweep  time.Time
+	lastUsrSweep time.Time
+	dialSem      chan struct{}
 }
 
 func newRPCNWebStore() *rpcnWebStore {
 	return &rpcnWebStore{
-		sessions: make(map[string]rpcnWebSession),
-		limits:   make(map[[32]byte]*rpcnAuthBucket),
+		sessions:   make(map[string]rpcnWebSession),
+		limits:     make(map[[32]byte]*rpcnAuthBucket),
+		userLimits: make(map[string]*rpcnAuthBucket),
+		dialSem:    make(chan struct{}, rpcnMaxInflightDials),
 	}
 }
 
@@ -76,15 +88,22 @@ func (st *rpcnWebStore) allowAuth(key [32]byte) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	now := time.Now()
-	if len(st.limits) > 4096 {
-		for k, b := range st.limits {
-			if now.Sub(b.at) > 2*time.Minute {
-				delete(st.limits, k)
-			}
-		}
-	}
 	b := st.limits[key]
 	if b == nil {
+		if len(st.limits) >= rpcnMaxLimitEntries {
+			if now.Sub(st.lastIPSweep) < time.Second {
+				return false
+			}
+			st.lastIPSweep = now
+			for k, v := range st.limits {
+				if now.Sub(v.at) > 2*time.Minute {
+					delete(st.limits, k)
+				}
+			}
+			if len(st.limits) >= rpcnMaxLimitEntries {
+				return false
+			}
+		}
 		b = &rpcnAuthBucket{at: now}
 		st.limits[key] = b
 	}
@@ -99,25 +118,96 @@ func (st *rpcnWebStore) allowAuth(key [32]byte) bool {
 	return true
 }
 
-func (st *rpcnWebStore) putSession(sess rpcnWebSession) (string, error) {
+func (st *rpcnWebStore) allowUser(username string) bool {
+	u := strings.ToLower(strings.TrimSpace(username))
+	if u == "" {
+		return true
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := time.Now()
+	b := st.userLimits[u]
+	if b == nil {
+		if len(st.userLimits) >= rpcnMaxLimitEntries {
+			if now.Sub(st.lastUsrSweep) < time.Second {
+				return false
+			}
+			st.lastUsrSweep = now
+			for k, v := range st.userLimits {
+				if now.Sub(v.at) > 2*time.Minute {
+					delete(st.userLimits, k)
+				}
+			}
+			if len(st.userLimits) >= rpcnMaxLimitEntries {
+				return false
+			}
+		}
+		b = &rpcnAuthBucket{at: now}
+		st.userLimits[u] = b
+	}
+	if now.Sub(b.at) >= time.Minute {
+		b.at = now
+		b.count = 0
+	}
+	if b.count >= 10 {
+		return false
+	}
+	b.count++
+	return true
+}
+
+func (st *rpcnWebStore) putSession(sess rpcnWebSession, replaceTok string) (string, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
 	}
 	tok := hex.EncodeToString(raw[:])
-	sess.ExpiresAt = time.Now().Add(rpcnSessionTTL)
+	now := time.Now()
+	sess.CreatedAt = now
+	sess.ExpiresAt = now.Add(rpcnSessionTTL)
+
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	now := time.Now()
-	if len(st.sessions) >= rpcnMaxWebSessions {
-		for k, v := range st.sessions {
-			if now.After(v.ExpiresAt) {
-				delete(st.sessions, k)
+	if replaceTok != "" {
+		delete(st.sessions, replaceTok)
+	}
+	// Sweep expired sessions first
+	for k, v := range st.sessions {
+		if now.After(v.ExpiresAt) {
+			delete(st.sessions, k)
+		}
+	}
+	// Enforce per-username cap (evict oldest session for this user if exceeded)
+	var userKeys []string
+	for k, v := range st.sessions {
+		if strings.EqualFold(v.Username, sess.Username) {
+			userKeys = append(userKeys, k)
+		}
+	}
+	for len(userKeys) >= rpcnMaxUserSessions {
+		oldestIdx := 0
+		for i := 1; i < len(userKeys); i++ {
+			if st.sessions[userKeys[i]].CreatedAt.Before(st.sessions[userKeys[oldestIdx]].CreatedAt) {
+				oldestIdx = i
 			}
 		}
-		if len(st.sessions) >= rpcnMaxWebSessions {
-			return "", errors.New("session store full")
+		delete(st.sessions, userKeys[oldestIdx])
+		userKeys = append(userKeys[:oldestIdx], userKeys[oldestIdx+1:]...)
+	}
+	// Enforce global cap by evicting oldest session (prevents 24h portal lockout DoS)
+	for len(st.sessions) >= rpcnMaxWebSessions {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, v := range st.sessions {
+			if oldestKey == "" || v.CreatedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.CreatedAt
+			}
 		}
+		if oldestKey == "" {
+			break
+		}
+		delete(st.sessions, oldestKey)
 	}
 	st.sessions[tok] = sess
 	return tok, nil
@@ -148,6 +238,57 @@ func (st *rpcnWebStore) deleteSession(tok string) {
 	st.mu.Unlock()
 }
 
+func (st *rpcnWebStore) deleteUserSessions(username string) {
+	if username == "" {
+		return
+	}
+	st.mu.Lock()
+	for k, v := range st.sessions {
+		if strings.EqualFold(v.Username, username) {
+			delete(st.sessions, k)
+		}
+	}
+	st.mu.Unlock()
+}
+
+func parseTrustedProxies(spec string) []*net.IPNet {
+	if strings.TrimSpace(spec) == "" {
+		spec = "127.0.0.1/32,::1/128"
+	}
+	var out []*net.IPNet
+	for _, raw := range strings.Split(spec, ",") {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			continue
+		}
+		if _, cidr, err := net.ParseCIDR(part); err == nil {
+			out = append(out, cidr)
+			continue
+		}
+		if ip := net.ParseIP(part); ip != nil {
+			bits := 128
+			if ip4 := ip.To4(); ip4 != nil {
+				ip = ip4
+				bits = 32
+			}
+			out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		}
+	}
+	return out
+}
+
+func (s *Server) isTrustedProxy(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	for _, n := range s.trustedProxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func rpcnErrorText(code byte) string {
 	switch code {
 	case 0:
@@ -160,16 +301,12 @@ func rpcnErrorText(code byte) string {
 		return "Invalid username, email, or input format"
 	case 4:
 		return "Please wait before requesting another email (24h cooldown)"
-	case 5:
-		return "Invalid credentials or account not found"
+	case 5, 7, 8:
+		return "Invalid username or password"
 	case 6:
 		return "Account is currently signed in elsewhere"
-	case 7:
-		return "Account not found"
-	case 8:
-		return "Incorrect password"
 	case 9:
-		return "Invalid verification token (check your email)"
+		return "First-time sign-in requires the verification code from your email"
 	case 10:
 		return "Account creation failed"
 	case 11:
@@ -221,40 +358,60 @@ func rpcnWriteRequest(w io.Writer, cmd uint16, pktID uint64, body []byte) error 
 	return err
 }
 
-func rpcnEncodeCStrings(parts ...string) []byte {
+func rpcnEncodeCStrings(parts ...string) ([]byte, error) {
 	var b bytes.Buffer
 	for _, s := range parts {
+		if strings.IndexByte(s, 0) >= 0 {
+			return nil, errors.New("invalid null byte in input")
+		}
 		b.WriteString(s)
 		b.WriteByte(0)
 	}
-	return b.Bytes()
+	return b.Bytes(), nil
 }
 
-func (s *Server) rpcnCall(cmd uint16, body []byte) (byte, []byte, error) {
+func (s *Server) rpcnCall(ctx context.Context, cmd uint16, body []byte) (byte, []byte, error) {
 	addr := s.cfg.RPCNAddr
 	if addr == "" {
 		return 0, nil, errors.New("rpcn portal disabled")
 	}
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, errors.New("RPCN server misconfigured")
 	}
+	select {
+	case s.rpcnWeb.dialSem <- struct{}{}:
+		defer func() { <-s.rpcnWeb.dialSem }()
+	default:
+		return 0, nil, errors.New("server busy — retry in a moment")
+	}
+
 	serverName := s.cfg.RPCNTLSName
 	if serverName == "" {
 		serverName = host
 	}
-	dialer := &net.Dialer{Timeout: 6 * time.Second}
-	tlsCfg := &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		ServerName:         serverName,
-		InsecureSkipVerify: s.cfg.RPCNInsecureTLS,
+	callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	rawDialer := &net.Dialer{Timeout: 5 * time.Second}
+	tlsDialer := &tls.Dialer{
+		NetDialer: rawDialer,
+		Config: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			ServerName:         serverName,
+			InsecureSkipVerify: s.cfg.RPCNInsecureTLS,
+		},
 	}
-	conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+	conn, err := tlsDialer.DialContext(callCtx, "tcp", addr)
 	if err != nil {
 		return 0, nil, errors.New("could not reach RPCN server")
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(12 * time.Second))
+	if dl, ok := callCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	stopWatch := context.AfterFunc(callCtx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopWatch()
 
 	// Read ServerInfo banner (v34)
 	pt, _, _, info, err := rpcnReadPacket(conn)
@@ -424,8 +581,13 @@ func validRPCNUsername(s string) bool {
 }
 
 func validRPCNEmail(s string) bool {
-	if len(s) < 5 || len(s) > 128 || strings.ContainsAny(s, " \t\r\n") {
+	if len(s) < 5 || len(s) > 128 {
 		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] >= 0x7f {
+			return false
+		}
 	}
 	at := strings.IndexByte(s, '@')
 	if at <= 0 || at+3 >= len(s) || strings.LastIndexByte(s, '@') != at {
@@ -447,23 +609,66 @@ func validRPCNPassword(s string) bool {
 	return true
 }
 
+func validRPCNToken(s string) bool {
+	if len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) clientIPForRateLimit(r *http.Request) net.IP {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return nil
 	}
 	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if comma := strings.IndexByte(xff, ','); comma >= 0 {
-				xff = strings.TrimSpace(xff[:comma])
-			}
-			if parsed := net.ParseIP(xff); parsed != nil {
-				return parsed
+	if ip == nil || !s.isTrustedProxy(ip) {
+		return ip
+	}
+	// Prefer proxy-overwritten X-Real-IP when present from a trusted proxy.
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if parsed := net.ParseIP(xri); parsed != nil {
+			return parsed
+		}
+	}
+	// Otherwise walk X-Forwarded-For from RIGHT to LEFT and take the rightmost untrusted IP,
+	// preventing attackers from spoofing leftmost X-Forwarded-For values.
+	var chain []net.IP
+	for _, hdr := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(hdr, ",") {
+			if p := net.ParseIP(strings.TrimSpace(part)); p != nil {
+				chain = append(chain, p)
 			}
 		}
 	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		if !s.isTrustedProxy(chain[i]) {
+			return chain[i]
+		}
+	}
 	return ip
+}
+
+func sameOriginPostAllowed(r *http.Request) bool {
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "application/json") {
+		return false
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
@@ -473,9 +678,23 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 		w.WriteHeader(code)
 		_ = json.NewEncoder(w).Encode(v)
 	}
+	isSecure := func(r *http.Request) bool {
+		if r.TLS != nil {
+			return true
+		}
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err == nil && s.isTrustedProxy(net.ParseIP(host)) {
+			return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		}
+		return false
+	}
 	decodeBody := func(w http.ResponseWriter, r *http.Request, dst any) bool {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "Method not allowed"})
+			return false
+		}
+		if !sameOriginPostAllowed(r) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "Cross-origin or non-JSON request rejected"})
 			return false
 		}
 		if s.cfg.RPCNAddr == "" {
@@ -493,9 +712,6 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 			return false
 		}
 		return true
-	}
-	isSecure := func(r *http.Request) bool {
-		return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	}
 
 	mux.HandleFunc("/api/rpcn/me", func(w http.ResponseWriter, r *http.Request) {
@@ -540,8 +756,16 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Password must be 4–64 printable ASCII characters"})
 			return
 		}
-		body := rpcnEncodeCStrings(req.Username, req.Password, req.Username, "https://overed.link/avatar.png", req.Email)
-		code, _, err := s.rpcnCall(rpcnCmdCreate, body)
+		if !s.rpcnWeb.allowUser(req.Username) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "Too many attempts for this account — wait a minute"})
+			return
+		}
+		body, err := rpcnEncodeCStrings(req.Username, req.Password, req.Username, "https://overed.link/avatar.png", req.Email)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid characters in request"})
+			return
+		}
+		code, _, err := s.rpcnCall(r.Context(), rpcnCmdCreate, body)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -552,7 +776,7 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
-			"message": "Account created! Check your inbox for your verification token, then sign in.",
+			"message": "Account created! Check your inbox for your first-time verification code, then sign in.",
 		})
 	})
 
@@ -567,17 +791,33 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 		}
 		req.Username = strings.TrimSpace(req.Username)
 		req.Token = strings.TrimSpace(req.Token)
-		if !validRPCNUsername(req.Username) || !validRPCNPassword(req.Password) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid username or password format"})
+		if !validRPCNUsername(req.Username) || !validRPCNPassword(req.Password) || !validRPCNToken(req.Token) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid username, password, or code format"})
 			return
 		}
-		body := rpcnEncodeCStrings(req.Username, req.Password, req.Token)
-		code, rep, err := s.rpcnCall(rpcnCmdLogin, body)
+		if !s.rpcnWeb.allowUser(req.Username) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "Too many sign-in attempts — wait a minute"})
+			return
+		}
+		body, err := rpcnEncodeCStrings(req.Username, req.Password, req.Token)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid characters in request"})
+			return
+		}
+		code, rep, err := s.rpcnCall(r.Context(), rpcnCmdLogin, body)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		if code != 0 {
+			if code == 9 {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"ok":         false,
+					"need_token": true,
+					"error":      rpcnErrorText(code),
+				})
+				return
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": rpcnErrorText(code)})
 			return
 		}
@@ -586,7 +826,11 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "Failed reading account profile"})
 			return
 		}
-		tok, err := s.rpcnWeb.putSession(sess)
+		oldTok := ""
+		if c, cerr := r.Cookie(rpcnSessionCookie); cerr == nil {
+			oldTok = c.Value
+		}
+		tok, err := s.rpcnWeb.putSession(sess, oldTok)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "Session error"})
 			return
@@ -606,6 +850,10 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/rpcn/logout", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false})
+			return
+		}
+		if !sameOriginPostAllowed(r) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "Cross-origin or non-JSON request rejected"})
 			return
 		}
 		if c, err := r.Cookie(rpcnSessionCookie); err == nil {
@@ -636,7 +884,16 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Enter your username and password"})
 			return
 		}
-		code, _, err := s.rpcnCall(rpcnCmdSendToken, rpcnEncodeCStrings(req.Username, req.Password))
+		if !s.rpcnWeb.allowUser(req.Username) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "Too many attempts — wait a minute"})
+			return
+		}
+		body, err := rpcnEncodeCStrings(req.Username, req.Password)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid characters in request"})
+			return
+		}
+		code, _, err := s.rpcnCall(r.Context(), rpcnCmdSendToken, body)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -645,7 +902,7 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": rpcnErrorText(code)})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Verification token resent to your account email."})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Verification code resent to your account email."})
 	})
 
 	mux.HandleFunc("/api/rpcn/send-reset", func(w http.ResponseWriter, r *http.Request) {
@@ -662,16 +919,29 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Enter your username and account email"})
 			return
 		}
-		code, _, err := s.rpcnCall(rpcnCmdSendReset, rpcnEncodeCStrings(req.Username, req.Email))
+		if !s.rpcnWeb.allowUser(req.Username) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "Too many attempts — wait a minute"})
+			return
+		}
+		body, err := rpcnEncodeCStrings(req.Username, req.Email)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid characters in request"})
+			return
+		}
+		code, _, err := s.rpcnCall(r.Context(), rpcnCmdSendReset, body)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		if code != 0 {
+		// Rate-limit/email-delivery failures stay visible; suppress account/email existence oracle.
+		if code == 4 || code == 25 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": rpcnErrorText(code)})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Reset code sent! Check your email and enter the code below."})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": "If an account matches that username and email, a reset code has been sent.",
+		})
 	})
 
 	mux.HandleFunc("/api/rpcn/reset-password", func(w http.ResponseWriter, r *http.Request) {
@@ -685,11 +955,20 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 		}
 		req.Username = strings.TrimSpace(req.Username)
 		req.Token = strings.TrimSpace(req.Token)
-		if !validRPCNUsername(req.Username) || req.Token == "" || !validRPCNPassword(req.NewPassword) {
+		if !validRPCNUsername(req.Username) || req.Token == "" || !validRPCNToken(req.Token) || !validRPCNPassword(req.NewPassword) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Enter username, emailed reset code, and new password (4–64 chars)"})
 			return
 		}
-		code, _, err := s.rpcnCall(rpcnCmdResetPass, rpcnEncodeCStrings(req.Username, req.Token, req.NewPassword))
+		if !s.rpcnWeb.allowUser(req.Username) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "Too many attempts — wait a minute"})
+			return
+		}
+		body, err := rpcnEncodeCStrings(req.Username, req.Token, req.NewPassword)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid characters in request"})
+			return
+		}
+		code, _, err := s.rpcnCall(r.Context(), rpcnCmdResetPass, body)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -698,6 +977,8 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": rpcnErrorText(code)})
 			return
 		}
+		// Revoke all active web sessions for this user after password reset.
+		s.rpcnWeb.deleteUserSessions(req.Username)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Password updated! You can now sign in with your new password."})
 	})
 
@@ -728,7 +1009,12 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Enter your password to confirm deletion"})
 			return
 		}
-		code, _, err := s.rpcnCall(rpcnCmdDelete, rpcnEncodeCStrings(sess.Username, req.Password))
+		body, err := rpcnEncodeCStrings(sess.Username, req.Password)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid characters in request"})
+			return
+		}
+		code, _, err := s.rpcnCall(r.Context(), rpcnCmdDelete, body)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -737,7 +1023,7 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": rpcnErrorText(code)})
 			return
 		}
-		s.rpcnWeb.deleteSession(c.Value)
+		s.rpcnWeb.deleteUserSessions(sess.Username)
 		http.SetCookie(w, &http.Cookie{
 			Name:     rpcnSessionCookie,
 			Value:    "",

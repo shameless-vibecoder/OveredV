@@ -196,18 +196,54 @@ type stats struct {
 	LeaderboardsCount int          `json:"leaderboards_count"`
 	RPCN              *rpcnStats   `json:"rpcn,omitempty"`
 }
-type regionStatus struct {
+type regionStatusV1 struct {
 	location
 	Pilots    int `json:"pilots"`
 	OpenRooms int `json:"open_rooms"`
 	InMatch   int `json:"in_match"`
 }
+type mapStatusV1 struct {
+	UpdatedUnix int64            `json:"updated_unix"`
+	TotalPilots int              `json:"total_pilots"`
+	OpenRooms   int              `json:"open_rooms"`
+	InMatch     int              `json:"in_match"`
+	Regions     []regionStatusV1 `json:"regions"`
+}
+type regionStatus struct {
+	location
+	Pilots         int `json:"pilots"`
+	OveredPilots   int `json:"overed_pilots"`
+	UnrankedPilots int `json:"unranked_pilots"`
+	OpenRooms      int `json:"open_rooms"`
+	InMatch        int `json:"in_match"`
+}
 type mapStatus struct {
-	UpdatedUnix int64          `json:"updated_unix"`
-	TotalPilots int            `json:"total_pilots"`
-	OpenRooms   int            `json:"open_rooms"`
-	InMatch     int            `json:"in_match"`
-	Regions     []regionStatus `json:"regions"`
+	UpdatedUnix    int64          `json:"updated_unix"`
+	TotalPilots    int            `json:"total_pilots"`
+	OveredPilots   int            `json:"overed_pilots"`
+	UnrankedPilots int            `json:"unranked_pilots"`
+	OpenRooms      int            `json:"open_rooms"`
+	InMatch        int            `json:"in_match"`
+	Regions        []regionStatus `json:"regions"`
+}
+
+func (m mapStatus) toV1() mapStatusV1 {
+	v1 := mapStatusV1{
+		UpdatedUnix: m.UpdatedUnix,
+		TotalPilots: m.TotalPilots,
+		OpenRooms:   m.OpenRooms,
+		InMatch:     m.InMatch,
+		Regions:     make([]regionStatusV1, len(m.Regions)),
+	}
+	for i, r := range m.Regions {
+		v1.Regions[i] = regionStatusV1{
+			location:  r.location,
+			Pilots:    r.Pilots,
+			OpenRooms: r.OpenRooms,
+			InMatch:   r.InMatch,
+		}
+	}
+	return v1
 }
 
 var rpcnHTTPClient = &http.Client{Timeout: 1200 * time.Millisecond}
@@ -216,13 +252,13 @@ func (s *Server) fetchRPCNStats() *rpcnStats {
 	if s.cfg.RPCNStatsURL == "" {
 		return nil
 	}
+	// Hold rpcnMu across refresh so concurrent cache misses don't stampede loopback RPCN.
 	s.rpcnMu.Lock()
+	defer s.rpcnMu.Unlock()
 	if s.rpcnCached != nil && time.Since(s.rpcnCachedAt) < 5*time.Second {
 		cp := *s.rpcnCached
-		s.rpcnMu.Unlock()
 		return &cp
 	}
-	s.rpcnMu.Unlock()
 
 	res := &rpcnStats{Online: false, OnlinePilots: 0}
 	resp, err := rpcnHTTPClient.Get(s.cfg.RPCNStatsURL)
@@ -241,22 +277,112 @@ func (s *Server) fetchRPCNStats() *rpcnStats {
 		}
 	}
 
-	s.rpcnMu.Lock()
 	s.rpcnCached = res
 	s.rpcnCachedAt = time.Now()
 	cp := *res
-	s.rpcnMu.Unlock()
 	return &cp
 }
 
-func (s *Server) snapshot() (stats, mapStatus) {
+// fetchRPCNPeers reads live connected OVERED peer IPs from loopback-only rpcn StatServer
+// so they can be folded into coarse 2-degree RAM buckets on /api/map without ever logging IPs.
+func (s *Server) fetchRPCNPeers() []net.IP {
+	if s.cfg.RPCNPeersURL == "" {
+		return nil
+	}
+	s.rpcnMu.Lock()
+	defer s.rpcnMu.Unlock()
+	if time.Since(s.rpcnPeersAt) < 5*time.Second {
+		out := make([]net.IP, len(s.rpcnPeersCached))
+		copy(out, s.rpcnPeersCached)
+		return out
+	}
+
+	var ips []net.IP
+	resp, err := rpcnHTTPClient.Get(s.cfg.RPCNPeersURL)
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var payload struct {
+				Peers []string `json:"peers"`
+			}
+			if json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&payload) == nil {
+				for _, raw := range payload.Peers {
+					if len(ips) >= 4096 {
+						break
+					}
+					if ip := net.ParseIP(strings.TrimSpace(raw)); ip != nil {
+						ips = append(ips, ip)
+					}
+				}
+			}
+		}
+	}
+	s.rpcnPeersCached = ips
+	s.rpcnPeersAt = time.Now()
+	out := make([]net.IP, len(ips))
+	copy(out, ips)
+	return out
+}
+
+func (s *Server) allowHTTP(k [32]byte) bool {
+	s.httpMu.Lock()
+	defer s.httpMu.Unlock()
+	now := time.Now()
+	b := s.httpLimits[k]
+	if b == nil {
+		if len(s.httpLimits) >= 4096 {
+			if now.Sub(s.lastHTTPSweep) < time.Second {
+				return false
+			}
+			s.lastHTTPSweep = now
+			for key, v := range s.httpLimits {
+				if now.Sub(v.at) > time.Minute {
+					delete(s.httpLimits, key)
+				}
+			}
+			if len(s.httpLimits) >= 4096 {
+				return false
+			}
+		}
+		b = &bucket{at: now}
+		s.httpLimits[k] = b
+	}
+	if now.Sub(b.at) >= time.Second {
+		b.at = now
+		b.req = 0
+	}
+	if b.req >= s.cfg.RequestsPerSecond {
+		return false
+	}
+	b.req++
+	return true
+}
+
+func (s *Server) snapshotStats() stats {
 	s.mu.Lock()
 	lbCount := len(s.scores)
 	if s.cfg.Unranked {
 		lbCount = 0
 	}
 	st := stats{ServerName: s.cfg.Name, Version: "1.0.0", RelayOnly: s.cfg.RelayOnly, Unranked: s.cfg.Unranked, UptimeSec: int64(time.Since(s.start).Seconds()), OnlinePilots: len(s.users), Rooms: make([]roomStatus, 0), LeaderboardsCount: lbCount}
-	mp := mapStatus{UpdatedUnix: time.Now().Unix(), TotalPilots: len(s.users), Regions: make([]regionStatus, 0)}
+	for _, r := range s.rooms {
+		owner := r.members[r.owner]
+		st.Rooms = append(st.Rooms, roomStatus{r.id, owner.name, len(r.members), r.max, r.flags})
+		if s.cfg.MatchFlag != 0 && r.flags&s.cfg.MatchFlag != 0 {
+			st.ActiveMatches++
+		} else if len(r.members) < int(r.max) {
+			st.OpenRooms++
+		}
+	}
+	s.mu.Unlock()
+	st.RPCN = s.fetchRPCNStats()
+	return st
+}
+
+func (s *Server) snapshotMap() mapStatus {
+	overedPeers := s.fetchRPCNPeers()
+	s.mu.Lock()
+	mp := mapStatus{UpdatedUnix: time.Now().Unix(), UnrankedPilots: len(s.users), OveredPilots: len(overedPeers), TotalPilots: len(s.users) + len(overedPeers), Regions: make([]regionStatus, 0)}
 	regions := make(map[location]*regionStatus)
 	matches := make(map[uint32]bool)
 	for _, c := range s.users {
@@ -264,12 +390,11 @@ func (s *Server) snapshot() (stats, mapStatus) {
 			regions[c.region] = &regionStatus{location: c.region}
 		}
 		regions[c.region].Pilots++
+		regions[c.region].UnrankedPilots++
 	}
 	for _, r := range s.rooms {
 		owner := r.members[r.owner]
-		st.Rooms = append(st.Rooms, roomStatus{r.id, owner.name, len(r.members), r.max, r.flags})
 		if s.cfg.MatchFlag != 0 && r.flags&s.cfg.MatchFlag != 0 {
-			st.ActiveMatches++
 			for _, c := range r.members {
 				if !matches[c.id] {
 					regions[c.region].InMatch++
@@ -277,18 +402,28 @@ func (s *Server) snapshot() (stats, mapStatus) {
 				}
 			}
 		} else if len(r.members) < int(r.max) {
-			st.OpenRooms++
+			mp.OpenRooms++
 			regions[owner.region].OpenRooms++
 		}
 	}
-	mp.OpenRooms = st.OpenRooms
 	mp.InMatch = len(matches)
+	s.mu.Unlock()
+
+	for _, ip := range overedPeers {
+		loc := s.locate(ip)
+		if regions[loc] == nil {
+			regions[loc] = &regionStatus{location: loc}
+		}
+		regions[loc].Pilots++
+		regions[loc].OveredPilots++
+	}
 	for _, v := range regions {
 		mp.Regions = append(mp.Regions, *v)
 	}
-	s.mu.Unlock()
-	st.RPCN = s.fetchRPCNStats()
-	return st, mp
+	return mp
+}
+func (s *Server) snapshot() (stats, mapStatus) {
+	return s.snapshotStats(), s.snapshotMap()
 }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -301,8 +436,15 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		json.NewEncoder(w).Encode(v)
 	}
-	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) { st, _ := s.snapshot(); jsonReply(w, r, st) })
-	mux.HandleFunc("/api/map", func(w http.ResponseWriter, r *http.Request) { _, mp := s.snapshot(); jsonReply(w, r, mp) })
+	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) { jsonReply(w, r, s.snapshotStats()) })
+	mux.HandleFunc("/api/map", func(w http.ResponseWriter, r *http.Request) {
+		mp := s.snapshotMap()
+		if r.URL.Query().Get("v") == "2" {
+			jsonReply(w, r, mp)
+			return
+		}
+		jsonReply(w, r, mp.toV1())
+	})
 	s.registerRPCNWebRoutes(mux)
 	var files http.Handler = http.FileServer(http.FS(web.Files))
 	if s.cfg.WebDir != "" {
@@ -311,16 +453,15 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", files)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ip := s.clientIPForRateLimit(r)
-		s.mu.Lock()
-		allowed := ip != nil && s.allow(s.key(ip), 'r')
-		s.mu.Unlock()
+		allowed := ip != nil && s.allowHTTP(s.key(ip))
 		if !allowed {
 			http.Error(w, "rate limit", 429)
 			return
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; object-src 'none'; frame-ancestors 'none'")
 		mux.ServeHTTP(w, r)
 	})
 }

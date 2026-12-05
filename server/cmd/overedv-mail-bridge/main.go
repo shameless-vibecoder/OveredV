@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
-// overedv-mail-bridge: Localhost-only ESMTP-to-Resend HTTPS bridge for self-hosted
-// RipleyTom/rpcn servers. Rewrites upstream's hardcoded From/Subject headers to
-// the self-hoster's verified domain (e.g. OveredV <noreply@overed.link>) and
-// delivers via Resend HTTPS API (works even when outbound TCP 25 is blocked).
+// overedv-mail-bridge: Hardened localhost-only ESMTP-to-Resend HTTPS bridge for
+// self-hosted RipleyTom/rpcn servers. Rewrites upstream's hardcoded From/Subject
+// headers to the self-hoster's verified domain (e.g. OveredV <noreply@overed.link>)
+// and delivers via Resend HTTPS API (works even when outbound TCP 25 is blocked).
 package main
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -26,6 +27,16 @@ import (
 	"sync"
 	"syscall"
 	"time"
+)
+
+const (
+	maxCmdLineBytes  = 1024
+	maxDataLineBytes = 4096
+	maxMessageBytes  = 131072
+	maxCommandsConn  = 50
+	maxAuthFailures  = 3
+	maxConnLifetime  = 60 * time.Second
+	maxSendsPerMin   = 30
 )
 
 type bridgeConfig struct {
@@ -46,9 +57,14 @@ type emailPayload struct {
 }
 
 type bridge struct {
-	cfg    bridgeConfig
-	client *http.Client
-	sem    chan struct{}
+	cfg      bridgeConfig
+	userHash [32]byte
+	passHash [32]byte
+	client   *http.Client
+	sem      chan struct{}
+	rlMu     sync.Mutex
+	rlWindow time.Time
+	rlCount  int
 }
 
 func newBridge(cfg bridgeConfig) *bridge {
@@ -62,14 +78,35 @@ func newBridge(cfg bridgeConfig) *bridge {
 		cfg.ResendURL = "https://api.resend.com/emails"
 	}
 	return &bridge{
-		cfg:    cfg,
-		client: &http.Client{Timeout: 10 * time.Second},
-		sem:    make(chan struct{}, 16),
+		cfg:      cfg,
+		userHash: sha256.Sum256([]byte(cfg.SMTPUser)),
+		passHash: sha256.Sum256([]byte(cfg.SMTPPass)),
+		client:   &http.Client{Timeout: 10 * time.Second},
+		sem:      make(chan struct{}, 16),
 	}
 }
 
+func (b *bridge) allowSend() bool {
+	b.rlMu.Lock()
+	defer b.rlMu.Unlock()
+	now := time.Now()
+	if now.Sub(b.rlWindow) >= time.Minute {
+		b.rlWindow = now
+		b.rlCount = 0
+	}
+	if b.rlCount >= maxSendsPerMin {
+		return false
+	}
+	b.rlCount++
+	return true
+}
+
 func parseAuthPlain(b64 string) (user, pass string, ok bool) {
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	b64 = strings.TrimSpace(b64)
+	if len(b64) == 0 || len(b64) > 700 {
+		return "", "", false
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil || len(raw) > 512 {
 		return "", "", false
 	}
@@ -81,17 +118,76 @@ func parseAuthPlain(b64 string) (user, pass string, ok bool) {
 }
 
 func extractAddr(arg string) string {
-	s := strings.TrimSpace(arg)
-	if i := strings.IndexByte(s, '<'); i >= 0 {
-		if j := strings.IndexByte(s[i+1:], '>'); j >= 0 {
-			s = s[i+1 : i+1+j]
-		}
-	}
-	s = strings.TrimSpace(s)
-	if len(s) < 3 || len(s) > 254 || !strings.Contains(s, "@") || strings.ContainsAny(s, " \r\n\t") {
+	if strings.ContainsAny(arg, "\r\n") {
 		return ""
 	}
-	return s
+	s := strings.TrimSpace(arg)
+	if strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">") {
+		s = s[1 : len(s)-1]
+	}
+	s = strings.TrimSpace(s)
+	if len(s) < 3 || len(s) > 254 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || c == ',' || c == '"' || c == '<' || c == '>' {
+			return ""
+		}
+	}
+	parsed, err := mail.ParseAddress(s)
+	if err != nil || parsed.Name != "" || parsed.Address != s {
+		return ""
+	}
+	return parsed.Address
+}
+
+func sanitizeSubject(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	runes := 0
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		runes++
+		if runes >= 200 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// readStrictCRLFLine reads a single RFC 5321 CRLF-terminated line up to maxBytes.
+// Rejects oversized lines (OOM defense) and bare LF / bare CR (SMTP smuggling defense).
+var (
+	errLineTooLong = errors.New("line too long")
+	errBadCRLF     = errors.New("bare CR or LF rejected")
+)
+
+func readStrictCRLFLine(r *bufio.Reader, maxBytes int) (string, error) {
+	var buf []byte
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if b == '\n' {
+			if len(buf) == 0 || buf[len(buf)-1] != '\r' {
+				return "", errBadCRLF
+			}
+			line := buf[:len(buf)-1]
+			if bytes.IndexByte(line, '\r') >= 0 {
+				return "", errBadCRLF
+			}
+			return string(line), nil
+		}
+		if len(buf) >= maxBytes {
+			return "", errLineTooLong
+		}
+		buf = append(buf, b)
+	}
 }
 
 func rewriteMessage(raw []byte, brand string) (subject string, body string, err error) {
@@ -106,12 +202,12 @@ func rewriteMessage(raw []byte, brand string) (subject string, body string, err 
 	} else {
 		subject = rawSubj
 	}
-	subject = strings.TrimSpace(strings.ReplaceAll(subject, "RPCN", brand))
+	subject = sanitizeSubject(strings.ReplaceAll(subject, "RPCN", brand))
 	if subject == "" {
-		subject = brand + " Account Verification"
+		subject = sanitizeSubject(brand + " Account Verification")
 	}
 
-	var r io.Reader = io.LimitReader(msg.Body, 128*1024)
+	var r io.Reader = io.LimitReader(msg.Body, maxMessageBytes)
 	cte := strings.ToLower(strings.TrimSpace(msg.Header.Get("Content-Transfer-Encoding")))
 	switch cte {
 	case "quoted-printable":
@@ -119,7 +215,7 @@ func rewriteMessage(raw []byte, brand string) (subject string, body string, err 
 	case "base64":
 		r = base64.NewDecoder(base64.StdEncoding, r)
 	}
-	b, err := io.ReadAll(io.LimitReader(r, 128*1024))
+	b, err := io.ReadAll(io.LimitReader(r, maxMessageBytes))
 	if err != nil {
 		return "", "", err
 	}
@@ -148,15 +244,23 @@ func (b *bridge) sendResend(ctx context.Context, to []string, subject, text stri
 	}
 	req.Header.Set("Authorization", "Bearer "+b.cfg.ResendAPIKey)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "OveredV-MailBridge/1.0")
+	req.Header.Set("User-Agent", "OveredV-MailBridge/1.1")
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return err
+		return errors.New("resend upstream network error")
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("resend http %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		// Log only HTTP status and Resend error name/code — never raw body (may echo recipient email PII).
+		var apiErr struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(respBody, &apiErr)
+		if apiErr.Name != "" && len(apiErr.Name) <= 48 {
+			return fmt.Errorf("resend http %d (%s)", resp.StatusCode, sanitizeSubject(apiErr.Name))
+		}
+		return fmt.Errorf("resend http %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -171,8 +275,20 @@ func (b *bridge) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
+	connDeadline := time.Now().Add(maxConnLifetime)
+	nextReadDeadline := func() time.Time {
+		d := time.Now().Add(15 * time.Second)
+		if d.After(connDeadline) {
+			return connDeadline
+		}
+		return d
+	}
 	writeLine := func(s string) bool {
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		d := time.Now().Add(10 * time.Second)
+		if d.After(connDeadline) {
+			d = connDeadline
+		}
+		_ = conn.SetWriteDeadline(d)
 		_, err := io.WriteString(conn, s+"\r\n")
 		return err == nil
 	}
@@ -181,17 +297,26 @@ func (b *bridge) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 	reader := bufio.NewReaderSize(conn, 8192)
-	authed := (b.cfg.SMTPUser == "" && b.cfg.SMTPPass == "")
+	authed := false
+	authFails := 0
 	haveMailFrom := false
 	var rcpts []string
 
-	for {
-		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-		line, err := reader.ReadString('\n')
-		if err != nil {
+	for cmds := 0; cmds < maxCommandsConn; cmds++ {
+		if time.Now().After(connDeadline) {
+			_ = writeLine("421 4.4.2 Connection timeout")
 			return
 		}
-		line = strings.TrimRight(line, "\r\n")
+		_ = conn.SetReadDeadline(nextReadDeadline())
+		line, err := readStrictCRLFLine(reader, maxCmdLineBytes)
+		if err != nil {
+			if errors.Is(err, errLineTooLong) {
+				_ = writeLine("500 5.5.2 Line too long")
+			} else if errors.Is(err, errBadCRLF) {
+				_ = writeLine("500 5.5.2 Bare CR/LF not permitted")
+			}
+			return
+		}
 		upper := strings.ToUpper(line)
 
 		switch {
@@ -206,29 +331,38 @@ func (b *bridge) handleConn(ctx context.Context, conn net.Conn) {
 			if !writeLine("250 overed.link") {
 				return
 			}
-		case strings.HasPrefix(upper, "AUTH PLAIN"):
-			arg := strings.TrimSpace(line[len("AUTH PLAIN"):])
+		case upper == "AUTH PLAIN" || strings.HasPrefix(upper, "AUTH PLAIN "):
+			arg := ""
+			if len(line) > len("AUTH PLAIN") {
+				arg = strings.TrimSpace(line[len("AUTH PLAIN"):])
+			}
 			if arg == "" {
 				if !writeLine("334 ") {
 					return
 				}
-				_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-				next, rerr := reader.ReadString('\n')
+				_ = conn.SetReadDeadline(nextReadDeadline())
+				next, rerr := readStrictCRLFLine(reader, maxCmdLineBytes)
 				if rerr != nil {
 					return
 				}
 				arg = strings.TrimSpace(next)
 			}
 			u, p, ok := parseAuthPlain(arg)
-			uMatch := subtle.ConstantTimeCompare([]byte(u), []byte(b.cfg.SMTPUser)) == 1
-			pMatch := subtle.ConstantTimeCompare([]byte(p), []byte(b.cfg.SMTPPass)) == 1
-			if ok && uMatch && pMatch {
+			uh := sha256.Sum256([]byte(u))
+			ph := sha256.Sum256([]byte(p))
+			uMatch := subtle.ConstantTimeCompare(uh[:], b.userHash[:]) == 1
+			pMatch := subtle.ConstantTimeCompare(ph[:], b.passHash[:]) == 1
+			if ok && uMatch && pMatch && b.cfg.SMTPUser != "" && b.cfg.SMTPPass != "" {
 				authed = true
 				if !writeLine("235 2.7.0 Authentication successful") {
 					return
 				}
 			} else {
+				authFails++
 				if !writeLine("535 5.7.8 Authentication credentials invalid") {
+					return
+				}
+				if authFails >= maxAuthFailures {
 					return
 				}
 			}
@@ -252,7 +386,7 @@ func (b *bridge) handleConn(ctx context.Context, conn net.Conn) {
 				continue
 			}
 			addr := extractAddr(line[len("RCPT TO:"):])
-			if addr == "" || len(rcpts) >= 5 {
+			if addr == "" || len(rcpts) >= 1 {
 				if !writeLine("550 5.1.1 Invalid recipient") {
 					return
 				}
@@ -273,29 +407,37 @@ func (b *bridge) handleConn(ctx context.Context, conn net.Conn) {
 				return
 			}
 			var buf bytes.Buffer
-			tooBig := false
 			for {
-				_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-				dl, derr := reader.ReadString('\n')
-				if derr != nil {
+				if time.Now().After(connDeadline) {
+					_ = writeLine("421 4.4.2 Connection timeout")
 					return
 				}
-				trimmed := strings.TrimRight(dl, "\r\n")
-				if trimmed == "." {
+				_ = conn.SetReadDeadline(nextReadDeadline())
+				dl, derr := readStrictCRLFLine(reader, maxDataLineBytes)
+				if derr != nil {
+					if errors.Is(derr, errLineTooLong) {
+						_ = writeLine("552 5.3.4 Line exceeds limit")
+					} else if errors.Is(derr, errBadCRLF) {
+						_ = writeLine("554 5.6.0 Bare CR/LF not permitted in DATA")
+					}
+					return
+				}
+				if dl == "." {
 					break
 				}
-				if strings.HasPrefix(trimmed, "..") {
-					trimmed = trimmed[1:]
+				if strings.HasPrefix(dl, "..") {
+					dl = dl[1:]
 				}
-				if buf.Len()+len(trimmed)+2 <= 131072 {
-					buf.WriteString(trimmed)
-					buf.WriteString("\r\n")
-				} else {
-					tooBig = true
+				if buf.Len()+len(dl)+2 > maxMessageBytes {
+					_ = writeLine("552 5.3.4 Message size exceeds limit")
+					return
 				}
+				buf.WriteString(dl)
+				buf.WriteString("\r\n")
 			}
-			if tooBig {
-				if !writeLine("552 5.3.4 Message size exceeds limit") {
+			if !b.allowSend() {
+				fmt.Fprintf(os.Stderr, "[mail-bridge] send quota exceeded\n")
+				if !writeLine("451 4.7.1 Rate limit exceeded") {
 					return
 				}
 				haveMailFrom = false
@@ -340,6 +482,7 @@ func (b *bridge) handleConn(ctx context.Context, conn net.Conn) {
 			}
 		}
 	}
+	_ = writeLine("421 4.7.0 Command limit reached")
 }
 
 func run() error {
@@ -357,6 +500,9 @@ func run() error {
 	}
 	if cfg.MailFrom == "" {
 		cfg.MailFrom = "OveredV <noreply@overed.link>"
+	}
+	if cfg.SMTPUser == "" || cfg.SMTPPass == "" {
+		return errors.New("SMTP_USER and SMTP_PASS are required (refusing open relay)")
 	}
 	if cfg.ResendAPIKey == "" {
 		return errors.New("RESEND_API_KEY is required")

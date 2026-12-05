@@ -711,10 +711,10 @@ func TestRateLimits(t *testing.T) {
 	if _, err = c.Read(make([]byte, 1)); err == nil {
 		t.Fatal("connection cap")
 	}
-	s.mu.Lock()
+	s.httpMu.Lock()
 	key := s.key(net.IPv4(127, 0, 0, 1))
-	s.limits[key] = &bucket{at: time.Now(), req: s.cfg.RequestsPerSecond}
-	s.mu.Unlock()
+	s.httpLimits[key] = &bucket{at: time.Now(), req: s.cfg.RequestsPerSecond}
+	s.httpMu.Unlock()
 	r := httptest.NewRequest("GET", "/api/stats", nil)
 	r.RemoteAddr = "127.0.0.1:1234"
 	w := httptest.NewRecorder()
