@@ -14,6 +14,7 @@
 #include <map>
 #include <string>
 #ifndef _WIN32
+#  include <sys/stat.h>
 #  include <unistd.h>
 #else
 #  include <process.h>
@@ -47,6 +48,11 @@ static void clear_net_env()
 {
     unsetenv("PS3_NET_ONLINE");
     unsetenv("PSNR_SERVER");
+    unsetenv("RPCN_SERVER");
+    unsetenv("RPCN_USERNAME");
+    unsetenv("RPCN_PASSWORD");
+    unsetenv("RPCN_TOKEN");
+    unsetenv("RPCN_INSECURE_TLS");
     unsetenv("PS3_NP_ONLINE_ID");
     unsetenv("PS3_NET_P2P_PORT");
     unsetenv("ACV_DEFAULT_SAVEDATA_ROOT");
@@ -75,6 +81,16 @@ static void test_validators()
     assert(!acv::validate_online_id("ab", &err));
     assert(!acv::validate_online_id("1BadStart", &err));
     assert(!acv::validate_online_id("Bad Space", &err));
+
+    assert(acv::validate_rpcn_password("Pass!1234", &err));
+    assert(acv::validate_rpcn_password("correct horse battery", &err));
+    assert(!acv::validate_rpcn_password("abc", &err));
+    assert(!acv::validate_rpcn_password("bad\nline", &err));
+
+    assert(acv::validate_email_basic("pilot@overed.link", &err));
+    assert(!acv::validate_email_basic("notanemail", &err));
+    assert(!acv::validate_email_basic("bad @overed.link", &err));
+    assert(!acv::validate_email_basic("pilot@nodot", &err));
 
     assert(acv::validate_server_host("127.0.0.1", &err));
     assert(acv::validate_server_host("psnr.example.org", &err));
@@ -121,9 +137,10 @@ static void test_profiles_and_ini_roundtrip(const fs::path& tmp)
     assert(fs::is_regular_file(tmp / "gamedata" / "profiles" / "Backup01" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT"));
 
     cfg.rsx_scale = 150;
-    cfg.active_server_idx = 1;
+    cfg.active_server_idx = static_cast<int>(acv::NetMode::Custom);
     cfg.custom_server_host = "198.51.100.50";
     cfg.custom_server_port = 36100;
+    cfg.custom_server_proto = acv::ServerProtocol::Psnr;
     cfg.p2p_port = 36581;
     cfg.online_id = "Nineball";
     cfg.kbm_enabled = true;
@@ -152,7 +169,7 @@ static void test_profiles_and_ini_roundtrip(const fs::path& tmp)
     acv::config_init(cfg2, save_dir.string().c_str());
     assert(cfg2.active_profile == "Backup01");
     assert(cfg2.rsx_scale == 150);
-    assert(cfg2.active_server_idx == 1);
+    assert(cfg2.active_server_idx == static_cast<int>(acv::NetMode::Custom));
     assert(cfg2.custom_server_host == "198.51.100.50");
     assert(cfg2.custom_server_port == 36100);
     assert(cfg2.p2p_port == 36581);
@@ -243,14 +260,16 @@ static void test_network_env_preservation(const fs::path& tmp)
     {
         acv::LauncherConfig cfg;
         acv::config_init(cfg, save_dir.string().c_str());
-        assert(cfg.active_server_idx == 1);
+        assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Custom));
         assert(cfg.custom_server_host == "203.0.113.5");
         assert(cfg.custom_server_port == 36123);
+        assert(cfg.custom_server_proto == acv::ServerProtocol::Psnr);
         assert(cfg.p2p_port == 36599);
         assert(cfg.online_id == "RavenTest");
         acv::config_apply_env(cfg);
         assert(g_set_env["PS3_NET_ONLINE"] == "1");
         assert(g_set_env["PSNR_SERVER"] == "203.0.113.5:36123");
+        assert(g_set_env["RPCN_SERVER"] == "");
         assert(g_set_env["PS3_NET_P2P_PORT"] == "36599");
         assert(g_set_env["PS3_NP_ONLINE_ID"] == "RavenTest");
     }
@@ -261,7 +280,7 @@ static void test_network_env_preservation(const fs::path& tmp)
     {
         acv::LauncherConfig cfg;
         acv::config_init(cfg, save_dir.string().c_str());
-        assert(cfg.active_server_idx == 1);
+        assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Custom));
         assert(cfg.custom_server_host == "psnr.local");
         assert(cfg.custom_server_port == 36100);
         acv::config_apply_env(cfg);
@@ -270,7 +289,7 @@ static void test_network_env_preservation(const fs::path& tmp)
     }
 
     /* Case 4: PS3_NET_ONLINE=1 without PSNR_SERVER stays online without empty PSNR_SERVER,
-     * and explicit selection of Custom -> Offline clears online_without_psnr cleanly (P2 #2). */
+     * and explicit selection of Unranked -> Offline clears online_without_psnr cleanly (P2 #2). */
     clear_net_env();
     setenv("PS3_NET_ONLINE", "1", 1);
     {
@@ -280,12 +299,13 @@ static void test_network_env_preservation(const fs::path& tmp)
         acv::config_apply_env(cfg);
         assert(g_set_env["PS3_NET_ONLINE"] == "1");
         assert(g_set_env.find("PSNR_SERVER") == g_set_env.end());
-        /* Simulate explicit menu switch Custom -> Offline */
-        cfg.active_server_idx = 1;
+        /* Simulate explicit menu switch UNRANKED -> Offline */
+        cfg.active_server_idx = static_cast<int>(acv::NetMode::Unranked);
         cfg.online_without_psnr = false;
         acv::config_apply_env(cfg);
         assert(g_set_env["PS3_NET_ONLINE"] == "1");
         assert(g_set_env["PSNR_SERVER"] == "v.overed.link:36100");
+        assert(g_set_env["RPCN_SERVER"] == "");
         cfg.active_server_idx = 0;
         cfg.online_without_psnr = false;
         acv::config_apply_env(cfg);
@@ -398,7 +418,7 @@ static void test_network_env_preservation(const fs::path& tmp)
         acv::LauncherConfig cfg;
         acv::config_init(cfg, save_dir.string().c_str());
         assert(cfg.custom_server_host == "v.overed.link");
-        assert(cfg.servers[1].host == "v.overed.link");
+        assert(cfg.servers[4].host == "v.overed.link");
     }
     {
         fs::path ini = tmp / "nettest" / "acv_launcher.ini";
@@ -409,7 +429,7 @@ static void test_network_env_preservation(const fs::path& tmp)
         acv::LauncherConfig cfg;
         acv::config_init(cfg, save_dir.string().c_str());
         assert(cfg.custom_server_host == "127.0.0.1");
-        assert(cfg.servers[1].host == "127.0.0.1");
+        assert(cfg.servers[4].host == "127.0.0.1");
     }
     clear_net_env();
 
@@ -579,6 +599,142 @@ static void test_steam_deck_gaming_mode_env(const fs::path& base)
     std::printf("  [PASS] test_steam_deck_gaming_mode_env\n");
 }
 
+static void test_five_modes_and_rpcn_credentials(const fs::path& base)
+{
+    clear_net_env();
+    fs::path save_dir = base / "rpcntest" / "savedata";
+    fs::create_directories(save_dir);
+
+    /* 1. Five built-in presets + OVERED strict TLS + private rpcn_account.ini separation */
+    {
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        assert(cfg.servers.size() == 5);
+        assert(cfg.servers[0].mode == acv::NetMode::Offline);
+        assert(cfg.servers[1].mode == acv::NetMode::Overed);
+        assert(cfg.servers[2].mode == acv::NetMode::Unranked);
+        assert(cfg.servers[3].mode == acv::NetMode::Local);
+        assert(cfg.servers[4].mode == acv::NetMode::Custom);
+
+        cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
+        cfg.rpcn_username = "EnkiduV";
+        cfg.rpcn_password = "My Secret Pass! 99";
+        cfg.rpcn_email = "enkidu@example.com";
+        cfg.rpcn_token = "tok_abc123";
+        cfg.sp_60fps_test = true;
+        assert(!acv::effective_sp_60fps(cfg));
+        assert(acv::config_save(cfg));
+
+        /* CRITICAL PRIVACY CHECK: acv_launcher.ini MUST NEVER contain RPCN password, email, or token! */
+        std::ifstream ini_f(base / "rpcntest" / "acv_launcher.ini");
+        std::string ini_txt((std::istreambuf_iterator<char>(ini_f)), std::istreambuf_iterator<char>());
+        assert(ini_txt.find("net_mode=overed") != std::string::npos);
+        assert(ini_txt.find("My Secret Pass! 99") == std::string::npos);
+        assert(ini_txt.find("enkidu@example.com") == std::string::npos);
+        assert(ini_txt.find("tok_abc123") == std::string::npos);
+        assert(ini_txt.find("rpcn_password") == std::string::npos);
+
+        /* Private file exists (0600 on POSIX) and reloads credentials cleanly */
+        fs::path rpcn_ini = base / "rpcntest" / "rpcn_account.ini";
+        assert(fs::is_regular_file(rpcn_ini));
+#ifndef _WIN32
+        struct stat st{};
+        assert(stat(rpcn_ini.c_str(), &st) == 0);
+        assert((st.st_mode & 0777) == 0600);
+#endif
+    }
+
+    /* 2. Reload & verify OVERED env export (strict TLS, RPCN_* set, PSNR_SERVER cleared) */
+    clear_net_env();
+    {
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Overed));
+        assert(cfg.rpcn_username == "EnkiduV");
+        assert(cfg.rpcn_password == "My Secret Pass! 99");
+        assert(cfg.rpcn_email == "enkidu@example.com");
+        assert(cfg.rpcn_token == "tok_abc123");
+        const auto ep = acv::active_server_endpoint(cfg);
+        assert(ep.mode == acv::NetMode::Overed);
+        assert(ep.protocol == acv::ServerProtocol::Rpcn);
+        assert(ep.host == "v.overed.link" && ep.port == 31313 && !ep.insecure_tls);
+        acv::config_apply_env(cfg);
+        assert(g_set_env["PS3_NET_ONLINE"] == "1");
+        assert(g_set_env["RPCN_SERVER"] == "v.overed.link:31313");
+        assert(g_set_env["RPCN_USERNAME"] == "EnkiduV");
+        assert(g_set_env["RPCN_PASSWORD"] == "My Secret Pass! 99");
+        assert(g_set_env["RPCN_TOKEN"] == "tok_abc123");
+        assert(g_set_env["RPCN_INSECURE_TLS"] == "0");
+        assert(g_set_env["PSNR_SERVER"] == "");
+        assert(g_set_env["PS3_NP_ONLINE_ID"] == "EnkiduV");
+        assert(g_set_env["ACV_SP_60FPS"] == "0");
+
+        /* Switching to UNRANKED clears all RPCN_* secrets and sets PSNR_SERVER */
+        cfg.active_server_idx = static_cast<int>(acv::NetMode::Unranked);
+        acv::config_apply_env(cfg);
+        assert(g_set_env["PS3_NET_ONLINE"] == "1");
+        assert(g_set_env["PSNR_SERVER"] == "v.overed.link:36100");
+        assert(g_set_env["RPCN_SERVER"] == "");
+        assert(g_set_env["RPCN_PASSWORD"] == "");
+        assert(g_set_env["ACV_SP_60FPS"] == "0");
+
+        /* LOCAL with RPCN enables insecure_tls=1 for self-signed dev servers */
+        cfg.active_server_idx = static_cast<int>(acv::NetMode::Local);
+        cfg.local_server_proto = acv::ServerProtocol::Rpcn;
+        cfg.local_server_port = 31313;
+        acv::config_apply_env(cfg);
+        assert(g_set_env["RPCN_SERVER"] == "127.0.0.1:31313");
+        assert(g_set_env["RPCN_INSECURE_TLS"] == "1");
+    }
+
+    /* 3. Pre-v0.2 INI migration (active_server_idx=1 without net_mode) */
+    clear_net_env();
+    {
+        fs::path mig_dir = base / "mig_v01" / "savedata";
+        fs::create_directories(mig_dir);
+        fs::path ini = base / "mig_v01" / "acv_launcher.ini";
+
+        /* v0.1.11 default v.overed.link:36100 -> UNRANKED (2) */
+        { std::ofstream f(ini); f << "[launcher]\nactive_server_idx=1\ncustom_server_host=v.overed.link\ncustom_server_port=36100\ncheck_updates=1\n"; }
+        {
+            acv::LauncherConfig cfg;
+            acv::config_init(cfg, mig_dir.string().c_str());
+            assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Unranked));
+        }
+
+        /* v0.1.11 127.0.0.1:36100 -> LOCAL (3) */
+        { std::ofstream f(ini); f << "[launcher]\nactive_server_idx=1\ncustom_server_host=127.0.0.1\ncustom_server_port=36100\ncheck_updates=1\n"; }
+        {
+            acv::LauncherConfig cfg;
+            acv::config_init(cfg, mig_dir.string().c_str());
+            assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Local));
+            assert(cfg.local_server_host == "127.0.0.1");
+        }
+
+        /* v0.1.11 custom host -> CUSTOM (4) */
+        { std::ofstream f(ini); f << "[launcher]\nactive_server_idx=1\ncustom_server_host=my.acv.example\ncustom_server_port=36199\ncheck_updates=1\n"; }
+        {
+            acv::LauncherConfig cfg;
+            acv::config_init(cfg, mig_dir.string().c_str());
+            assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Custom));
+            assert(cfg.custom_server_host == "my.acv.example" && cfg.custom_server_port == 36199);
+        }
+    }
+
+    /* 4. RPCN_SERVER env override picks OVERED when v.overed.link:31313 */
+    clear_net_env();
+    setenv("RPCN_SERVER", "v.overed.link:31313", 1);
+    setenv("RPCN_USERNAME", "EnvRaven", 1);
+    {
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Overed));
+        assert(cfg.rpcn_username == "EnvRaven");
+    }
+    clear_net_env();
+    std::printf("  [PASS] test_five_modes_and_rpcn_credentials\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
@@ -589,6 +745,7 @@ int main()
     test_profiles_and_ini_roundtrip(tmp);
     test_steam_deck_gaming_mode_env(tmp);
     test_network_env_preservation(tmp);
+    test_five_modes_and_rpcn_credentials(tmp);
     test_4k_filters_and_reticle_config(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");

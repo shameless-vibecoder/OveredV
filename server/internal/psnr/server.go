@@ -22,6 +22,10 @@ type Config struct {
 	DataDir             string
 	GeoIPCSV            string
 	WebDir              string
+	RPCNStatsURL        string
+	RPCNAddr            string
+	RPCNTLSName         string
+	RPCNInsecureTLS     bool
 	TLSConfig           *tls.Config
 	IdleTimeout         time.Duration
 	MaxConnections      int
@@ -90,6 +94,10 @@ type Server struct {
 	geo            []geoBlock
 	geoLocs        []location
 	geoDisjoint    bool
+	rpcnMu         sync.Mutex
+	rpcnCached     *rpcnStats
+	rpcnCachedAt   time.Time
+	rpcnWeb        *rpcnWebStore
 	nextUser       uint32
 	nextRoom       uint64
 	nextStream     uint32
@@ -116,7 +124,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.UDPPacketsPerSecond <= 0 {
 		cfg.UDPPacketsPerSecond = 1200
 	}
-	s := &Server{cfg: cfg, users: make(map[uint32]*client), rooms: make(map[uint64]*room), scores: make(map[string]*board), streams: make(map[uint32]*stream), sockets: make(map[net.Conn]bool), limits: make(map[[32]byte]*bucket), start: time.Now()}
+	s := &Server{cfg: cfg, users: make(map[uint32]*client), rooms: make(map[uint64]*room), scores: make(map[string]*board), streams: make(map[uint32]*stream), sockets: make(map[net.Conn]bool), limits: make(map[[32]byte]*bucket), rpcnWeb: newRPCNWebStore(), start: time.Now()}
 	if _, err := rand.Read(s.salt[:]); err != nil {
 		return nil, err
 	}

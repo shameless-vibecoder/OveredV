@@ -1,0 +1,3435 @@
+diff --git a/include/ps3emu/ps3_tls.h b/include/ps3emu/ps3_tls.h
+index a68105a3..87e4af09 100644
+--- a/include/ps3emu/ps3_tls.h
++++ b/include/ps3emu/ps3_tls.h
+@@ -33,6 +33,9 @@ int ps3_tls_server_name(char* out, size_t cap);
+  * The connection, or NULL with the reason in why[cap] (for the log). */
+ ps3_tls* ps3_tls_connect(intptr_t sock, const char* name, int timeout_ms, char* why, size_t wcap);
+ 
++/* Same as ps3_tls_connect, with verify=0 allowed for explicitly self-signed local/custom RPCN servers. */
++ps3_tls* ps3_tls_connect_ex(intptr_t sock, const char* name, int verify, int timeout_ms, char* why, size_t wcap);
++
+ /* All n bytes, within timeout_ms: 0, or -1 (an error, or the time ran out). */
+ int ps3_tls_send_all(ps3_tls* t, const void* p, size_t n, int timeout_ms);
+ 
+diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
+index b80cc32f..8e71e921 100644
+--- a/libs/network/np_psnr.c
++++ b/libs/network/np_psnr.c
+@@ -2,6 +2,7 @@
+  * ps3recomp - the connection to a psnr server. See np_psnr.h.
+  */
+ #include "np_psnr.h"
++#include "rpcn/np_rpcn.h"
+ #include "ps3emu/ps3_net.h"   /* ps3_net_online, ps3_net_locked_offline */
+ #include "ps3emu/ps3_net_signin.h"
+ #include "ps3emu/ps3_tls.h"
+@@ -124,18 +125,24 @@ const char* np_psnr_identity(void)
+     return s_id_state == 1 ? s_id : NULL;
+ }
+ 
++int np_psnr_is_rpcn(void)
++{
++    return np_rpcn_enabled();
++}
++
+ int np_psnr_enabled(void)
+ {
+-    return ps3_net_online() && getenv("PSNR_SERVER");
++    return np_rpcn_enabled() || (ps3_net_online() && getenv("PSNR_SERVER"));
+ }
+ 
+ int np_psnr_signed_in(void)
+ {
+-    return ps3_net_online() && np_psnr_identity() != NULL;
++    return ps3_net_online() && (np_rpcn_enabled() || np_psnr_identity() != NULL);
+ }
+ 
+ const char* np_psnr_online_id(void)
+ {
++    if (np_rpcn_enabled()) return np_rpcn_online_id();
+     const char* id = np_psnr_identity();
+     return id ? id : np_fake_username();
+ }
+@@ -148,11 +155,13 @@ uint16_t np_psnr_p2p_port(void)
+ 
+ int np_psnr_connected(void)
+ {
++    if (np_rpcn_enabled()) return np_rpcn_connected();
+     return s_client != NULL;
+ }
+ 
+ int np_psnr_connect(const char* comm_id)
+ {
++    if (np_rpcn_enabled()) return np_rpcn_connect(comm_id);
+     char host[256];
+     uint16_t port = 36100;
+     uint32_t user_id = 0;
+@@ -213,6 +222,7 @@ int np_psnr_connect(const char* comm_id)
+ uint32_t np_psnr_request(uint8_t type, const void* body, uint32_t len,
+                          np_psnr_reply_fn fn, void* user)
+ {
++    if (np_rpcn_enabled()) return np_rpcn_request(type, body, len, fn, user);
+     uint32_t req = 0;
+     LOCK();
+     if (s_client && !ps3_net_locked_offline()) {
+@@ -319,8 +329,23 @@ static int peer_ip_known(const uint8_t ip[4])
+     return 0;
+ }
+ 
++static void rpcn_p2p_send_bridge(const void* data, size_t len, const uint8_t ip[4], uint16_t port)
++{
++    if (s_p2p_send) s_p2p_send(data, (uint32_t)len, ip, port);
++}
++
++int np_psnr_peer_known_addr(const uint8_t ip[4])
++{
++    if (np_rpcn_enabled()) return np_rpcn_peer_known(ip);
++    LOCK();
++    int k = peer_ip_known(ip);
++    UNLOCK();
++    return k;
++}
++
+ int np_psnr_local_ip(uint8_t ip[4])
+ {
++    if (np_rpcn_enabled()) return np_rpcn_local_ip(ip);
+     LOCK();
+     int have = s_client != NULL;
+     if (have) psnr_local_addr(s_client, ip);
+@@ -349,6 +374,9 @@ static void dropped(const char* why, const uint8_t ip[4], uint16_t port)
+ 
+ int np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* from_port)
+ {
++    if (np_rpcn_enabled()) {
++        return np_rpcn_p2p_filter(buf, *len, from_ip, *from_port, s_p2p_send ? rpcn_p2p_send_bridge : NULL);
++    }
+     uint8_t ip[4];
+     uint16_t port;
+     uint32_t from;
+@@ -448,6 +476,7 @@ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port)
+ 
+ int np_psnr_p2p_route(const void* buf, uint32_t len, const uint8_t ip[4], uint16_t port)
+ {
++    if (np_rpcn_enabled()) return 0;
+     uint8_t stack[1536], *pkt = stack, sip[4];
+     uint16_t sport;
+     uint32_t to = 0;
+@@ -563,6 +592,11 @@ static void nat_tick(void)
+ 
+ void np_psnr_pump(void)
+ {
++    if (np_rpcn_enabled()) {
++        if (s_tick_fn) s_tick_fn();
++        np_rpcn_pump(s_push_fn, s_invite_fn, s_p2p_send ? rpcn_p2p_send_bridge : NULL);
++        return;
++    }
+     psnr_msg m;
+     if (s_tick_fn) s_tick_fn();
+     nat_tick();
+diff --git a/libs/network/np_psnr.h b/libs/network/np_psnr.h
+index c261fe60..913acfc3 100644
+--- a/libs/network/np_psnr.h
++++ b/libs/network/np_psnr.h
+@@ -24,9 +24,15 @@
+ extern "C" {
+ #endif
+ 
+-/* PS3_NET_ONLINE and PSNR_SERVER are both set (and not locked offline). */
++/* PS3_NET_ONLINE and (PSNR_SERVER or RPCN_SERVER) are set (and not locked offline). */
+ int np_psnr_enabled(void);
+ 
++/* Non-zero when active transport is RPCN v34 (RPCN_SERVER set) instead of psnr. */
++int np_psnr_is_rpcn(void);
++
++/* Non-zero if ip matches an active room peer (allows LAN/direct P2P in RPCN mode). */
++int np_psnr_peer_known_addr(const uint8_t ip[4]);
++
+ /* What the NP manager reports as signed in: online with psnr, or online with
+  * a name of the player's own (--username or PS3_NP_ONLINE_ID) and no psnr --
+  * then Matching2 has no server, so rooms stay unavailable, but a title's own
+diff --git a/libs/network/ps3_tls.c b/libs/network/ps3_tls.c
+index 3a8e52e9..8aeb65b2 100644
+--- a/libs/network/ps3_tls.c
++++ b/libs/network/ps3_tls.c
+@@ -160,6 +160,7 @@ struct ps3_tls {
+ 
+ static int                      tls_ready;   /* (tls_lock) 1 set up, -1 it failed */
+ static mbedtls_ssl_config       tls_conf;
++static mbedtls_ssl_config       tls_conf_noverify;
+ static mbedtls_x509_crt         tls_ca;
+ static mbedtls_entropy_context  tls_entropy;
+ static mbedtls_ctr_drbg_context tls_drbg;
+@@ -249,6 +250,17 @@ static int tls_setup(char* why, size_t cap)
+     mbedtls_ssl_conf_ca_chain(&tls_conf, &tls_ca, NULL);
+     mbedtls_ssl_conf_rng(&tls_conf, mbedtls_ctr_drbg_random, &tls_drbg);
+     mbedtls_ssl_conf_min_tls_version(&tls_conf, MBEDTLS_SSL_VERSION_TLS1_2);
++
++    mbedtls_ssl_config_init(&tls_conf_noverify);
++    r = mbedtls_ssl_config_defaults(&tls_conf_noverify, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
++                                    MBEDTLS_SSL_PRESET_DEFAULT);
++    if (r != 0) {
++        tls_error_text(r, why, cap);
++        return -1;
++    }
++    mbedtls_ssl_conf_authmode(&tls_conf_noverify, MBEDTLS_SSL_VERIFY_NONE);
++    mbedtls_ssl_conf_rng(&tls_conf_noverify, mbedtls_ctr_drbg_random, &tls_drbg);
++    mbedtls_ssl_conf_min_tls_version(&tls_conf_noverify, MBEDTLS_SSL_VERSION_TLS1_2);
+     tls_ready = 1;
+     return 0;
+ }
+@@ -355,17 +367,18 @@ static int tls_handshake(ps3_tls* t, const char* name, int timeout_ms, char* why
+     }
+ }
+ 
+-ps3_tls* ps3_tls_connect(intptr_t sock, const char* name, int timeout_ms, char* why, size_t wcap)
++ps3_tls* ps3_tls_connect_ex(intptr_t sock, const char* name, int verify, int timeout_ms, char* why, size_t wcap)
+ {
+     char tmp[200];
+     if (!why || !wcap) { why = tmp; wcap = sizeof tmp; }
+     why[0] = 0;
+-    if (!name || !*name) {
++    if (verify && (!name || !*name)) {
+         snprintf(why, wcap, "no server name to check the certificate against");
+         return NULL;
+     }
+     TLS_LOCK();
+-    ps3_tls* t = tls_setup(why, wcap) == 0 ? tls_new(sock, &tls_conf, name, why, wcap) : NULL;
++    const mbedtls_ssl_config* conf = verify ? &tls_conf : &tls_conf_noverify;
++    ps3_tls* t = tls_setup(why, wcap) == 0 ? tls_new(sock, conf, (name && *name) ? name : NULL, why, wcap) : NULL;
+     TLS_UNLOCK();
+     if (!t) {
+         if (!why[0]) snprintf(why, wcap, "TLS could not be set up");
+@@ -374,6 +387,11 @@ ps3_tls* ps3_tls_connect(intptr_t sock, const char* name, int timeout_ms, char*
+     return tls_handshake(t, name, timeout_ms, why, wcap) == 0 ? t : NULL;
+ }
+ 
++ps3_tls* ps3_tls_connect(intptr_t sock, const char* name, int timeout_ms, char* why, size_t wcap)
++{
++    return ps3_tls_connect_ex(sock, name, 1, timeout_ms, why, wcap);
++}
++
+ int ps3_tls_send_all(ps3_tls* t, const void* p, size_t n, int timeout_ms)
+ {
+     const unsigned char* b = (const unsigned char*)p;
+diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+new file mode 100644
+index 00000000..460df5bd
+--- /dev/null
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -0,0 +1,1695 @@
++/*
++ * np_rpcn.c - Translates ps3recomp's PSNR wire commands + pushes to/from RPCN v34
++ * (TLS Protobuf Matching2, Friends, Invites, Scoreboards, UDP 3657 & SIGN v3).
++ */
++
++#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
++#define _POSIX_C_SOURCE 200809L
++#endif
++#include <stdint.h>
++
++#ifdef _WIN32
++#  define WIN32_LEAN_AND_MEAN
++#  include <windows.h>
++static SRWLOCK s_rlock = SRWLOCK_INIT;
++#  define RLOCK()   AcquireSRWLockExclusive(&s_rlock)
++#  define RUNLOCK() ReleaseSRWLockExclusive(&s_rlock)
++static uint64_t r_now_ms(void) { return GetTickCount64(); }
++static uint64_t r_now_us(void) { return GetTickCount64() * 1000ull; }
++#else
++#  include <pthread.h>
++#  include <time.h>
++static pthread_mutex_t s_rlock = PTHREAD_MUTEX_INITIALIZER;
++#  define RLOCK()   pthread_mutex_lock(&s_rlock)
++#  define RUNLOCK() pthread_mutex_unlock(&s_rlock)
++static uint64_t r_now_ms(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
++}
++static uint64_t r_now_us(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
++}
++#endif
++
++#include "np_rpcn.h"
++#include "rpcn_pb.h"
++#include "ps3emu/ps3_net.h"
++
++#include <ctype.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define RPCN_PENDING_MAX  64
++#define RPCN_MAX_PEERS    16
++#define RPCN_ATTR_MAX     16
++#define RPCN_BIN_MAX      256
++
++typedef struct {
++    uint16_t id;
++    uint8_t  kind; /* 0 = int, 1 = bin */
++    uint32_t num;
++    uint16_t len;
++    uint8_t  bin[RPCN_BIN_MAX];
++} r_attr;
++
++typedef struct {
++    r_attr a[RPCN_ATTR_MAX];
++    int    n;
++} r_attrs;
++
++typedef struct {
++    uint16_t member_id;
++    char     npid[17];
++    uint8_t  ip[4];
++    uint16_t port;
++    r_attrs  data;
++    uint64_t last_punch_ms;
++    int      punches_left;
++    int      connected;
++} r_peer;
++
++typedef struct {
++    uint64_t         pkt_id;
++    uint32_t         req_id;
++    uint8_t          psnr_type;
++    np_rpcn_reply_fn fn;
++    void*            user;
++    /* Extra context for score/room replies */
++    uint16_t         n_names;
++    char             names[32][17];
++} r_pending;
++
++static rpcn_client*      s_cli = NULL;
++static int               s_tried = 0;
++static char              s_comm_id[13] = "NPWR03050_00";
++static char              s_self_npid[17] = "";
++static char              s_last_err[256] = "";
++static uint32_t          s_world_id = 65537;
++static uint32_t          s_next_req = 1;
++
++static uint16_t          s_owner_member_id = 0;
++static r_peer            s_peers[RPCN_MAX_PEERS];
++static int               s_peer_count = 0;
++
++static rpcn_friend_entry s_friends[RPCN_MAX_FRIENDS];
++static int               s_friend_count = 0;
++static char              s_req_recv[RPCN_MAX_FRIENDS][17];
++static int               s_req_recv_count = 0;
++
++static r_pending         s_pend[RPCN_PENDING_MAX];
++static uint64_t          s_next_probe_ms = 0;
++static int               s_probed_ok = 0;
++
++static int eq_ci(const char* a, const char* b)
++{
++    while (*a && *b) {
++        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
++        a++; b++;
++    }
++    return *a == '\0' && *b == '\0';
++}
++
++/* Deterministic non-zero 32-bit user id hash from npid (matching psnr's u32 user slot). */
++static uint32_t hash_npid32(const char* s)
++{
++    uint32_t h = 2166136261u;
++    if (s) {
++        while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; }
++    }
++    return h ? h : 1u;
++}
++
++static uint32_t map_rpcn_err_to_psnr(uint8_t e)
++{
++    switch (e) {
++    case RPCN_ERR_ROOM_MISSING:
++    case RPCN_ERR_NOT_FOUND:      return PSNR_E_NOT_FOUND;
++    case RPCN_ERR_ROOM_FULL:      return PSNR_E_ROOM_FULL;
++    case RPCN_ERR_UNAUTHORIZED:   return PSNR_E_NOT_OWNER;
++    case RPCN_ERR_BLOCKED:        return PSNR_E_REFUSED;
++    case RPCN_ERR_INVALID_INPUT:
++    case RPCN_ERR_MALFORMED:      return PSNR_E_BAD_REQUEST;
++    default:                      return PSNR_E_BAD_REQUEST;
++    }
++}
++
++/* ---- PSNR packed attr format (matches sceNpMatching2.c attrs_pack/unpack) ----
++ * Each attr: id:u16_be | kind:u8 (0=int -> val:u32_be; 1=bin -> len:u16_be + bytes) */
++
++static void unpack_psnr_attrs(r_attrs* out, const uint8_t* p, size_t len)
++{
++    memset(out, 0, sizeof(*out));
++    const uint8_t* end = p + len;
++    while (p + 3 <= end && out->n < RPCN_ATTR_MAX) {
++        uint16_t id = psnr_get16(p);
++        uint8_t kind = p[2];
++        p += 3;
++        r_attr* a = &out->a[out->n];
++        a->id = id;
++        a->kind = kind;
++        if (kind == 0) {
++            if (p + 4 > end) break;
++            a->num = psnr_get32(p);
++            p += 4;
++            out->n++;
++        } else if (kind == 1) {
++            if (p + 2 > end) break;
++            uint16_t bl = psnr_get16(p);
++            p += 2;
++            if (p + bl > end) break;
++            a->len = bl > RPCN_BIN_MAX ? RPCN_BIN_MAX : bl;
++            if (a->len) memcpy(a->bin, p, a->len);
++            p += bl;
++            out->n++;
++        } else {
++            break;
++        }
++    }
++}
++
++static size_t pack_psnr_attrs(const r_attrs* in, uint8_t* out, size_t cap)
++{
++    uint8_t* p = out;
++    uint8_t* end = out + cap;
++    for (int i = 0; i < in->n; i++) {
++        const r_attr* a = &in->a[i];
++        if (a->kind == 0) {
++            if (p + 7 > end) break;
++            p = psnr_put16(p, a->id);
++            *p++ = 0;
++            p = psnr_put32(p, a->num);
++        } else {
++            if (p + 5 + a->len > end) break;
++            p = psnr_put16(p, a->id);
++            *p++ = 1;
++            p = psnr_put16(p, a->len);
++            if (a->len) { memcpy(p, a->bin, a->len); p += a->len; }
++        }
++    }
++    return (size_t)(p - out);
++}
++
++/* ---- Protobuf encoding helpers for RPCN np2_structs ---- */
++
++static void pb_write_bin_attr(pb_w* w, uint32_t field, uint16_t id, const uint8_t* data, size_t len)
++{
++    pb_w sub;
++    pb_w_init(&sub);
++    pb_w_uint16_msg(&sub, 1, id);
++    pb_w_bytes(&sub, 2, data, len);
++    pb_w_sub(w, field, &sub);
++    pb_w_free(&sub);
++}
++
++static void pb_write_int_attr(pb_w* w, uint32_t field, uint16_t id, uint32_t num)
++{
++    pb_w sub;
++    pb_w_init(&sub);
++    pb_w_uint16_msg(&sub, 1, id);
++    pb_w_u32(&sub, 2, num);
++    pb_w_sub(w, field, &sub);
++    pb_w_free(&sub);
++}
++
++/* Pack [12-byte com_id][4-byte le pb_len][pb_bytes] into a fresh malloc buffer. */
++static uint8_t* pack_com_and_pb(const char com_id[12], const pb_w* pb, uint32_t* out_len)
++{
++    if (pb->oom) return NULL;
++    uint32_t tot = 12u + 4u + (uint32_t)pb->len;
++    uint8_t* buf = (uint8_t*)malloc(tot);
++    if (!buf) return NULL;
++    memcpy(buf, com_id, 12);
++    rpcn_put32(buf + 12, (uint32_t)pb->len);
++    if (pb->len) memcpy(buf + 16, pb->data, pb->len);
++    *out_len = tot;
++    return buf;
++}
++
++static uint8_t* pack_pb_only(const pb_w* pb, uint32_t* out_len)
++{
++    if (pb->oom) return NULL;
++    uint32_t tot = 4u + (uint32_t)pb->len;
++    uint8_t* buf = (uint8_t*)malloc(tot);
++    if (!buf) return NULL;
++    rpcn_put32(buf, (uint32_t)pb->len);
++    if (pb->len) memcpy(buf + 4, pb->data, pb->len);
++    *out_len = tot;
++    return buf;
++}
++
++/* ---- Protobuf decoding helpers ---- */
++
++static int parse_pb_bin_attr(const uint8_t* data, size_t len, r_attr* out)
++{
++    memset(out, 0, sizeof(*out));
++    out->kind = 1;
++    pb_r r;
++    pb_r_init(&r, data, len);
++    uint32_t f = 0, wt = 0;
++    while (pb_r_next(&r, &f, &wt)) {
++        if (f == 1 && wt == PB_WT_LEN) {
++            uint32_t v = 0;
++            if (!pb_r_uint_msg(&r, &v)) return 0;
++            out->id = (uint16_t)v;
++        } else if (f == 2 && wt == PB_WT_LEN) {
++            const uint8_t* bp = NULL; size_t bl = 0;
++            if (!pb_r_bytes(&r, &bp, &bl)) return 0;
++            out->len = (uint16_t)(bl > RPCN_BIN_MAX ? RPCN_BIN_MAX : bl);
++            if (out->len) memcpy(out->bin, bp, out->len);
++        } else if (!pb_r_skip(&r, wt)) return 0;
++    }
++    return !r.err;
++}
++
++static int parse_pb_int_attr(const uint8_t* data, size_t len, r_attr* out)
++{
++    memset(out, 0, sizeof(*out));
++    out->kind = 0;
++    pb_r r;
++    pb_r_init(&r, data, len);
++    uint32_t f = 0, wt = 0;
++    while (pb_r_next(&r, &f, &wt)) {
++        if (f == 1 && wt == PB_WT_LEN) {
++            uint32_t v = 0;
++            if (!pb_r_uint_msg(&r, &v)) return 0;
++            out->id = (uint16_t)v;
++        } else if (f == 2 && wt == PB_WT_VARINT) {
++            uint64_t v = 0;
++            if (!pb_r_varint(&r, &v)) return 0;
++            out->num = (uint32_t)v;
++        } else if (!pb_r_skip(&r, wt)) return 0;
++    }
++    return !r.err;
++}
++
++static int parse_pb_user_info(const uint8_t* data, size_t len, char out_npid[17])
++{
++    memset(out_npid, 0, 17);
++    pb_r r;
++    pb_r_init(&r, data, len);
++    uint32_t f = 0, wt = 0;
++    while (pb_r_next(&r, &f, &wt)) {
++        if (f == 1 && wt == PB_WT_LEN) {
++            if (!pb_r_str(&r, out_npid, 17)) return 0;
++        } else if (!pb_r_skip(&r, wt)) return 0;
++    }
++    return !r.err;
++}
++
++static int parse_pb_signaling_addr(const uint8_t* data, size_t len, uint8_t out_ip[4], uint16_t* out_port)
++{
++    memset(out_ip, 0, 4);
++    *out_port = 0;
++    pb_r r;
++    pb_r_init(&r, data, len);
++    uint32_t f = 0, wt = 0;
++    while (pb_r_next(&r, &f, &wt)) {
++        if (f == 1 && wt == PB_WT_LEN) {
++            const uint8_t* bp = NULL; size_t bl = 0;
++            if (!pb_r_bytes(&r, &bp, &bl)) return 0;
++            if (bl == 4) memcpy(out_ip, bp, 4);
++        } else if (f == 2 && wt == PB_WT_LEN) {
++            uint32_t v = 0;
++            if (!pb_r_uint_msg(&r, &v)) return 0;
++            *out_port = (uint16_t)v;
++        } else if (!pb_r_skip(&r, wt)) return 0;
++    }
++    return !r.err;
++}
++
++static int parse_pb_member_internal(const uint8_t* data, size_t len, r_peer* out)
++{
++    memset(out, 0, sizeof(*out));
++    pb_r r;
++    pb_r_init(&r, data, len);
++    uint32_t f = 0, wt = 0;
++    while (pb_r_next(&r, &f, &wt)) {
++        if (f == 1 && wt == PB_WT_LEN) {
++            const uint8_t* bp = NULL; size_t bl = 0;
++            if (!pb_r_bytes(&r, &bp, &bl) || !parse_pb_user_info(bp, bl, out->npid)) return 0;
++        } else if (f == 3 && wt == PB_WT_VARINT) {
++            uint64_t v = 0;
++            if (!pb_r_varint(&r, &v)) return 0;
++            out->member_id = (uint16_t)v;
++        } else if (f == 8 && wt == PB_WT_LEN) {
++            /* RoomMemberBinAttrInternal { 1: updateDate, 2: BinAttr data } */
++            const uint8_t* bp = NULL; size_t bl = 0;
++            if (!pb_r_bytes(&r, &bp, &bl)) return 0;
++            pb_r sub; pb_r_init(&sub, bp, bl);
++            uint32_t sf = 0, swt = 0;
++            while (pb_r_next(&sub, &sf, &swt)) {
++                if (sf == 2 && swt == PB_WT_LEN) {
++                    const uint8_t* ap = NULL; size_t al = 0;
++                    if (!pb_r_bytes(&sub, &ap, &al)) return 0;
++                    if (out->data.n < RPCN_ATTR_MAX) {
++                        r_attr tmp;
++                        if (parse_pb_bin_attr(ap, al, &tmp)) out->data.a[out->data.n++] = tmp;
++                    }
++                } else if (!pb_r_skip(&sub, swt)) return 0;
++            }
++        } else if (!pb_r_skip(&r, wt)) return 0;
++    }
++    return !r.err;
++}
++
++typedef struct {
++    uint64_t room_id;
++    uint16_t owner_id;
++    uint8_t  max_slot;
++    uint32_t flag_attr;
++    r_attrs  in_attrs;
++    r_peer   members[RPCN_MAX_PEERS];
++    int      member_count;
++} parsed_room_internal;
++
++static int parse_pb_room_internal(const uint8_t* data, size_t len, parsed_room_internal* out)
++{
++    memset(out, 0, sizeof(*out));
++    pb_r r;
++    pb_r_init(&r, data, len);
++    uint32_t f = 0, wt = 0;
++    while (pb_r_next(&r, &f, &wt)) {
++        if (f == 4 && wt == PB_WT_VARINT) {
++            uint64_t v = 0; if (!pb_r_varint(&r, &v)) return 0;
++            out->room_id = v;
++        } else if (f == 6 && wt == PB_WT_VARINT) {
++            uint64_t v = 0; if (!pb_r_varint(&r, &v)) return 0;
++            out->max_slot = (uint8_t)(v > 255 ? 255 : v);
++        } else if (f == 7 && wt == PB_WT_LEN) {
++            const uint8_t* bp = NULL; size_t bl = 0;
++            if (!pb_r_bytes(&r, &bp, &bl)) return 0;
++            if (out->member_count < RPCN_MAX_PEERS) {
++                r_peer mp;
++                if (parse_pb_member_internal(bp, bl, &mp)) out->members[out->member_count++] = mp;
++            }
++        } else if (f == 8 && wt == PB_WT_LEN) {
++            uint32_t v = 0; if (!pb_r_uint_msg(&r, &v)) return 0;
++            out->owner_id = (uint16_t)v;
++        } else if (f == 10 && wt == PB_WT_VARINT) {
++            uint64_t v = 0; if (!pb_r_varint(&r, &v)) return 0;
++            out->flag_attr = (uint32_t)v;
++        } else if (f == 11 && wt == PB_WT_LEN) {
++            /* BinAttrInternal { 1: updateDate, 2: updateMemberId, 3: BinAttr data } */
++            const uint8_t* bp = NULL; size_t bl = 0;
++            if (!pb_r_bytes(&r, &bp, &bl)) return 0;
++            pb_r sub; pb_r_init(&sub, bp, bl);
++            uint32_t sf = 0, swt = 0;
++            while (pb_r_next(&sub, &sf, &swt)) {
++                if (sf == 3 && swt == PB_WT_LEN) {
++                    const uint8_t* ap = NULL; size_t al = 0;
++                    if (!pb_r_bytes(&sub, &ap, &al)) return 0;
++                    if (out->in_attrs.n < RPCN_ATTR_MAX) {
++                        r_attr tmp;
++                        if (parse_pb_bin_attr(ap, al, &tmp)) out->in_attrs.a[out->in_attrs.n++] = tmp;
++                    }
++                } else if (!pb_r_skip(&sub, swt)) return 0;
++            }
++        } else if (!pb_r_skip(&r, wt)) return 0;
++    }
++    return !r.err;
++}
++
++/* Pack a parsed RoomDataInternal into PSNR_ROOM_JOINED wire format:
++ * room:u64 | me:u16 | owner:u16 | max:u8 | flags:u32 | ext:blob(0) | in:blob | n:u8 |
++ * members[mid:u16 | user:u32 | name:16 | ip:4 | port:u16 | data:blob]... */
++static void build_psnr_room_joined(const parsed_room_internal* ri, uint16_t my_mid, psnr_msg* out)
++{
++    uint8_t* buf = (uint8_t*)malloc(65536);
++    if (!buf) return;
++    uint8_t* p = buf;
++    p = psnr_put64(p, ri->room_id);
++    p = psnr_put16(p, my_mid);
++    p = psnr_put16(p, ri->owner_id);
++    *p++ = ri->max_slot;
++    p = psnr_put32(p, ri->flag_attr);
++    /* empty ext blob */
++    p = psnr_put16(p, 0);
++    /* internal attrs blob */
++    uint8_t tmp[8192];
++    size_t in_len = pack_psnr_attrs(&ri->in_attrs, tmp, sizeof(tmp));
++    p = psnr_put16(p, (uint16_t)in_len);
++    if (in_len) { memcpy(p, tmp, in_len); p += in_len; }
++    *p++ = (uint8_t)ri->member_count;
++    for (int i = 0; i < ri->member_count; i++) {
++        const r_peer* m = &ri->members[i];
++        p = psnr_put16(p, m->member_id);
++        p = psnr_put32(p, hash_npid32(m->npid));
++        memset(p, 0, 16);
++        size_t nl = strlen(m->npid);
++        if (nl > 16) nl = 16;
++        memcpy(p, m->npid, nl);
++        p += 16;
++        memcpy(p, m->ip, 4); p += 4;
++        p = psnr_put16(p, m->port ? m->port : 3658);
++        size_t dl = pack_psnr_attrs(&m->data, tmp, sizeof(tmp));
++        p = psnr_put16(p, (uint16_t)dl);
++        if (dl) { memcpy(p, tmp, dl); p += dl; }
++    }
++    out->type = PSNR_ROOM_JOINED;
++    out->data = buf;
++    out->len  = (uint32_t)(p - buf);
++}
++
++static void make_psnr_error(psnr_msg* out, uint32_t code)
++{
++    uint8_t* b = (uint8_t*)malloc(4);
++    if (!b) return;
++    psnr_put32(b, code);
++    out->type = PSNR_ERROR;
++    out->data = b;
++    out->len  = 4;
++}
++
++/* ---- Friend table helpers (under RLOCK) ---- */
++
++static void friend_upsert_locked(const char* npid, int online)
++{
++    if (!npid || !*npid) return;
++    for (int i = 0; i < s_friend_count; i++) {
++        if (eq_ci(s_friends[i].npid, npid)) {
++            s_friends[i].online = online ? 1 : 0;
++            return;
++        }
++    }
++    if (s_friend_count < RPCN_MAX_FRIENDS) {
++        rpcn_friend_entry* fe = &s_friends[s_friend_count++];
++        memset(fe, 0, sizeof(*fe));
++        snprintf(fe->npid, sizeof(fe->npid), "%s", npid);
++        fe->online = online ? 1 : 0;
++    }
++}
++
++static void friend_remove_locked(const char* npid)
++{
++    for (int i = 0; i < s_friend_count; i++) {
++        if (eq_ci(s_friends[i].npid, npid)) {
++            memmove(&s_friends[i], &s_friends[i + 1],
++                    (size_t)(s_friend_count - i - 1) * sizeof(s_friends[0]));
++            s_friend_count--;
++            return;
++        }
++    }
++}
++
++static void req_recv_add_locked(const char* npid)
++{
++    if (!npid || !*npid) return;
++    for (int i = 0; i < s_req_recv_count; i++) {
++        if (eq_ci(s_req_recv[i], npid)) return;
++    }
++    if (s_req_recv_count < RPCN_MAX_FRIENDS) {
++        snprintf(s_req_recv[s_req_recv_count++], 17, "%s", npid);
++    }
++}
++
++static void req_recv_remove_locked(const char* npid)
++{
++    for (int i = 0; i < s_req_recv_count; i++) {
++        if (eq_ci(s_req_recv[i], npid)) {
++            memmove(s_req_recv[i], s_req_recv[i + 1],
++                    (size_t)(s_req_recv_count - i - 1) * 17);
++            s_req_recv_count--;
++            return;
++        }
++    }
++}
++
++/* ---- Public API ---- */
++
++int np_rpcn_enabled(void)
++{
++    const char* s = getenv("RPCN_SERVER");
++    return ps3_net_online() && s && *s;
++}
++
++int np_rpcn_connected(void)
++{
++    RLOCK();
++    int ok = (s_cli != NULL);
++    RUNLOCK();
++    return ok;
++}
++
++const char* np_rpcn_online_id(void)
++{
++    if (s_self_npid[0]) return s_self_npid;
++    const char* u = getenv("RPCN_USERNAME");
++    if (u && *u) return u;
++    const char* o = getenv("PS3_NP_ONLINE_ID");
++    if (o && *o) return o;
++    return "PS3Player";
++}
++
++void np_rpcn_last_error(char* out, size_t cap)
++{
++    if (!out || !cap) return;
++    RLOCK();
++    snprintf(out, cap, "%s", s_last_err);
++    RUNLOCK();
++}
++
++void np_rpcn_disconnect(void)
++{
++    RLOCK();
++    if (s_cli) {
++        rpcn_close(s_cli);
++        s_cli = NULL;
++    }
++    s_tried = 0;
++    s_peer_count = 0;
++    s_probed_ok = 0;
++    RUNLOCK();
++}
++
++int np_rpcn_connect(const char* comm_id)
++{
++    if (!np_rpcn_enabled()) return -1;
++    RLOCK();
++    if (s_cli || s_tried) {
++        int r = s_cli ? 0 : -1;
++        RUNLOCK();
++        return r;
++    }
++    s_tried = 1;
++    RUNLOCK();
++
++    char host[256] = {0};
++    uint16_t port = 31313;
++    snprintf(host, sizeof(host), "%s", getenv("RPCN_SERVER"));
++    char* colon = strrchr(host, ':');
++    if (colon) { *colon = '\0'; port = (uint16_t)atoi(colon + 1); }
++
++    const char* user  = getenv("RPCN_USERNAME");
++    const char* pass  = getenv("RPCN_PASSWORD");
++    const char* token = getenv("RPCN_TOKEN");
++    const char* insec = getenv("RPCN_INSECURE_TLS");
++    int insecure_tls  = (insec && insec[0] == '1') ? 1 : 0;
++
++    if (!user || !*user || !pass || !*pass) {
++        RLOCK();
++        snprintf(s_last_err, sizeof(s_last_err), "RPCN username and password not configured");
++        RUNLOCK();
++        printf("[rpcn] cannot connect to %s:%u: username/password not set\n", host, port);
++        return -1;
++    }
++
++    char err[256] = {0};
++    rpcn_login_info info;
++    rpcn_client* cli = rpcn_connect_login(host, port, user, pass, token ? token : "",
++                                          insecure_tls, &info, err, sizeof(err));
++    if (!cli) {
++        RLOCK();
++        snprintf(s_last_err, sizeof(s_last_err), "%s", err);
++        RUNLOCK();
++        printf("[rpcn] login to %s:%u failed: %s\n", host, port, err);
++        return -1;
++    }
++
++    char cid[13] = "NPWR03050_00";
++    if (comm_id && strlen(comm_id) == 12) {
++        memcpy(cid, comm_id, 12);
++        cid[12] = '\0';
++    }
++
++    /* Fetch server & world IDs for comm_id (ACV: server 1, worlds 65537/65538) */
++    uint16_t sid = 1;
++    uint32_t wid = 65537;
++    uint64_t r1 = rpcn_send(cli, RPCN_CMD_GET_SERVER_LIST, cid, 12);
++    rpcn_msg m1;
++    if (r1 && rpcn_wait_reply(cli, r1, &m1, 4000) == 0) {
++        if (m1.err == 0 && m1.len >= 4 && rpcn_get16(m1.data) > 0) {
++            sid = rpcn_get16(m1.data + 2);
++        }
++        rpcn_msg_free(&m1);
++    }
++    uint8_t wl[14];
++    memcpy(wl, cid, 12);
++    rpcn_put16(wl + 12, sid);
++    uint64_t r2 = rpcn_send(cli, RPCN_CMD_GET_WORLD_LIST, wl, sizeof(wl));
++    rpcn_msg m2;
++    if (r2 && rpcn_wait_reply(cli, r2, &m2, 4000) == 0) {
++        if (m2.err == 0 && m2.len >= 8 && rpcn_get32(m2.data) > 0) {
++            wid = rpcn_get32(m2.data + 4);
++        }
++        rpcn_msg_free(&m2);
++    }
++
++    /* Set RPCN presence to Armored Core V */
++    {
++        pb_w pb; pb_w_init(&pb);
++        pb_w_str(&pb, 1, "Armored Core V");
++        pb_w_str(&pb, 2, "Online via OveredV");
++        uint32_t blen = 0;
++        uint8_t* b = pack_com_and_pb(cid, &pb, &blen);
++        pb_w_free(&pb);
++        if (b) {
++            uint64_t rp = rpcn_send(cli, RPCN_CMD_SET_PRESENCE, b, blen);
++            free(b);
++            rpcn_msg mp;
++            if (rp && rpcn_wait_reply(cli, rp, &mp, 2000) == 0) rpcn_msg_free(&mp);
++        }
++    }
++
++    RLOCK();
++    s_cli = cli;
++    memcpy(s_comm_id, cid, 13);
++    snprintf(s_self_npid, sizeof(s_self_npid), "%s", info.npid);
++    s_world_id  = wid;
++    s_friend_count = info.friend_count;
++    if (s_friend_count > RPCN_MAX_FRIENDS) s_friend_count = RPCN_MAX_FRIENDS;
++    for (int i = 0; i < s_friend_count; i++) s_friends[i] = info.friends[i];
++    s_req_recv_count = info.req_recv_count;
++    if (s_req_recv_count > RPCN_MAX_FRIENDS) s_req_recv_count = RPCN_MAX_FRIENDS;
++    for (int i = 0; i < s_req_recv_count; i++) snprintf(s_req_recv[i], 17, "%s", info.req_recv[i]);
++    s_last_err[0] = '\0';
++    s_next_probe_ms = 0;
++    s_probed_ok = 0;
++    RUNLOCK();
++
++    printf("[rpcn] connected to %s:%u as \"%s\" (user %lld, %s, srv %u, world %u, %d friends)\n",
++           host, port, info.npid, (long long)info.user_id, cid, sid, wid, info.friend_count);
++    return 0;
++}
++
++/* ---- Request translation (PSNR_* -> RPCN v34) ---- */
++
++static int alloc_pend_locked(uint64_t pkt_id, uint8_t psnr_type, np_rpcn_reply_fn fn, void* user,
++                             uint32_t* out_req)
++{
++    for (int i = 0; i < RPCN_PENDING_MAX; i++) {
++        if (!s_pend[i].pkt_id) {
++            s_pend[i].pkt_id    = pkt_id;
++            s_pend[i].req_id    = s_next_req++;
++            s_pend[i].psnr_type = psnr_type;
++            s_pend[i].fn        = fn;
++            s_pend[i].user      = user;
++            s_pend[i].n_names   = 0;
++            if (out_req) *out_req = s_pend[i].req_id;
++            return i;
++        }
++    }
++    return -1;
++}
++
++uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
++                         np_rpcn_reply_fn fn, void* user)
++{
++    const uint8_t* p = (const uint8_t*)body;
++
++    /* QUERY_PRESENCE is answered directly from live server-pushed RPCN friend state. */
++    if (psnr_type == PSNR_QUERY_PRESENCE && p && len >= 1) {
++        uint8_t count = p[0];
++        if (count > 64 || 1u + (uint32_t)count * 16u > len) return 0;
++        uint8_t* out = (uint8_t*)calloc(1, 1u + (size_t)count * 27u);
++        if (!out) return 0;
++        out[0] = count;
++        RLOCK();
++        for (uint8_t i = 0; i < count; i++) {
++            char nm[17] = {0};
++            memcpy(nm, p + 1 + i * 16, 16);
++            uint8_t* e = out + 1 + i * 27;
++            memcpy(e, nm, 16);
++            uint8_t status = 0;
++            for (int f = 0; f < s_friend_count; f++) {
++                if (eq_ci(s_friends[f].npid, nm)) {
++                    status = s_friends[f].online ? 1 : 0;
++                    break;
++                }
++            }
++            e[16] = status;
++        }
++        uint32_t rid = s_next_req++;
++        RUNLOCK();
++        if (fn) {
++            psnr_msg rep;
++            memset(&rep, 0, sizeof(rep));
++            rep.type = PSNR_PRESENCE_LIST;
++            rep.req  = rid;
++            rep.data = out;
++            rep.len  = 1u + (uint32_t)count * 27u;
++            fn(user, &rep);
++        }
++        free(out);
++        return rid;
++    }
++
++    RLOCK();
++    if (!s_cli || ps3_net_locked_offline()) { RUNLOCK(); return 0; }
++    char cid[13];
++    memcpy(cid, s_comm_id, 13);
++    uint32_t world_id = s_world_id;
++    RUNLOCK();
++
++    uint16_t rpcn_cmd = 0;
++    uint8_t* wire = NULL;
++    uint32_t wire_len = 0;
++    uint16_t saved_n_names = 0;
++    char saved_names[32][17];
++    memset(saved_names, 0, sizeof(saved_names));
++
++    if (psnr_type == PSNR_SEARCH_ROOMS) {
++        rpcn_cmd = RPCN_CMD_SEARCH_ROOM;
++        pb_w pb; pb_w_init(&pb);
++        pb_w_u32(&pb, 2, world_id);
++        pb_w_u32(&pb, 4, 1);    /* startIndex = 1 */
++        pb_w_u32(&pb, 5, 100);  /* max = 100 */
++        for (uint16_t id = 0x4C; id <= 0x56; id++) pb_w_uint16_msg(&pb, 10, id);
++        wire = pack_com_and_pb(cid, &pb, &wire_len);
++        pb_w_free(&pb);
++    } else if (psnr_type == PSNR_CREATE_ROOM && p && len >= 11) {
++        rpcn_cmd = RPCN_CMD_CREATE_ROOM;
++        uint8_t max_slot = p[0];
++        uint32_t flags = psnr_get32(p + 1);
++        const uint8_t* q = p + 5;
++        const uint8_t* end = p + len;
++        if (q + 2 > end) return 0;
++        uint16_t ext_l = psnr_get16(q); q += 2;
++        if (q + ext_l + 2 > end) return 0;
++        const uint8_t* ext_p = q; q += ext_l;
++        uint16_t in_l = psnr_get16(q); q += 2;
++        if (q + in_l + 2 > end) return 0;
++        const uint8_t* in_p = q; q += in_l;
++        uint16_t mine_l = psnr_get16(q); q += 2;
++        if (q + mine_l > end) return 0;
++        const uint8_t* mine_p = q;
++
++        r_attrs ext, in_a, mine;
++        unpack_psnr_attrs(&ext, ext_p, ext_l);
++        unpack_psnr_attrs(&in_a, in_p, in_l);
++        unpack_psnr_attrs(&mine, mine_p, mine_l);
++
++        pb_w pb; pb_w_init(&pb);
++        pb_w_u32(&pb, 1, world_id);
++        pb_w_u32(&pb, 3, max_slot);
++        pb_w_u32(&pb, 4, flags);
++        for (int i = 0; i < in_a.n; i++) {
++            if (in_a.a[i].kind == 1) pb_write_bin_attr(&pb, 5, in_a.a[i].id, in_a.a[i].bin, in_a.a[i].len);
++        }
++        for (int i = 0; i < ext.n; i++) {
++            if (ext.a[i].kind == 0) {
++                pb_write_int_attr(&pb, 6, ext.a[i].id, ext.a[i].num);
++            } else if (ext.a[i].id == 0x54) {
++                pb_write_bin_attr(&pb, 7, ext.a[i].id, ext.a[i].bin, ext.a[i].len);
++            } else {
++                pb_write_bin_attr(&pb, 8, ext.a[i].id, ext.a[i].bin, ext.a[i].len);
++            }
++        }
++        for (int i = 0; i < mine.n; i++) {
++            if (mine.a[i].kind == 1) pb_write_bin_attr(&pb, 15, mine.a[i].id, mine.a[i].bin, mine.a[i].len);
++        }
++        /* teamId (required Uint8) + sigOptParam = MESH (type=1, flag=1, hub=0) */
++        pb_w_uint8_msg(&pb, 16, 0);
++        pb_w opt; pb_w_init(&opt);
++        pb_w_uint8_msg(&opt, 1, 1);  /* SignalingMesh */
++        pb_w_uint8_msg(&opt, 2, 1);  /* flag */
++        pb_w_uint16_msg(&opt, 3, 0); /* hubMemberId */
++        pb_w_sub(&pb, 17, &opt);
++        pb_w_free(&opt);
++
++        wire = pack_com_and_pb(cid, &pb, &wire_len);
++        pb_w_free(&pb);
++    } else if (psnr_type == PSNR_JOIN_ROOM && p && len >= 10) {
++        rpcn_cmd = RPCN_CMD_JOIN_ROOM;
++        uint64_t room_id = psnr_get64(p);
++        uint16_t mine_l = psnr_get16(p + 8);
++        if (10u + mine_l > len) return 0;
++        r_attrs mine;
++        unpack_psnr_attrs(&mine, p + 10, mine_l);
++
++        pb_w pb; pb_w_init(&pb);
++        pb_w_u64(&pb, 1, room_id);
++        for (int i = 0; i < mine.n; i++) {
++            if (mine.a[i].kind == 1) pb_write_bin_attr(&pb, 4, mine.a[i].id, mine.a[i].bin, mine.a[i].len);
++        }
++        pb_w_uint8_msg(&pb, 6, 0); /* teamId (required Uint8) */
++        wire = pack_com_and_pb(cid, &pb, &wire_len);
++        pb_w_free(&pb);
++    } else if (psnr_type == PSNR_LEAVE_ROOM && p && len >= 8) {
++        rpcn_cmd = RPCN_CMD_LEAVE_ROOM;
++        uint64_t room_id = psnr_get64(p);
++        pb_w pb; pb_w_init(&pb);
++        pb_w_u64(&pb, 1, room_id);
++        wire = pack_com_and_pb(cid, &pb, &wire_len);
++        pb_w_free(&pb);
++    } else if (psnr_type == PSNR_SET_ROOM_DATA && p && len >= 11) {
++        uint64_t room_id = psnr_get64(p);
++        uint8_t which = p[8];
++        uint16_t dl = psnr_get16(p + 9);
++        if (11u + dl > len) return 0;
++        const uint8_t* dp = p + 11;
++        pb_w pb; pb_w_init(&pb);
++        pb_w_u64(&pb, 1, room_id);
++        if (which == 0) {
++            rpcn_cmd = RPCN_CMD_SET_ROOM_DATA_EXTERNAL;
++            r_attrs ext;
++            unpack_psnr_attrs(&ext, dp, dl);
++            for (int i = 0; i < ext.n; i++) {
++                if (ext.a[i].kind == 0) pb_write_int_attr(&pb, 2, ext.a[i].id, ext.a[i].num);
++                else if (ext.a[i].id == 0x54) pb_write_bin_attr(&pb, 3, ext.a[i].id, ext.a[i].bin, ext.a[i].len);
++                else pb_write_bin_attr(&pb, 4, ext.a[i].id, ext.a[i].bin, ext.a[i].len);
++            }
++        } else if (which == 1) {
++            rpcn_cmd = RPCN_CMD_SET_ROOM_DATA_INTERNAL;
++            r_attrs in_a;
++            unpack_psnr_attrs(&in_a, dp, dl);
++            for (int i = 0; i < in_a.n; i++) {
++                if (in_a.a[i].kind == 1) pb_write_bin_attr(&pb, 4, in_a.a[i].id, in_a.a[i].bin, in_a.a[i].len);
++            }
++        } else if (which == 2 && dl == 4) {
++            rpcn_cmd = RPCN_CMD_SET_ROOM_DATA_INTERNAL;
++            pb_w_u32(&pb, 2, 0xFFFFFFFFu);
++            pb_w_u32(&pb, 3, psnr_get32(dp));
++        } else {
++            pb_w_free(&pb);
++            return 0;
++        }
++        wire = pack_com_and_pb(cid, &pb, &wire_len);
++        pb_w_free(&pb);
++    } else if (psnr_type == PSNR_ROOM_MESSAGE && p && len >= 12) {
++        rpcn_cmd = RPCN_CMD_SEND_ROOM_MESSAGE;
++        uint64_t room_id = psnr_get64(p);
++        uint16_t to = psnr_get16(p + 8);
++        uint16_t ml = psnr_get16(p + 10);
++        if (12u + ml > len) return 0;
++        pb_w pb; pb_w_init(&pb);
++        pb_w_u64(&pb, 1, room_id);
++        pb_w_uint8_msg(&pb, 2, to == 0 ? 1 : 2); /* 1=BROADCAST, 2=UNICAST */
++        if (to != 0) pb_w_uint16_msg(&pb, 3, to);
++        pb_w_bytes(&pb, 4, p + 12, ml);
++        pb_w_uint8_msg(&pb, 5, 3); /* npid | onlineName */
++        wire = pack_com_and_pb(cid, &pb, &wire_len);
++        pb_w_free(&pb);
++    } else if (psnr_type == PSNR_RECORD_SCORE && p && len >= 15) {
++        rpcn_cmd = RPCN_CMD_RECORD_SCORE;
++        uint32_t board_id = psnr_get32(p);
++        int64_t val = (int64_t)psnr_get64(p + 5);
++        uint16_t clen = psnr_get16(p + 13);
++        if (15u + clen > len) return 0;
++        char cmt[64] = {0};
++        if (clen) memcpy(cmt, p + 15, clen < 63 ? clen : 63);
++        pb_w pb; pb_w_init(&pb);
++        pb_w_u32(&pb, 1, board_id);
++        pb_w_i64(&pb, 3, val);
++        if (cmt[0]) pb_w_str(&pb, 4, cmt);
++        wire = pack_com_and_pb(cid, &pb, &wire_len);
++        pb_w_free(&pb);
++    } else if (psnr_type == PSNR_GET_RANKING && p && len >= 10) {
++        rpcn_cmd = RPCN_CMD_GET_SCORE_RANGE;
++        uint32_t board_id = psnr_get32(p);
++        uint32_t start = psnr_get32(p + 4);
++        uint16_t num = psnr_get16(p + 8);
++        pb_w pb; pb_w_init(&pb);
++        pb_w_u32(&pb, 1, board_id);
++        pb_w_u32(&pb, 2, start);
++        pb_w_u32(&pb, 3, num);
++        pb_w_bool(&pb, 4, 1); /* withComment */
++        wire = pack_com_and_pb(cid, &pb, &wire_len);
++        pb_w_free(&pb);
++    } else if (psnr_type == PSNR_GET_RANKING_BY_ID && p && len >= 6) {
++        rpcn_cmd = RPCN_CMD_GET_SCORE_NPID;
++        uint32_t board_id = psnr_get32(p);
++        uint16_t n = psnr_get16(p + 4);
++        if (6u + (uint32_t)n * 16u > len) return 0;
++        pb_w pb; pb_w_init(&pb);
++        pb_w_u32(&pb, 1, board_id);
++        for (uint16_t i = 0; i < n; i++) {
++            char nm[17] = {0};
++            memcpy(nm, p + 6 + i * 16, 16);
++            if (i < 32) { snprintf(saved_names[i], 17, "%s", nm); saved_n_names++; }
++            pb_w sub; pb_w_init(&sub);
++            pb_w_str(&sub, 1, nm);
++            pb_w_sub(&pb, 2, &sub);
++            pb_w_free(&sub);
++        }
++        pb_w_bool(&pb, 3, 1); /* withComment */
++        wire = pack_com_and_pb(cid, &pb, &wire_len);
++        pb_w_free(&pb);
++    } else if (psnr_type == PSNR_SEND_INVITE && p && len >= 26) {
++        rpcn_cmd = RPCN_CMD_SEND_MESSAGE;
++        char target[17] = {0};
++        memcpy(target, p, 16);
++        uint64_t room_id = psnr_get64(p + 16);
++        uint16_t pl = psnr_get16(p + 24);
++        if (26u + pl > len) return 0;
++        uint8_t room_be[8];
++        psnr_put64(room_be, room_id);
++        pb_w md; pb_w_init(&md);
++        pb_w_str(&md, 1, cid);
++        pb_w_uint16_msg(&md, 3, 3); /* SCE_NP_BASIC_MESSAGE_MAIN_TYPE_INVITE */
++        pb_w_uint16_msg(&md, 4, 1);
++        pb_w_str(&md, 6, "Armored Core V Invite");
++        pb_w_str(&md, 7, "Join my Armored Core V room");
++        pb_w_bytes(&md, 8, pl ? (p + 26) : room_be, pl ? pl : 8);
++        pb_w req; pb_w_init(&req);
++        pb_w_bytes(&req, 1, md.data, md.len);
++        pb_w_str(&req, 2, target);
++        pb_w_free(&md);
++        wire = pack_pb_only(&req, &wire_len);
++        pb_w_free(&req);
++    } else {
++        return 0;
++    }
++
++    if (!wire) return 0;
++    uint32_t out_req = 0;
++    RLOCK();
++    if (s_cli) {
++        uint64_t pid = rpcn_send(s_cli, rpcn_cmd, wire, wire_len);
++        if (pid) {
++            int slot = alloc_pend_locked(pid, psnr_type, fn, user, &out_req);
++            if (slot >= 0 && saved_n_names > 0) {
++                s_pend[slot].n_names = saved_n_names;
++                memcpy(s_pend[slot].names, saved_names, sizeof(saved_names));
++            }
++        }
++    }
++    RUNLOCK();
++    free(wire);
++    return out_req;
++}
++
++/* ---- Reply translation (RPCN Reply -> psnr_msg) ---- */
++
++static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg* out,
++                            np_rpcn_p2p_send_fn p2p_send)
++{
++    memset(out, 0, sizeof(*out));
++    out->req = pend->req_id;
++
++    if (rep->err != RPCN_ERR_NO_ERROR) {
++        if (pend->psnr_type == PSNR_RECORD_SCORE && rep->err == RPCN_ERR_SCORE_NOT_BEST) {
++            uint8_t* b = (uint8_t*)malloc(4);
++            if (b) { psnr_put32(b, 1); out->type = PSNR_SCORE_RECORDED; out->data = b; out->len = 4; }
++            return;
++        }
++        make_psnr_error(out, map_rpcn_err_to_psnr(rep->err));
++        return;
++    }
++
++    if (pend->psnr_type == PSNR_LEAVE_ROOM || pend->psnr_type == PSNR_SET_ROOM_DATA ||
++        pend->psnr_type == PSNR_ROOM_MESSAGE || pend->psnr_type == PSNR_SEND_INVITE) {
++        if (pend->psnr_type == PSNR_LEAVE_ROOM) {
++            RLOCK();
++            s_peer_count = 0;
++            RUNLOCK();
++        }
++        out->type = PSNR_OK;
++        return;
++    }
++
++    if (pend->psnr_type == PSNR_RECORD_SCORE) {
++        uint32_t rank = (rep->len >= 4) ? rpcn_get32(rep->data) : 1;
++        uint8_t* b = (uint8_t*)malloc(4);
++        if (b) { psnr_put32(b, rank); out->type = PSNR_SCORE_RECORDED; out->data = b; out->len = 4; }
++        return;
++    }
++
++    if (pend->psnr_type == PSNR_SEARCH_ROOMS && rep->len >= 4) {
++        uint32_t plen = rpcn_get32(rep->data);
++        if (4u + plen > rep->len) { make_psnr_error(out, PSNR_E_BAD_REQUEST); return; }
++        pb_r r; pb_r_init(&r, rep->data + 4, plen);
++        uint32_t total = 0;
++        uint8_t* buf = (uint8_t*)malloc(65536);
++        if (!buf) return;
++        uint8_t* wp = buf + 4;
++        uint8_t* wend = buf + 65536;
++        uint16_t count = 0;
++        uint32_t f = 0, wt = 0;
++        while (pb_r_next(&r, &f, &wt)) {
++            if (f == 2 && wt == PB_WT_VARINT) {
++                uint64_t v = 0; pb_r_varint(&r, &v); total = (uint32_t)v;
++            } else if (f == 3 && wt == PB_WT_LEN) {
++                /* RoomDataExternal */
++                const uint8_t* rp = NULL; size_t rl = 0;
++                if (!pb_r_bytes(&r, &rp, &rl)) break;
++                pb_r sr; pb_r_init(&sr, rp, rl);
++                uint64_t rid = 0;
++                uint16_t maxs = 4, curm = 1;
++                uint32_t flags = 0;
++                char owner[17] = {0};
++                r_attrs ext; memset(&ext, 0, sizeof(ext));
++                uint32_t sf = 0, swt = 0;
++                while (pb_r_next(&sr, &sf, &swt)) {
++                    if (sf == 6 && swt == PB_WT_VARINT) { uint64_t v = 0; pb_r_varint(&sr, &v); rid = v; }
++                    else if (sf == 8 && swt == PB_WT_LEN) { uint32_t v = 0; pb_r_uint_msg(&sr, &v); maxs = (uint16_t)v; }
++                    else if (sf == 10 && swt == PB_WT_LEN) { uint32_t v = 0; pb_r_uint_msg(&sr, &v); curm = (uint16_t)v; }
++                    else if (sf == 12 && swt == PB_WT_LEN) {
++                        const uint8_t* up = NULL; size_t ul = 0;
++                        if (pb_r_bytes(&sr, &up, &ul)) parse_pb_user_info(up, ul, owner);
++                    } else if (sf == 14 && swt == PB_WT_VARINT) { uint64_t v = 0; pb_r_varint(&sr, &v); flags = (uint32_t)v; }
++                    else if (sf == 15 && swt == PB_WT_LEN) {
++                        const uint8_t* ap = NULL; size_t al = 0;
++                        if (pb_r_bytes(&sr, &ap, &al) && ext.n < RPCN_ATTR_MAX) {
++                            r_attr tmp; if (parse_pb_int_attr(ap, al, &tmp)) ext.a[ext.n++] = tmp;
++                        }
++                    } else if ((sf == 16 || sf == 17) && swt == PB_WT_LEN) {
++                        const uint8_t* ap = NULL; size_t al = 0;
++                        if (pb_r_bytes(&sr, &ap, &al) && ext.n < RPCN_ATTR_MAX) {
++                            r_attr tmp; if (parse_pb_bin_attr(ap, al, &tmp)) ext.a[ext.n++] = tmp;
++                        }
++                    } else pb_r_skip(&sr, swt);
++                }
++                uint8_t ebuf[4096];
++                size_t el = pack_psnr_attrs(&ext, ebuf, sizeof(ebuf));
++                if (wp + 32 + el <= wend) {
++                    wp = psnr_put64(wp, rid);
++                    memset(wp, 0, 16);
++                    size_t ol = strlen(owner); if (ol > 16) ol = 16;
++                    memcpy(wp, owner, ol); wp += 16;
++                    *wp++ = (uint8_t)(curm > 255 ? 255 : curm);
++                    *wp++ = (uint8_t)(maxs > 255 ? 255 : maxs);
++                    wp = psnr_put32(wp, flags);
++                    wp = psnr_put16(wp, (uint16_t)el);
++                    if (el) { memcpy(wp, ebuf, el); wp += el; }
++                    count++;
++                }
++            } else pb_r_skip(&r, wt);
++        }
++        psnr_put16(buf, (uint16_t)(total > 65535 ? 65535 : total));
++        psnr_put16(buf + 2, count);
++        out->type = PSNR_ROOM_LIST;
++        out->data = buf;
++        out->len  = (uint32_t)(wp - buf);
++        return;
++    }
++
++    if ((pend->psnr_type == PSNR_CREATE_ROOM || pend->psnr_type == PSNR_JOIN_ROOM) && rep->len >= 4) {
++        uint32_t plen = rpcn_get32(rep->data);
++        if (4u + plen > rep->len) { make_psnr_error(out, PSNR_E_BAD_REQUEST); return; }
++        pb_r r; pb_r_init(&r, rep->data + 4, plen);
++        parsed_room_internal ri;
++        memset(&ri, 0, sizeof(ri));
++        typedef struct { uint16_t mid; uint8_t ip[4]; uint16_t port; } sig_t;
++        sig_t sigs[RPCN_MAX_PEERS];
++        int nsig = 0;
++
++        uint32_t f = 0, wt = 0;
++        while (pb_r_next(&r, &f, &wt)) {
++            if (f == 1 && wt == PB_WT_LEN) {
++                const uint8_t* bp = NULL; size_t bl = 0;
++                if (pb_r_bytes(&r, &bp, &bl)) parse_pb_room_internal(bp, bl, &ri);
++            } else if (pend->psnr_type == PSNR_JOIN_ROOM && f == 2 && wt == PB_WT_LEN) {
++                /* Matching2SignalingInfo { 1: uint16 member_id, 2: SignalingAddr addr } */
++                const uint8_t* bp = NULL; size_t bl = 0;
++                if (pb_r_bytes(&r, &bp, &bl) && nsig < RPCN_MAX_PEERS) {
++                    pb_r sr; pb_r_init(&sr, bp, bl);
++                    uint32_t sf = 0, swt = 0;
++                    memset(&sigs[nsig], 0, sizeof(sigs[nsig]));
++                    while (pb_r_next(&sr, &sf, &swt)) {
++                        if (sf == 1 && swt == PB_WT_LEN) { uint32_t v = 0; pb_r_uint_msg(&sr, &v); sigs[nsig].mid = (uint16_t)v; }
++                        else if (sf == 2 && swt == PB_WT_LEN) {
++                            const uint8_t* ap = NULL; size_t al = 0;
++                            if (pb_r_bytes(&sr, &ap, &al)) parse_pb_signaling_addr(ap, al, sigs[nsig].ip, &sigs[nsig].port);
++                        } else pb_r_skip(&sr, swt);
++                    }
++                    nsig++;
++                }
++            } else pb_r_skip(&r, wt);
++        }
++
++        uint16_t my_mid = 0;
++        for (int i = 0; i < ri.member_count; i++) {
++            for (int j = 0; j < nsig; j++) {
++                if (sigs[j].mid == ri.members[i].member_id) {
++                    memcpy(ri.members[i].ip, sigs[j].ip, 4);
++                    ri.members[i].port = sigs[j].port;
++                }
++            }
++            if (eq_ci(ri.members[i].npid, s_self_npid)) my_mid = ri.members[i].member_id;
++        }
++        if (!my_mid && ri.member_count > 0) my_mid = ri.members[ri.member_count - 1].member_id;
++
++        RLOCK();
++        s_owner_member_id = ri.owner_id;
++        s_peer_count = 0;
++        for (int i = 0; i < ri.member_count && s_peer_count < RPCN_MAX_PEERS; i++) {
++            s_peers[s_peer_count] = ri.members[i];
++            if (ri.members[i].member_id != my_mid && ri.members[i].port != 0) {
++                s_peers[s_peer_count].punches_left = 10;
++                s_peers[s_peer_count].last_punch_ms = 0;
++            }
++            s_peer_count++;
++        }
++        RUNLOCK();
++
++        /* Immediately send initial RPCS3 SIGN v3 connect packets to room peers */
++        if (p2p_send) {
++            uint64_t ts = r_now_us();
++            for (int i = 0; i < ri.member_count; i++) {
++                if (ri.members[i].member_id != my_mid && ri.members[i].port != 0) {
++                    uint8_t spkt[RPCN_SIGN_PKT_LEN];
++                    rpcn_build_sign_packet(spkt, RPCN_SIG_CONNECT, ts, 0,
++                                           ri.members[i].ip, ri.members[i].port, s_self_npid);
++                    p2p_send(spkt, sizeof(spkt), ri.members[i].ip, ri.members[i].port);
++                }
++            }
++        }
++
++        build_psnr_room_joined(&ri, my_mid, out);
++        return;
++    }
++
++    if ((pend->psnr_type == PSNR_GET_RANKING || pend->psnr_type == PSNR_GET_RANKING_BY_ID) && rep->len >= 4) {
++        uint32_t plen = rpcn_get32(rep->data);
++        if (4u + plen > rep->len) { make_psnr_error(out, PSNR_E_BAD_REQUEST); return; }
++        pb_r r; pb_r_init(&r, rep->data + 4, plen);
++        typedef struct { char npid[17]; uint32_t rank; int64_t score; uint64_t date; } srow;
++        srow rows[100];
++        char comments[100][64];
++        memset(rows, 0, sizeof(rows));
++        memset(comments, 0, sizeof(comments));
++        int nrows = 0, ncmts = 0;
++        uint32_t total = 0;
++        uint32_t f = 0, wt = 0;
++        while (pb_r_next(&r, &f, &wt)) {
++            if (f == 1 && wt == PB_WT_LEN && nrows < 100) {
++                const uint8_t* bp = NULL; size_t bl = 0;
++                if (pb_r_bytes(&r, &bp, &bl)) {
++                    pb_r sr; pb_r_init(&sr, bp, bl);
++                    uint32_t sf = 0, swt = 0;
++                    while (pb_r_next(&sr, &sf, &swt)) {
++                        if (sf == 1 && swt == PB_WT_LEN) pb_r_str(&sr, rows[nrows].npid, 17);
++                        else if (sf == 4 && swt == PB_WT_VARINT) { uint64_t v = 0; pb_r_varint(&sr, &v); rows[nrows].rank = (uint32_t)v; }
++                        else if (sf == 5 && swt == PB_WT_VARINT) { uint64_t v = 0; pb_r_varint(&sr, &v); rows[nrows].score = (int64_t)v; }
++                        else if (sf == 7 && swt == PB_WT_VARINT) { uint64_t v = 0; pb_r_varint(&sr, &v); rows[nrows].date = v; }
++                        else pb_r_skip(&sr, swt);
++                    }
++                    nrows++;
++                }
++            } else if (f == 2 && wt == PB_WT_LEN && ncmts < 100) {
++                pb_r_str(&r, comments[ncmts++], 64);
++            } else if (f == 5 && wt == PB_WT_VARINT) {
++                uint64_t v = 0; pb_r_varint(&r, &v); total = (uint32_t)v;
++            } else pb_r_skip(&r, wt);
++        }
++        /* Pack PSNR_RANKING: total:u32 | count:u16 | entries[rank:u32 | name:16 | score:s64 | comment:blob | when:u64] */
++        uint8_t* buf = (uint8_t*)malloc(16384);
++        if (!buf) return;
++        uint8_t* wp = buf;
++        wp = psnr_put32(wp, total);
++        wp = psnr_put16(wp, (uint16_t)nrows);
++        for (int i = 0; i < nrows; i++) {
++            wp = psnr_put32(wp, rows[i].rank);
++            memset(wp, 0, 16);
++            size_t nl = strlen(rows[i].npid); if (nl > 16) nl = 16;
++            memcpy(wp, rows[i].npid, nl); wp += 16;
++            wp = psnr_put64(wp, (uint64_t)rows[i].score);
++            const char* cmt = (i < ncmts) ? comments[i] : "";
++            uint16_t cl = (uint16_t)strlen(cmt);
++            wp = psnr_put16(wp, cl);
++            if (cl) { memcpy(wp, cmt, cl); wp += cl; }
++            wp = psnr_put64(wp, rows[i].date / 1000000ull);
++        }
++        out->type = PSNR_RANKING;
++        out->data = buf;
++        out->len  = (uint32_t)(wp - buf);
++        return;
++    }
++
++    make_psnr_error(out, PSNR_E_BAD_REQUEST);
++}
++
++/* ---- Notification translation (RPCN Notification -> PSNR push / friend state) ---- */
++
++static void handle_notification(const rpcn_msg* ntf, np_rpcn_push_fn push_fn,
++                                np_rpcn_push_fn invite_fn, np_rpcn_p2p_send_fn p2p_send)
++{
++    const uint8_t* d = ntf->data;
++    uint32_t l = ntf->len;
++
++    if (ntf->cmd == RPCN_NTF_USER_JOINED_ROOM && l >= 4) {
++        uint32_t plen = rpcn_get32(d);
++        if (4u + plen > l) return;
++        pb_r r; pb_r_init(&r, d + 4, plen);
++        uint64_t rid = 0;
++        r_peer mp; memset(&mp, 0, sizeof(mp));
++        uint32_t f = 0, wt = 0;
++        while (pb_r_next(&r, &f, &wt)) {
++            if (f == 1 && wt == PB_WT_VARINT) { uint64_t v = 0; pb_r_varint(&r, &v); rid = v; }
++            else if (f == 2 && wt == PB_WT_LEN) {
++                /* RoomMemberUpdateInfo { 1: RoomMemberDataInternal } */
++                const uint8_t* bp = NULL; size_t bl = 0;
++                if (pb_r_bytes(&r, &bp, &bl)) {
++                    pb_r sr; pb_r_init(&sr, bp, bl);
++                    uint32_t sf = 0, swt = 0;
++                    while (pb_r_next(&sr, &sf, &swt)) {
++                        if (sf == 1 && swt == PB_WT_LEN) {
++                            const uint8_t* mpb = NULL; size_t mpl = 0;
++                            if (pb_r_bytes(&sr, &mpb, &mpl)) parse_pb_member_internal(mpb, mpl, &mp);
++                        } else pb_r_skip(&sr, swt);
++                    }
++                }
++            } else if (f == 3 && wt == PB_WT_LEN) {
++                const uint8_t* ap = NULL; size_t al = 0;
++                if (pb_r_bytes(&r, &ap, &al)) parse_pb_signaling_addr(ap, al, mp.ip, &mp.port);
++            } else pb_r_skip(&r, wt);
++        }
++        RLOCK();
++        int idx = -1;
++        for (int i = 0; i < s_peer_count; i++) if (s_peers[i].member_id == mp.member_id) { idx = i; break; }
++        if (idx < 0 && s_peer_count < RPCN_MAX_PEERS) idx = s_peer_count++;
++        if (idx >= 0) {
++            s_peers[idx] = mp;
++            if (mp.port != 0) { s_peers[idx].punches_left = 10; s_peers[idx].last_punch_ms = 0; }
++        }
++        RUNLOCK();
++        if (p2p_send && mp.port != 0) {
++            uint8_t spkt[RPCN_SIGN_PKT_LEN];
++            rpcn_build_sign_packet(spkt, RPCN_SIG_CONNECT, r_now_us(), 0, mp.ip, mp.port, s_self_npid);
++            p2p_send(spkt, sizeof(spkt), mp.ip, mp.port);
++        }
++        if (push_fn) {
++            uint8_t buf[4096], tmp[2048];
++            uint8_t* wp = buf;
++            wp = psnr_put64(wp, rid);
++            wp = psnr_put16(wp, mp.member_id);
++            wp = psnr_put32(wp, hash_npid32(mp.npid));
++            memset(wp, 0, 16);
++            size_t nl = strlen(mp.npid); if (nl > 16) nl = 16;
++            memcpy(wp, mp.npid, nl); wp += 16;
++            memcpy(wp, mp.ip, 4); wp += 4;
++            wp = psnr_put16(wp, mp.port ? mp.port : 3658);
++            size_t dl = pack_psnr_attrs(&mp.data, tmp, sizeof(tmp));
++            wp = psnr_put16(wp, (uint16_t)dl);
++            if (dl) { memcpy(wp, tmp, dl); wp += dl; }
++            psnr_msg pm = { PSNR_MEMBER_JOINED, 0, buf, (uint32_t)(wp - buf) };
++            push_fn(&pm);
++        }
++    } else if (ntf->cmd == RPCN_NTF_USER_LEFT_ROOM && l >= 12) {
++        uint64_t rid = rpcn_get64(d);
++        uint32_t plen = rpcn_get32(d + 8);
++        if (12u + plen > l) return;
++        r_peer mp; memset(&mp, 0, sizeof(mp));
++        pb_r r; pb_r_init(&r, d + 12, plen);
++        uint32_t f = 0, wt = 0;
++        while (pb_r_next(&r, &f, &wt)) {
++            if (f == 1 && wt == PB_WT_LEN) {
++                const uint8_t* bp = NULL; size_t bl = 0;
++                if (pb_r_bytes(&r, &bp, &bl)) parse_pb_member_internal(bp, bl, &mp);
++            } else pb_r_skip(&r, wt);
++        }
++        uint16_t owner = s_owner_member_id;
++        RLOCK();
++        for (int i = 0; i < s_peer_count; i++) {
++            if (s_peers[i].member_id == mp.member_id) {
++                memmove(&s_peers[i], &s_peers[i + 1], (size_t)(s_peer_count - i - 1) * sizeof(s_peers[0]));
++                s_peer_count--;
++                break;
++            }
++        }
++        if (owner == mp.member_id && s_peer_count > 0) {
++            s_owner_member_id = s_peers[0].member_id;
++            owner = s_owner_member_id;
++        }
++        RUNLOCK();
++        if (push_fn) {
++            uint8_t buf[12];
++            psnr_put64(buf, rid);
++            psnr_put16(buf + 8, mp.member_id);
++            psnr_put16(buf + 10, owner);
++            psnr_msg pm = { PSNR_MEMBER_LEFT, 0, buf, 12 };
++            push_fn(&pm);
++        }
++    } else if (ntf->cmd == RPCN_NTF_ROOM_DESTROYED && l >= 8) {
++        uint64_t rid = rpcn_get64(d);
++        RLOCK();
++        s_peer_count = 0;
++        RUNLOCK();
++        if (push_fn) {
++            uint8_t buf[8];
++            psnr_put64(buf, rid);
++            psnr_msg pm = { PSNR_KICKED, 0, buf, 8 };
++            push_fn(&pm);
++        }
++    } else if (ntf->cmd == RPCN_NTF_UPDATED_ROOM_DATA_INTERNAL && l >= 12) {
++        uint64_t rid = rpcn_get64(d);
++        uint32_t plen = rpcn_get32(d + 8);
++        if (12u + plen > l || !push_fn) return;
++        parsed_room_internal ri; memset(&ri, 0, sizeof(ri));
++        pb_r r; pb_r_init(&r, d + 12, plen);
++        uint32_t f = 0, wt = 0;
++        while (pb_r_next(&r, &f, &wt)) {
++            if (f == 1 && wt == PB_WT_LEN) {
++                const uint8_t* bp = NULL; size_t bl = 0;
++                if (pb_r_bytes(&r, &bp, &bl)) parse_pb_room_internal(bp, bl, &ri);
++            } else pb_r_skip(&r, wt);
++        }
++        /* Push updated flags (which=2) and internal bin attrs (which=1) */
++        uint8_t fb[15];
++        psnr_put64(fb, rid); fb[8] = 2; psnr_put16(fb + 9, 4); psnr_put32(fb + 11, ri.flag_attr);
++        psnr_msg pm1 = { PSNR_ROOM_DATA, 0, fb, 15 };
++        push_fn(&pm1);
++        if (ri.in_attrs.n > 0) {
++            uint8_t ib[4096];
++            size_t il = pack_psnr_attrs(&ri.in_attrs, ib + 11, sizeof(ib) - 11);
++            psnr_put64(ib, rid); ib[8] = 1; psnr_put16(ib + 9, (uint16_t)il);
++            psnr_msg pm2 = { PSNR_ROOM_DATA, 0, ib, (uint32_t)(11 + il) };
++            push_fn(&pm2);
++        }
++    } else if (ntf->cmd == RPCN_NTF_UPDATED_MEMBER_DATA_INTERNAL && l >= 12) {
++        /* UpdatedRoomMemberDataInternal: ignored in psnr translation layer (no equivalent push). */
++    } else if (ntf->cmd == RPCN_NTF_ROOM_MESSAGE_RECEIVED && l >= 14) {
++        uint64_t rid = rpcn_get64(d);
++        uint16_t from_mid = rpcn_get16(d + 8);
++        uint32_t plen = rpcn_get32(d + 10);
++        if (14u + plen > l || !push_fn) return;
++        const uint8_t* msg_p = NULL; size_t msg_l = 0;
++        uint16_t to_mid = 0;
++        pb_r r; pb_r_init(&r, d + 14, plen);
++        uint32_t f = 0, wt = 0;
++        while (pb_r_next(&r, &f, &wt)) {
++            if (f == 3 && wt == PB_WT_LEN) { uint32_t v = 0; pb_r_uint_msg(&r, &v); to_mid = (uint16_t)v; }
++            else if (f == 5 && wt == PB_WT_LEN) pb_r_bytes(&r, &msg_p, &msg_l);
++            else pb_r_skip(&r, wt);
++        }
++        if (msg_p && msg_l <= 65000) {
++            uint8_t* mb = (uint8_t*)malloc(14 + msg_l);
++            if (mb) {
++                psnr_put64(mb, rid);
++                psnr_put16(mb + 8, from_mid);
++                psnr_put16(mb + 10, to_mid);
++                psnr_put16(mb + 12, (uint16_t)msg_l);
++                memcpy(mb + 14, msg_p, msg_l);
++                psnr_msg pm = { PSNR_ROOM_MSG, 0, mb, (uint32_t)(14 + msg_l) };
++                push_fn(&pm);
++                free(mb);
++            }
++        }
++    } else if (ntf->cmd == RPCN_NTF_FRIEND_STATUS && l >= 10) {
++        uint8_t online = d[0];
++        char nm[17] = {0};
++        size_t n = l - 9; if (n > 16) n = 16;
++        memcpy(nm, d + 9, n); nm[16] = '\0';
++        RLOCK();
++        friend_upsert_locked(nm, online);
++        RUNLOCK();
++    } else if (ntf->cmd == RPCN_NTF_FRIEND_NEW && l >= 2) {
++        uint8_t online = d[0];
++        char nm[17] = {0};
++        size_t n = l - 1; if (n > 16) n = 16;
++        memcpy(nm, d + 1, n); nm[16] = '\0';
++        RLOCK();
++        req_recv_remove_locked(nm);
++        friend_upsert_locked(nm, online);
++        RUNLOCK();
++    } else if (ntf->cmd == RPCN_NTF_FRIEND_LOST && l >= 1) {
++        char nm[17] = {0};
++        size_t n = l; if (n > 16) n = 16;
++        memcpy(nm, d, n); nm[16] = '\0';
++        RLOCK();
++        friend_remove_locked(nm);
++        RUNLOCK();
++    } else if (ntf->cmd == RPCN_NTF_FRIEND_QUERY && l >= 1) {
++        char nm[17] = {0};
++        size_t n = l; if (n > 16) n = 16;
++        memcpy(nm, d, n); nm[16] = '\0';
++        RLOCK();
++        req_recv_add_locked(nm);
++        RUNLOCK();
++    } else if (ntf->cmd == RPCN_NTF_MESSAGE_RECEIVED && l >= 6 && invite_fn) {
++        /* from_npid\0 | u32_le msg_len | MessageDetails pb */
++        size_t off = 0;
++        while (off < l && d[off] != 0) off++;
++        if (off >= l || off + 5 > l) return;
++        char from_nm[17] = {0};
++        memcpy(from_nm, d, off < 16 ? off : 16);
++        uint32_t mlen = rpcn_get32(d + off + 1);
++        if (off + 5u + mlen > l) return;
++        pb_r r; pb_r_init(&r, d + off + 5, mlen);
++        const uint8_t* dp = NULL; size_t dl = 0;
++        uint32_t f = 0, wt = 0;
++        while (pb_r_next(&r, &f, &wt)) {
++            if (f == 8 && wt == PB_WT_LEN) pb_r_bytes(&r, &dp, &dl);
++            else pb_r_skip(&r, wt);
++        }
++        uint64_t rid = (dp && dl >= 8) ? psnr_get64(dp) : 0;
++        /* Emit synthetic PSNR_INVITE_RECEIVED: from_user:u32 | from_name:16 | room:u64 | cur:u8 | max:u8 | payload:blob */
++        uint8_t ib[32 + 256];
++        uint16_t cdl = (uint16_t)(dl > 256 ? 256 : dl);
++        psnr_put32(ib, hash_npid32(from_nm));
++        memset(ib + 4, 0, 16);
++        memcpy(ib + 4, from_nm, strlen(from_nm));
++        psnr_put64(ib + 20, rid);
++        ib[28] = 1; ib[29] = 4;
++        psnr_put16(ib + 30, cdl);
++        if (cdl && dp) memcpy(ib + 32, dp, cdl);
++        psnr_msg im = { PSNR_INVITE_RECEIVED, 0, ib, 32u + cdl };
++        invite_fn(&im);
++    } else if (ntf->cmd == RPCN_NTF_SIGNALING_HELPER && l >= 4 && p2p_send) {
++        uint32_t plen = rpcn_get32(d);
++        if (4u + plen > l) return;
++        pb_r r; pb_r_init(&r, d + 4, plen);
++        uint8_t ip[4] = {0}; uint16_t port = 0;
++        uint32_t f = 0, wt = 0;
++        while (pb_r_next(&r, &f, &wt)) {
++            if (f == 2 && wt == PB_WT_LEN) {
++                const uint8_t* ap = NULL; size_t al = 0;
++                if (pb_r_bytes(&r, &ap, &al)) parse_pb_signaling_addr(ap, al, ip, &port);
++            } else pb_r_skip(&r, wt);
++        }
++        if (port != 0) {
++            uint8_t spkt[RPCN_SIGN_PKT_LEN];
++            rpcn_build_sign_packet(spkt, RPCN_SIG_CONNECT, r_now_us(), 0, ip, port, s_self_npid);
++            p2p_send(spkt, sizeof(spkt), ip, port);
++        }
++    }
++}
++
++void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2p_send_fn p2p_send)
++{
++    uint64_t now = r_now_ms();
++
++    /* Periodic UDP 3657 signaling probe + SIGN v3 hole-punch retries */
++    if (p2p_send) {
++        uint8_t probe[RPCN_UDP_PROBE_LEN], sip[4] = {0};
++        int do_probe = 0;
++        RLOCK();
++        if (s_cli && now >= s_next_probe_ms) {
++            rpcn_probe_packet(s_cli, probe);
++            rpcn_server_ipv4(s_cli, sip);
++            s_next_probe_ms = now + (s_probed_ok ? 15000ull : 1000ull);
++            do_probe = 1;
++        }
++        RUNLOCK();
++        if (do_probe) p2p_send(probe, sizeof(probe), sip, RPCN_SIGNALING_PORT);
++
++        /* Retry SIGN_CONNECT for any unconfirmed room peers */
++        struct { uint8_t ip[4]; uint16_t port; } punches[RPCN_MAX_PEERS];
++        int np = 0;
++        RLOCK();
++        for (int i = 0; i < s_peer_count; i++) {
++            r_peer* pe = &s_peers[i];
++            if (!pe->connected && pe->punches_left > 0 && pe->port != 0 &&
++                (pe->last_punch_ms == 0 || now - pe->last_punch_ms >= 300ull)) {
++                memcpy(punches[np].ip, pe->ip, 4);
++                punches[np].port = pe->port;
++                pe->last_punch_ms = now;
++                pe->punches_left--;
++                np++;
++            }
++        }
++        RUNLOCK();
++        for (int i = 0; i < np; i++) {
++            uint8_t spkt[RPCN_SIGN_PKT_LEN];
++            rpcn_build_sign_packet(spkt, RPCN_SIG_CONNECT, r_now_us(), 0,
++                                   punches[i].ip, punches[i].port, s_self_npid);
++            p2p_send(spkt, sizeof(spkt), punches[i].ip, punches[i].port);
++        }
++    }
++
++    for (;;) {
++        rpcn_msg m;
++        int r = 0;
++        RLOCK();
++        if (!s_cli) { RUNLOCK(); return; }
++        r = ps3_net_locked_offline() ? -1 : rpcn_poll(s_cli, &m);
++        if (r < 0) {
++            printf("[rpcn] connection lost\n");
++            rpcn_close(s_cli);
++            s_cli = NULL;
++            for (int i = 0; i < RPCN_PENDING_MAX; i++) {
++                if (s_pend[i].pkt_id) {
++                    r_pending p = s_pend[i];
++                    memset(&s_pend[i], 0, sizeof(s_pend[i]));
++                    RUNLOCK();
++                    if (p.fn) {
++                        psnr_msg dead; memset(&dead, 0, sizeof(dead));
++                        p.fn(p.user, &dead);
++                    }
++                    RLOCK();
++                }
++            }
++            RUNLOCK();
++            return;
++        }
++        if (r == 0) { RUNLOCK(); return; }
++
++        r_pending found;
++        int has_pend = 0;
++        if (m.pkt_type == RPCN_PKT_REPLY) {
++            for (int i = 0; i < RPCN_PENDING_MAX; i++) {
++                if (s_pend[i].pkt_id == m.pkt_id) {
++                    found = s_pend[i];
++                    memset(&s_pend[i], 0, sizeof(s_pend[i]));
++                    has_pend = 1;
++                    break;
++                }
++            }
++        }
++        RUNLOCK();
++
++        if (m.pkt_type == RPCN_PKT_REPLY && has_pend) {
++            psnr_msg pm;
++            translate_reply(&found, &m, &pm, p2p_send);
++            if (found.fn) found.fn(found.user, &pm);
++            psnr_msg_free(&pm);
++        } else if (m.pkt_type == RPCN_PKT_NOTIFICATION) {
++            handle_notification(&m, push_fn, invite_fn, p2p_send);
++        }
++        rpcn_msg_free(&m);
++    }
++}
++
++/* ---- P2P UDP 3657 & RPCS3 SIGN v3 filter ---- */
++
++int np_rpcn_p2p_filter(const void* buf, uint32_t len, const uint8_t from_ip[4], uint16_t from_port,
++                       np_rpcn_p2p_send_fn p2p_send)
++{
++    const uint8_t* p = (const uint8_t*)buf;
++
++    /* 1. RPCN UDP 3657 signaling reply: [0, 0, 0, ext_ipv4[4], ext_port_be[2]] */
++    uint8_t sip[4] = {0};
++    RLOCK();
++    if (s_cli) rpcn_server_ipv4(s_cli, sip);
++    RUNLOCK();
++    if (from_port == RPCN_SIGNALING_PORT && memcmp(from_ip, sip, 4) == 0 &&
++        len >= 9 && p[0] == 0 && p[1] == 0 && p[2] == 0) {
++        if (!s_probed_ok) {
++            s_probed_ok = 1;
++            uint16_t ext_port = (uint16_t)((p[7] << 8) | p[8]);
++            printf("[rpcn] UDP 3657 signaling ready: external %u.%u.%u.%u:%u\n",
++                   p[3], p[4], p[5], p[6], ext_port);
++        }
++        return 1;
++    }
++
++    /* 2. RPCS3 VPort-0 Subset-1 SIGN v3 signaling packets (75 bytes) */
++    uint32_t cmd = 0;
++    uint64_t ts_s = 0, ts_r = 0;
++    uint8_t sent_ip[4] = {0};
++    uint16_t sent_port = 0;
++    char peer_npid[17] = {0};
++    if (rpcn_parse_sign_packet(p, len, &cmd, &ts_s, &ts_r, sent_ip, &sent_port, peer_npid)) {
++        uint8_t rep[RPCN_SIGN_PKT_LEN];
++        if (cmd == RPCN_SIG_CONNECT && p2p_send) {
++            rpcn_build_sign_packet(rep, RPCN_SIG_CONNECT_ACK, r_now_us(), ts_s,
++                                   from_ip, from_port, s_self_npid);
++            p2p_send(rep, sizeof(rep), from_ip, from_port);
++            RLOCK();
++            for (int i = 0; i < s_peer_count; i++) {
++                if (eq_ci(s_peers[i].npid, peer_npid) || memcmp(s_peers[i].ip, from_ip, 4) == 0) {
++                    memcpy(s_peers[i].ip, from_ip, 4);
++                    s_peers[i].port = from_port;
++                    s_peers[i].connected = 1;
++                }
++            }
++            RUNLOCK();
++        } else if (cmd == RPCN_SIG_CONNECT_ACK && p2p_send) {
++            rpcn_build_sign_packet(rep, RPCN_SIG_CONFIRM, r_now_us(), ts_s,
++                                   from_ip, from_port, s_self_npid);
++            p2p_send(rep, sizeof(rep), from_ip, from_port);
++            RLOCK();
++            for (int i = 0; i < s_peer_count; i++) {
++                if (eq_ci(s_peers[i].npid, peer_npid) || memcmp(s_peers[i].ip, from_ip, 4) == 0) {
++                    s_peers[i].connected = 1;
++                }
++            }
++            RUNLOCK();
++        } else if (cmd == RPCN_SIG_PING && p2p_send) {
++            rpcn_build_sign_packet(rep, RPCN_SIG_PONG, ts_s, r_now_us(),
++                                   from_ip, from_port, s_self_npid);
++            p2p_send(rep, sizeof(rep), from_ip, from_port);
++        } else if (cmd == RPCN_SIG_FINISHED && p2p_send) {
++            rpcn_build_sign_packet(rep, RPCN_SIG_FINISHED_ACK, ts_s, r_now_us(),
++                                   from_ip, from_port, s_self_npid);
++            p2p_send(rep, sizeof(rep), from_ip, from_port);
++        }
++        return 1; /* consumed: do not deliver VPort-0 signaling to ACV game socket */
++    }
++
++    /* Drop any other VPort-0 control packet cleanly */
++    if (len >= 3 && p[0] == 0 && p[1] == 0) return 1;
++    return 0;
++}
++
++int np_rpcn_peer_known(const uint8_t ip[4])
++{
++    int ok = 0;
++    RLOCK();
++    for (int i = 0; i < s_peer_count; i++) {
++        if (memcmp(s_peers[i].ip, ip, 4) == 0) { ok = 1; break; }
++    }
++    RUNLOCK();
++    return ok;
++}
++
++int np_rpcn_local_ip(uint8_t ip[4])
++{
++    RLOCK();
++    int have = (s_cli != NULL);
++    if (have) rpcn_local_ipv4(s_cli, ip);
++    RUNLOCK();
++    return have;
++}
++
++/* ---- Server-backed Friend commands ---- */
++
++int np_rpcn_add_friend(const char* npid)
++{
++    if (!npid || !*npid) return -1;
++    uint8_t body[32];
++    size_t n = strlen(npid);
++    if (n > 16) return -1;
++    memcpy(body, npid, n + 1);
++    RLOCK();
++    uint64_t id = s_cli ? rpcn_send(s_cli, RPCN_CMD_ADD_FRIEND, body, (uint32_t)(n + 1)) : 0;
++    RUNLOCK();
++    return id ? 0 : -1;
++}
++
++int np_rpcn_remove_friend(const char* npid)
++{
++    if (!npid || !*npid) return -1;
++    uint8_t body[32];
++    size_t n = strlen(npid);
++    if (n > 16) return -1;
++    memcpy(body, npid, n + 1);
++    RLOCK();
++    uint64_t id = s_cli ? rpcn_send(s_cli, RPCN_CMD_REMOVE_FRIEND, body, (uint32_t)(n + 1)) : 0;
++    RUNLOCK();
++    return id ? 0 : -1;
++}
++
++int np_rpcn_get_friends(rpcn_friend_entry* out, int max_count)
++{
++    RLOCK();
++    int n = s_friend_count < max_count ? s_friend_count : max_count;
++    if (out && n > 0) memcpy(out, s_friends, (size_t)n * sizeof(rpcn_friend_entry));
++    RUNLOCK();
++    return n;
++}
++
++int np_rpcn_get_friend_requests(char out[][17], int max_count)
++{
++    RLOCK();
++    int n = s_req_recv_count < max_count ? s_req_recv_count : max_count;
++    if (out && n > 0) memcpy(out, s_req_recv, (size_t)n * 17);
++    RUNLOCK();
++    return n;
++}
+diff --git a/libs/network/rpcn/np_rpcn.h b/libs/network/rpcn/np_rpcn.h
+new file mode 100644
+index 00000000..c84c55c6
+--- /dev/null
++++ b/libs/network/rpcn/np_rpcn.h
+@@ -0,0 +1,50 @@
++/*
++ * np_rpcn.h - Bridge between ps3recomp's np_psnr / sceNp* layer and RPCN v34.
++ *
++ * When RPCN_SERVER is configured (e.g. "v.overed.link:31313"), np_psnr.c
++ * delegates connection, Matching2 rooms, Scoreboards, Friends/Invites, and
++ * RPCS3-compatible VPort/SIGN-v3 P2P signaling here.
++ */
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include "../psnr/psnr.h"
++#include "rpcn.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef void (*np_rpcn_reply_fn)(void* user, const psnr_msg* reply);
++typedef void (*np_rpcn_push_fn)(const psnr_msg* push);
++typedef void (*np_rpcn_p2p_send_fn)(const void* data, size_t len, const uint8_t ip[4], uint16_t port);
++
++int         np_rpcn_enabled(void);
++int         np_rpcn_connected(void);
++const char* np_rpcn_online_id(void);
++int         np_rpcn_connect(const char* comm_id);
++void        np_rpcn_disconnect(void);
++void        np_rpcn_last_error(char* out, size_t cap);
++
++/* Translates PSNR_* request wire format into RPCN v34 commands and invokes fn with a psnr_msg reply. */
++uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
++                         np_rpcn_reply_fn fn, void* user);
++
++void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2p_send_fn p2p_send);
++
++/* P2P signaling (UDP 3657 keepalive + RPCS3 VPort-0 Subset-1 SIGN v3 handshake) */
++int  np_rpcn_p2p_filter(const void* buf, uint32_t len, const uint8_t from_ip[4], uint16_t from_port,
++                        np_rpcn_p2p_send_fn p2p_send);
++int  np_rpcn_peer_known(const uint8_t ip[4]);
++int  np_rpcn_local_ip(uint8_t ip[4]);
++
++/* Live server-backed RPCN friends & friend requests (for Page 2 Mini-XMB + sceNpBasic) */
++int  np_rpcn_add_friend(const char* npid);
++int  np_rpcn_remove_friend(const char* npid);
++int  np_rpcn_get_friends(rpcn_friend_entry* out, int max_count);
++int  np_rpcn_get_friend_requests(char out[][17], int max_count);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/libs/network/rpcn/rpcn.c b/libs/network/rpcn/rpcn.c
+new file mode 100644
+index 00000000..fa02a705
+--- /dev/null
++++ b/libs/network/rpcn/rpcn.c
+@@ -0,0 +1,824 @@
++/*
++ * rpcn.c - Clean-room C17 client for the RPCN v34 TLS + UDP signaling protocol.
++ *
++ * Uses ps3recomp's bundled mbedTLS 3.6 wrapper (ps3emu/ps3_tls.h) for TLS 1.2/1.3
++ * with built-in Let's Encrypt roots (strictly verified on public hosts such as
++ * v.overed.link:31313; insecure_tls=1 allowed only when explicitly enabled for
++ * self-signed local/custom RPCN servers).
++ */
++
++#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
++#define _POSIX_C_SOURCE 200809L
++#endif
++#include <stdint.h>
++
++#ifdef _WIN32
++#  if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
++#    undef _WIN32_WINNT
++#    define _WIN32_WINNT 0x0600
++#  endif
++#  define WIN32_LEAN_AND_MEAN
++#  include <winsock2.h>
++#  include <ws2tcpip.h>
++#  include <windows.h>
++   typedef SOCKET rpcn_sock_t;
++#  define RPCN_BAD_SOCK INVALID_SOCKET
++#  define rpcn_closesock closesocket
++static uint64_t rpcn_now_ms(void) { return GetTickCount64(); }
++static void rpcn_sleep_ms(int ms) { Sleep((DWORD)ms); }
++#else
++#  include <sys/types.h>
++#  include <sys/socket.h>
++#  include <netinet/in.h>
++#  include <netinet/tcp.h>
++#  include <arpa/inet.h>
++#  include <netdb.h>
++#  include <fcntl.h>
++#  include <errno.h>
++#  include <poll.h>
++#  include <unistd.h>
++#  include <time.h>
++   typedef int rpcn_sock_t;
++#  define RPCN_BAD_SOCK (-1)
++#  define rpcn_closesock close
++static uint64_t rpcn_now_ms(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
++}
++static void rpcn_sleep_ms(int ms)
++{
++    struct timespec ts;
++    ts.tv_sec = ms / 1000;
++    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
++    nanosleep(&ts, NULL);
++}
++#endif
++
++#include "rpcn.h"
++#include "ps3emu/ps3_tls.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++struct rpcn_client {
++    rpcn_sock_t sock;
++    ps3_tls*    tls;
++    uint64_t    next_id;
++    int64_t     user_id;
++    uint8_t     server_ip[4];
++    uint8_t     local_ip[4];
++    uint8_t*    rx;
++    size_t      rx_len;
++    size_t      rx_cap;
++};
++
++static void set_err(char* out, size_t cap, const char* msg)
++{
++    if (!out || !cap) return;
++    snprintf(out, cap, "%s", msg ? msg : "unknown error");
++}
++
++const char* rpcn_error_str(uint8_t err)
++{
++    switch (err) {
++    case RPCN_ERR_NO_ERROR:                   return "OK";
++    case RPCN_ERR_MALFORMED:                  return "Malformed protocol packet";
++    case RPCN_ERR_INVALID:                    return "Invalid command in current state";
++    case RPCN_ERR_INVALID_INPUT:              return "Invalid input (username 3-16 chars, valid format)";
++    case RPCN_ERR_TOO_SOON:                   return "Please wait before trying again";
++    case RPCN_ERR_LOGIN_ERROR:                return "Login failed";
++    case RPCN_ERR_LOGIN_ALREADY_LOGGED_IN:    return "Account is already logged in elsewhere";
++    case RPCN_ERR_LOGIN_INVALID_USERNAME:     return "Account not found (create an account first)";
++    case RPCN_ERR_LOGIN_INVALID_PASSWORD:     return "Incorrect password";
++    case RPCN_ERR_LOGIN_INVALID_TOKEN:        return "Invalid verification token";
++    case RPCN_ERR_CREATION_ERROR:             return "Account creation failed";
++    case RPCN_ERR_CREATION_EXISTING_USERNAME: return "Username is already taken";
++    case RPCN_ERR_CREATION_BANNED_EMAIL:      return "Email domain is not allowed";
++    case RPCN_ERR_CREATION_EXISTING_EMAIL:    return "Email is already registered";
++    case RPCN_ERR_ROOM_MISSING:               return "Room no longer exists";
++    case RPCN_ERR_ROOM_ALREADY_JOINED:        return "Already in that room";
++    case RPCN_ERR_ROOM_FULL:                  return "Room is full";
++    case RPCN_ERR_ROOM_PASSWORD_MISMATCH:     return "Wrong room password";
++    case RPCN_ERR_UNAUTHORIZED:               return "Unauthorized";
++    case RPCN_ERR_NOT_FOUND:                  return "Not found";
++    case RPCN_ERR_BLOCKED:                    return "Blocked";
++    case RPCN_ERR_ALREADY_FRIEND:             return "Already friends or request pending";
++    default:                                  return "RPCN server error";
++    }
++}
++
++static void set_nonblock(rpcn_sock_t s, int nb)
++{
++#ifdef _WIN32
++    u_long mode = nb ? 1 : 0;
++    ioctlsocket(s, FIONBIO, &mode);
++#else
++    int fl = fcntl(s, F_GETFL, 0);
++    if (fl >= 0) fcntl(s, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
++#endif
++}
++
++static rpcn_sock_t dial_tcp(const char* host, uint16_t port, int timeout_ms,
++                            uint8_t out_srv_ip[4], uint8_t out_loc_ip[4],
++                            char* err_out, size_t err_cap)
++{
++#ifdef _WIN32
++    static int s_wsa = 0;
++    if (!s_wsa) { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); s_wsa = 1; }
++#endif
++    struct addrinfo hints, *res = NULL;
++    memset(&hints, 0, sizeof(hints));
++    hints.ai_family   = AF_INET;
++    hints.ai_socktype = SOCK_STREAM;
++    char port_str[16];
++    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
++    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
++        set_err(err_out, err_cap, "Could not resolve RPCN server hostname");
++        return RPCN_BAD_SOCK;
++    }
++
++    rpcn_sock_t s = RPCN_BAD_SOCK;
++    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
++        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
++        if (s == RPCN_BAD_SOCK) continue;
++        int one = 1;
++        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
++        set_nonblock(s, 1);
++
++        int r = connect(s, ai->ai_addr, (int)ai->ai_addrlen);
++        int connected = (r == 0);
++        if (!connected) {
++#ifdef _WIN32
++            int e = WSAGetLastError();
++            int inprog = (e == WSAEWOULDBLOCK || e == WSAEINPROGRESS);
++#else
++            int e = errno;
++            int inprog = (e == EINPROGRESS || e == EWOULDBLOCK);
++#endif
++            if (inprog) {
++#ifdef _WIN32
++                WSAPOLLFD pfd = { s, POLLOUT, 0 };
++                int pr = WSAPoll(&pfd, 1, timeout_ms);
++#else
++                struct pollfd pfd = { s, POLLOUT, 0 };
++                int pr = poll(&pfd, 1, timeout_ms);
++#endif
++                if (pr > 0) {
++                    int so_err = 0;
++                    socklen_t sl = sizeof(so_err);
++                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&so_err, &sl) == 0 && so_err == 0) {
++                        connected = 1;
++                    }
++                }
++            }
++        }
++        if (connected) {
++            const struct sockaddr_in* sin = (const struct sockaddr_in*)ai->ai_addr;
++            if (out_srv_ip) memcpy(out_srv_ip, &sin->sin_addr, 4);
++            struct sockaddr_in loc;
++            socklen_t ll = sizeof(loc);
++            memset(&loc, 0, sizeof(loc));
++            if (getsockname(s, (struct sockaddr*)&loc, &ll) == 0 && out_loc_ip) {
++                memcpy(out_loc_ip, &loc.sin_addr, 4);
++            }
++            break;
++        }
++        rpcn_closesock(s);
++        s = RPCN_BAD_SOCK;
++    }
++    freeaddrinfo(res);
++    if (s == RPCN_BAD_SOCK) {
++        set_err(err_out, err_cap, "Could not connect to RPCN server (timeout or refused)");
++    }
++    return s;
++}
++
++static int rx_ensure(rpcn_client* c, size_t need)
++{
++    if (need <= c->rx_cap) return 1;
++    size_t ncap = c->rx_cap ? c->rx_cap : 4096;
++    while (ncap < need) {
++        if (ncap > RPCN_MAX_PACKET_SIZE) { ncap = need; break; }
++        ncap *= 2;
++    }
++    uint8_t* p = (uint8_t*)realloc(c->rx, ncap);
++    if (!p) return 0;
++    c->rx = p;
++    c->rx_cap = ncap;
++    return 1;
++}
++
++static int tls_read_exact(ps3_tls* tls, uint8_t* dst, size_t n, int timeout_ms)
++{
++    uint64_t end = rpcn_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 1);
++    size_t got = 0;
++    while (got < n) {
++        uint64_t now = rpcn_now_ms();
++        if (now >= end) return -1;
++        int r = ps3_tls_recv(tls, dst + got, n - got, (int)(end - now));
++        if (r <= 0) return -1;
++        got += (size_t)r;
++    }
++    return 0;
++}
++
++/* Open TCP + TLS and validate ServerInfo (protocol_version == 34). */
++static rpcn_client* open_rpcn_session(const char* host, uint16_t port, int insecure_tls,
++                                      char* err_out, size_t err_cap)
++{
++    uint8_t srv_ip[4] = {0}, loc_ip[4] = {0};
++    rpcn_sock_t s = dial_tcp(host, port, 5000, srv_ip, loc_ip, err_out, err_cap);
++    if (s == RPCN_BAD_SOCK) return NULL;
++
++    char why[200] = {0};
++    ps3_tls* tls = ps3_tls_connect_ex((intptr_t)s, host, insecure_tls ? 0 : 1, 6000, why, sizeof(why));
++    if (!tls) {
++        rpcn_closesock(s);
++        snprintf(err_out ? err_out : why, err_out ? err_cap : sizeof(why),
++                 "TLS handshake failed: %s", why[0] ? why : "certificate rejected");
++        return NULL;
++    }
++
++    /* Server immediately sends ServerInfo: 15-byte header + 4-byte protocol_version */
++    uint8_t si[RPCN_HEADER_SIZE + 4];
++    if (tls_read_exact(tls, si, sizeof(si), 5000) != 0) {
++        ps3_tls_close(tls);
++        rpcn_closesock(s);
++        set_err(err_out, err_cap, "RPCN server did not send ServerInfo banner");
++        return NULL;
++    }
++    uint8_t  ptype = si[0];
++    uint32_t plen  = rpcn_get32(si + 3);
++    uint32_t pver  = rpcn_get32(si + RPCN_HEADER_SIZE);
++    if (ptype != RPCN_PKT_SERVER_INFO || plen != RPCN_HEADER_SIZE + 4) {
++        ps3_tls_close(tls);
++        rpcn_closesock(s);
++        set_err(err_out, err_cap, "Unexpected RPCN ServerInfo banner");
++        return NULL;
++    }
++    if (pver != RPCN_PROTOCOL_VERSION) {
++        ps3_tls_close(tls);
++        rpcn_closesock(s);
++        if (err_out && err_cap) {
++            snprintf(err_out, err_cap, "RPCN protocol mismatch (server v%u, client expects v%u)",
++                     (unsigned)pver, (unsigned)RPCN_PROTOCOL_VERSION);
++        }
++        return NULL;
++    }
++
++    rpcn_client* c = (rpcn_client*)calloc(1, sizeof(*c));
++    if (!c) {
++        ps3_tls_close(tls);
++        rpcn_closesock(s);
++        set_err(err_out, err_cap, "Out of memory");
++        return NULL;
++    }
++    c->sock    = s;
++    c->tls     = tls;
++    c->next_id = 1;
++    memcpy(c->server_ip, srv_ip, 4);
++    memcpy(c->local_ip, loc_ip, 4);
++    return c;
++}
++
++void rpcn_close(rpcn_client* c)
++{
++    if (!c) return;
++    if (c->tls) {
++        /* Polite Terminate packet (best-effort) */
++        uint8_t hdr[RPCN_HEADER_SIZE];
++        hdr[0] = RPCN_PKT_REQUEST;
++        rpcn_put16(hdr + 1, RPCN_CMD_TERMINATE);
++        rpcn_put32(hdr + 3, RPCN_HEADER_SIZE);
++        rpcn_put64(hdr + 7, c->next_id++);
++        (void)ps3_tls_send_all(c->tls, hdr, sizeof(hdr), 500);
++        ps3_tls_close(c->tls);
++        c->tls = NULL;
++    }
++    if (c->sock != RPCN_BAD_SOCK) {
++        rpcn_closesock(c->sock);
++        c->sock = RPCN_BAD_SOCK;
++    }
++    free(c->rx);
++    free(c);
++}
++
++uint64_t rpcn_send(rpcn_client* c, uint16_t cmd, const void* body, uint32_t len)
++{
++    if (!c || !c->tls) return 0;
++    if (len > RPCN_MAX_PACKET_SIZE - RPCN_HEADER_SIZE) return 0;
++    uint32_t total = RPCN_HEADER_SIZE + len;
++    uint64_t id = c->next_id++;
++    uint8_t hdr[RPCN_HEADER_SIZE];
++    hdr[0] = RPCN_PKT_REQUEST;
++    rpcn_put16(hdr + 1, cmd);
++    rpcn_put32(hdr + 3, total);
++    rpcn_put64(hdr + 7, id);
++    if (ps3_tls_send_all(c->tls, hdr, sizeof(hdr), 4000) != 0) return 0;
++    if (len && body && ps3_tls_send_all(c->tls, body, len, 4000) != 0) return 0;
++    return id;
++}
++
++void rpcn_msg_free(rpcn_msg* m)
++{
++    if (!m) return;
++    free(m->data);
++    memset(m, 0, sizeof(*m));
++}
++
++int rpcn_poll(rpcn_client* c, rpcn_msg* out)
++{
++    if (!c || !c->tls || !out) return -1;
++    memset(out, 0, sizeof(*out));
++
++    /* Drain available TLS bytes without blocking */
++    for (int iter = 0; iter < 16; iter++) {
++        if (!rx_ensure(c, c->rx_len + 4096)) return -1;
++        int r = ps3_tls_recv(c->tls, c->rx + c->rx_len, c->rx_cap - c->rx_len, 0);
++        if (r > 0) {
++            c->rx_len += (size_t)r;
++            if (!ps3_tls_pending(c->tls)) break;
++        } else if (r == PS3_TLS_AGAIN) {
++            break;
++        } else {
++            return -1; /* closed or TLS error */
++        }
++    }
++
++    if (c->rx_len < RPCN_HEADER_SIZE) return 0;
++    uint32_t pkt_len = rpcn_get32(c->rx + 3);
++    if (pkt_len < RPCN_HEADER_SIZE || pkt_len > RPCN_MAX_PACKET_SIZE) return -1;
++    if (c->rx_len < pkt_len) return 0;
++
++    out->pkt_type = c->rx[0];
++    out->cmd      = rpcn_get16(c->rx + 1);
++    out->pkt_id   = rpcn_get64(c->rx + 7);
++    const uint8_t* body = c->rx + RPCN_HEADER_SIZE;
++    uint32_t body_len = pkt_len - RPCN_HEADER_SIZE;
++
++    if (out->pkt_type == RPCN_PKT_REPLY) {
++        if (body_len < 1) return -1;
++        out->err = body[0];
++        body++;
++        body_len--;
++    }
++    if (body_len > 0) {
++        out->data = (uint8_t*)malloc(body_len);
++        if (!out->data) return -1;
++        memcpy(out->data, body, body_len);
++        out->len = body_len;
++    }
++
++    size_t rem = c->rx_len - pkt_len;
++    if (rem > 0) memmove(c->rx, c->rx + pkt_len, rem);
++    c->rx_len = rem;
++    return 1;
++}
++
++int rpcn_wait_reply(rpcn_client* c, uint64_t pkt_id, rpcn_msg* out, int timeout_ms)
++{
++    uint64_t end = rpcn_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 1);
++    for (;;) {
++        rpcn_msg m;
++        int r = rpcn_poll(c, &m);
++        if (r < 0) return -1;
++        if (r > 0) {
++            if (m.pkt_type == RPCN_PKT_REPLY && m.pkt_id == pkt_id) {
++                *out = m;
++                return 0;
++            }
++            rpcn_msg_free(&m);
++            continue;
++        }
++        if (rpcn_now_ms() >= end) return -1;
++        rpcn_sleep_ms(5);
++    }
++}
++
++/* ---- String/Login reply parsers ---- */
++
++typedef struct {
++    const uint8_t* p;
++    const uint8_t* end;
++    int err;
++} se_r;
++
++static void se_str(se_r* r, char* out, size_t cap)
++{
++    if (r->err) return;
++    const uint8_t* start = r->p;
++    while (r->p < r->end && *r->p != 0) r->p++;
++    if (r->p >= r->end) { r->err = 1; return; }
++    size_t n = (size_t)(r->p - start);
++    r->p++; /* skip NUL */
++    if (out && cap) {
++        size_t c = n < cap - 1 ? n : cap - 1;
++        if (c) memcpy(out, start, c);
++        out[c] = '\0';
++    }
++}
++
++static uint8_t se_u8(se_r* r)
++{
++    if (r->err || r->end - r->p < 1) { r->err = 1; return 0; }
++    return *r->p++;
++}
++
++static uint32_t se_u32(se_r* r)
++{
++    if (r->err || r->end - r->p < 4) { r->err = 1; return 0; }
++    uint32_t v = rpcn_get32(r->p);
++    r->p += 4;
++    return v;
++}
++
++static uint64_t se_u64(se_r* r)
++{
++    if (r->err || r->end - r->p < 8) { r->err = 1; return 0; }
++    uint64_t v = rpcn_get64(r->p);
++    r->p += 8;
++    return v;
++}
++
++static void se_skip(se_r* r, size_t n)
++{
++    if (r->err || (size_t)(r->end - r->p) < n) { r->err = 1; return; }
++    r->p += n;
++}
++
++static int parse_login_reply(const uint8_t* data, size_t len, const char* username, rpcn_login_info* info)
++{
++    memset(info, 0, sizeof(*info));
++    snprintf(info->npid, sizeof(info->npid), "%s", username ? username : "");
++    se_r r = { data, data + len, 0 };
++
++    se_str(&r, info->online_name, sizeof(info->online_name));
++    se_str(&r, info->avatar_url, sizeof(info->avatar_url));
++    info->user_id = (int64_t)se_u64(&r);
++
++    /* Friends with status + ClientSharedPresence */
++    uint32_t n_friends = se_u32(&r);
++    if (n_friends > 4096) return -1;
++    for (uint32_t i = 0; i < n_friends && !r.err; i++) {
++        char fname[17] = {0};
++        se_str(&r, fname, sizeof(fname));
++        uint8_t online = se_u8(&r);
++        char com_id[13] = {0};
++        if (r.end - r.p < 12) { r.err = 1; break; }
++        memcpy(com_id, r.p, 12);
++        r.p += 12;
++        char title[128] = {0}, status[192] = {0}, comment[64] = {0};
++        se_str(&r, title, sizeof(title));
++        se_str(&r, status, sizeof(status));
++        se_str(&r, comment, sizeof(comment));
++        uint32_t pdata_len = se_u32(&r);
++        se_skip(&r, pdata_len);
++        if (!r.err && info->friend_count < RPCN_MAX_FRIENDS) {
++            rpcn_friend_entry* fe = &info->friends[info->friend_count++];
++            snprintf(fe->npid, sizeof(fe->npid), "%s", fname);
++            fe->online = online ? 1 : 0;
++            memcpy(fe->comm_id, com_id, 12);
++            fe->comm_id[12] = '\0';
++            snprintf(fe->title, sizeof(fe->title), "%s", title);
++            snprintf(fe->status, sizeof(fe->status), "%s", status);
++        }
++    }
++
++    /* Friend requests sent */
++    uint32_t n_sent = se_u32(&r);
++    if (n_sent > 4096) return -1;
++    for (uint32_t i = 0; i < n_sent && !r.err; i++) {
++        char nm[17] = {0};
++        se_str(&r, nm, sizeof(nm));
++        if (!r.err && info->req_sent_count < RPCN_MAX_FRIENDS) {
++            snprintf(info->req_sent[info->req_sent_count++], 17, "%s", nm);
++        }
++    }
++
++    /* Friend requests received */
++    uint32_t n_recv = se_u32(&r);
++    if (n_recv > 4096) return -1;
++    for (uint32_t i = 0; i < n_recv && !r.err; i++) {
++        char nm[17] = {0};
++        se_str(&r, nm, sizeof(nm));
++        if (!r.err && info->req_recv_count < RPCN_MAX_FRIENDS) {
++            snprintf(info->req_recv[info->req_recv_count++], 17, "%s", nm);
++        }
++    }
++
++    /* Blocked */
++    uint32_t n_blk = se_u32(&r);
++    if (n_blk > 4096) return -1;
++    for (uint32_t i = 0; i < n_blk && !r.err; i++) {
++        char nm[17] = {0};
++        se_str(&r, nm, sizeof(nm));
++        if (!r.err && info->blocked_count < RPCN_MAX_FRIENDS) {
++            snprintf(info->blocked[info->blocked_count++], 17, "%s", nm);
++        }
++    }
++
++    return r.err ? -1 : 0;
++}
++
++static size_t append_cstr(uint8_t* dst, size_t off, size_t cap, const char* s)
++{
++    size_t n = s ? strlen(s) : 0;
++    if (off + n + 1 > cap) return cap + 1;
++    if (n) memcpy(dst + off, s, n);
++    dst[off + n] = '\0';
++    return off + n + 1;
++}
++
++int rpcn_create_account(const char* host, uint16_t port,
++                        const char* username, const char* password,
++                        const char* online_name, const char* email,
++                        int insecure_tls, char* err_out, size_t err_cap)
++{
++    if (!host || !*host || !username || !*username || !password || !*password) {
++        set_err(err_out, err_cap, "Username and password are required");
++        return -1;
++    }
++    const int has_real_email = (email && *email);
++    char fallback_email[96];
++    if (!has_real_email) {
++        /* RPCN parses email syntax even when EmailUrl= (email verification disabled). */
++        char lower[32] = {0};
++        size_t i = 0;
++        for (; username[i] && i + 1 < sizeof(lower); i++) {
++            char ch = username[i];
++            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
++            lower[i] = ch;
++        }
++        snprintf(fallback_email, sizeof(fallback_email), "%s@overed.link", lower);
++        email = fallback_email;
++    }
++    if (!online_name || !*online_name) online_name = username;
++
++    rpcn_client* c = open_rpcn_session(host, port, insecure_tls, err_out, err_cap);
++    if (!c) return -1;
++
++    uint8_t body[512];
++    size_t off = 0;
++    off = append_cstr(body, off, sizeof(body), username);
++    off = append_cstr(body, off, sizeof(body), password);
++    off = append_cstr(body, off, sizeof(body), online_name);
++    off = append_cstr(body, off, sizeof(body), "https://overed.link/avatar.png"); /* non-empty avatar_url required */
++    off = append_cstr(body, off, sizeof(body), email);
++    if (off > sizeof(body)) {
++        rpcn_close(c);
++        set_err(err_out, err_cap, "Input fields too long");
++        return -1;
++    }
++
++    uint64_t id = rpcn_send(c, RPCN_CMD_CREATE, body, (uint32_t)off);
++    if (!id) {
++        rpcn_close(c);
++        set_err(err_out, err_cap, "Failed sending CreateAccount request");
++        return -1;
++    }
++    rpcn_msg rep;
++    if (rpcn_wait_reply(c, id, &rep, 6000) != 0) {
++        rpcn_close(c);
++        set_err(err_out, err_cap, "Timed out waiting for CreateAccount reply");
++        return -1;
++    }
++    int code = rep.err;
++    rpcn_msg_free(&rep);
++    rpcn_close(c);
++    if (code != RPCN_ERR_NO_ERROR) {
++        set_err(err_out, err_cap, rpcn_error_str((uint8_t)code));
++    } else if (has_real_email) {
++        set_err(err_out, err_cap, "Account created! Check email for Token (if enabled), then Test Sign-In.");
++    } else {
++        set_err(err_out, err_cap, "Account created! Ready to sign in.");
++    }
++    return code;
++}
++
++static int rpcn_oneshot_strings(const char* host, uint16_t port, uint16_t cmd,
++                                const char* s1, const char* s2, const char* s3,
++                                int insecure_tls, const char* ok_msg,
++                                char* err_out, size_t err_cap)
++{
++    rpcn_client* c = open_rpcn_session(host, port, insecure_tls, err_out, err_cap);
++    if (!c) return -1;
++    uint8_t body[512];
++    size_t off = 0;
++    if (s1) off = append_cstr(body, off, sizeof(body), s1);
++    if (s2) off = append_cstr(body, off, sizeof(body), s2);
++    if (s3) off = append_cstr(body, off, sizeof(body), s3);
++    if (off > sizeof(body)) {
++        rpcn_close(c);
++        set_err(err_out, err_cap, "Input fields too long");
++        return -1;
++    }
++    uint64_t id = rpcn_send(c, cmd, body, (uint32_t)off);
++    if (!id) {
++        rpcn_close(c);
++        set_err(err_out, err_cap, "Failed sending RPCN request");
++        return -1;
++    }
++    rpcn_msg rep;
++    if (rpcn_wait_reply(c, id, &rep, 8000) != 0) {
++        rpcn_close(c);
++        set_err(err_out, err_cap, "Timed out waiting for RPCN reply");
++        return -1;
++    }
++    int code = rep.err;
++    rpcn_msg_free(&rep);
++    rpcn_close(c);
++    if (code != RPCN_ERR_NO_ERROR) {
++        set_err(err_out, err_cap, rpcn_error_str((uint8_t)code));
++    } else {
++        set_err(err_out, err_cap, ok_msg);
++    }
++    return code;
++}
++
++int rpcn_resend_token(const char* host, uint16_t port,
++                      const char* username, const char* password,
++                      int insecure_tls, char* err_out, size_t err_cap)
++{
++    if (!host || !*host || !username || !*username || !password || !*password) {
++        set_err(err_out, err_cap, "Username and password are required");
++        return -1;
++    }
++    return rpcn_oneshot_strings(host, port, RPCN_CMD_SEND_TOKEN, username, password, NULL,
++                                insecure_tls, "Verification token resent to your email!",
++                                err_out, err_cap);
++}
++
++int rpcn_send_reset_token(const char* host, uint16_t port,
++                          const char* username, const char* email,
++                          int insecure_tls, char* err_out, size_t err_cap)
++{
++    if (!host || !*host || !username || !*username || !email || !*email) {
++        set_err(err_out, err_cap, "Username and account email are required");
++        return -1;
++    }
++    return rpcn_oneshot_strings(host, port, RPCN_CMD_SEND_RESET_TOKEN, username, email, NULL,
++                                insecure_tls, "Reset code emailed! Paste in Token, set new Password, click APPLY NEW PASS.",
++                                err_out, err_cap);
++}
++
++int rpcn_reset_password(const char* host, uint16_t port,
++                        const char* username, const char* reset_code, const char* new_password,
++                        int insecure_tls, char* err_out, size_t err_cap)
++{
++    if (!host || !*host || !username || !*username || !reset_code || !*reset_code || !new_password || !*new_password) {
++        set_err(err_out, err_cap, "Username, reset code (in Token field), and new password are required");
++        return -1;
++    }
++    return rpcn_oneshot_strings(host, port, RPCN_CMD_RESET_PASSWORD, username, reset_code, new_password,
++                                insecure_tls, "Password updated! Clear Token (or use account token) and Test Sign-In.",
++                                err_out, err_cap);
++}
++
++rpcn_client* rpcn_connect_login(const char* host, uint16_t port,
++                                const char* username, const char* password, const char* token,
++                                int insecure_tls, rpcn_login_info* out_info,
++                                char* err_out, size_t err_cap)
++{
++    if (!host || !*host || !username || !*username || !password || !*password) {
++        set_err(err_out, err_cap, "Username and password are required");
++        return NULL;
++    }
++    rpcn_client* c = open_rpcn_session(host, port, insecure_tls, err_out, err_cap);
++    if (!c) return NULL;
++
++    uint8_t body[512];
++    size_t off = 0;
++    off = append_cstr(body, off, sizeof(body), username);
++    off = append_cstr(body, off, sizeof(body), password);
++    off = append_cstr(body, off, sizeof(body), token ? token : "");
++    if (off > sizeof(body)) {
++        rpcn_close(c);
++        set_err(err_out, err_cap, "Login credentials too long");
++        return NULL;
++    }
++
++    uint64_t id = rpcn_send(c, RPCN_CMD_LOGIN, body, (uint32_t)off);
++    if (!id) {
++        rpcn_close(c);
++        set_err(err_out, err_cap, "Failed sending Login request");
++        return NULL;
++    }
++    rpcn_msg rep;
++    if (rpcn_wait_reply(c, id, &rep, 6000) != 0) {
++        rpcn_close(c);
++        set_err(err_out, err_cap, "Timed out waiting for Login reply");
++        return NULL;
++    }
++    if (rep.err != RPCN_ERR_NO_ERROR) {
++        set_err(err_out, err_cap, rpcn_error_str(rep.err));
++        rpcn_msg_free(&rep);
++        rpcn_close(c);
++        return NULL;
++    }
++
++    rpcn_login_info tmp;
++    if (parse_login_reply(rep.data, rep.len, username, &tmp) != 0) {
++        set_err(err_out, err_cap, "Failed parsing RPCN Login reply");
++        rpcn_msg_free(&rep);
++        rpcn_close(c);
++        return NULL;
++    }
++    rpcn_msg_free(&rep);
++    c->user_id = tmp.user_id;
++    if (out_info) *out_info = tmp;
++    set_err(err_out, err_cap, "Signed in");
++    return c;
++}
++
++int rpcn_test_login(const char* host, uint16_t port,
++                    const char* username, const char* password, const char* token,
++                    int insecure_tls, char* err_out, size_t err_cap)
++{
++    rpcn_login_info info;
++    rpcn_client* c = rpcn_connect_login(host, port, username, password, token,
++                                        insecure_tls, &info, err_out, err_cap);
++    if (!c) return -1;
++    rpcn_close(c);
++    return 0;
++}
++
++int64_t rpcn_user_id(const rpcn_client* c) { return c ? c->user_id : 0; }
++
++void rpcn_server_ipv4(const rpcn_client* c, uint8_t ip[4])
++{
++    if (!ip) return;
++    if (c) memcpy(ip, c->server_ip, 4);
++    else memset(ip, 0, 4);
++}
++
++void rpcn_local_ipv4(const rpcn_client* c, uint8_t ip[4])
++{
++    if (!ip) return;
++    if (c) memcpy(ip, c->local_ip, 4);
++    else memset(ip, 0, 4);
++}
++
++void rpcn_probe_packet(const rpcn_client* c, uint8_t out[RPCN_UDP_PROBE_LEN])
++{
++    out[0] = 1;
++    rpcn_put64(out + 1, (uint64_t)(c ? c->user_id : 0));
++    if (c) memcpy(out + 9, c->local_ip, 4);
++    else memset(out + 9, 0, 4);
++}
++
++/* RPCS3 VPort-0 Subset-1 SIGN v3 signaling packet (3-byte vport0 hdr + 72-byte signaling_packet). */
++void rpcn_build_sign_packet(uint8_t out[RPCN_SIGN_PKT_LEN], uint32_t cmd,
++                            uint64_t ts_sender, uint64_t ts_receiver,
++                            const uint8_t peer_ip[4], uint16_t peer_port,
++                            const char* self_npid)
++{
++    memset(out, 0, RPCN_SIGN_PKT_LEN);
++    /* VPort 0 (u16 le = 0) + SUBSET_SIGNALING (u8 = 1) */
++    out[0] = 0; out[1] = 0; out[2] = 1;
++    uint8_t* sp = out + 3;
++    /* +0: "SIGN" big-endian */
++    sp[0] = 'S'; sp[1] = 'I'; sp[2] = 'G'; sp[3] = 'N';
++    /* +4: version = 3 (u32 le) */
++    rpcn_put32(sp + 4, 3u);
++    /* +8: timestamp_sender (u64 le) */
++    rpcn_put64(sp + 8, ts_sender);
++    /* +16: timestamp_receiver (u64 le) */
++    rpcn_put64(sp + 16, ts_receiver);
++    /* +24: command (u32 le) */
++    rpcn_put32(sp + 24, cmd);
++    /* +28: sent_addr (raw IPv4 network-order bytes inside u32) */
++    if (peer_ip) memcpy(sp + 28, peer_ip, 4);
++    /* +32: sent_port (u16 le) */
++    rpcn_put16(sp + 32, peer_port);
++    /* +34: SceNpId (36 bytes: handle.data[16] + term + dummy[3] + opt[8] + reserved[8]) */
++    if (self_npid) {
++        size_t n = strlen(self_npid);
++        if (n > 16) n = 16;
++        memcpy(sp + 34, self_npid, n);
++    }
++    /* +70..71: 2-byte struct tail padding (zeroed above) */
++}
++
++int rpcn_parse_sign_packet(const uint8_t* pkt, size_t len,
++                           uint32_t* out_cmd, uint64_t* out_ts_sender, uint64_t* out_ts_receiver,
++                           uint8_t out_sent_ip[4], uint16_t* out_sent_port, char out_npid[17])
++{
++    if (!pkt || len != RPCN_SIGN_PKT_LEN) return 0;
++    if (pkt[0] != 0 || pkt[1] != 0 || pkt[2] != 1) return 0;
++    const uint8_t* sp = pkt + 3;
++    if (sp[0] != 'S' || sp[1] != 'I' || sp[2] != 'G' || sp[3] != 'N') return 0;
++    if (rpcn_get32(sp + 4) != 3u) return 0;
++    if (out_ts_sender)   *out_ts_sender   = rpcn_get64(sp + 8);
++    if (out_ts_receiver) *out_ts_receiver = rpcn_get64(sp + 16);
++    if (out_cmd)         *out_cmd         = rpcn_get32(sp + 24);
++    if (out_sent_ip)     memcpy(out_sent_ip, sp + 28, 4);
++    if (out_sent_port)   *out_sent_port   = rpcn_get16(sp + 32);
++    if (out_npid) {
++        memcpy(out_npid, sp + 34, 16);
++        out_npid[16] = '\0';
++    }
++    return 1;
++}
+diff --git a/libs/network/rpcn/rpcn.h b/libs/network/rpcn/rpcn.h
+new file mode 100644
+index 00000000..a6f23cfb
+--- /dev/null
++++ b/libs/network/rpcn/rpcn.h
+@@ -0,0 +1,265 @@
++/*
++ * rpcn.h - Clean-room C17 client for the RPCN v34 TLS + UDP signaling protocol.
++ *
++ * Wire framing (little-endian):
++ *   u8  packet_type   (0=Request, 1=Reply, 2=Notification, 3=ServerInfo)
++ *   u16 command_id    (CommandType or NotificationType)
++ *   u32 packet_size   (total bytes including 15-byte header)
++ *   u64 packet_id
++ *   u8  payload[...]  (Reply payload[0] is ErrorType)
++ */
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RPCN_HEADER_SIZE       15u
++#define RPCN_PROTOCOL_VERSION  34u
++#define RPCN_SIGNALING_PORT    3657u
++#define RPCN_UDP_PROBE_LEN     13u
++#define RPCN_MAX_PACKET_SIZE   (2u * 1024u * 1024u)
++
++/* Packet types */
++enum {
++    RPCN_PKT_REQUEST      = 0,
++    RPCN_PKT_REPLY        = 1,
++    RPCN_PKT_NOTIFICATION = 2,
++    RPCN_PKT_SERVER_INFO  = 3,
++};
++
++/* CommandType IDs (RPCN v1.12.1 / protocol 34) */
++enum {
++    RPCN_CMD_LOGIN                         = 0,
++    RPCN_CMD_TERMINATE                     = 1,
++    RPCN_CMD_CREATE                        = 2,
++    RPCN_CMD_DELETE                        = 3,
++    RPCN_CMD_SEND_TOKEN                    = 4,
++    RPCN_CMD_SEND_RESET_TOKEN              = 5,
++    RPCN_CMD_RESET_PASSWORD                = 6,
++    RPCN_CMD_RESET_STATE                   = 7,
++    RPCN_CMD_ADD_FRIEND                    = 8,
++    RPCN_CMD_REMOVE_FRIEND                 = 9,
++    RPCN_CMD_ADD_BLOCK                     = 10,
++    RPCN_CMD_REMOVE_BLOCK                  = 11,
++    RPCN_CMD_GET_SERVER_LIST               = 12,
++    RPCN_CMD_GET_WORLD_LIST                = 13,
++    RPCN_CMD_CREATE_ROOM                   = 14,
++    RPCN_CMD_JOIN_ROOM                     = 15,
++    RPCN_CMD_LEAVE_ROOM                    = 16,
++    RPCN_CMD_SEARCH_ROOM                   = 17,
++    RPCN_CMD_GET_ROOM_DATA_EXTERNAL_LIST   = 18,
++    RPCN_CMD_SET_ROOM_DATA_EXTERNAL        = 19,
++    RPCN_CMD_GET_ROOM_DATA_INTERNAL        = 20,
++    RPCN_CMD_SET_ROOM_DATA_INTERNAL        = 21,
++    RPCN_CMD_GET_ROOM_MEMBER_DATA_INTERNAL = 22,
++    RPCN_CMD_SET_ROOM_MEMBER_DATA_INTERNAL = 23,
++    RPCN_CMD_SET_USER_INFO                 = 24,
++    RPCN_CMD_PING_ROOM_OWNER               = 25,
++    RPCN_CMD_SEND_ROOM_MESSAGE             = 26,
++    RPCN_CMD_REQUEST_SIGNALING_INFOS       = 27,
++    RPCN_CMD_REQUEST_TICKET                = 28,
++    RPCN_CMD_SEND_MESSAGE                  = 29,
++    RPCN_CMD_GET_BOARD_INFOS               = 30,
++    RPCN_CMD_RECORD_SCORE                  = 31,
++    RPCN_CMD_RECORD_SCORE_DATA             = 32,
++    RPCN_CMD_GET_SCORE_DATA                = 33,
++    RPCN_CMD_GET_SCORE_RANGE               = 34,
++    RPCN_CMD_GET_SCORE_FRIENDS             = 35,
++    RPCN_CMD_GET_SCORE_NPID                = 36,
++    RPCN_CMD_GET_NETWORK_TIME              = 37,
++    RPCN_CMD_SET_PRESENCE                  = 51,
++};
++
++/* NotificationType IDs */
++enum {
++    RPCN_NTF_USER_JOINED_ROOM              = 0,
++    RPCN_NTF_USER_LEFT_ROOM                = 1,
++    RPCN_NTF_ROOM_DESTROYED                = 2,
++    RPCN_NTF_UPDATED_ROOM_DATA_INTERNAL    = 3,
++    RPCN_NTF_UPDATED_MEMBER_DATA_INTERNAL  = 4,
++    RPCN_NTF_FRIEND_QUERY                  = 5,
++    RPCN_NTF_FRIEND_NEW                    = 6,
++    RPCN_NTF_FRIEND_LOST                   = 7,
++    RPCN_NTF_FRIEND_STATUS                 = 8,
++    RPCN_NTF_ROOM_MESSAGE_RECEIVED         = 9,
++    RPCN_NTF_MESSAGE_RECEIVED              = 10,
++    RPCN_NTF_FRIEND_PRESENCE_CHANGED       = 11,
++    RPCN_NTF_SIGNALING_HELPER              = 12,
++};
++
++/* ErrorType codes */
++enum {
++    RPCN_ERR_NO_ERROR                   = 0,
++    RPCN_ERR_MALFORMED                  = 1,
++    RPCN_ERR_INVALID                    = 2,
++    RPCN_ERR_INVALID_INPUT              = 3,
++    RPCN_ERR_TOO_SOON                   = 4,
++    RPCN_ERR_LOGIN_ERROR                = 5,
++    RPCN_ERR_LOGIN_ALREADY_LOGGED_IN    = 6,
++    RPCN_ERR_LOGIN_INVALID_USERNAME     = 7,
++    RPCN_ERR_LOGIN_INVALID_PASSWORD     = 8,
++    RPCN_ERR_LOGIN_INVALID_TOKEN        = 9,
++    RPCN_ERR_CREATION_ERROR             = 10,
++    RPCN_ERR_CREATION_EXISTING_USERNAME = 11,
++    RPCN_ERR_CREATION_BANNED_EMAIL      = 12,
++    RPCN_ERR_CREATION_EXISTING_EMAIL    = 13,
++    RPCN_ERR_ROOM_MISSING               = 14,
++    RPCN_ERR_ROOM_ALREADY_JOINED        = 15,
++    RPCN_ERR_ROOM_FULL                  = 16,
++    RPCN_ERR_ROOM_PASSWORD_MISMATCH     = 17,
++    RPCN_ERR_ROOM_PASSWORD_MISSING      = 18,
++    RPCN_ERR_UNAUTHORIZED               = 23,
++    RPCN_ERR_DB_FAIL                    = 24,
++    RPCN_ERR_EMAIL_FAIL                 = 25,
++    RPCN_ERR_NOT_FOUND                  = 26,
++    RPCN_ERR_BLOCKED                    = 27,
++    RPCN_ERR_ALREADY_FRIEND             = 28,
++    RPCN_ERR_SCORE_NOT_BEST             = 29,
++    RPCN_ERR_SCORE_INVALID              = 30,
++    RPCN_ERR_SCORE_HAS_DATA             = 31,
++    RPCN_ERR_COND_FAIL                  = 32,
++    RPCN_ERR_UNSUPPORTED                = 33,
++};
++
++#define RPCN_MAX_FRIENDS 100
++
++typedef struct {
++    char    npid[17];
++    uint8_t online;
++    char    comm_id[13];
++    char    title[128];
++    char    status[192];
++} rpcn_friend_entry;
++
++typedef struct {
++    int64_t           user_id;
++    char              npid[17];
++    char              online_name[49];
++    char              avatar_url[128];
++    rpcn_friend_entry friends[RPCN_MAX_FRIENDS];
++    int               friend_count;
++    char              req_sent[RPCN_MAX_FRIENDS][17];
++    int               req_sent_count;
++    char              req_recv[RPCN_MAX_FRIENDS][17];
++    int               req_recv_count;
++    char              blocked[RPCN_MAX_FRIENDS][17];
++    int               blocked_count;
++} rpcn_login_info;
++
++typedef struct {
++    uint8_t  pkt_type;
++    uint16_t cmd;
++    uint64_t pkt_id;
++    uint8_t  err;     /* valid when pkt_type == RPCN_PKT_REPLY */
++    uint8_t* data;    /* Reply: bytes after err byte; Notification: full payload */
++    uint32_t len;
++} rpcn_msg;
++
++typedef struct rpcn_client rpcn_client;
++
++/* Little-endian helpers */
++static inline uint16_t rpcn_get16(const uint8_t* p)
++{
++    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
++}
++static inline uint32_t rpcn_get32(const uint8_t* p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++static inline uint64_t rpcn_get64(const uint8_t* p)
++{
++    return (uint64_t)rpcn_get32(p) | ((uint64_t)rpcn_get32(p + 4) << 32);
++}
++static inline uint8_t* rpcn_put16(uint8_t* p, uint16_t v)
++{
++    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return p + 2;
++}
++static inline uint8_t* rpcn_put32(uint8_t* p, uint32_t v)
++{
++    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); return p + 4;
++}
++static inline uint8_t* rpcn_put64(uint8_t* p, uint64_t v)
++{
++    rpcn_put32(p, (uint32_t)v); rpcn_put32(p + 4, (uint32_t)(v >> 32)); return p + 8;
++}
++
++const char* rpcn_error_str(uint8_t err);
++
++/* One-shot account creation over TLS (server closes connection after reply).
++ * Returns RPCN_ERR_NO_ERROR (0) on success, positive RPCN_ERR_* on server rejection,
++ * or -1 on transport/TLS failure. */
++int rpcn_create_account(const char* host, uint16_t port,
++                        const char* username, const char* password,
++                        const char* online_name, const char* email,
++                        int insecure_tls, char* err_out, size_t err_cap);
++
++/* One-shot credential check (connects, logs in, disconnects cleanly).
++ * Returns 0 on valid credentials, positive RPCN_ERR_* or -1 on failure. */
++int rpcn_test_login(const char* host, uint16_t port,
++                    const char* username, const char* password, const char* token,
++                    int insecure_tls, char* err_out, size_t err_cap);
++
++/* One-shot account verification / password recovery helpers (unauthenticated commands).
++ * Returns 0 on success, positive RPCN_ERR_* on server rejection, or -1 on transport failure. */
++int rpcn_resend_token(const char* host, uint16_t port,
++                      const char* username, const char* password,
++                      int insecure_tls, char* err_out, size_t err_cap);
++int rpcn_send_reset_token(const char* host, uint16_t port,
++                          const char* username, const char* email,
++                          int insecure_tls, char* err_out, size_t err_cap);
++int rpcn_reset_password(const char* host, uint16_t port,
++                        const char* username, const char* reset_code, const char* new_password,
++                        int insecure_tls, char* err_out, size_t err_cap);
++
++/* Open TLS session, verify ServerInfo (protocol 34), and authenticate with Login.
++ * Populates out_info on success. Returns NULL on failure with message in err_out. */
++rpcn_client* rpcn_connect_login(const char* host, uint16_t port,
++                                const char* username, const char* password, const char* token,
++                                int insecure_tls, rpcn_login_info* out_info,
++                                char* err_out, size_t err_cap);
++
++void rpcn_close(rpcn_client* c);
++
++/* Send a Request packet; returns non-zero packet_id on success, 0 on write error. */
++uint64_t rpcn_send(rpcn_client* c, uint16_t cmd, const void* body, uint32_t len);
++
++/* Non-blocking poll: 1 = message in *out (free with rpcn_msg_free), 0 = none yet, -1 = lost. */
++int rpcn_poll(rpcn_client* c, rpcn_msg* out);
++void rpcn_msg_free(rpcn_msg* m);
++
++/* Synchronous wait for a specific packet_id (discards unrelated notifications during setup). */
++int rpcn_wait_reply(rpcn_client* c, uint64_t pkt_id, rpcn_msg* out, int timeout_ms);
++
++/* Connection metadata & UDP 3657 signaling helpers */
++int64_t rpcn_user_id(const rpcn_client* c);
++void    rpcn_server_ipv4(const rpcn_client* c, uint8_t ip[4]);
++void    rpcn_local_ipv4(const rpcn_client* c, uint8_t ip[4]);
++void    rpcn_probe_packet(const rpcn_client* c, uint8_t out[RPCN_UDP_PROBE_LEN]);
++
++/* Build an RPCS3 VPort-0 Subset-1 SIGN v3 signaling packet (3 + 72 = 75 bytes, matching sizeof(signaling_packet)=72). */
++#define RPCN_SIGN_PKT_LEN 75u
++enum {
++    RPCN_SIG_PING         = 0,
++    RPCN_SIG_PONG         = 1,
++    RPCN_SIG_CONNECT      = 2,
++    RPCN_SIG_CONNECT_ACK  = 3,
++    RPCN_SIG_CONFIRM      = 4,
++    RPCN_SIG_FINISHED     = 5,
++    RPCN_SIG_FINISHED_ACK = 6,
++    RPCN_SIG_INFO         = 7,
++};
++void rpcn_build_sign_packet(uint8_t out[RPCN_SIGN_PKT_LEN], uint32_t cmd,
++                            uint64_t ts_sender, uint64_t ts_receiver,
++                            const uint8_t peer_ip[4], uint16_t peer_port,
++                            const char* self_npid);
++int  rpcn_parse_sign_packet(const uint8_t* pkt, size_t len,
++                            uint32_t* out_cmd, uint64_t* out_ts_sender, uint64_t* out_ts_receiver,
++                            uint8_t out_sent_ip[4], uint16_t* out_sent_port, char out_npid[17]);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/libs/network/rpcn/rpcn_pb.h b/libs/network/rpcn/rpcn_pb.h
+new file mode 100644
+index 00000000..46dc3c09
+--- /dev/null
++++ b/libs/network/rpcn/rpcn_pb.h
+@@ -0,0 +1,283 @@
++/*
++ * rpcn_pb.h - Minimal bounds-checked Protobuf3 wire encoder/decoder for RPCN v34.
++ * Zero external dependencies (no protoc runtime required on Linux/Windows/macOS).
++ */
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* Wire types */
++#define PB_WT_VARINT 0u
++#define PB_WT_I64    1u
++#define PB_WT_LEN    2u
++#define PB_WT_I32    5u
++
++typedef struct {
++    uint8_t* data;
++    size_t   len;
++    size_t   cap;
++    int      oom;
++} pb_w;
++
++static inline void pb_w_init(pb_w* w)
++{
++    w->data = NULL;
++    w->len  = 0;
++    w->cap  = 0;
++    w->oom  = 0;
++}
++
++static inline void pb_w_free(pb_w* w)
++{
++    free(w->data);
++    w->data = NULL;
++    w->len  = 0;
++    w->cap  = 0;
++    w->oom  = 0;
++}
++
++static inline int pb_w_reserve(pb_w* w, size_t extra)
++{
++    if (w->oom) return 0;
++    if (extra > (size_t)-1 - w->len) { w->oom = 1; return 0; }
++    size_t need = w->len + extra;
++    if (need <= w->cap) return 1;
++    size_t ncap = w->cap ? w->cap : 128;
++    while (ncap < need) {
++        if (ncap > ((size_t)-1) / 2) { ncap = need; break; }
++        ncap *= 2;
++    }
++    uint8_t* p = (uint8_t*)realloc(w->data, ncap);
++    if (!p) { w->oom = 1; return 0; }
++    w->data = p;
++    w->cap  = ncap;
++    return 1;
++}
++
++static inline void pb_w_byte(pb_w* w, uint8_t b)
++{
++    if (pb_w_reserve(w, 1)) w->data[w->len++] = b;
++}
++
++static inline void pb_w_raw(pb_w* w, const void* p, size_t n)
++{
++    if (!n) return;
++    if (pb_w_reserve(w, n)) {
++        memcpy(w->data + w->len, p, n);
++        w->len += n;
++    }
++}
++
++static inline void pb_w_varint(pb_w* w, uint64_t v)
++{
++    uint8_t buf[10];
++    size_t n = 0;
++    do {
++        uint8_t b = (uint8_t)(v & 0x7Fu);
++        v >>= 7;
++        if (v) b |= 0x80u;
++        buf[n++] = b;
++    } while (v);
++    pb_w_raw(w, buf, n);
++}
++
++static inline void pb_w_tag(pb_w* w, uint32_t field, uint32_t wt)
++{
++    pb_w_varint(w, ((uint64_t)field << 3) | (wt & 7u));
++}
++
++static inline void pb_w_u32(pb_w* w, uint32_t field, uint32_t v)
++{
++    if (!v) return;
++    pb_w_tag(w, field, PB_WT_VARINT);
++    pb_w_varint(w, v);
++}
++
++static inline void pb_w_u64(pb_w* w, uint32_t field, uint64_t v)
++{
++    if (!v) return;
++    pb_w_tag(w, field, PB_WT_VARINT);
++    pb_w_varint(w, v);
++}
++
++static inline void pb_w_i32(pb_w* w, uint32_t field, int32_t v)
++{
++    if (!v) return;
++    pb_w_tag(w, field, PB_WT_VARINT);
++    pb_w_varint(w, (uint64_t)(int64_t)v);
++}
++
++static inline void pb_w_i64(pb_w* w, uint32_t field, int64_t v)
++{
++    if (!v) return;
++    pb_w_tag(w, field, PB_WT_VARINT);
++    pb_w_varint(w, (uint64_t)v);
++}
++
++static inline void pb_w_bool(pb_w* w, uint32_t field, int v)
++{
++    if (!v) return;
++    pb_w_tag(w, field, PB_WT_VARINT);
++    pb_w_byte(w, 1);
++}
++
++static inline void pb_w_bytes(pb_w* w, uint32_t field, const void* p, size_t n)
++{
++    if (!n) return;
++    pb_w_tag(w, field, PB_WT_LEN);
++    pb_w_varint(w, n);
++    pb_w_raw(w, p, n);
++}
++
++static inline void pb_w_str(pb_w* w, uint32_t field, const char* s)
++{
++    if (!s || !*s) return;
++    pb_w_bytes(w, field, s, strlen(s));
++}
++
++/* Always emits the submessage field even if sub->len == 0 (proto3 presence). */
++static inline void pb_w_sub(pb_w* w, uint32_t field, const pb_w* sub)
++{
++    if (sub->oom) { w->oom = 1; return; }
++    pb_w_tag(w, field, PB_WT_LEN);
++    pb_w_varint(w, sub->len);
++    pb_w_raw(w, sub->data, sub->len);
++}
++
++/* RPCN wrapper messages: message uint8/uint16 { uint32 value = 1; }.
++ * Must always emit the submessage so prost Option<Uint8/Uint16> is Some(...). */
++static inline void pb_w_uint8_msg(pb_w* w, uint32_t field, uint8_t v)
++{
++    pb_w sub;
++    pb_w_init(&sub);
++    pb_w_u32(&sub, 1, v);
++    pb_w_sub(w, field, &sub);
++    pb_w_free(&sub);
++}
++
++static inline void pb_w_uint16_msg(pb_w* w, uint32_t field, uint16_t v)
++{
++    pb_w sub;
++    pb_w_init(&sub);
++    pb_w_u32(&sub, 1, v);
++    pb_w_sub(w, field, &sub);
++    pb_w_free(&sub);
++}
++
++/* ---- Decoder ---- */
++
++typedef struct {
++    const uint8_t* p;
++    const uint8_t* end;
++    int            err;
++} pb_r;
++
++static inline void pb_r_init(pb_r* r, const uint8_t* data, size_t len)
++{
++    r->p   = data;
++    r->end = data ? (data + len) : NULL;
++    r->err = 0;
++}
++
++static inline int pb_r_varint(pb_r* r, uint64_t* out)
++{
++    uint64_t v = 0;
++    unsigned shift = 0;
++    while (r->p < r->end) {
++        uint8_t b = *r->p++;
++        if (shift >= 64) { r->err = 1; return 0; }
++        v |= (uint64_t)(b & 0x7Fu) << shift;
++        if (!(b & 0x80u)) { *out = v; return 1; }
++        shift += 7;
++    }
++    r->err = 1;
++    return 0;
++}
++
++static inline int pb_r_next(pb_r* r, uint32_t* field, uint32_t* wt)
++{
++    if (r->err || r->p >= r->end) return 0;
++    uint64_t tag = 0;
++    if (!pb_r_varint(r, &tag) || (tag >> 3) == 0) {
++        r->err = 1;
++        return 0;
++    }
++    *field = (uint32_t)(tag >> 3);
++    *wt    = (uint32_t)(tag & 7u);
++    return 1;
++}
++
++static inline int pb_r_bytes(pb_r* r, const uint8_t** out_p, size_t* out_len)
++{
++    uint64_t n = 0;
++    if (!pb_r_varint(r, &n) || n > (uint64_t)(r->end - r->p)) {
++        r->err = 1;
++        return 0;
++    }
++    *out_p   = r->p;
++    *out_len = (size_t)n;
++    r->p += (size_t)n;
++    return 1;
++}
++
++static inline int pb_r_str(pb_r* r, char* out, size_t cap)
++{
++    const uint8_t* p = NULL;
++    size_t n = 0;
++    if (!pb_r_bytes(r, &p, &n)) return 0;
++    if (out && cap) {
++        size_t c = n < cap - 1 ? n : cap - 1;
++        if (c) memcpy(out, p, c);
++        out[c] = '\0';
++    }
++    return 1;
++}
++
++static inline int pb_r_skip(pb_r* r, uint32_t wt)
++{
++    uint64_t tmp = 0;
++    const uint8_t* bp = NULL;
++    size_t bl = 0;
++    switch (wt) {
++    case PB_WT_VARINT: return pb_r_varint(r, &tmp);
++    case PB_WT_I64:
++        if (r->end - r->p < 8) { r->err = 1; return 0; }
++        r->p += 8;
++        return 1;
++    case PB_WT_LEN:    return pb_r_bytes(r, &bp, &bl);
++    case PB_WT_I32:
++        if (r->end - r->p < 4) { r->err = 1; return 0; }
++        r->p += 4;
++        return 1;
++    default:
++        r->err = 1;
++        return 0;
++    }
++}
++
++static inline int pb_r_uint_msg(pb_r* r, uint32_t* out)
++{
++    const uint8_t* p = NULL;
++    size_t n = 0;
++    if (!pb_r_bytes(r, &p, &n)) return 0;
++    pb_r sub;
++    pb_r_init(&sub, p, n);
++    uint32_t f = 0, wt = 0;
++    uint32_t val = 0;
++    while (pb_r_next(&sub, &f, &wt)) {
++        if (f == 1 && wt == PB_WT_VARINT) {
++            uint64_t v = 0;
++            if (!pb_r_varint(&sub, &v)) { r->err = 1; return 0; }
++            val = (uint32_t)v;
++        } else if (!pb_r_skip(&sub, wt)) {
++            r->err = 1;
++            return 0;
++        }
++    }
++    if (sub.err) { r->err = 1; return 0; }
++    *out = val;
++    return 1;
++}
+diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
+index 1a374193..d18a8954 100644
+--- a/libs/network/sysNet.c
++++ b/libs/network/sysNet.c
+@@ -452,7 +452,20 @@ static void p2p_rx(host_socket_t fd, int gen)
+         if (np_psnr_p2p_filter(buf + P2P_FWD, &un, (uint8_t*)&a.sin_addr, &port)) continue;   /* psnr's own */
+         uint8_t* pl = buf + P2P_FWD;
+         uint16_t dst = 0, src = 0;
+-        if (un >= P2P_HDR && !memcmp(pl, P2P_MAGIC, 4)) {
++        if (np_psnr_is_rpcn()) {
++            /* RPCS3 VPORT_P2P_HEADER_SIZE = 6: dst_vport:le16 | src_vport:le16 | flags:le16 (1=P2P) */
++            if (un >= 6) {
++                uint16_t rd = (uint16_t)pl[0] | ((uint16_t)pl[1] << 8);
++                uint16_t rs = (uint16_t)pl[2] | ((uint16_t)pl[3] << 8);
++                uint16_t rf = (uint16_t)pl[4] | ((uint16_t)pl[5] << 8);
++                if (rd != 0 && rf == 1) {
++                    dst = rd;
++                    src = rs;
++                    pl += 6;
++                    un -= 6;
++                }
++            }
++        } else if (un >= P2P_HDR && !memcmp(pl, P2P_MAGIC, 4)) {
+             dst = (uint16_t)(pl[4] << 8 | pl[5]);
+             src = (uint16_t)(pl[6] << 8 | pl[7]);
+             pl += P2P_HDR;
+@@ -585,23 +598,35 @@ static int32_t p2p_send_dgram(int32_t s, const void* buf, uint32_t len,
+                               const struct sockaddr_in* to, uint16_t to_vport)
+ {
+     uint8_t small[1536];
+-    if (len > P2P_MAX_DGRAM - P2P_HDR) return fail(SYS_NET_EMSGSIZE);   /* (more than one datagram holds) */
+-    uint8_t* f = (len + P2P_HDR <= sizeof(small)) ? small : (uint8_t*)malloc(len + P2P_HDR);
++    const int is_rpcn = np_psnr_is_rpcn();
++    const uint32_t hdr_len = is_rpcn ? 6u : P2P_HDR;
++    if (len > P2P_MAX_DGRAM - hdr_len) return fail(SYS_NET_EMSGSIZE);   /* (more than one datagram holds) */
++    uint8_t* f = (len + hdr_len <= sizeof(small)) ? small : (uint8_t*)malloc(len + hdr_len);
+     if (!f) return fail(SYS_NET_ENOMEM);
+-    memcpy(f, P2P_MAGIC, 4);
+-    f[4] = (uint8_t)(to_vport >> 8);
+-    f[5] = (uint8_t)to_vport;
+-    f[6] = (uint8_t)(s_sockets[s].vport >> 8);
+-    f[7] = (uint8_t)s_sockets[s].vport;
+-    memcpy(f + P2P_HDR, buf, len);
++    if (is_rpcn) {
++        /* RPCS3 VPORT_P2P_HEADER_SIZE = 6: dst_vport:le16 | src_vport:le16 | P2P_FLAG_P2P(1):le16 */
++        f[0] = (uint8_t)(to_vport & 0xFFu);
++        f[1] = (uint8_t)(to_vport >> 8);
++        f[2] = (uint8_t)(s_sockets[s].vport & 0xFFu);
++        f[3] = (uint8_t)(s_sockets[s].vport >> 8);
++        f[4] = 1u;
++        f[5] = 0u;
++    } else {
++        memcpy(f, P2P_MAGIC, 4);
++        f[4] = (uint8_t)(to_vport >> 8);
++        f[5] = (uint8_t)to_vport;
++        f[6] = (uint8_t)(s_sockets[s].vport >> 8);
++        f[7] = (uint8_t)s_sockets[s].vport;
++    }
++    memcpy(f + hdr_len, buf, len);
+     int n;
+-    if (np_psnr_p2p_route(f, len + P2P_HDR, (const uint8_t*)&to->sin_addr, ntohs(to->sin_port)))
+-        n = (int)(len + P2P_HDR);   /* went through psnr's relay */
+-    else if (!reachable(to)) {
++    if (!is_rpcn && np_psnr_p2p_route(f, len + hdr_len, (const uint8_t*)&to->sin_addr, ntohs(to->sin_port)))
++        n = (int)(len + hdr_len);   /* went through psnr's relay */
++    else if (!(is_rpcn && np_psnr_peer_known_addr((const uint8_t*)&to->sin_addr)) && !reachable(to)) {
+         if (f != small) free(f);
+         return fail(SYS_NET_EHOSTUNREACH);
+     } else
+-        n = sendto(s_p2p_fd, (const char*)f, (int)(len + P2P_HDR), 0, (const struct sockaddr*)to, sizeof(*to));
++        n = sendto(s_p2p_fd, (const char*)f, (int)(len + hdr_len), 0, (const struct sockaddr*)to, sizeof(*to));
+     if (net_trace()) trace("sendto", s, n, to);
+     if (f != small) free(f);
+     if (n == HOST_SOCKET_ERROR) return host_fail();

@@ -25,6 +25,7 @@
 
 #ifndef ACV_SOCIAL_UNIT_TEST
 #  include "np_psnr.h"
+#  include "rpcn/np_rpcn.h"
 #  include "sceNpBasic.h"
 #  include "sceNpMatching2.h"
 #endif
@@ -476,6 +477,11 @@ bool social_add_friend(const std::string& online_id, std::string* err)
     g_soc.friends.push_back(id);
     g_soc.presence_dirty = true;
     save_locked();
+#ifndef ACV_SOCIAL_UNIT_TEST
+    if (np_psnr_is_rpcn() && np_psnr_connected()) {
+        np_rpcn_add_friend(id.c_str());
+    }
+#endif
     return true;
 }
 
@@ -484,6 +490,11 @@ bool social_remove_friend(const std::string& online_id)
     std::lock_guard<std::mutex> lk(g_soc.mu);
     if (!erase_ci(g_soc.friends, online_id)) return false;
     save_locked();
+#ifndef ACV_SOCIAL_UNIT_TEST
+    if (np_psnr_is_rpcn() && np_psnr_connected()) {
+        np_rpcn_remove_friend(online_id.c_str());
+    }
+#endif
     return true;
 }
 
@@ -575,6 +586,25 @@ void social_tick(bool overlay_open)
                 }
             }
             if (recent_changed) save_locked();
+        }
+
+        if (np_psnr_is_rpcn() && np_psnr_connected()) {
+            rpcn_friend_entry rf[RPCN_MAX_FRIENDS];
+            const int nrf = np_rpcn_get_friends(rf, RPCN_MAX_FRIENDS);
+            bool friends_changed = false;
+            for (int i = 0; i < nrf; i++) {
+                std::string fn(rf[i].npid);
+                if (fn.empty() || !validate_online_id(fn)) continue;
+                if (!contains_ci(g_soc.friends, fn) && g_soc.friends.size() < kMaxFriends) {
+                    g_soc.friends.push_back(fn);
+                    friends_changed = true;
+                }
+                PilotPresenceInfo pi;
+                pi.online_id = fn;
+                pi.status = rf[i].online ? PilotPresenceStatus::Online : PilotPresenceStatus::Offline;
+                g_soc.presence_by_lower[to_lower_ascii(fn)] = std::move(pi);
+            }
+            if (friends_changed) save_locked();
         }
 
         const uint64_t interval_ms = overlay_open ? 4000ull : 15000ull;
@@ -771,9 +801,10 @@ SocialSnapshot social_get_snapshot()
 std::string social_format_room_share_text(const SocialRoomSnapshot& room, const std::string& self_id,
                                           const std::string& server_host, int server_port)
 {
+    const std::string host = server_host.empty() ? "v.overed.link" : server_host;
+    const int port = server_port > 0 ? server_port : 36100;
     std::ostringstream oss;
-    oss << "OveredV Free Battle | Server: " << (server_host.empty() ? "v.overed.link" : server_host)
-        << ":" << (server_port > 0 ? server_port : 36100);
+    oss << "OveredV Free Battle | Server: " << host << ":" << port;
     if (room.in_room) {
         oss << " | Room #" << room.room_id << " (" << room.members.size() << "/"
             << static_cast<unsigned>(room.max_members) << ")";
@@ -781,6 +812,7 @@ std::string social_format_room_share_text(const SocialRoomSnapshot& room, const 
     if (!self_id.empty()) {
         oss << " | Pilot: " << self_id;
     }
+    oss << " | https://overed.link/";
     return oss.str();
 }
 

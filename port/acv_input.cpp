@@ -12,9 +12,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 #ifndef ACV_INPUT_UNIT_TEST
 #  ifndef _WIN32
+#    include <cerrno>
+#    include <fcntl.h>
+#    include <poll.h>
+#    include <signal.h>
+#    include <sys/wait.h>
+#    include <unistd.h>
 #    if defined(__has_include)
 #      if __has_include(<SDL.h>)
 #        include <SDL.h>
@@ -2396,16 +2403,164 @@ int input_apply_custom_cursor(void* hwnd, unsigned msg, long long lp, long long*
 #endif
 }
 
+#ifndef _WIN32
+namespace {
+
+std::atomic<bool> g_window_thread_known{false};
+std::thread::id   g_window_thread_id{};
+
+bool on_sdl_window_thread()
+{
+    if (!g_window_thread_known.load(std::memory_order_acquire)) return false;
+    return std::this_thread::get_id() == g_window_thread_id;
+}
+
+bool linux_exec_clipboard_write(const char* const argv[], const char* text, size_t len)
+{
+    if (len > 4096) len = 4096;
+    int pfd[2] = {-1, -1};
+    if (pipe(pfd) != 0) return false;
+    /* Write into kernel pipe buffer while both ends are open: never blocks (<=4KB < 64KB) and never SIGPIPEs. */
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(pfd[1], text + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(pfd[0]);
+            close(pfd[1]);
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    close(pfd[1]);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(pfd[0], STDIN_FILENO);
+        close(pfd[0]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execvp(argv[0], const_cast<char* const*>(argv));
+        _exit(127);
+    }
+    close(pfd[0]);
+    for (int i = 0; i < 30; ++i) {
+        int st = 0;
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        }
+        if (r < 0) return false;
+        usleep(10000);
+    }
+    /* Still running (rare non-daemonizing helper): don't hang the UI thread. */
+    kill(pid, SIGTERM);
+    waitpid(pid, nullptr, 0);
+    return false;
+}
+
+bool linux_exec_clipboard_read(const char* const argv[], std::string& out)
+{
+    out.clear();
+    int pfd[2] = {-1, -1};
+    if (pipe(pfd) != 0) return false;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execvp(argv[0], const_cast<char* const*>(argv));
+        _exit(127);
+    }
+    close(pfd[1]);
+
+    char buf[512];
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (out.size() < 4096) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        struct pollfd fds{pfd[0], POLLIN, 0};
+        int pr = poll(&fds, 1, ms > 0 ? ms : 1);
+        if (pr <= 0) break;
+        ssize_t n = read(pfd[0], buf, std::min(sizeof(buf), 4096 - out.size()));
+        if (n <= 0) break;
+        out.append(buf, static_cast<size_t>(n));
+    }
+    close(pfd[0]);
+
+    int st = 0;
+    bool reaped = false;
+    for (int i = 0; i < 10; ++i) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) { reaped = true; break; }
+        if (r < 0) { reaped = true; break; }
+        usleep(5000);
+    }
+    if (!reaped) {
+        kill(pid, SIGTERM);
+        waitpid(pid, &st, 0);
+        return false;
+    }
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0 && !out.empty();
+}
+
+} // namespace
+#endif
+
+void input_note_window_thread()
+{
+#ifndef _WIN32
+    if (!g_window_thread_known.load(std::memory_order_relaxed)) {
+        g_window_thread_id = std::this_thread::get_id();
+        g_window_thread_known.store(true, std::memory_order_release);
+    }
+#endif
+}
+
 bool input_set_clipboard_text(const char* text)
 {
     if (!text) return false;
 #if !defined(_WIN32)
-#  if defined(ACV_HAVE_SDL2)
-    return SDL_SetClipboardText(text) == 0;
-#  else
-    (void)text;
-    return false;
-#  endif
+    bool ok = false;
+    if (on_sdl_window_thread()) {
+        ok = (SDL_SetClipboardText(text) == 0);
+    }
+    const size_t len = std::strlen(text);
+    const char* wayland = std::getenv("WAYLAND_DISPLAY");
+    if (wayland && wayland[0]) {
+        static const char* const kWlCopy[] = {"wl-copy", "--type", "text/plain;charset=utf-8", nullptr};
+        if (linux_exec_clipboard_write(kWlCopy, text, len)) ok = true;
+    }
+    if (!ok) {
+        static const char* const kXclip[] = {"xclip", "-i", "-selection", "clipboard", nullptr};
+        static const char* const kXsel[]  = {"xsel", "-i", "-b", nullptr};
+        if (linux_exec_clipboard_write(kXclip, text, len) ||
+            linux_exec_clipboard_write(kXsel, text, len)) {
+            ok = true;
+        }
+    }
+    return ok;
 #else
     int wlen = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
     if (wlen <= 0) return false;
@@ -2424,6 +2579,80 @@ bool input_set_clipboard_text(const char* text)
     }
     CloseClipboard();
     return true;
+#endif
+}
+
+std::string input_get_clipboard_text()
+{
+#if !defined(_WIN32)
+    if (on_sdl_window_thread()) {
+        char* raw = SDL_GetClipboardText();
+        if (raw) {
+            std::string out(raw);
+            SDL_free(raw);
+            if (!out.empty()) return out;
+        }
+    }
+    std::string out;
+    const char* wayland = std::getenv("WAYLAND_DISPLAY");
+    if (wayland && wayland[0]) {
+        static const char* const kWlPaste[] = {"wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8", nullptr};
+        static const char* const kWlPastePlain[] = {"wl-paste", "--no-newline", nullptr};
+        if (linux_exec_clipboard_read(kWlPaste, out) ||
+            linux_exec_clipboard_read(kWlPastePlain, out)) {
+            return out;
+        }
+    }
+    static const char* const kXclipOut[] = {"xclip", "-o", "-selection", "clipboard", nullptr};
+    static const char* const kXselOut[]  = {"xsel", "-o", "-b", nullptr};
+    if (linux_exec_clipboard_read(kXclipOut, out) ||
+        linux_exec_clipboard_read(kXselOut, out)) {
+        return out;
+    }
+    return {};
+#else
+    if (!OpenClipboard(nullptr)) return {};
+    std::string out;
+    HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
+    if (hdata) {
+        const wchar_t* wstr = static_cast<const wchar_t*>(GlobalLock(hdata));
+        if (wstr) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+            if (n > 1) {
+                out.resize(static_cast<size_t>(n - 1));
+                WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), n, nullptr, nullptr);
+            }
+            GlobalUnlock(hdata);
+        }
+    }
+    CloseClipboard();
+    return out;
+#endif
+}
+
+bool input_ctrl_held()
+{
+#if !defined(_WIN32)
+    if ((SDL_GetModState() & KMOD_CTRL) != 0) return true;
+    int num = 0;
+    const Uint8* ks = SDL_GetKeyboardState(&num);
+    return ks && num > SDL_SCANCODE_RCTRL &&
+           (ks[SDL_SCANCODE_LCTRL] != 0 || ks[SDL_SCANCODE_RCTRL] != 0);
+#else
+    return (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+#endif
+}
+
+bool input_shift_held()
+{
+#if !defined(_WIN32)
+    if ((SDL_GetModState() & KMOD_SHIFT) != 0) return true;
+    int num = 0;
+    const Uint8* ks = SDL_GetKeyboardState(&num);
+    return ks && num > SDL_SCANCODE_RSHIFT &&
+           (ks[SDL_SCANCODE_LSHIFT] != 0 || ks[SDL_SCANCODE_RSHIFT] != 0);
+#else
+    return (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 #endif
 }
 

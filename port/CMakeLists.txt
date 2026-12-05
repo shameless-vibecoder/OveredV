@@ -375,7 +375,7 @@ set_source_files_properties(acv_social.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/network"
 )
 set_source_files_properties(acv_menu.cpp PROPERTIES
-    INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/misc"
+    INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/misc;${PS3RECOMP_DIR}/libs/network"
 )
 
 if(NOT OVEREDV_SPLIT)

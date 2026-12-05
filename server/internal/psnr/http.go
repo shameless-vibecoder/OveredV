@@ -179,6 +179,10 @@ type roomStatus struct {
 	MaxPlayers byte   `json:"max_players"`
 	Flags      uint32 `json:"flags"`
 }
+type rpcnStats struct {
+	Online       bool `json:"online"`
+	OnlinePilots int  `json:"online_pilots"`
+}
 type stats struct {
 	ServerName        string       `json:"server_name"`
 	Version           string       `json:"version"`
@@ -190,6 +194,7 @@ type stats struct {
 	ActiveMatches     int          `json:"active_matches"`
 	Rooms             []roomStatus `json:"rooms"`
 	LeaderboardsCount int          `json:"leaderboards_count"`
+	RPCN              *rpcnStats   `json:"rpcn,omitempty"`
 }
 type regionStatus struct {
 	location
@@ -205,9 +210,47 @@ type mapStatus struct {
 	Regions     []regionStatus `json:"regions"`
 }
 
+var rpcnHTTPClient = &http.Client{Timeout: 1200 * time.Millisecond}
+
+func (s *Server) fetchRPCNStats() *rpcnStats {
+	if s.cfg.RPCNStatsURL == "" {
+		return nil
+	}
+	s.rpcnMu.Lock()
+	if s.rpcnCached != nil && time.Since(s.rpcnCachedAt) < 5*time.Second {
+		cp := *s.rpcnCached
+		s.rpcnMu.Unlock()
+		return &cp
+	}
+	s.rpcnMu.Unlock()
+
+	res := &rpcnStats{Online: false, OnlinePilots: 0}
+	resp, err := rpcnHTTPClient.Get(s.cfg.RPCNStatsURL)
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var payload struct {
+				NumUsers int `json:"num_users"`
+			}
+			if json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload) == nil {
+				res.Online = true
+				if payload.NumUsers > 0 {
+					res.OnlinePilots = payload.NumUsers
+				}
+			}
+		}
+	}
+
+	s.rpcnMu.Lock()
+	s.rpcnCached = res
+	s.rpcnCachedAt = time.Now()
+	cp := *res
+	s.rpcnMu.Unlock()
+	return &cp
+}
+
 func (s *Server) snapshot() (stats, mapStatus) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	lbCount := len(s.scores)
 	if s.cfg.Unranked {
 		lbCount = 0
@@ -243,6 +286,8 @@ func (s *Server) snapshot() (stats, mapStatus) {
 	for _, v := range regions {
 		mp.Regions = append(mp.Regions, *v)
 	}
+	s.mu.Unlock()
+	st.RPCN = s.fetchRPCNStats()
 	return st, mp
 }
 func (s *Server) Handler() http.Handler {
@@ -258,16 +303,16 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) { st, _ := s.snapshot(); jsonReply(w, r, st) })
 	mux.HandleFunc("/api/map", func(w http.ResponseWriter, r *http.Request) { _, mp := s.snapshot(); jsonReply(w, r, mp) })
+	s.registerRPCNWebRoutes(mux)
 	var files http.Handler = http.FileServer(http.FS(web.Files))
 	if s.cfg.WebDir != "" {
 		files = http.FileServer(http.Dir(s.cfg.WebDir))
 	}
 	mux.Handle("/", files)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		ip := net.ParseIP(host)
+		ip := s.clientIPForRateLimit(r)
 		s.mu.Lock()
-		allowed := err == nil && ip != nil && s.allow(s.key(ip), 'r')
+		allowed := ip != nil && s.allow(s.key(ip), 'r')
 		s.mu.Unlock()
 		if !allowed {
 			http.Error(w, "rate limit", 429)

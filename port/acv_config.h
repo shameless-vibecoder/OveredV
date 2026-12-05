@@ -11,8 +11,25 @@ namespace acv {
 static constexpr int kMaxCustomServers = 8;
 
 enum class NetMode : int {
-    Offline = 0,
-    Custom  = 1,
+    Offline  = 0,
+    Overed   = 1, // OveredV RPCN server (v.overed.link:31313, TLS, accounts, ranked, RPCS3 crossplay)
+    Unranked = 2, // OveredV Unranked no-account forced-relay server (v.overed.link:36100)
+    Local    = 3, // LAN / Localhost server (default 127.0.0.1:36100)
+    Custom   = 4, // Self-hosted custom host:port (RPCN or PSNR)
+};
+
+enum class ServerProtocol : int {
+    Rpcn = 0, // RPCN v34 TLS + UDP 3657 signaling
+    Psnr = 1, // PSNR forced-relay (no account)
+};
+
+struct ActiveServerEndpoint {
+    NetMode        mode = NetMode::Offline;
+    ServerProtocol protocol = ServerProtocol::Psnr;
+    std::string    mode_tag;       // "OFFLINE", "OVERED", "UNRANKED", "LOCAL", "CUSTOM"
+    std::string    host;
+    int            port = 0;
+    bool           insecure_tls = false;
 };
 
 enum class MouseAimMode : int {
@@ -63,14 +80,27 @@ struct LauncherConfig {
     std::string default_savedata_dir;
     std::string profiles_root;
     std::string ini_path;
+    std::string rpcn_ini_path;
 
     // Active selections (persisted in acv_launcher.ini)
-    std::string active_profile = "default";
-    int         active_server_idx = 0;
-    std::string custom_server_host = "v.overed.link";
-    int         custom_server_port = 36100;
-    int         p2p_port = 3658;
-    std::string online_id = "PS3Player";
+    std::string    active_profile = "default";
+    int            active_server_idx = 0; // 0=Offline, 1=OVERED, 2=UNRANKED, 3=LOCAL, 4=CUSTOM
+    std::string    custom_server_host = "v.overed.link";
+    int            custom_server_port = 36100;
+    ServerProtocol custom_server_proto = ServerProtocol::Psnr;
+    bool           custom_insecure_tls = false;
+    std::string    local_server_host = "127.0.0.1";
+    int            local_server_port = 36100;
+    ServerProtocol local_server_proto = ServerProtocol::Psnr;
+    int            p2p_port = 3658;
+    std::string    online_id = "PS3Player";
+
+    // Private RPCN account credentials (persisted separately in chmod-0600 rpcn_account.ini,
+    // NEVER written to acv_launcher.ini or logged).
+    std::string    rpcn_username;
+    std::string    rpcn_password;
+    std::string    rpcn_email;
+    std::string    rpcn_token;
 
     // Display & runtime settings
     int         rsx_scale = 100;         // 100 (720p), 150 (1080p), 200 (1440p), 300 (4K)
@@ -116,11 +146,24 @@ struct LauncherConfig {
 // or reserved Windows device names, no path separators or dots.
 bool validate_profile_name(const std::string& name, std::string* err = nullptr);
 
-// Strict validation for online ID: 3..16 chars, [A-Za-z0-9_-].
+// Strict validation for online ID / RPCN username: 3..16 chars, starts with letter, [A-Za-z0-9_-].
 bool validate_online_id(const std::string& id, std::string* err = nullptr);
+
+// Strict validation for RPCN password: 4..64 printable ASCII chars (no CR/LF/NUL/control chars).
+bool validate_rpcn_password(const std::string& pass, std::string* err = nullptr);
+
+// Basic syntax check for email address (used for RPCN verification & password recovery).
+bool validate_email_basic(const std::string& email, std::string* err = nullptr);
 
 // Strict validation for hostname / IP: 1..128 chars, printable ASCII without whitespace/control chars.
 bool validate_server_host(const std::string& host, std::string* err = nullptr);
+
+// Resolve the active server endpoint (mode, protocol, host, port, TLS verification) from cfg.
+ActiveServerEndpoint active_server_endpoint(const LauncherConfig& cfg);
+
+// Short display name for a NetMode ("Offline", "OVERED", "UNRANKED", "LOCAL", "CUSTOM").
+const char* net_mode_name(NetMode mode);
+const char* server_protocol_label(ServerProtocol proto);
 
 // Strict decimal integer port parser: rejects whitespace, signs, trailing junk, and overflow.
 bool parse_port_strict(const std::string& s, int min_port, int max_port, int& out);

@@ -196,29 +196,195 @@ void init_default_servers(LauncherConfig& cfg)
 {
     cfg.servers.clear();
     cfg.servers.push_back({
-        "Offline (Local Only)",
+        "OFFLINE (Solo)",
         NetMode::Offline,
         "",
         0,
-        "Single-player, local saves only",
+        "Single-player, local saves only (60 FPS SP test allowed)",
         true
     });
     cfg.servers.push_back({
-        "OveredV Online (v.overed.link / Self-Hosted)",
+        "OVERED (OveredV RPCN)",
+        NetMode::Overed,
+        "v.overed.link",
+        31313,
+        "v.overed.link:31313 | Accounts, Ranked, Friends & RPCS3 Crossplay",
+        true
+    });
+    cfg.servers.push_back({
+        "UNRANKED (No-Account Relay)",
+        NetMode::Unranked,
+        "v.overed.link",
+        36100,
+        "v.overed.link:36100 | Instant Free Battle, IP Privacy (no ranked)",
+        true
+    });
+    cfg.servers.push_back({
+        "LOCAL (LAN / Localhost)",
+        NetMode::Local,
+        cfg.local_server_host,
+        cfg.local_server_port,
+        "Local testing or LAN server (PSNR or RPCN)",
+        true
+    });
+    cfg.servers.push_back({
+        "CUSTOM (Self-Hosted)",
         NetMode::Custom,
         cfg.custom_server_host,
         cfg.custom_server_port,
-        "Forced-relay IP-private psnr server (default v.overed.link:36100; edit host below to self-host)",
+        "Connect to any custom RPCN or PSNR server",
         true
     });
 }
 
 void sync_custom_server_preset(LauncherConfig& cfg)
 {
-    if (cfg.servers.size() >= 2) {
-        cfg.servers[1].host = cfg.custom_server_host;
-        cfg.servers[1].port = cfg.custom_server_port;
+    if (cfg.servers.size() >= 4) {
+        cfg.servers[3].host = cfg.local_server_host;
+        cfg.servers[3].port = cfg.local_server_port;
     }
+    if (cfg.servers.size() >= 5) {
+        cfg.servers[4].host = cfg.custom_server_host;
+        cfg.servers[4].port = cfg.custom_server_port;
+    }
+}
+
+bool write_file_atomic(const std::string& target_path, const std::string& data, std::string* err)
+{
+    std::error_code ec;
+    fs::path p = u8_to_path(target_path);
+    if (p.has_parent_path()) {
+        fs::create_directories(p.parent_path(), ec);
+    }
+
+    static std::atomic<uint64_t> s_tmp_seq{0};
+    std::string tmp_path;
+
+#ifndef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+    int fd = -1;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        tmp_path = target_path + "." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp";
+        fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
+    if (fd < 0) {
+        if (err) *err = "Cannot create temporary config file";
+        return false;
+    }
+    size_t written = 0;
+    while (written < data.size()) {
+        ssize_t n = write(fd, data.data() + written, data.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp_path.c_str());
+            if (err) *err = "Failed writing config file";
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (fsync(fd) != 0 || close(fd) != 0) {
+        unlink(tmp_path.c_str());
+        if (err) *err = "Failed syncing config file";
+        return false;
+    }
+    if (rename(tmp_path.c_str(), target_path.c_str()) != 0) {
+        unlink(tmp_path.c_str());
+        if (err) *err = "Failed committing config file";
+        return false;
+    }
+#else
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+    const std::wstring dst_w = utf8_to_wide_cfg(target_path);
+    std::wstring tmp_w;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        tmp_path = target_path + "." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp";
+        tmp_w = utf8_to_wide_cfg(tmp_path);
+        h = CreateFileW(tmp_w.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_FILE_EXISTS) break;
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err) *err = "Cannot create temporary config file";
+        return false;
+    }
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, NULL) &&
+              written == static_cast<DWORD>(data.size()) &&
+              FlushFileBuffers(h);
+    CloseHandle(h);
+    BOOL moved = FALSE;
+    if (ok) {
+        for (int r = 0; r < 10; ++r) {
+            if (MoveFileExW(tmp_w.c_str(), dst_w.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                moved = TRUE;
+                break;
+            }
+            const DWORD le = GetLastError();
+            if (le != ERROR_ACCESS_DENIED && le != ERROR_SHARING_VIOLATION) break;
+            Sleep(30u * static_cast<DWORD>(r + 1));
+        }
+    }
+    if (!ok || !moved) {
+        DeleteFileW(tmp_w.c_str());
+        if (err) *err = ok ? "Failed committing config file" : "Failed writing config file";
+        return false;
+    }
+#endif
+    return true;
+}
+
+void load_rpcn_account_file(LauncherConfig& cfg)
+{
+    if (cfg.rpcn_ini_path.empty()) return;
+    std::ifstream in(u8_to_path(cfg.rpcn_ini_path));
+    if (!in.is_open()) return;
+    std::string line;
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        std::string trimmed = trim_ascii(line);
+        if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';' || trimmed[0] == '[') continue;
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim_ascii(line.substr(0, eq));
+        std::string raw_val = line.substr(eq + 1);
+        std::string val = trim_ascii(raw_val);
+        if (key == "rpcn_username") {
+            if (val.empty() || validate_online_id(val)) cfg.rpcn_username = val;
+        } else if (key == "rpcn_password") {
+            if (raw_val.empty() || validate_rpcn_password(raw_val)) cfg.rpcn_password = raw_val;
+        } else if (key == "rpcn_email") {
+            if (val.empty() || validate_email_basic(val)) cfg.rpcn_email = val;
+        } else if (key == "rpcn_token") {
+            if (val.size() <= 64) cfg.rpcn_token = val;
+        }
+    }
+}
+
+bool save_rpcn_account_file(const LauncherConfig& cfg, std::string* err)
+{
+    if (cfg.rpcn_ini_path.empty()) return true;
+    const bool has_any = !cfg.rpcn_username.empty() || !cfg.rpcn_password.empty() ||
+                         !cfg.rpcn_email.empty() || !cfg.rpcn_token.empty();
+    std::error_code ec;
+    if (!has_any && !fs::exists(u8_to_path(cfg.rpcn_ini_path), ec)) {
+        return true;
+    }
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << "# Private OveredV RPCN account credentials (DO NOT SHARE THIS FILE)\n";
+    oss << "[rpcn]\n";
+    oss << "rpcn_username=" << cfg.rpcn_username << "\n";
+    oss << "rpcn_password=" << cfg.rpcn_password << "\n";
+    oss << "rpcn_email=" << cfg.rpcn_email << "\n";
+    oss << "rpcn_token=" << cfg.rpcn_token << "\n";
+    return write_file_atomic(cfg.rpcn_ini_path, oss.str(), err);
 }
 
 } // namespace
@@ -267,6 +433,48 @@ bool validate_online_id(const std::string& id, std::string* err)
     return true;
 }
 
+bool validate_rpcn_password(const std::string& pass, std::string* err)
+{
+    if (pass.size() < 4 || pass.size() > 64) {
+        if (err) *err = "Password must be 4-64 characters";
+        return false;
+    }
+    for (char c : pass) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc >= 0x7F) {
+            if (err) *err = "Password allows printable ASCII characters only";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validate_email_basic(const std::string& email, std::string* err)
+{
+    if (email.size() < 5 || email.size() > 128) {
+        if (err) *err = "Email must be 5-128 characters";
+        return false;
+    }
+    size_t at = email.find('@');
+    if (at == std::string::npos || at == 0 || at + 3 >= email.size() || email.find('@', at + 1) != std::string::npos) {
+        if (err) *err = "Enter a valid email address (e.g. pilot@example.com)";
+        return false;
+    }
+    size_t dot = email.find('.', at + 1);
+    if (dot == std::string::npos || dot == at + 1 || dot + 1 >= email.size()) {
+        if (err) *err = "Email domain must contain a '.' (e.g. pilot@example.com)";
+        return false;
+    }
+    for (char c : email) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20 || uc >= 0x7F) {
+            if (err) *err = "Email cannot contain spaces or control characters";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool validate_server_host(const std::string& host, std::string* err)
 {
     if (host.empty() || host.size() > 128) {
@@ -281,6 +489,75 @@ bool validate_server_host(const std::string& host, std::string* err)
         }
     }
     return true;
+}
+
+const char* net_mode_name(NetMode mode)
+{
+    switch (mode) {
+    case NetMode::Overed:   return "OVERED";
+    case NetMode::Unranked: return "UNRANKED";
+    case NetMode::Local:    return "LOCAL";
+    case NetMode::Custom:   return "CUSTOM";
+    case NetMode::Offline:
+    default:                return "Offline";
+    }
+}
+
+const char* server_protocol_label(ServerProtocol proto)
+{
+    return (proto == ServerProtocol::Rpcn) ? "RPCN (TLS)" : "PSNR (Relay)";
+}
+
+ActiveServerEndpoint active_server_endpoint(const LauncherConfig& cfg)
+{
+    ActiveServerEndpoint ep;
+    int sidx = cfg.active_server_idx;
+    if (sidx < 0 || sidx >= static_cast<int>(cfg.servers.size())) sidx = 0;
+    const NetMode m = cfg.servers.empty() ? NetMode::Offline : cfg.servers[static_cast<size_t>(sidx)].mode;
+    ep.mode = m;
+    switch (m) {
+    case NetMode::Overed:
+        ep.protocol = ServerProtocol::Rpcn;
+        ep.mode_tag = "OVERED";
+        ep.host = "v.overed.link";
+        ep.port = 31313;
+        ep.insecure_tls = false; /* ALWAYS strict Let's Encrypt verification for official OVERED */
+        break;
+    case NetMode::Unranked:
+        ep.protocol = ServerProtocol::Psnr;
+        ep.mode_tag = "UNRANKED";
+        ep.host = "v.overed.link";
+        ep.port = 36100;
+        ep.insecure_tls = false;
+        break;
+    case NetMode::Local:
+        ep.protocol = cfg.local_server_proto;
+        ep.mode_tag = "LOCAL";
+        ep.host = cfg.local_server_host.empty() ? std::string("127.0.0.1") : cfg.local_server_host;
+        ep.port = (cfg.local_server_port >= 1 && cfg.local_server_port <= 65535)
+                      ? cfg.local_server_port
+                      : (cfg.local_server_proto == ServerProtocol::Rpcn ? 31313 : 36100);
+        ep.insecure_tls = true; /* self-signed certs permitted on local/LAN dev servers */
+        break;
+    case NetMode::Custom:
+        ep.protocol = cfg.custom_server_proto;
+        ep.mode_tag = "CUSTOM";
+        ep.host = cfg.custom_server_host.empty() ? std::string("v.overed.link") : cfg.custom_server_host;
+        ep.port = (cfg.custom_server_port >= 1 && cfg.custom_server_port <= 65535)
+                      ? cfg.custom_server_port
+                      : (cfg.custom_server_proto == ServerProtocol::Rpcn ? 31313 : 36100);
+        ep.insecure_tls = cfg.custom_insecure_tls;
+        break;
+    case NetMode::Offline:
+    default:
+        ep.protocol = ServerProtocol::Psnr;
+        ep.mode_tag = "OFFLINE";
+        ep.host.clear();
+        ep.port = 0;
+        ep.insecure_tls = false;
+        break;
+    }
+    return ep;
 }
 
 bool parse_port_strict(const std::string& s, int min_port, int max_port, int& out)
@@ -405,6 +682,7 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     cfg.gamedata_root = path_to_u8(gd_root);
     cfg.profiles_root = path_to_u8(gd_root / "profiles");
     cfg.ini_path = path_to_u8(gd_root / "acv_launcher.ini");
+    cfg.rpcn_ini_path = path_to_u8(gd_root / "rpcn_account.ini");
 
     // Seed defaults from current env vars so run.sh defaults are respected on first launch.
     if (const char* e = std::getenv("AUDIO_LAG_BLOCKS"); e && *e) {
@@ -458,13 +736,50 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
             cfg.p2p_port = pv;
         }
     }
-    // Preserve --psnr host[:port] or explicit PSNR_SERVER / PS3_NET_ONLINE env overrides.
+    // Preserve explicit RPCN_* / PSNR_SERVER / PS3_NET_ONLINE env overrides.
+    if (const char* e = std::getenv("RPCN_USERNAME"); e && *e) {
+        if (validate_online_id(e)) cfg.rpcn_username = e;
+    }
+    if (const char* e = std::getenv("RPCN_PASSWORD"); e && *e) {
+        if (validate_rpcn_password(e)) cfg.rpcn_password = e;
+    }
+    if (const char* e = std::getenv("RPCN_TOKEN"); e && *e) {
+        if (std::strlen(e) <= 64) cfg.rpcn_token = e;
+    }
     const char* env_online = std::getenv("PS3_NET_ONLINE");
     const bool explicit_offline = (env_online && std::strcmp(env_online, "0") == 0);
     const bool explicit_online  = (env_online && *env_online && std::strcmp(env_online, "0") != 0);
     cfg.online_without_psnr = false;
     if (explicit_offline) {
-        cfg.active_server_idx = 0;
+        cfg.active_server_idx = static_cast<int>(NetMode::Offline);
+    } else if (const char* rpcn = std::getenv("RPCN_SERVER"); rpcn && *rpcn) {
+        std::string spec(rpcn);
+        std::string host = spec;
+        int port = 31313;
+        auto colon = spec.rfind(':');
+        if (colon != std::string::npos && spec.find(':') == colon) {
+            host = spec.substr(0, colon);
+            int pv = 0;
+            if (parse_port_strict(spec.substr(colon + 1), 1, 65535, pv)) port = pv;
+        }
+        if (validate_server_host(host)) {
+            if (to_lower_ascii(host) == "v.overed.link" && port == 31313) {
+                cfg.active_server_idx = static_cast<int>(NetMode::Overed);
+            } else if (host == "127.0.0.1" || to_lower_ascii(host) == "localhost") {
+                cfg.local_server_host = host;
+                cfg.local_server_port = port;
+                cfg.local_server_proto = ServerProtocol::Rpcn;
+                cfg.active_server_idx = static_cast<int>(NetMode::Local);
+            } else {
+                cfg.custom_server_host = host;
+                cfg.custom_server_port = port;
+                cfg.custom_server_proto = ServerProtocol::Rpcn;
+                if (const char* ins = std::getenv("RPCN_INSECURE_TLS"); ins && std::strcmp(ins, "1") == 0) {
+                    cfg.custom_insecure_tls = true;
+                }
+                cfg.active_server_idx = static_cast<int>(NetMode::Custom);
+            }
+        }
     } else if (const char* psnr = std::getenv("PSNR_SERVER"); psnr && *psnr) {
         std::string spec(psnr);
         std::string host = spec;
@@ -478,9 +793,19 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
             }
         }
         if (validate_server_host(host)) {
-            cfg.custom_server_host = host;
-            cfg.custom_server_port = port;
-            cfg.active_server_idx = 1;
+            if (to_lower_ascii(host) == "v.overed.link" && port == 36100) {
+                cfg.active_server_idx = static_cast<int>(NetMode::Unranked);
+            } else if (host == "127.0.0.1" || to_lower_ascii(host) == "localhost") {
+                cfg.local_server_host = host;
+                cfg.local_server_port = port;
+                cfg.local_server_proto = ServerProtocol::Psnr;
+                cfg.active_server_idx = static_cast<int>(NetMode::Local);
+            } else {
+                cfg.custom_server_host = host;
+                cfg.custom_server_port = port;
+                cfg.custom_server_proto = ServerProtocol::Psnr;
+                cfg.active_server_idx = static_cast<int>(NetMode::Custom);
+            }
         }
     } else if (explicit_online) {
         cfg.online_without_psnr = true;
@@ -709,10 +1034,14 @@ bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err
 
 bool config_load(LauncherConfig& cfg)
 {
+    load_rpcn_account_file(cfg);
+
     std::ifstream in(u8_to_path(cfg.ini_path));
     if (!in.is_open()) return false;
 
     bool saw_v019_schema = false;
+    bool saw_net_mode = false;
+    int raw_server_idx = -1;
     std::string line;
     while (std::getline(in, line)) {
         std::string t = trim_ascii(line);
@@ -724,14 +1053,38 @@ bool config_load(LauncherConfig& cfg)
 
         if (key == "active_profile") {
             if (val == "default" || validate_profile_name(val)) cfg.active_profile = val;
+        } else if (key == "net_mode") {
+            saw_net_mode = true;
+            std::string lv = to_lower_ascii(val);
+            if (lv == "overed" || lv == "nest" || lv == "rpcn") cfg.active_server_idx = static_cast<int>(NetMode::Overed);
+            else if (lv == "unranked" || lv == "quick") cfg.active_server_idx = static_cast<int>(NetMode::Unranked);
+            else if (lv == "local" || lv == "lan") cfg.active_server_idx = static_cast<int>(NetMode::Local);
+            else if (lv == "custom") cfg.active_server_idx = static_cast<int>(NetMode::Custom);
+            else cfg.active_server_idx = static_cast<int>(NetMode::Offline);
         } else if (key == "active_server_idx") {
             int v = std::atoi(val.c_str());
-            if (v >= 0 && v < static_cast<int>(cfg.servers.size())) cfg.active_server_idx = v;
+            raw_server_idx = v;
+            if (!saw_net_mode && v >= 0 && v < static_cast<int>(cfg.servers.size())) {
+                cfg.active_server_idx = v;
+            }
         } else if (key == "custom_server_host") {
             if (validate_server_host(val)) cfg.custom_server_host = val;
         } else if (key == "custom_server_port") {
             int p = 0;
             if (parse_port_strict(val, 1, 65535, p)) cfg.custom_server_port = p;
+        } else if (key == "custom_server_proto") {
+            std::string lv = to_lower_ascii(val);
+            cfg.custom_server_proto = (lv == "rpcn" || lv == "0") ? ServerProtocol::Rpcn : ServerProtocol::Psnr;
+        } else if (key == "custom_insecure_tls") {
+            cfg.custom_insecure_tls = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "local_server_host") {
+            if (validate_server_host(val)) cfg.local_server_host = val;
+        } else if (key == "local_server_port") {
+            int p = 0;
+            if (parse_port_strict(val, 1, 65535, p)) cfg.local_server_port = p;
+        } else if (key == "local_server_proto") {
+            std::string lv = to_lower_ascii(val);
+            cfg.local_server_proto = (lv == "rpcn" || lv == "0") ? ServerProtocol::Rpcn : ServerProtocol::Psnr;
         } else if (key == "p2p_port") {
             int p = 0;
             if (parse_port_strict(val, 1024, 65535, p)) cfg.p2p_port = p;
@@ -829,9 +1182,26 @@ bool config_load(LauncherConfig& cfg)
             cfg.mouse_invert_y = (val == "1" || to_lower_ascii(val) == "true");
         }
     }
-    // Migrate untouched v0.1.8 default (127.0.0.1 while Offline) to v.overed.link.
-    if (!saw_v019_schema && cfg.active_server_idx == 0 && cfg.custom_server_host == "127.0.0.1") {
-        cfg.custom_server_host = "v.overed.link";
+    // Migrate pre-v0.2 2-mode INIs (which lack net_mode) cleanly into the 5-mode layout.
+    if (!saw_net_mode) {
+        if (raw_server_idx == 1) {
+            const std::string lh = to_lower_ascii(cfg.custom_server_host);
+            if (lh == "v.overed.link" && cfg.custom_server_port == 36100) {
+                cfg.active_server_idx = static_cast<int>(NetMode::Unranked);
+            } else if (lh == "127.0.0.1" || lh == "localhost") {
+                cfg.local_server_host = cfg.custom_server_host;
+                cfg.local_server_port = cfg.custom_server_port;
+                cfg.local_server_proto = ServerProtocol::Psnr;
+                cfg.active_server_idx = static_cast<int>(NetMode::Local);
+            } else {
+                cfg.custom_server_proto = ServerProtocol::Psnr;
+                cfg.active_server_idx = static_cast<int>(NetMode::Custom);
+            }
+        }
+        // Migrate untouched v0.1.8 default (127.0.0.1 while Offline) to v.overed.link.
+        if (!saw_v019_schema && cfg.active_server_idx == 0 && cfg.custom_server_host == "127.0.0.1") {
+            cfg.custom_server_host = "v.overed.link";
+        }
     }
     sync_custom_server_preset(cfg);
     return true;
@@ -839,20 +1209,21 @@ bool config_load(LauncherConfig& cfg)
 
 bool config_save(const LauncherConfig& cfg, std::string* err)
 {
-    std::error_code ec;
-    fs::path p = u8_to_path(cfg.ini_path);
-    if (p.has_parent_path()) {
-        fs::create_directories(p.parent_path(), ec);
-    }
-
+    const ActiveServerEndpoint ep = active_server_endpoint(cfg);
     std::ostringstream oss;
     oss.imbue(std::locale::classic());
     oss << "# Armored Core V (ps3recomp) launcher configuration\n";
     oss << "[launcher]\n";
     oss << "active_profile=" << cfg.active_profile << "\n";
+    oss << "net_mode=" << to_lower_ascii(ep.mode_tag) << "\n";
     oss << "active_server_idx=" << cfg.active_server_idx << "\n";
     oss << "custom_server_host=" << cfg.custom_server_host << "\n";
     oss << "custom_server_port=" << cfg.custom_server_port << "\n";
+    oss << "custom_server_proto=" << (cfg.custom_server_proto == ServerProtocol::Rpcn ? "rpcn" : "psnr") << "\n";
+    oss << "custom_insecure_tls=" << (cfg.custom_insecure_tls ? 1 : 0) << "\n";
+    oss << "local_server_host=" << cfg.local_server_host << "\n";
+    oss << "local_server_port=" << cfg.local_server_port << "\n";
+    oss << "local_server_proto=" << (cfg.local_server_proto == ServerProtocol::Rpcn ? "rpcn" : "psnr") << "\n";
     oss << "p2p_port=" << cfg.p2p_port << "\n";
     oss << "online_id=" << cfg.online_id << "\n";
     oss << "rsx_scale=" << cfg.rsx_scale << "\n";
@@ -895,89 +1266,8 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "mouse_sensitivity=" << cfg.mouse_sensitivity << "\n";
     oss << "mouse_y_scale=" << cfg.mouse_y_scale << "\n";
     oss << "mouse_invert_y=" << (cfg.mouse_invert_y ? 1 : 0) << "\n";
-    const std::string data = oss.str();
-
-    static std::atomic<uint64_t> s_tmp_seq{0};
-    std::string tmp_path;
-
-#ifndef _WIN32
-    const unsigned long pid = static_cast<unsigned long>(getpid());
-    int fd = -1;
-    for (int attempt = 0; attempt < 32; attempt++) {
-        uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-        tmp_path = cfg.ini_path + "." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp";
-        fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-        if (fd >= 0) break;
-        if (errno != EEXIST) break;
-    }
-    if (fd < 0) {
-        if (err) *err = "Cannot create temporary launcher config";
-        return false;
-    }
-    size_t written = 0;
-    while (written < data.size()) {
-        ssize_t n = write(fd, data.data() + written, data.size() - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            unlink(tmp_path.c_str());
-            if (err) *err = "Failed writing launcher config";
-            return false;
-        }
-        written += static_cast<size_t>(n);
-    }
-    if (fsync(fd) != 0 || close(fd) != 0) {
-        unlink(tmp_path.c_str());
-        if (err) *err = "Failed syncing launcher config";
-        return false;
-    }
-    if (rename(tmp_path.c_str(), cfg.ini_path.c_str()) != 0) {
-        unlink(tmp_path.c_str());
-        if (err) *err = "Failed committing launcher config";
-        return false;
-    }
-#else
-    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-    const std::wstring ini_w = utf8_to_wide_cfg(cfg.ini_path);
-    std::wstring tmp_w;
-    HANDLE h = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 32; attempt++) {
-        uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-        tmp_path = cfg.ini_path + "." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp";
-        tmp_w = utf8_to_wide_cfg(tmp_path);
-        h = CreateFileW(tmp_w.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                        FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h != INVALID_HANDLE_VALUE) break;
-        if (GetLastError() != ERROR_FILE_EXISTS) break;
-    }
-    if (h == INVALID_HANDLE_VALUE) {
-        if (err) *err = "Cannot create temporary launcher config";
-        return false;
-    }
-    DWORD written = 0;
-    BOOL ok = WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, NULL) &&
-              written == static_cast<DWORD>(data.size()) &&
-              FlushFileBuffers(h);
-    CloseHandle(h);
-    BOOL moved = FALSE;
-    if (ok) {
-        for (int r = 0; r < 10; ++r) {
-            if (MoveFileExW(tmp_w.c_str(), ini_w.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-                moved = TRUE;
-                break;
-            }
-            const DWORD le = GetLastError();
-            if (le != ERROR_ACCESS_DENIED && le != ERROR_SHARING_VIOLATION) break;
-            Sleep(30u * static_cast<DWORD>(r + 1));
-        }
-    }
-    if (!ok || !moved) {
-        DeleteFileW(tmp_w.c_str());
-        if (err) *err = ok ? "Failed committing launcher config" : "Failed writing launcher config";
-        return false;
-    }
-#endif
-    return true;
+    if (!write_file_atomic(cfg.ini_path, oss.str(), err)) return false;
+    return save_rpcn_account_file(cfg, err);
 }
 
 void config_apply_env(const LauncherConfig& cfg)
@@ -994,10 +1284,14 @@ void config_apply_env(const LauncherConfig& cfg)
         ps3_setenv("ACV_PROFILE", prof.id.c_str());
     }
 
-    int sidx = cfg.active_server_idx;
-    if (sidx < 0 || sidx >= static_cast<int>(cfg.servers.size())) sidx = 0;
-    const auto& srv = cfg.servers[static_cast<size_t>(sidx)];
-    if (srv.mode == NetMode::Offline) {
+    const ActiveServerEndpoint ep = active_server_endpoint(cfg);
+    if (ep.mode == NetMode::Offline) {
+        ps3_setenv("RPCN_SERVER", "");
+        ps3_setenv("RPCN_USERNAME", "");
+        ps3_setenv("RPCN_PASSWORD", "");
+        ps3_setenv("RPCN_TOKEN", "");
+        ps3_setenv("RPCN_INSECURE_TLS", "0");
+        ps3_setenv("ACV_SERVER_PROTO", "offline");
         if (cfg.online_without_psnr) {
             ps3_setenv("ACV_NET_MODE", "online");
             ps3_setenv("ACV_SERVER_HOST", "");
@@ -1010,27 +1304,52 @@ void config_apply_env(const LauncherConfig& cfg)
             ps3_setenv("PS3_NET_ONLINE", "0");
             ps3_setenv("PSNR_SERVER", "");
         }
-    } else {
-        ps3_setenv("ACV_NET_MODE", "custom");
-        ps3_setenv("ACV_SERVER_HOST", cfg.custom_server_host.c_str());
+    } else if (ep.protocol == ServerProtocol::Rpcn) {
         char pbuf[16];
-        std::snprintf(pbuf, sizeof(pbuf), "%d", cfg.custom_server_port);
+        std::snprintf(pbuf, sizeof(pbuf), "%d", ep.port);
+        std::string endpoint = ep.host + ":" + std::string(pbuf);
+        ps3_setenv("ACV_NET_MODE", to_lower_ascii(ep.mode_tag).c_str());
+        ps3_setenv("ACV_SERVER_PROTO", "rpcn");
+        ps3_setenv("ACV_SERVER_HOST", ep.host.c_str());
         ps3_setenv("ACV_SERVER_PORT", pbuf);
-        std::string endpoint = cfg.custom_server_host + ":" + std::string(pbuf);
+        ps3_setenv("PSNR_SERVER", "");
+        ps3_setenv("RPCN_SERVER", endpoint.c_str());
+        ps3_setenv("RPCN_USERNAME", cfg.rpcn_username.c_str());
+        ps3_setenv("RPCN_PASSWORD", cfg.rpcn_password.c_str());
+        ps3_setenv("RPCN_TOKEN", cfg.rpcn_token.c_str());
+        ps3_setenv("RPCN_INSECURE_TLS", ep.insecure_tls ? "1" : "0");
+        ps3_setenv("PS3_NET_ONLINE", "1");
+    } else {
+        char pbuf[16];
+        std::snprintf(pbuf, sizeof(pbuf), "%d", ep.port);
+        std::string endpoint = ep.host + ":" + std::string(pbuf);
+        ps3_setenv("ACV_NET_MODE", to_lower_ascii(ep.mode_tag).c_str());
+        ps3_setenv("ACV_SERVER_PROTO", "psnr");
+        ps3_setenv("ACV_SERVER_HOST", ep.host.c_str());
+        ps3_setenv("ACV_SERVER_PORT", pbuf);
+        ps3_setenv("RPCN_SERVER", "");
+        ps3_setenv("RPCN_USERNAME", "");
+        ps3_setenv("RPCN_PASSWORD", "");
+        ps3_setenv("RPCN_TOKEN", "");
+        ps3_setenv("RPCN_INSECURE_TLS", "0");
         ps3_setenv("PSNR_SERVER", endpoint.c_str());
         ps3_setenv("PS3_NET_ONLINE", "1");
     }
-    if (srv.mode != NetMode::Offline || cfg.online_without_psnr) {
+    if (ep.mode != NetMode::Offline || cfg.online_without_psnr) {
         int p2p = (cfg.p2p_port >= 1024 && cfg.p2p_port <= 65535) ? cfg.p2p_port : 3658;
         char p2p_buf[16];
         std::snprintf(p2p_buf, sizeof(p2p_buf), "%d", p2p);
         ps3_setenv("PS3_NET_P2P_PORT", p2p_buf);
     }
-    if (validate_online_id(cfg.online_id)) {
+    const std::string effective_id =
+        (ep.mode != NetMode::Offline && ep.protocol == ServerProtocol::Rpcn && validate_online_id(cfg.rpcn_username))
+            ? cfg.rpcn_username
+            : cfg.online_id;
+    if (validate_online_id(effective_id)) {
         // Offline with default "PS3Player": keep PS3_NP_ONLINE_ID unset so open_psid stays fixed zero
         // (matching ps3recomp/docs/ONLINE.md while sceNp still reports "PS3Player").
-        if (srv.mode != NetMode::Offline || cfg.online_without_psnr || cfg.online_id != "PS3Player") {
-            ps3_setenv("PS3_NP_ONLINE_ID", cfg.online_id.c_str());
+        if (ep.mode != NetMode::Offline || cfg.online_without_psnr || effective_id != "PS3Player") {
+            ps3_setenv("PS3_NP_ONLINE_ID", effective_id.c_str());
         } else {
             ps3_setenv("PS3_NP_ONLINE_ID", "");
         }

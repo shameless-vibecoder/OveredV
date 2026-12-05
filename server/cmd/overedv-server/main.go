@@ -34,6 +34,9 @@ func run() error {
 	flag.StringVar(&cfg.DataDir, "data-dir", "data", "atomic score storage")
 	flag.StringVar(&cfg.GeoIPCSV, "geoip-csv", "", "optional coarse region CSV")
 	flag.StringVar(&cfg.WebDir, "web-dir", "", "override embedded web files")
+	flag.StringVar(&cfg.RPCNStatsURL, "rpcn-stats-url", "", "optional local RPCN stat server usage URL (e.g. http://127.0.0.1:31314/rpcn_stats/usage)")
+	flag.StringVar(&cfg.RPCNAddr, "rpcn-addr", "", "optional RPCN server host:port for web account portal (e.g. v.overed.link:31313)")
+	flag.StringVar(&cfg.RPCNTLSName, "rpcn-tls-name", "", "optional TLS ServerName override when dialing -rpcn-addr")
 	flag.IntVar(&cfg.MaxConnections, "max-connections", 512, "global TCP connection cap")
 	flag.IntVar(&cfg.ConnectionsPerIP, "connections-per-ip", 32, "per-IP active connections and accepts/sec")
 	flag.IntVar(&cfg.RequestsPerSecond, "requests-per-second", 60, "per-IP TCP/HTTP requests/sec")
@@ -64,7 +67,7 @@ func run() error {
 	errCh := make(chan error, 1)
 	var hs *http.Server
 	if *httpAddr != "" {
-		hs = &http.Server{Addr: *httpAddr, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0)}
+		hs = &http.Server{Addr: *httpAddr, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0)}
 		go func() { errCh <- hs.ListenAndServe() }()
 	}
 	fmt.Println("OveredV ready (access logging disabled)")
