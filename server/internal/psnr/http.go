@@ -2,6 +2,7 @@
 package psnr
 
 import (
+	"compress/gzip"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,26 +27,43 @@ type location struct {
 	Lon    float64 `json:"lon"`
 }
 type geoBlock struct {
-	start, end netip.Addr
-	loc        location
+	start, end uint32
+	locIdx     uint32
 }
 
-func loadGeo(path string) ([]geoBlock, error) {
+func addrToU32(a netip.Addr) uint32 {
+	b := a.As4()
+	return be.Uint32(b[:])
+}
+
+func loadGeo(path string) ([]geoBlock, []location, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	defer f.Close()
-	r := csv.NewReader(io.LimitReader(f, 16<<20))
+	var src io.Reader = f
+	if strings.HasSuffix(strings.ToLower(path), ".gz") {
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		defer gz.Close()
+		src = gz
+	}
+	r := csv.NewReader(io.LimitReader(src, 256<<20))
 	r.FieldsPerRecord = -1
+	r.ReuseRecord = true
 	var out []geoBlock
+	var locs []location
+	locIndex := make(map[location]uint32)
 	for {
 		row, err := r.Read()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, false, err
 		}
 		if len(row) == 0 || strings.HasPrefix(row[0], "#") {
 			continue
@@ -51,54 +71,101 @@ func loadGeo(path string) ([]geoBlock, error) {
 		if row[0] == "cidr" || row[0] == "start" {
 			continue
 		}
-		var b geoBlock
+		var start, end uint32
 		var region, lat, lon string
 		if len(row) == 4 {
 			prefix, err := netip.ParsePrefix(strings.TrimSpace(row[0]))
 			if err != nil || !prefix.Addr().Is4() {
-				return nil, errors.New("CIDR")
+				return nil, nil, false, errors.New("CIDR")
 			}
 			prefix = prefix.Masked()
-			b.start = prefix.Addr()
-			a := b.start.As4()
-			v := be.Uint32(a[:])
+			start = addrToU32(prefix.Addr())
 			bits := 32 - prefix.Bits()
-			v |= uint32((uint64(1) << bits) - 1)
-			be.PutUint32(a[:], v)
-			b.end = netip.AddrFrom4(a)
+			end = start | uint32((uint64(1)<<bits)-1)
 			region, lat, lon = row[1], row[2], row[3]
 		} else if len(row) == 5 {
-			b.start, err = netip.ParseAddr(strings.TrimSpace(row[0]))
+			sa, err := netip.ParseAddr(strings.TrimSpace(row[0]))
 			if err != nil {
-				return nil, err
+				return nil, nil, false, err
 			}
-			b.end, err = netip.ParseAddr(strings.TrimSpace(row[1]))
-			if err != nil || !b.start.Is4() || !b.end.Is4() || b.start.Compare(b.end) > 0 {
-				return nil, errors.New("range")
+			ea, err := netip.ParseAddr(strings.TrimSpace(row[1]))
+			if err != nil || !sa.Is4() || !ea.Is4() || sa.Compare(ea) > 0 {
+				return nil, nil, false, errors.New("range")
 			}
+			start, end = addrToU32(sa), addrToU32(ea)
 			region, lat, lon = row[2], row[3], row[4]
 		} else {
-			return nil, errors.New("columns")
+			return nil, nil, false, errors.New("columns")
 		}
 		la, e1 := strconv.ParseFloat(strings.TrimSpace(lat), 64)
 		lo, e2 := strconv.ParseFloat(strings.TrimSpace(lon), 64)
 		if e1 != nil || e2 != nil || math.IsNaN(la) || math.IsNaN(lo) || math.IsInf(la, 0) || math.IsInf(lo, 0) || math.Abs(la) > 90 || math.Abs(lo) > 180 || len(region) > 64 {
-			return nil, errors.New("coordinates")
+			return nil, nil, false, errors.New("coordinates")
 		}
-		b.loc = location{region, math.Round(la/2) * 2, math.Round(lo/2) * 2}
-		out = append(out, b)
-		if len(out) > 100000 {
-			return nil, errors.New("row limit")
+		loc := location{strings.TrimSpace(region), math.Round(la/2) * 2, math.Round(lo/2) * 2}
+		idx, ok := locIndex[loc]
+		if !ok {
+			idx = uint32(len(locs))
+			locIndex[loc] = idx
+			locs = append(locs, loc)
+		}
+		out = append(out, geoBlock{start: start, end: end, locIdx: idx})
+		if len(out) > 4000000 {
+			return nil, nil, false, errors.New("row limit")
 		}
 	}
-	return out, nil
+	out = slices.Clip(out)
+	locs = slices.Clip(locs)
+	// Check if ranges are sorted and disjoint so locate() can use O(log N) binary search.
+	// If unsorted, sort a copy only if the sorted order is strictly disjoint (preserving
+	// first-match precedence for custom overlapping CSVs with fallback 0.0.0.0/0 rows).
+	disjoint := true
+	sorted := true
+	for i := 1; i < len(out); i++ {
+		if out[i].start < out[i-1].start {
+			sorted = false
+			break
+		}
+		if out[i].start <= out[i-1].end {
+			disjoint = false
+		}
+	}
+	if !sorted && len(out) > 1 {
+		ordered := make([]geoBlock, len(out))
+		copy(ordered, out)
+		sort.Slice(ordered, func(i, j int) bool {
+			if ordered[i].start != ordered[j].start {
+				return ordered[i].start < ordered[j].start
+			}
+			return ordered[i].end < ordered[j].end
+		})
+		disjoint = true
+		for i := 1; i < len(ordered); i++ {
+			if ordered[i].start <= ordered[i-1].end {
+				disjoint = false
+				break
+			}
+		}
+		if disjoint {
+			out = ordered
+		}
+	}
+	return out, locs, disjoint, nil
 }
 func (s *Server) locate(ip net.IP) location {
-	addr, ok := netip.AddrFromSlice(ip.To4())
-	if ok {
-		for _, b := range s.geo {
-			if addr.Compare(b.start) >= 0 && addr.Compare(b.end) <= 0 {
-				return b.loc
+	ip4 := ip.To4()
+	if ip4 != nil && len(s.geo) > 0 {
+		v := be.Uint32(ip4)
+		if s.geoDisjoint {
+			i := sort.Search(len(s.geo), func(i int) bool { return s.geo[i].end >= v })
+			if i < len(s.geo) && v >= s.geo[i].start && v <= s.geo[i].end {
+				return s.geoLocs[s.geo[i].locIdx]
+			}
+		} else {
+			for _, b := range s.geo {
+				if v >= b.start && v <= b.end {
+					return s.geoLocs[b.locIdx]
+				}
 			}
 		}
 	}

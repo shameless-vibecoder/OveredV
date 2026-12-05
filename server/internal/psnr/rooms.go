@@ -61,7 +61,9 @@ func (s *Server) hello(c *client, p []byte) uint32 {
 	s.users[c.id] = c
 	return 0
 }
-func synthetic(id uint32) []byte { return []byte{100, 64, byte(id >> 8), byte(id)} }
+// RFC 2544 non-Internet benchmark range (198.18.0.0/15): never routed on the public
+// Internet and not flagged as a LAN/local address by ps3recomp's ps3_net_ip_local().
+func synthetic(id uint32) []byte { return []byte{198, 18, byte(id >> 8), byte(id)} }
 func (s *Server) endpointIP(c *client) []byte {
 	if s.cfg.RelayOnly {
 		return synthetic(c.id)
@@ -125,6 +127,22 @@ func (s *Server) joined(c *client, r *room, data []byte, req uint32) {
 	if r.owner == 0 {
 		r.owner = mid
 	}
+	// Push ROUTE (flags=3: stream + UDP relay) BEFORE ROOM_JOINED / MEMBER_JOINED so
+	// clients mark peers as forced-relay before signaling fires (no direct UDP punches).
+	for _, v := range r.members {
+		var route enc
+		route.n64(r.id)
+		route.n32(v.id)
+		route.b(3)
+		s.send(c, Route, 0, route)
+		if v != c {
+			route = nil
+			route.n64(r.id)
+			route.n32(c.id)
+			route.b(3)
+			s.send(v, Route, 0, route)
+		}
+	}
 	var e enc
 	e.n64(r.id)
 	e.n16(mid)
@@ -142,21 +160,6 @@ func (s *Server) joined(c *client, r *room, data []byte, req uint32) {
 	e.n64(r.id)
 	e.raw(s.member(r, mid))
 	s.broadcast(r, MemberJoined, e, c)
-	// ROUTE is room u64 | peer user u32 | flags u8. Include self for an empty room.
-	for _, v := range r.members {
-		var route enc
-		route.n64(r.id)
-		route.n32(v.id)
-		route.b(3)
-		s.send(c, Route, 0, route)
-		if v != c {
-			route = nil
-			route.n64(r.id)
-			route.n32(c.id)
-			route.b(3)
-			s.send(v, Route, 0, route)
-		}
-	}
 }
 func (s *Server) remove(c *client, r *room) {
 	mid := c.rooms[r.id]

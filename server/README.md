@@ -96,7 +96,7 @@ payloads therefore do not gain encryption from control TLS.
 ## Privacy and the live map
 
 `-relay-only=true` is the default. HELLO_ACK, every room member endpoint and UDP
-PROBE_REPLY use `100.64.((uid>>8)&255).(uid&255):3658`. The HELLO reply has only
+PROBE_REPLY use `198.18.((uid>>8)&255).(uid&255):3658`. The HELLO reply has only
 an IP field, not a port. Every room join emits ROUTE with flags `0x03` to both
 sides for each peer (and a self route for a newly created room). IP identifiers
 remain unique among the 65,535 allocatable live user IDs. TCP/UDP relay is always
@@ -113,7 +113,15 @@ proxy can still observe transport source addresses. Disable access logs in your
 own proxies. No per-pilot positions or IP fields appear in the public APIs.
 
 Without a CSV, everyone appears at `Relay Region` (0°, 0°). Supply an optional
-local file using `-geoip-csv /path/to/ip-blocks.csv`. Accepted formats:
+local file using `-geoip-csv /path/to/ip-blocks.csv`. You can generate a compact
+city-stripped, 2°-snapped CSV from [DB-IP City Lite](https://db-ip.com/db/download/ip-to-city-lite)
+(CC BY 4.0) with:
+
+```sh
+python3 scripts/build_geoip_csv.py dbip-city-lite-YYYY-MM.csv.gz geoip.csv
+```
+
+Accepted formats:
 
 ```csv
 cidr,region,lat,lon

@@ -31,7 +31,7 @@ type Config struct {
 }
 
 func DefaultConfig() Config {
-	return Config{Name: "OveredV", RelayOnly: true, IdleTimeout: 90 * time.Second, MaxConnections: 512, ConnectionsPerIP: 32, RequestsPerSecond: 60, UDPPacketsPerSecond: 240, MatchFlag: 1}
+	return Config{Name: "OveredV", RelayOnly: true, IdleTimeout: 90 * time.Second, MaxConnections: 512, ConnectionsPerIP: 32, RequestsPerSecond: 60, UDPPacketsPerSecond: 1200, MatchFlag: 0x40000001}
 }
 
 type client struct {
@@ -87,6 +87,8 @@ type Server struct {
 	lastLimitSweep time.Time
 	salt           [32]byte
 	geo            []geoBlock
+	geoLocs        []location
+	geoDisjoint    bool
 	nextUser       uint32
 	nextRoom       uint64
 	nextStream     uint32
@@ -111,7 +113,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.RequestsPerSecond = 60
 	}
 	if cfg.UDPPacketsPerSecond <= 0 {
-		cfg.UDPPacketsPerSecond = 240
+		cfg.UDPPacketsPerSecond = 1200
 	}
 	s := &Server{cfg: cfg, users: make(map[uint32]*client), rooms: make(map[uint64]*room), scores: make(map[string]*board), streams: make(map[uint32]*stream), sockets: make(map[net.Conn]bool), limits: make(map[[32]byte]*bucket), start: time.Now()}
 	if _, err := rand.Read(s.salt[:]); err != nil {
@@ -119,7 +121,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	var err error
 	if cfg.GeoIPCSV != "" {
-		s.geo, err = loadGeo(cfg.GeoIPCSV)
+		s.geo, s.geoLocs, s.geoDisjoint, err = loadGeo(cfg.GeoIPCSV)
 		if err != nil {
 			return nil, errors.New("invalid GeoIP CSV")
 		}

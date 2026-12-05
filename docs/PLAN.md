@@ -40,13 +40,13 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 
 ---
 
-## Wave 3 — Self-Hostable Relay-First Online, Live Tactical Map & Optional Discord (`v0.3.0-alpha`)
+## Wave 3 — Self-Hostable Relay-First Online, Live Tactical Map & Optional Discord (`v0.1.10-alpha`) — LIVE VERIFIED
 
-1. **Self-Hostable Server Stack (`server/`):** **DONE** — pure-Go stdlib `overedv-server` (`psnr` wire-compatible TCP + UDP + TCP stream relay, atomic JSON leaderboards, per-IP rate limiter, embedded Halo 3-style Live Tactical Map web UI, optional Python stdlib Discord publisher, Docker Compose + Caddy + systemd ops; 18 Go race tests + fuzz seeds passing). Deployed live at `v.overed.link:36100` / `https://v.overed.link/` as the pre-configured community default while keeping full custom/self-hosted support.
-2. **Forced-Relay Privacy Mode (`psnr` + `np_psnr.c`):** **DONE** (`patches/0055-psnr-forced-relay-route-flag.patch`, `-relay-only=true` default, synthetic `100.64.x.x` peer endpoints + `ROUTE` flags `0x03`, live C `psnr.c` ↔ `v.overed.link:36100` TCP+UDP relay round-trip verified with zero peer IP exposure).
-3. **Halo 3-Style Live Pilot Tactical Map:** **DONE** (`server/internal/psnr/http.go`, `server/web/index.html`, `port/acv_tactical_map.{h,cpp}`, native D3D12 vector world radar widget in the Pre-Boot `Online` tab; 2° coarse ~220 km RAM-only grid with zero IP logs).
+1. **Self-Hostable Server Stack (`server/`):** **DONE** — pure-Go stdlib `overedv-server` (`psnr` wire-compatible TCP + UDP + TCP stream relay, atomic JSON leaderboards, per-IP rate limiter, embedded Natural Earth 110m Halo 3-style Live Tactical Map web UI, optional Python stdlib Discord publisher, Docker Compose + Caddy + systemd ops; 18 Go race tests + fuzz seeds passing). Deployed live at `v.overed.link:36100` / `https://overed.link/` as the pre-configured community default while keeping full custom/self-hosted support.
+2. **Forced-Relay Privacy Mode (`psnr` + `np_psnr.c` + `sysNet.c`):** **DONE** (`patches/0055-psnr-forced-relay-route-flag.patch`, `-relay-only=true` default, RFC 2544 `198.18.x.x` synthetic peer endpoints + `ROUTE` flags `0x03` before `ROOM_JOINED`/`MEMBER_JOINED` + relay routing ahead of `sys_net` LAN checks; zero peer IP exposure).
+3. **Halo 3-Style Live Pilot Tactical Map:** **DONE** (`server/internal/psnr/http.go`, `server/web/index.html`, `server/scripts/build_geoip_csv.py`, `port/acv_tactical_map.{h,cpp}`, Natural Earth 110m vector world radar in both web UI and Pre-Boot `Online` tab; 2° coarse ~220 km RAM-only GeoIP lookup with zero IP logs and live ACV `0xD0000000` in-match detection).
 4. **100% Optional Discord Integration:** **CORE IPC + BOT DONE** (`port/acv_discord.{h,cpp}`, `server/discord-bot/bot.py`, zero SDKs/OAuth, silent no-op when Discord is absent or disabled). Rich per-scene telemetry hooks & `ACTIVITY_JOIN` deep-links ready to expand once an optional Discord Application ID is registered.
-5. **2-Device Multiplayer Testing Guide (PC + Steam Deck):** **READY FOR LIVE TEST** against `v.overed.link:36100`.
+5. **2-Device Multiplayer Live Verification (PC + Steam Deck):** **VERIFIED** — live room creation, search, join, forced-relay UDP gameplay sync, sortie launch/completion, and clean room teardown verified across PC + Steam Deck through `v.overed.link:36100`. Multi-player stress testing and optional reserved-handle/account sign-in remain next.
 
 ---
 

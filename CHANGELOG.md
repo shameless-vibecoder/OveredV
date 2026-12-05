@@ -3,6 +3,22 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.1.10-alpha] - 2026-12-05
+
+### Live Forced-Relay Online Multiplayer (PC + Steam Deck Verified)
+- **Fixed Forced-Relay P2P Room Joins (`patches/0055-psnr-forced-relay-route-flag.patch` + `server/`):**
+  - Routed `np_psnr_p2p_route()` and `np_psnr_stream_connect()` ahead of `sys_net`'s direct-LAN address guard in `sysNet.c` so relayed peer datagrams and streams are never blocked as local addresses.
+  - Switched server synthetic peer endpoints from `100.64.x.x` to RFC 2544 **`198.18.x.x`** and emitted `ROUTE` (`0x03`) ahead of `ROOM_JOINED` / `MEMBER_JOINED` so clients enable forced-relay before signaling fires (zero direct UDP punches).
+  - Updated UDP relay handling to learn/refresh authenticated client UDP endpoints on first relay packet (preventing dropped initial handshakes and surviving NAT rebinds) and raised the default per-IP UDP limit to `1200` pkt/s for multi-device home routers / CGNAT.
+  - Added a 4-second non-blocking TCP connect timeout in `psnr.c` so unreachable or mistyped server hostnames fall back cleanly instead of stalling boot.
+- **Automatic Default Server Migration (`v.overed.link:36100`):** Fresh installs and untouched pre-`v0.1.9` configs (`127.0.0.1` while Offline) automatically default to **`v.overed.link:36100`** while preserving explicit self-hosted server settings.
+
+### Higher-Detail Natural Earth Live Pilot Map & Active Match Tracking
+- **Natural Earth 110m Vector World Map:** Upgraded both the web radar at **`https://overed.link/`** (113 rings / 3,162 vertices) and the in-launcher D3D12 **Online** tab widget (`port/acv_tactical_map.cpp`, 71 rings / 1,015 vertices) from blocky placeholder polygons to crisp Public Domain Natural Earth 110m coastlines.
+- **Live Coarse GeoIP & ACV Match Status:** Added compact gzipped `O(log N)` binary-search coarse 2° (~220 km) region lookup (`server/scripts/build_geoip_csv.py`, city names stripped, RAM-only, zero IP logs) and updated the default `MatchFlag` (`0x40000001`) so ACV's live in-sortie flag (`0xD0000000`) accurately lights up **`IN MATCH`** on `/api/stats` and `/api/map`.
+
+---
+
 ## [v0.1.9-alpha] - 2026-12-05
 
 ### Faster Boot, Mouse-Navigable Welcome Screen & Update Alerts

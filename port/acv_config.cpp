@@ -712,6 +712,7 @@ bool config_load(LauncherConfig& cfg)
     std::ifstream in(u8_to_path(cfg.ini_path));
     if (!in.is_open()) return false;
 
+    bool saw_v019_schema = false;
     std::string line;
     while (std::getline(in, line)) {
         std::string t = trim_ascii(line);
@@ -761,8 +762,10 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "skip_menu_on_boot") {
             cfg.skip_menu_on_boot = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "skip_boot_nags") {
+            saw_v019_schema = true;
             cfg.skip_boot_nags = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "check_updates") {
+            saw_v019_schema = true;
             cfg.check_updates = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "scan_tint") {
             std::string lv = to_lower_ascii(val);
@@ -775,8 +778,10 @@ bool config_load(LauncherConfig& cfg)
             else if (lv == "off" || lv == "2") cfg.screen_distortion = 2;
             else cfg.screen_distortion = 0;
         } else if (key == "discord_rpc") {
+            saw_v019_schema = true;
             cfg.discord_rpc = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "share_map_region") {
+            saw_v019_schema = true;
             cfg.share_map_region = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "kbm_enabled") {
             cfg.kbm_enabled = (val == "1" || to_lower_ascii(val) == "true");
@@ -823,6 +828,10 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "mouse_invert_y") {
             cfg.mouse_invert_y = (val == "1" || to_lower_ascii(val) == "true");
         }
+    }
+    // Migrate untouched v0.1.8 default (127.0.0.1 while Offline) to v.overed.link.
+    if (!saw_v019_schema && cfg.active_server_idx == 0 && cfg.custom_server_host == "127.0.0.1") {
+        cfg.custom_server_host = "v.overed.link";
     }
     sync_custom_server_preset(cfg);
     return true;

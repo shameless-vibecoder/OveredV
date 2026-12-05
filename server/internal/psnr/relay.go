@@ -43,7 +43,12 @@ func (s *Server) udpLoop() {
 				s.udp.WriteToUDP(e, addr)
 			}
 		case 3:
-			if n >= 17 && c.udp != nil && addr.String() == c.udp.String() {
+			if n >= 17 {
+				// Authenticated (id, token, same IP key as TCP): learn or refresh the UDP
+				// source endpoint so initial handshakes before PROBE and NAT rebinds work.
+				if c.udp == nil || c.udp.String() != addr.String() {
+					c.udp = addr
+				}
 				to := s.users[u32(p[13:])]
 				if s.shared(c, to) != 0 && to.udp != nil {
 					var e enc

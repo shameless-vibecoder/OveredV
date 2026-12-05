@@ -70,7 +70,9 @@ ROOM_DATA goes to other room members; ROOM_MSG goes to all members for broadcast
 including the sender, or only the target for unicast. On joins ROUTE flags are
 `03`, including for direct endpoint mode because relay remains available.
 In relay-only mode all serialized member addresses and HELLO public IPs are
-`100.64.((uid>>8)&255).(uid&255)` and all serialized endpoint ports are 3658.
+`198.18.((uid>>8)&255).(uid&255)` (RFC 2544 non-Internet benchmark block) and all
+serialized endpoint ports are 3658. ROUTE pushes precede ROOM_JOINED and
+MEMBER_JOINED so clients configure relay routing before signaling fires.
 
 ERROR `8F`: `code:u32`. Values match psnr.h:
 

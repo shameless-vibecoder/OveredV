@@ -187,10 +187,17 @@ func TestWireGolden(t *testing.T) {
 	}
 }
 func TestHelloRoomsPrivacy(t *testing.T) {
+	if got := synthetic(1); !bytes.Equal(got, []byte{198, 18, 0, 1}) {
+		t.Fatalf("synthetic(1) = %v, want 198.18.0.1", got)
+	}
 	s := launch(t, DefaultConfig())
 	a := dial(t, s, "Alpha")
 	a.call(Heartbeat, nil, OK)
 	id := create(a, 3)
+	// ROUTE must have arrived BEFORE ROOM_JOINED so clients configure forced-relay before signaling.
+	if len(a.pushes[Route]) == 0 {
+		t.Fatal("expected ROUTE push before ROOM_JOINED")
+	}
 	route := a.push(Route)
 	if len(route) != 13 || u64(route) != id || u32(route[8:]) != a.id || route[12] != 3 {
 		t.Fatalf("route %x", route)
@@ -200,15 +207,25 @@ func TestHelloRoomsPrivacy(t *testing.T) {
 	if joined[21] != 2 {
 		t.Fatalf("member count %x", joined)
 	}
+	if len(b.pushes[Route]) < 2 {
+		t.Fatalf("expected ROUTE pushes before ROOM_JOINED for joiner, got %d", len(b.pushes[Route]))
+	}
+	// Host receives ROUTE before MEMBER_JOINED on the wire.
+	typ, _, firstPush := a.read()
+	if typ != Route || len(firstPush) != 13 || firstPush[12] != 3 {
+		t.Fatalf("expected ROUTE before MEMBER_JOINED, got type=%x body=%x", typ, firstPush)
+	}
 	member := a.push(MemberJoined)
 	if len(member) != 39 || !bytes.Equal(member[30:34], synthetic(b.id)) || u16(member[34:]) != 3658 {
 		t.Fatalf("MEMBER_JOINED %x", member)
 	}
-	for _, p := range []*peer{a, b} {
-		route = p.push(Route)
-		if len(route) != 13 || route[12] != 3 {
-			t.Fatalf("route %x", route)
-		}
+	route = b.push(Route)
+	if len(route) != 13 || route[12] != 3 {
+		t.Fatalf("route %x", route)
+	}
+	route = b.push(Route)
+	if len(route) != 13 || route[12] != 3 {
+		t.Fatalf("route %x", route)
 	}
 	var search enc
 	search.n16(0)
@@ -502,7 +519,16 @@ func TestHTTPMapCoarsePrivacy(t *testing.T) {
 	}
 	e := roomID(id)
 	e.b(2)
-	e.blob(code(cfg.MatchFlag))
+	e.blob(code(0x80000000)) // ACV open lobby flag must not count as in-match
+	a.call(SetRoomData, e, OK)
+	json.Unmarshal(get("/api/map"), &mp)
+	json.Unmarshal(get("/api/stats"), &st)
+	if mp.InMatch != 0 || st.ActiveMatches != 0 || st.OpenRooms != 1 {
+		t.Fatalf("lobby flags misclassified: stats=%+v map=%+v", st, mp)
+	}
+	e = roomID(id)
+	e.b(2)
+	e.blob(code(0xD0000000)) // ACV closed/in-sortie flag
 	a.call(SetRoomData, e, OK)
 	json.Unmarshal(get("/api/map"), &mp)
 	json.Unmarshal(get("/api/stats"), &st)
@@ -525,16 +551,42 @@ func TestHTTPMapCoarsePrivacy(t *testing.T) {
 }
 func TestGeoRangesAndValidation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "geo.csv")
-	os.WriteFile(path, []byte("start,end,region,lat,lon\n192.0.2.0,192.0.2.255,Range,-33.3,-71.1\n"), 0600)
+	// Unsorted disjoint ranges exercise O(log N) binary search sorting path.
+	os.WriteFile(path, []byte("start,end,region,lat,lon\n203.0.113.0,203.0.113.255,JP / Tokyo,35.7,139.7\n192.0.2.0,192.0.2.255,Range,-33.3,-71.1\n"), 0600)
 	cfg := DefaultConfig()
 	cfg.GeoIPCSV = path
 	s, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !s.geoDisjoint {
+		t.Fatal("expected disjoint binary search mode")
+	}
 	loc := s.locate(net.ParseIP("192.0.2.5"))
 	if loc.Lat != -34 || loc.Lon != -72 {
 		t.Fatalf("%+v", loc)
+	}
+	loc2 := s.locate(net.ParseIP("203.0.113.42"))
+	if loc2.Region != "JP / Tokyo" || loc2.Lat != 36 || loc2.Lon != 140 {
+		t.Fatalf("%+v", loc2)
+	}
+	if miss := s.locate(net.ParseIP("198.51.100.1")); miss.Region != "Relay Region" {
+		t.Fatalf("expected fallback, got %+v", miss)
+	}
+	// Overlapping CSV with 0.0.0.0/0 fallback preserves first-match precedence.
+	os.WriteFile(path, []byte("cidr,region,lat,lon\n192.0.2.0/24,Specific,10.0,20.0\n0.0.0.0/0,Fallback,0.0,0.0\n"), 0600)
+	s2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.geoDisjoint {
+		t.Fatal("expected linear scan for overlapping ranges")
+	}
+	if got := s2.locate(net.ParseIP("192.0.2.9")); got.Region != "Specific" {
+		t.Fatalf("overlap precedence broken: %+v", got)
+	}
+	if got := s2.locate(net.ParseIP("198.51.100.9")); got.Region != "Fallback" {
+		t.Fatalf("fallback broken: %+v", got)
 	}
 	os.WriteFile(path, []byte("0.0.0.0/0,World,NaN,0\n"), 0600)
 	if _, err = New(cfg); err == nil {

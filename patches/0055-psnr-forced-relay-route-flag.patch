@@ -1,21 +1,23 @@
 diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
-index ee5a7f8f..909ba7af 100644
+index ee5a7f8f..43c9224c 100644
 --- a/libs/network/np_psnr.c
 +++ b/libs/network/np_psnr.c
-@@ -403,6 +403,12 @@ int np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* f
+@@ -403,6 +403,14 @@ int np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* f
      return 1;
  }
  
 +static int is_synthetic_relay_ip(const uint8_t ip[4])
 +{
-+    /* RFC 6598 CGNAT range (100.64.0.0/10) used by -relay-only servers for virtual peer IPs. */
-+    return ip[0] == 100 && (ip[1] & 0xC0u) == 0x40u;
++    /* Non-Internet virtual peer ranges used by -relay-only servers:
++     * RFC 2544 benchmark block (198.18.0.0/15) and RFC 6598 CGNAT (100.64.0.0/10). */
++    return (ip[0] == 198 && (ip[1] & 0xFEu) == 0x12u) ||
++           (ip[0] == 100 && (ip[1] & 0xC0u) == 0x40u);
 +}
 +
  void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port)
  {
      if (user == s_user_id || !port) return;
-@@ -413,13 +419,18 @@ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port)
+@@ -413,13 +421,18 @@ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port)
          int known = p->user == user && p->port == port && !memcmp(p->ip, ip, 4);
          if (!known) {
              int relay_stream = p->user == user ? p->relay_stream : 0;
@@ -35,7 +37,7 @@ index ee5a7f8f..909ba7af 100644
              p->punches_left = PUNCHES;
              p->next_punch = 0;
          }
-@@ -465,15 +476,25 @@ static int nat_push(const psnr_msg* m)
+@@ -465,15 +478,25 @@ static int nat_push(const psnr_msg* m)
      if (m->type == PSNR_ROUTE && m->len >= 13) {
          uint32_t user = psnr_get32(m->data + 8);
          int relay = (m->data[12] & PSNR_ROUTE_STREAM_RELAY) != 0;
@@ -114,3 +116,63 @@ index efd10645..35a7759f 100644
  
  /* ERROR codes */
  enum {
+diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
+index e1928924..1a374193 100644
+--- a/libs/network/sysNet.c
++++ b/libs/network/sysNet.c
+@@ -586,7 +586,6 @@ static int32_t p2p_send_dgram(int32_t s, const void* buf, uint32_t len,
+ {
+     uint8_t small[1536];
+     if (len > P2P_MAX_DGRAM - P2P_HDR) return fail(SYS_NET_EMSGSIZE);   /* (more than one datagram holds) */
+-    if (!reachable(to)) return fail(SYS_NET_EHOSTUNREACH);
+     uint8_t* f = (len + P2P_HDR <= sizeof(small)) ? small : (uint8_t*)malloc(len + P2P_HDR);
+     if (!f) return fail(SYS_NET_ENOMEM);
+     memcpy(f, P2P_MAGIC, 4);
+@@ -598,7 +597,10 @@ static int32_t p2p_send_dgram(int32_t s, const void* buf, uint32_t len,
+     int n;
+     if (np_psnr_p2p_route(f, len + P2P_HDR, (const uint8_t*)&to->sin_addr, ntohs(to->sin_port)))
+         n = (int)(len + P2P_HDR);   /* went through psnr's relay */
+-    else
++    else if (!reachable(to)) {
++        if (f != small) free(f);
++        return fail(SYS_NET_EHOSTUNREACH);
++    } else
+         n = sendto(s_p2p_fd, (const char*)f, (int)(len + P2P_HDR), 0, (const struct sockaddr*)to, sizeof(*to));
+     if (net_trace()) trace("sendto", s, n, to);
+     if (f != small) free(f);
+@@ -816,11 +818,11 @@ int32_t sys_net_bnet_connect(int32_t s, const sys_net_sockaddr* addr, uint32_t a
+ 
+     char ip[16];
+     printf("[sys_net] connect(%d, %s:%u)\n", s, ip_str(&a.sin_addr, ip), ntohs(a.sin_port));
+-    if (!reachable(&a)) return fail(SYS_NET_ECONNREFUSED);
+     if (s_sockets[s].p2p && s_sockets[s].stream) {
+-        /* A peer that can't take a direct connection (behind its router):
+-         * the stream goes through psnr's relay, and its socket replaces
+-         * this one. */
++        /* A peer that can't take a direct connection (behind its router or on a
++         * forced-relay server): the stream goes through psnr's relay, and its
++         * socket replaces this one. Check before reachable() so synthetic peer
++         * addresses never hit the direct-LAN guard. */
+         int64_t fd = np_psnr_stream_connect((const uint8_t*)&a.sin_addr, ntohs(a.sin_port));
+         if (fd == -1) return fail(SYS_NET_ECONNREFUSED);
+         if (fd >= 0) {
+@@ -830,6 +832,7 @@ int32_t sys_net_bnet_connect(int32_t s, const sys_net_sockaddr* addr, uint32_t a
+             return 0;
+         }
+     }
++    if (!reachable(&a)) return fail(SYS_NET_ECONNREFUSED);
+     if (connect(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR) {
+ #ifdef _WIN32
+         if (WSAGetLastError() == WSAEWOULDBLOCK) return fail(SYS_NET_EINPROGRESS);
+@@ -921,10 +924,10 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
+     if (read_sockaddr(EA(to), &a)) return fail(SYS_NET_EINVAL);
+     if (p2p_dgram_bound(s))
+         return p2p_send_dgram(s, GUEST_PTR(EA(buf), const char*), len, &a, vm_read16(EA(to) + 8));
+-    if (!reachable(&a)) return fail(SYS_NET_EHOSTUNREACH);
+     if (s_sockets[s].p2p && np_psnr_p2p_route(GUEST_PTR(EA(buf), const char*), len,
+                                              (const uint8_t*)&a.sin_addr, ntohs(a.sin_port)))
+         return (int32_t)len;   /* went through psnr's relay */
++    if (!reachable(&a)) return fail(SYS_NET_EHOSTUNREACH);
+     if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
+     int n = sendto(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0,
+                    (struct sockaddr*)&a, sizeof(a));

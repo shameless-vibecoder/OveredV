@@ -36,7 +36,7 @@ func run() error {
 	flag.IntVar(&cfg.MaxConnections, "max-connections", 512, "global TCP connection cap")
 	flag.IntVar(&cfg.ConnectionsPerIP, "connections-per-ip", 32, "per-IP active connections and accepts/sec")
 	flag.IntVar(&cfg.RequestsPerSecond, "requests-per-second", 60, "per-IP TCP/HTTP requests/sec")
-	flag.IntVar(&cfg.UDPPacketsPerSecond, "udp-per-second", 240, "per-IP UDP packets/sec")
+	flag.IntVar(&cfg.UDPPacketsPerSecond, "udp-per-second", cfg.UDPPacketsPerSecond, "per-IP UDP packets/sec")
 	matchFlag := flag.Uint("match-flag", uint(cfg.MatchFlag), "room flag mask indicating a live match; 0 disables inference")
 	flag.Parse()
 	cfg.MatchFlag = uint32(*matchFlag)

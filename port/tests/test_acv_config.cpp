@@ -387,6 +387,32 @@ static void test_network_env_preservation(const fs::path& tmp)
     }
     clear_net_env();
 
+    /* Case 9: Pre-v0.1.9 INI with untouched 127.0.0.1 default migrates to v.overed.link,
+     * while explicit v0.1.9+ 127.0.0.1 self-host config is preserved. */
+    {
+        fs::path ini = tmp / "nettest" / "acv_launcher.ini";
+        std::ofstream f(ini);
+        f << "[launcher]\nactive_server_idx=0\ncustom_server_host=127.0.0.1\ncustom_server_port=36100\n";
+    }
+    {
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        assert(cfg.custom_server_host == "v.overed.link");
+        assert(cfg.servers[1].host == "v.overed.link");
+    }
+    {
+        fs::path ini = tmp / "nettest" / "acv_launcher.ini";
+        std::ofstream f(ini);
+        f << "[launcher]\nactive_server_idx=0\ncustom_server_host=127.0.0.1\ncheck_updates=1\n";
+    }
+    {
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        assert(cfg.custom_server_host == "127.0.0.1");
+        assert(cfg.servers[1].host == "127.0.0.1");
+    }
+    clear_net_env();
+
     std::printf("  [PASS] test_network_env_preservation\n");
 }
 
