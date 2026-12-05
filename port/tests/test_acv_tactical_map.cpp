@@ -147,7 +147,7 @@ void geometry_tests() {
     size_t count = 0, vertices = 0;
     const auto* lines = tactical_map_world_outlines(count);
     size_t again = 0;
-    assert(lines && count == 9 && lines == tactical_map_world_outlines(again) && count == again);
+    assert(lines && count >= 50 && lines == tactical_map_world_outlines(again) && count == again);
     for (size_t i = 0; i < count; ++i) {
         const auto& line = lines[i];
         assert(line.pts && line.count >= 4);
@@ -161,7 +161,7 @@ void geometry_tests() {
             if (j) assert(std::abs(p.lon - line.pts[j-1].lon) < 180);
         }
     }
-    assert(vertices >= 120 && vertices <= 180);
+    assert(vertices >= 800 && vertices <= 2000);
 }
 #ifndef _WIN32
 std::string read_file(const std::filesystem::path& path) {

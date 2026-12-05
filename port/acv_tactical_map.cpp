@@ -596,66 +596,151 @@ TacticalMapSnapshot tactical_map_snapshot() {
 }
 
 namespace {
-// Schematic coastlines in lon/lat degrees, closed per continent/island.
-// Original hand-authored geometry; no map service, tiles, or geolocation lookup.
-static constexpr MapPolyPoint north_america[] = {
-    {-168, 72}, {-150, 71}, {-140, 69}, {-130, 70}, {-118, 75},
-    {-100, 78}, {-82, 73}, {-64, 60}, {-56, 52}, {-65, 45},
-    {-74, 41}, {-81, 25}, {-87, 30}, {-97, 26}, {-87, 16},
-    {-78, 9}, {-83, 8}, {-94, 16}, {-105, 21}, {-114, 28},
-    {-117, 33}, {-124, 42}, {-129, 52}, {-140, 60}, {-151, 60},
-    {-163, 55}, {-168, 60}, {-160, 65}, {-168, 72}
-};
-static constexpr MapPolyPoint south_america[] = {
-    {-81, 12}, {-71, 12}, {-60, 8}, {-50, 2}, {-35, -5},
-    {-39, -16}, {-44, -23}, {-50, -29}, {-54, -36}, {-66, -55},
-    {-73, -50}, {-75, -39}, {-71, -29}, {-75, -15}, {-81, -5},
-    {-78, 2}, {-81, 12}
-};
-static constexpr MapPolyPoint europe[] = {
-    {-10, 36}, {-9, 43}, {-2, 44}, {-5, 49}, {2, 51},
-    {8, 55}, {5, 59}, {14, 70}, {28, 71}, {32, 65},
-    {25, 60}, {30, 55}, {40, 47}, {29, 41}, {24, 35},
-    {20, 40}, {18, 45}, {15, 41}, {12, 45}, {7, 44},
-    {3, 42}, {-1, 37}, {-10, 36}
-};
-static constexpr MapPolyPoint africa[] = {
-    {-17, 15}, {-17, 23}, {-10, 30}, {-5, 36}, {10, 37},
-    {20, 33}, {32, 31}, {35, 23}, {43, 12}, {51, 12},
-    {43, 0}, {40, -12}, {34, -25}, {20, -35}, {16, -28},
-    {12, -17}, {9, 0}, {1, 5}, {-10, 5}, {-17, 15}
-};
-static constexpr MapPolyPoint asia[] = {
-    {32, 65}, {40, 70}, {60, 70}, {90, 77}, {113, 73},
-    {140, 72}, {170, 65}, {179, 62}, {170, 55}, {157, 51},
-    {163, 58}, {148, 59}, {140, 48}, {132, 43}, {129, 35},
-    {121, 40}, {122, 30}, {114, 22}, {109, 19}, {107, 10},
-    {103, 1}, {100, 8}, {98, 16}, {91, 22}, {81, 6},
-    {75, 15}, {68, 24}, {57, 25}, {51, 15}, {43, 12},
-    {35, 30}, {29, 41}, {40, 47}, {30, 55}, {32, 65}
-};
-static constexpr MapPolyPoint japan[] = {
-    {130, 31}, {132, 34}, {135, 35}, {140, 40}, {141, 45}, {145, 44}, {144, 41}, {141, 39}, {140, 36}, {136, 34}, {133, 33}, {130, 31}
-};
-static constexpr MapPolyPoint uk[] = {
-    {-6, 50}, {-5, 54}, {-6, 58}, {-3, 59}, {0, 53}, {1, 51}, {-6, 50}
-};
-static constexpr MapPolyPoint australia[] = {
-    {113, -22}, {114, -34}, {125, -34}, {132, -32}, {139, -38}, {149, -38}, {153, -28}, {146, -18}, {142, -11}, {136, -15}, {130, -12}, {123, -16}, {113, -22}
-};
-static constexpr MapPolyPoint greenland[] = {
-    {-53, 60}, {-44, 60}, {-21, 70}, {-18, 78}, {-32, 83}, {-50, 82}, {-62, 76}, {-58, 67}, {-53, 60}
-};
+// Earth coastlines derived from Natural Earth 110m (Public Domain / CC0).
+// Simplified with Douglas-Peucker (0.75 deg) for crisp D3D12 vector rendering.
+static constexpr MapPolyPoint ne_ring_0[] = {{-67.8f, -53.9f}, {-65.0f, -54.7f}, {-69.2f, -55.5f}, {-74.7f, -52.8f}, {-71.1f, -54.1f}, {-69.3f, -52.5f}, {-68.2f, -53.1f}, {-67.8f, -53.9f}};
+static constexpr MapPolyPoint ne_ring_1[] = {{-58.5f, -51.1f}, {-58.0f, -51.9f}, {-61.2f, -51.9f}, {-59.1f, -51.5f}, {-58.5f, -51.1f}};
+static constexpr MapPolyPoint ne_ring_2[] = {{145.4f, -40.8f}, {148.3f, -40.9f}, {147.9f, -43.2f}, {146.0f, -43.5f}, {144.7f, -40.7f}, {145.4f, -40.8f}};
+static constexpr MapPolyPoint ne_ring_3[] = {{173.0f, -40.9f}, {174.2f, -41.3f}, {173.1f, -43.9f}, {169.3f, -46.6f}, {166.7f, -46.2f}, {172.8f, -40.5f}, {173.0f, -40.9f}};
+static constexpr MapPolyPoint ne_ring_4[] = {{174.6f, -36.2f}, {176.0f, -37.6f}, {178.5f, -37.7f}, {175.2f, -41.7f}, {173.8f, -39.5f}, {174.7f, -37.4f}, {172.6f, -34.5f}, {174.3f, -35.3f}, {174.6f, -36.2f}};
+static constexpr MapPolyPoint ne_ring_5[] = {{167.1f, -22.2f}, {164.0f, -20.1f}, {166.6f, -21.7f}, {167.1f, -22.2f}};
+static constexpr MapPolyPoint ne_ring_6[] = {{50.1f, -13.6f}, {50.4f, -15.7f}, {47.1f, -24.9f}, {44.0f, -25.0f}, {43.3f, -22.1f}, {44.4f, -16.2f}, {47.7f, -14.6f}, {49.2f, -12.0f}, {49.8f, -12.9f}, {50.1f, -13.6f}};
+static constexpr MapPolyPoint ne_ring_7[] = {{143.6f, -13.8f}, {145.4f, -15.0f}, {146.4f, -19.0f}, {152.9f, -25.3f}, {153.1f, -30.9f}, {150.0f, -37.4f}, {146.3f, -39.0f}, {145.0f, -37.9f}, {143.6f, -38.8f}, {140.6f, -38.0f}, {138.2f, -34.4f}, {136.8f, -35.3f}, {137.8f, -32.9f}, {136.0f, -34.9f}, {134.3f, -32.6f}, {131.3f, -31.5f}, {118.0f, -35.1f}, {115.0f, -34.2f}, {115.7f, -31.6f}, {113.3f, -26.1f}, {114.2f, -26.3f}, {113.4f, -24.4f}, {114.1f, -21.8f}, {120.9f, -19.7f}, {125.7f, -14.2f}, {129.6f, -15.0f}, {132.4f, -11.1f}, {136.5f, -11.9f}, {135.5f, -15.0f}, {140.2f, -17.7f}, {142.5f, -10.7f}, {143.6f, -13.4f}, {143.6f, -13.8f}};
+static constexpr MapPolyPoint ne_ring_8[] = {{124.4f, -10.1f}, {123.5f, -10.2f}, {127.3f, -8.4f}, {125.1f, -9.4f}, {124.4f, -10.1f}};
+static constexpr MapPolyPoint ne_ring_9[] = {{108.6f, -6.8f}, {112.6f, -6.9f}, {115.7f, -8.4f}, {105.4f, -6.9f}, {106.1f, -5.9f}, {108.5f, -6.4f}, {108.6f, -6.8f}};
+static constexpr MapPolyPoint ne_ring_10[] = {{152.0f, -5.5f}, {148.3f, -5.7f}, {150.8f, -5.5f}, {151.5f, -4.2f}, {152.3f, -4.9f}, {152.0f, -5.5f}};
+static constexpr MapPolyPoint ne_ring_11[] = {{134.1f, -1.2f}, {135.5f, -3.4f}, {138.3f, -1.7f}, {144.6f, -3.9f}, {150.7f, -10.6f}, {147.9f, -10.1f}, {144.7f, -7.6f}, {142.6f, -9.3f}, {137.6f, -8.4f}, {138.7f, -7.3f}, {137.9f, -5.4f}, {133.7f, -3.5f}, {133.0f, -4.1f}, {132.0f, -2.8f}, {133.7f, -2.2f}, {130.5f, -0.9f}, {134.0f, -0.8f}, {134.1f, -1.2f}};
+static constexpr MapPolyPoint ne_ring_12[] = {{125.2f, 1.4f}, {123.7f, 0.2f}, {120.2f, 0.2f}, {120.9f, -1.4f}, {123.3f, -0.6f}, {121.5f, -1.9f}, {123.2f, -5.3f}, {121.7f, -4.9f}, {121.0f, -2.6f}, {120.4f, -5.5f}, {119.4f, -5.4f}, {118.8f, -2.8f}, {120.0f, 0.6f}, {125.1f, 1.6f}, {125.2f, 1.4f}};
+static constexpr MapPolyPoint ne_ring_13[] = {{128.7f, 1.1f}, {128.1f, -0.9f}, {127.4f, 1.0f}, {127.9f, 2.2f}, {128.6f, 1.5f}, {128.7f, 1.1f}};
+static constexpr MapPolyPoint ne_ring_14[] = {{105.8f, -5.9f}, {102.6f, -4.2f}, {95.3f, 5.5f}, {97.5f, 5.2f}, {102.5f, 1.4f}, {106.1f, -3.1f}, {105.9f, -4.3f}, {105.8f, -5.9f}};
+static constexpr MapPolyPoint ne_ring_15[] = {{117.9f, 1.8f}, {119.0f, 0.9f}, {117.8f, 0.8f}, {116.1f, -4.0f}, {110.2f, -2.9f}, {109.1f, -0.5f}, {109.7f, 2.0f}, {113.0f, 3.1f}, {116.7f, 6.9f}, {119.2f, 5.4f}, {117.3f, 3.2f}, {118.0f, 2.3f}, {117.9f, 1.8f}};
+static constexpr MapPolyPoint ne_ring_16[] = {{126.4f, 8.4f}, {125.4f, 5.6f}, {123.6f, 7.8f}, {121.9f, 7.2f}, {125.4f, 9.8f}, {126.3f, 8.8f}, {126.4f, 8.4f}};
+static constexpr MapPolyPoint ne_ring_17[] = {{81.2f, 6.2f}, {79.9f, 6.8f}, {80.1f, 9.8f}, {81.6f, 6.5f}, {81.2f, 6.2f}};
+static constexpr MapPolyPoint ne_ring_18[] = {{124.0f, 10.3f}, {123.0f, 9.0f}, {122.4f, 9.7f}, {124.1f, 11.2f}, {124.0f, 10.3f}};
+static constexpr MapPolyPoint ne_ring_19[] = {{125.5f, 12.2f}, {124.8f, 10.1f}, {124.3f, 12.6f}, {125.2f, 12.5f}, {125.5f, 12.2f}};
+static constexpr MapPolyPoint ne_ring_20[] = {{121.3f, 18.5f}, {122.5f, 17.1f}, {121.7f, 14.3f}, {124.0f, 13.8f}, {124.1f, 12.5f}, {120.6f, 13.9f}, {119.9f, 16.4f}, {120.7f, 18.5f}, {121.3f, 18.5f}};
+static constexpr MapPolyPoint ne_ring_21[] = {{-72.6f, 19.9f}, {-68.3f, 18.6f}, {-71.4f, 17.6f}, {-74.5f, 18.3f}, {-72.3f, 18.7f}, {-73.2f, 19.9f}, {-72.6f, 19.9f}};
+static constexpr MapPolyPoint ne_ring_22[] = {{110.3f, 18.7f}, {108.7f, 18.5f}, {108.6f, 19.4f}, {110.8f, 20.1f}, {110.6f, 19.3f}, {110.3f, 18.7f}};
+static constexpr MapPolyPoint ne_ring_23[] = {{-79.7f, 22.8f}, {-74.2f, 20.3f}, {-77.8f, 19.9f}, {-77.1f, 20.4f}, {-78.7f, 21.6f}, {-81.8f, 22.6f}, {-85.0f, 21.9f}, {-80.6f, 23.1f}, {-79.7f, 22.8f}};
+static constexpr MapPolyPoint ne_ring_24[] = {{121.2f, 22.8f}, {120.7f, 22.0f}, {120.1f, 23.6f}, {121.5f, 25.3f}, {121.8f, 24.4f}, {121.2f, 22.8f}};
+static constexpr MapPolyPoint ne_ring_25[] = {{134.6f, 34.1f}, {132.4f, 33.0f}, {133.9f, 34.4f}, {134.6f, 34.1f}};
+static constexpr MapPolyPoint ne_ring_26[] = {{15.5f, 38.2f}, {15.1f, 36.6f}, {12.4f, 37.6f}, {14.8f, 38.1f}, {15.5f, 38.2f}};
+static constexpr MapPolyPoint ne_ring_27[] = {{9.2f, 41.2f}, {9.7f, 39.2f}, {8.8f, 38.9f}, {8.7f, 40.9f}, {9.2f, 41.2f}};
+static constexpr MapPolyPoint ne_ring_28[] = {{141.0f, 37.1f}, {140.3f, 35.1f}, {135.8f, 33.5f}, {135.1f, 34.6f}, {131.0f, 33.9f}, {132.0f, 33.1f}, {130.2f, 31.4f}, {129.4f, 33.3f}, {132.6f, 35.4f}, {135.7f, 35.5f}, {136.7f, 37.3f}, {139.4f, 38.2f}, {139.9f, 40.6f}, {141.4f, 41.4f}, {141.9f, 39.2f}, {141.0f, 38.2f}, {141.0f, 37.1f}};
+static constexpr MapPolyPoint ne_ring_29[] = {{143.9f, 44.2f}, {145.3f, 44.4f}, {145.5f, 43.3f}, {140.0f, 41.6f}, {142.0f, 45.6f}, {143.1f, 44.5f}, {143.9f, 44.2f}};
+static constexpr MapPolyPoint ne_ring_30[] = {{-123.5f, 48.5f}, {-128.4f, 50.8f}, {-123.9f, 49.1f}, {-123.5f, 48.5f}};
+static constexpr MapPolyPoint ne_ring_31[] = {{-56.1f, 50.7f}, {-56.8f, 49.8f}, {-53.1f, 48.7f}, {-53.1f, 46.7f}, {-54.2f, 47.8f}, {-55.4f, 46.9f}, {-59.3f, 47.6f}, {-57.4f, 50.7f}, {-55.6f, 51.3f}, {-56.1f, 50.7f}};
+static constexpr MapPolyPoint ne_ring_32[] = {{-132.7f, 54.0f}, {-131.7f, 54.1f}, {-131.2f, 52.2f}, {-133.2f, 54.2f}, {-132.7f, 54.0f}};
+static constexpr MapPolyPoint ne_ring_33[] = {{143.6f, 50.7f}, {144.7f, 49.0f}, {143.2f, 49.3f}, {143.5f, 46.1f}, {142.1f, 46.0f}, {141.6f, 51.9f}, {142.7f, 54.4f}, {143.2f, 51.8f}, {143.6f, 50.7f}};
+static constexpr MapPolyPoint ne_ring_34[] = {{-6.8f, 52.3f}, {-10.0f, 51.8f}, {-9.7f, 53.9f}, {-6.7f, 55.2f}, {-6.0f, 53.2f}, {-6.8f, 52.3f}};
+static constexpr MapPolyPoint ne_ring_35[] = {{-153.0f, 57.1f}, {-154.7f, 57.5f}, {-152.1f, 57.6f}, {-153.0f, 57.1f}};
+static constexpr MapPolyPoint ne_ring_36[] = {{-3.0f, 58.6f}, {-4.1f, 57.6f}, {-2.0f, 57.7f}, {-3.1f, 56.0f}, {1.7f, 52.7f}, {1.4f, 51.3f}, {-5.2f, 50.0f}, {-3.4f, 51.4f}, {-5.3f, 52.0f}, {-4.2f, 52.3f}, {-4.6f, 53.5f}, {-2.9f, 54.0f}, {-5.6f, 55.3f}, {-6.1f, 56.8f}, {-4.2f, 58.6f}, {-3.0f, 58.6f}};
+static constexpr MapPolyPoint ne_ring_37[] = {{-85.2f, 65.7f}, {-80.1f, 63.7f}, {-87.2f, 63.5f}, {-85.9f, 65.7f}, {-85.2f, 65.7f}};
+static constexpr MapPolyPoint ne_ring_38[] = {{-14.5f, 66.5f}, {-13.6f, 65.1f}, {-18.7f, 63.5f}, {-22.8f, 64.0f}, {-21.8f, 64.4f}, {-24.0f, 64.9f}, {-22.2f, 65.4f}, {-24.3f, 65.6f}, {-16.2f, 66.5f}, {-14.5f, 66.5f}};
+static constexpr MapPolyPoint ne_ring_39[] = {{-75.9f, 67.1f}, {-77.2f, 67.6f}, {-75.9f, 68.3f}, {-75.2f, 67.4f}, {-75.9f, 67.1f}};
+static constexpr MapPolyPoint ne_ring_40[] = {{-175.0f, 66.6f}, {-169.9f, 66.0f}, {-173.0f, 64.3f}, {-178.7f, 66.1f}, {-180.0f, 65.0f}, {-180.0f, 69.0f}, {-174.9f, 67.2f}, {-175.0f, 66.6f}};
+static constexpr MapPolyPoint ne_ring_41[] = {{-95.6f, 69.1f}, {-99.8f, 69.4f}, {-96.3f, 69.5f}, {-95.6f, 69.1f}};
+static constexpr MapPolyPoint ne_ring_42[] = {{-90.5f, 69.5f}, {-90.6f, 68.5f}, {-89.2f, 69.3f}, {-87.4f, 67.2f}, {-85.5f, 69.9f}, {-82.6f, 69.7f}, {-81.3f, 69.2f}, {-81.3f, 67.6f}, {-85.8f, 66.6f}, {-93.2f, 62.0f}, {-94.7f, 58.9f}, {-93.2f, 58.8f}, {-92.3f, 57.1f}, {-82.3f, 55.1f}, {-82.1f, 53.3f}, {-79.9f, 51.2f}, {-78.6f, 52.6f}, {-79.8f, 54.7f}, {-76.5f, 56.5f}, {-78.5f, 58.8f}, {-77.3f, 59.9f}, {-78.1f, 62.3f}, {-73.8f, 62.4f}, {-69.6f, 61.1f}, {-69.3f, 59.0f}, {-67.6f, 58.2f}, {-64.6f, 60.3f}, {-61.8f, 56.3f}, {-57.3f, 54.6f}, {-55.7f, 52.1f}, {-60.0f, 50.2f}, {-66.4f, 50.2f}, {-71.1f, 46.8f}, {-65.1f, 49.2f}, {-64.2f, 48.7f}, {-65.1f, 48.1f}, {-64.5f, 46.2f}, {-61.5f, 45.9f}, {-60.5f, 47.0f}, {-59.8f, 45.9f}, {-65.4f, 43.5f}, {-66.2f, 44.5f}, {-64.4f, 45.3f}, {-70.1f, 43.7f}, {-70.8f, 42.3f}, {-70.0f, 41.6f}, {-74.0f, 40.8f}, {-75.9f, 37.2f}, {-76.3f, 39.2f}, {-77.0f, 38.2f}, {-75.7f, 35.6f}, {-81.3f, 31.4f}, {-80.4f, 25.2f}, {-84.1f, 30.1f}, {-89.2f, 30.3f}, {-90.2f, 29.1f}, {-93.2f, 29.8f}, {-96.6f, 28.3f}, {-97.9f, 22.4f}, {-96.3f, 19.3f}, {-94.4f, 18.1f}, {-91.4f, 18.9f}, {-89.6f, 21.3f}, {-86.8f, 21.3f}, {-88.9f, 15.9f}, {-83.1f, 15.0f}, {-83.9f, 11.4f}, {-82.2f, 9.0f}, {-79.0f, 9.6f}, {-76.8f, 8.6f}, {-74.9f, 11.1f}, {-71.8f, 12.4f}, {-71.7f, 9.1f}, {-69.9f, 12.2f}, {-68.2f, 10.6f}, {-61.9f, 10.7f}, {-62.4f, 9.9f}, {-58.5f, 6.8f}, {-51.3f, 4.2f}, {-50.0f, 1.7f}, {-50.4f, -0.1f}, {-44.9f, -1.6f}, {-44.6f, -2.7f}, {-40.0f, -2.9f}, {-35.6f, -5.1f}, {-34.7f, -7.3f}, {-39.0f, -13.8f}, {-40.9f, -21.9f}, {-47.6f, -24.9f}, {-48.9f, -28.7f}, {-53.8f, -34.4f}, {-56.2f, -34.9f}, {-58.4f, -33.9f}, {-56.8f, -36.9f}, {-57.7f, -38.2f}, {-62.3f, -38.8f}, {-62.1f, -40.7f}, {-65.1f, -41.1f}, {-63.5f, -42.6f}, {-67.6f, -46.3f}, {-65.6f, -47.2f}, {-66.0f, -48.1f}, {-69.1f, -50.7f}, {-68.2f, -52.3f}, {-71.4f, -53.9f}, {-74.9f, -52.3f}, {-75.6f, -48.7f}, {-74.1f, -46.9f}, {-75.6f, -46.6f}, {-74.4f, -44.1f}, {-73.2f, -44.5f}, {-72.7f, -42.4f}, {-74.3f, -43.2f}, {-73.6f, -37.2f}, {-71.4f, -32.4f}, {-70.2f, -19.8f}, {-70.4f, -18.3f}, {-76.0f, -14.6f}, {-81.2f, -6.1f}, {-79.8f, -2.7f}, {-80.9f, -1.1f}, {-77.1f, 3.8f}, {-78.2f, 8.3f}, {-79.6f, 8.9f}, {-80.9f, 7.2f}, {-85.7f, 9.9f}, {-87.5f, 13.3f}, {-103.5f, 18.3f}, {-105.5f, 19.9f}, {-106.0f, 22.8f}, {-111.8f, 28.5f}, {-113.1f, 31.2f}, {-114.8f, 31.8f}, {-114.7f, 30.2f}, {-109.4f, 23.2f}, {-112.2f, 24.7f}, {-112.3f, 26.0f}, {-115.1f, 27.7f}, {-114.2f, 28.6f}, {-117.3f, 33.0f}, {-120.6f, 34.6f}, {-124.4f, 40.3f}, {-124.7f, 48.2f}, {-122.6f, 47.1f}, {-122.8f, 49.0f}, {-127.4f, 50.8f}, {-134.1f, 58.1f}, {-147.1f, 60.9f}, {-151.7f, 59.2f}, {-150.6f, 61.3f}, {-158.4f, 56.0f}, {-164.8f, 54.4f}, {-158.7f, 57.0f}, {-157.0f, 58.9f}, {-162.0f, 58.7f}, {-161.9f, 59.6f}, {-166.1f, 61.5f}, {-164.6f, 63.1f}, {-160.8f, 63.8f}, {-160.8f, 64.8f}, {-165.0f, 64.4f}, {-168.1f, 65.7f}, {-161.7f, 66.1f}, {-166.8f, 68.4f}, {-156.6f, 71.4f}, {-136.5f, 68.9f}, {-124.4f, 70.2f}, {-124.3f, 69.4f}, {-121.5f, 69.8f}, {-108.9f, 67.4f}, {-108.2f, 68.7f}, {-106.2f, 68.8f}, {-101.5f, 67.6f}, {-97.7f, 68.6f}, {-96.1f, 67.3f}, {-94.2f, 69.1f}, {-96.5f, 70.1f}, {-95.2f, 71.9f}, {-91.5f, 70.2f}, {-92.4f, 69.7f}, {-90.5f, 69.5f}};
+static constexpr MapPolyPoint ne_ring_43[] = {{-114.2f, 73.1f}, {-109.9f, 73.0f}, {-108.2f, 71.7f}, {-108.4f, 73.1f}, {-106.5f, 73.1f}, {-101.1f, 69.6f}, {-113.3f, 68.5f}, {-117.3f, 70.0f}, {-112.4f, 70.4f}, {-117.9f, 70.5f}, {-116.1f, 71.3f}, {-119.4f, 71.6f}, {-115.2f, 73.3f}, {-114.2f, 73.1f}};
+static constexpr MapPolyPoint ne_ring_44[] = {{-76.3f, 73.1f}, {-80.9f, 73.3f}, {-78.1f, 73.7f}, {-76.3f, 73.1f}};
+static constexpr MapPolyPoint ne_ring_45[] = {{-86.6f, 73.2f}, {-85.8f, 72.5f}, {-82.3f, 73.8f}, {-80.7f, 72.1f}, {-77.8f, 72.7f}, {-72.2f, 71.6f}, {-67.0f, 69.2f}, {-68.8f, 68.7f}, {-61.9f, 66.9f}, {-63.9f, 65.0f}, {-68.0f, 66.3f}, {-64.7f, 63.4f}, {-68.8f, 63.7f}, {-66.2f, 61.9f}, {-74.8f, 64.7f}, {-77.7f, 64.2f}, {-78.6f, 64.6f}, {-77.9f, 65.3f}, {-74.0f, 65.5f}, {-72.9f, 67.7f}, {-79.0f, 70.2f}, {-89.9f, 71.2f}, {-89.4f, 73.1f}, {-85.8f, 73.8f}, {-86.6f, 73.2f}};
+static constexpr MapPolyPoint ne_ring_46[] = {{-100.4f, 73.8f}, {-97.4f, 73.8f}, {-98.1f, 73.0f}, {-96.5f, 72.6f}, {-96.7f, 71.7f}, {-102.5f, 72.5f}, {-100.4f, 72.7f}, {-101.5f, 73.4f}, {-100.4f, 73.8f}};
+static constexpr MapPolyPoint ne_ring_47[] = {{143.6f, 73.2f}, {139.9f, 73.4f}, {143.5f, 73.5f}, {143.6f, 73.2f}};
+static constexpr MapPolyPoint ne_ring_48[] = {{-93.2f, 72.8f}, {-95.4f, 72.1f}, {-96.0f, 73.4f}, {-90.5f, 73.9f}, {-92.0f, 73.0f}, {-93.2f, 72.8f}};
+static constexpr MapPolyPoint ne_ring_49[] = {{-120.5f, 71.4f}, {-125.9f, 71.9f}, {-123.9f, 73.7f}, {-124.9f, 74.3f}, {-115.5f, 73.5f}, {-120.5f, 71.8f}, {-120.5f, 71.4f}};
+static constexpr MapPolyPoint ne_ring_50[] = {{150.7f, 75.1f}, {146.1f, 75.2f}, {148.2f, 75.3f}, {150.7f, 75.1f}};
+static constexpr MapPolyPoint ne_ring_51[] = {{-93.6f, 75.0f}, {-96.8f, 74.9f}, {-94.0f, 75.3f}, {-93.6f, 75.0f}};
+static constexpr MapPolyPoint ne_ring_52[] = {{145.1f, 75.6f}, {139.0f, 74.6f}, {137.0f, 75.3f}, {141.5f, 76.1f}, {145.1f, 75.6f}};
+static constexpr MapPolyPoint ne_ring_53[] = {{-98.5f, 76.7f}, {-98.2f, 75.0f}, {-102.5f, 75.6f}, {-98.6f, 76.6f}, {-98.5f, 76.7f}};
+static constexpr MapPolyPoint ne_ring_54[] = {{-108.2f, 76.2f}, {-105.7f, 75.5f}, {-112.2f, 74.4f}, {-113.9f, 74.7f}, {-111.8f, 75.2f}, {-117.7f, 75.2f}, {-115.4f, 76.5f}, {-109.1f, 75.5f}, {-110.5f, 76.4f}, {-108.5f, 76.7f}, {-108.2f, 76.2f}};
+static constexpr MapPolyPoint ne_ring_55[] = {{57.5f, 70.7f}, {51.5f, 72.0f}, {55.6f, 75.1f}, {68.9f, 76.5f}, {58.5f, 74.3f}, {55.4f, 72.4f}, {55.6f, 71.5f}, {57.5f, 70.7f}};
+static constexpr MapPolyPoint ne_ring_56[] = {{-94.7f, 77.1f}, {-79.8f, 74.9f}, {-92.4f, 74.8f}, {-96.7f, 77.2f}, {-94.7f, 77.1f}};
+static constexpr MapPolyPoint ne_ring_57[] = {{-116.2f, 77.6f}, {-117.1f, 76.5f}, {-122.9f, 76.1f}, {-117.6f, 77.5f}, {-116.2f, 77.6f}};
+static constexpr MapPolyPoint ne_ring_58[] = {{107.0f, 77.0f}, {114.1f, 75.8f}, {109.4f, 74.2f}, {119.0f, 73.1f}, {127.0f, 73.6f}, {131.3f, 70.8f}, {132.3f, 71.8f}, {139.9f, 71.5f}, {139.1f, 72.4f}, {140.5f, 72.8f}, {159.0f, 70.9f}, {160.9f, 69.4f}, {167.8f, 69.6f}, {169.6f, 68.7f}, {170.8f, 69.0f}, {170.5f, 70.1f}, {175.7f, 69.9f}, {180.0f, 69.0f}, {180.0f, 65.0f}, {177.4f, 64.6f}, {179.2f, 62.3f}, {173.7f, 61.7f}, {170.3f, 59.9f}, {163.5f, 59.9f}, {162.0f, 58.2f}, {163.2f, 57.6f}, {163.1f, 56.2f}, {156.8f, 51.0f}, {155.9f, 56.8f}, {163.7f, 61.1f}, {164.5f, 62.6f}, {160.1f, 60.5f}, {159.3f, 61.8f}, {156.7f, 61.4f}, {154.2f, 59.8f}, {155.0f, 59.1f}, {142.2f, 59.0f}, {135.1f, 54.7f}, {139.9f, 54.2f}, {141.4f, 52.2f}, {140.1f, 48.4f}, {136.9f, 45.1f}, {133.5f, 42.8f}, {130.9f, 42.6f}, {127.5f, 39.8f}, {129.5f, 36.8f}, {129.1f, 35.1f}, {126.5f, 34.4f}, {126.1f, 36.7f}, {126.9f, 36.9f}, {124.7f, 38.1f}, {125.3f, 39.6f}, {121.1f, 38.9f}, {121.6f, 40.9f}, {118.0f, 39.2f}, {118.9f, 37.4f}, {122.4f, 37.5f}, {119.2f, 34.9f}, {121.9f, 31.7f}, {121.7f, 28.2f}, {115.9f, 22.8f}, {110.8f, 21.4f}, {110.4f, 20.3f}, {108.1f, 21.6f}, {105.9f, 19.8f}, {108.9f, 15.3f}, {109.2f, 11.7f}, {105.2f, 8.6f}, {105.1f, 9.9f}, {100.1f, 13.4f}, {99.2f, 9.2f}, {103.4f, 4.9f}, {104.2f, 1.3f}, {101.4f, 2.8f}, {100.1f, 6.5f}, {98.3f, 7.8f}, {98.8f, 11.4f}, {97.2f, 16.9f}, {94.2f, 16.0f}, {93.7f, 19.7f}, {91.4f, 22.8f}, {87.0f, 21.5f}, {80.3f, 15.9f}, {79.9f, 10.4f}, {77.5f, 8.0f}, {73.5f, 16.0f}, {72.6f, 21.4f}, {70.5f, 20.9f}, {66.4f, 25.4f}, {57.4f, 25.7f}, {57.0f, 27.0f}, {53.5f, 26.8f}, {50.1f, 30.1f}, {48.0f, 30.0f}, {50.8f, 24.8f}, {51.6f, 25.8f}, {51.8f, 24.0f}, {54.0f, 24.1f}, {56.4f, 26.4f}, {56.8f, 24.2f}, {59.8f, 22.3f}, {55.3f, 17.2f}, {43.5f, 12.6f}, {42.3f, 17.5f}, {34.6f, 28.1f}, {35.0f, 29.4f}, {33.9f, 27.6f}, {32.4f, 29.9f}, {36.9f, 22.0f}, {37.5f, 18.6f}, {43.1f, 12.7f}, {42.7f, 11.7f}, {44.6f, 10.4f}, {51.1f, 12.0f}, {51.0f, 10.6f}, {48.6f, 5.3f}, {39.2f, -4.7f}, {40.8f, -14.7f}, {34.8f, -19.8f}, {35.5f, -24.1f}, {32.6f, -25.7f}, {32.2f, -28.8f}, {25.8f, -33.9f}, {18.4f, -34.1f}, {18.2f, -31.7f}, {15.2f, -27.1f}, {14.3f, -22.1f}, {11.8f, -18.1f}, {13.7f, -10.7f}, {11.9f, -5.0f}, {8.8f, -1.1f}, {9.8f, 3.1f}, {8.5f, 4.8f}, {5.9f, 4.3f}, {4.3f, 6.3f}, {-2.0f, 4.7f}, {-9.0f, 4.8f}, {-16.7f, 12.4f}, {-17.6f, 14.7f}, {-16.1f, 18.1f}, {-17.0f, 21.9f}, {-14.4f, 26.3f}, {-9.6f, 29.9f}, {-9.3f, 32.6f}, {-5.9f, 35.8f}, {-2.2f, 35.2f}, {9.5f, 37.4f}, {11.1f, 36.9f}, {10.3f, 33.8f}, {19.1f, 30.3f}, {21.5f, 32.8f}, {28.9f, 30.9f}, {33.8f, 31.0f}, {36.2f, 36.7f}, {29.7f, 36.1f}, {27.6f, 36.7f}, {26.2f, 39.5f}, {33.5f, 42.0f}, {38.3f, 40.9f}, {41.7f, 42.0f}, {36.7f, 45.2f}, {39.1f, 47.3f}, {35.0f, 46.3f}, {36.3f, 45.1f}, {33.9f, 44.4f}, {32.5f, 45.3f}, {33.6f, 45.9f}, {30.7f, 46.6f}, {27.7f, 42.6f}, {28.8f, 41.1f}, {22.6f, 40.3f}, {24.0f, 37.7f}, {22.5f, 36.4f}, {19.4f, 40.3f}, {19.4f, 41.9f}, {13.1f, 45.7f}, {12.6f, 44.1f}, {18.5f, 40.2f}, {16.9f, 40.4f}, {16.1f, 38.0f}, {15.4f, 40.0f}, {8.9f, 44.4f}, {3.1f, 43.1f}, {-2.1f, 36.7f}, {-5.4f, 35.9f}, {-8.9f, 36.9f}, {-9.4f, 43.0f}, {-1.4f, 44.0f}, {-1.2f, 46.0f}, {-4.6f, 48.7f}, {-1.6f, 48.6f}, {-1.9f, 49.8f}, {1.3f, 50.1f}, {4.7f, 53.1f}, {8.1f, 53.5f}, {8.5f, 57.1f}, {10.6f, 57.7f}, {9.7f, 55.5f}, {10.9f, 54.0f}, {19.7f, 54.4f}, {21.3f, 55.2f}, {21.6f, 57.4f}, {24.1f, 57.0f}, {24.4f, 58.4f}, {23.3f, 59.2f}, {29.1f, 60.0f}, {22.9f, 59.8f}, {21.3f, 60.7f}, {21.5f, 63.2f}, {25.4f, 65.1f}, {22.2f, 65.7f}, {17.8f, 62.7f}, {17.1f, 61.3f}, {18.8f, 60.1f}, {16.8f, 58.7f}, {15.9f, 56.1f}, {12.9f, 55.4f}, {10.4f, 59.5f}, {8.4f, 58.3f}, {5.7f, 58.6f}, {5.0f, 62.0f}, {16.4f, 68.6f}, {24.5f, 71.0f}, {28.2f, 71.2f}, {41.1f, 67.5f}, {38.4f, 66.0f}, {33.2f, 66.6f}, {34.8f, 65.9f}, {34.9f, 64.4f}, {37.0f, 63.8f}, {37.2f, 65.1f}, {39.6f, 64.5f}, {42.1f, 66.5f}, {43.9f, 66.1f}, {43.5f, 68.6f}, {46.3f, 68.3f}, {46.3f, 66.7f}, {53.7f, 68.9f}, {59.9f, 68.3f}, {61.1f, 68.9f}, {60.6f, 69.9f}, {68.5f, 68.1f}, {69.2f, 68.6f}, {66.9f, 69.5f}, {66.7f, 71.0f}, {69.2f, 72.8f}, {72.6f, 72.8f}, {71.8f, 71.4f}, {73.7f, 68.4f}, {71.3f, 66.3f}, {72.4f, 66.2f}, {75.1f, 67.8f}, {73.1f, 71.4f}, {74.7f, 72.8f}, {75.3f, 71.3f}, {77.6f, 72.3f}, {81.5f, 71.8f}, {80.5f, 73.6f}, {106.1f, 77.4f}, {104.7f, 77.1f}, {107.0f, 77.0f}};
+static constexpr MapPolyPoint ne_ring_59[] = {{-110.2f, 77.7f}, {-113.5f, 77.7f}, {-109.9f, 78.0f}, {-110.2f, 77.7f}};
+static constexpr MapPolyPoint ne_ring_60[] = {{24.7f, 77.9f}, {20.7f, 77.7f}, {23.3f, 78.1f}, {24.7f, 77.9f}};
+static constexpr MapPolyPoint ne_ring_61[] = {{-95.8f, 78.1f}, {-98.6f, 78.9f}, {-95.6f, 78.4f}, {-95.8f, 78.1f}};
+static constexpr MapPolyPoint ne_ring_62[] = {{-100.1f, 78.3f}, {-105.2f, 78.4f}, {-104.2f, 78.7f}, {-105.5f, 79.3f}, {-100.8f, 78.8f}, {-100.1f, 78.3f}};
+static constexpr MapPolyPoint ne_ring_63[] = {{105.1f, 78.3f}, {99.4f, 77.9f}, {101.3f, 79.2f}, {105.4f, 78.7f}, {105.1f, 78.3f}};
+static constexpr MapPolyPoint ne_ring_64[] = {{18.3f, 79.7f}, {21.5f, 79.0f}, {15.9f, 76.8f}, {10.4f, 79.7f}, {17.0f, 80.1f}, {18.3f, 79.7f}};
+static constexpr MapPolyPoint ne_ring_65[] = {{25.4f, 80.4f}, {27.4f, 80.1f}, {23.0f, 79.4f}, {17.4f, 80.3f}, {22.9f, 80.7f}, {25.4f, 80.4f}};
+static constexpr MapPolyPoint ne_ring_66[] = {{51.1f, 80.5f}, {44.8f, 80.6f}, {51.5f, 80.7f}, {51.1f, 80.5f}};
+static constexpr MapPolyPoint ne_ring_67[] = {{99.9f, 78.9f}, {91.2f, 80.3f}, {95.9f, 81.3f}, {100.2f, 79.8f}, {99.9f, 78.9f}};
+static constexpr MapPolyPoint ne_ring_68[] = {{-87.0f, 79.7f}, {-85.8f, 79.3f}, {-92.9f, 78.3f}, {-94.0f, 78.8f}, {-93.1f, 79.4f}, {-96.7f, 80.2f}, {-92.4f, 81.3f}, {-87.8f, 80.3f}, {-87.0f, 79.7f}};
+static constexpr MapPolyPoint ne_ring_69[] = {{-68.5f, 83.1f}, {-61.9f, 82.4f}, {-76.9f, 79.3f}, {-75.4f, 78.5f}, {-80.6f, 76.2f}, {-89.5f, 76.5f}, {-87.8f, 77.2f}, {-88.3f, 77.9f}, {-85.0f, 77.5f}, {-88.0f, 78.4f}, {-85.1f, 79.3f}, {-86.9f, 80.3f}, {-81.8f, 80.5f}, {-87.6f, 80.5f}, {-91.6f, 81.9f}, {-70.7f, 83.2f}, {-68.5f, 83.1f}};
+static constexpr MapPolyPoint ne_ring_70[] = {{-27.1f, 83.5f}, {-20.8f, 82.7f}, {-31.9f, 82.2f}, {-12.2f, 81.3f}, {-20.0f, 80.2f}, {-17.7f, 80.1f}, {-19.7f, 78.8f}, {-18.5f, 77.0f}, {-21.7f, 76.6f}, {-19.8f, 76.1f}, {-19.6f, 75.2f}, {-20.7f, 75.2f}, {-19.4f, 74.3f}, {-23.6f, 73.3f}, {-22.3f, 72.2f}, {-24.8f, 72.3f}, {-21.8f, 70.7f}, {-25.5f, 71.4f}, {-26.4f, 70.2f}, {-22.3f, 70.1f}, {-39.8f, 65.5f}, {-42.8f, 62.7f}, {-43.4f, 60.1f}, {-48.3f, 60.9f}, {-51.6f, 63.6f}, {-54.0f, 67.2f}, {-50.9f, 69.9f}, {-54.7f, 69.6f}, {-54.4f, 70.8f}, {-51.4f, 70.6f}, {-55.8f, 71.7f}, {-54.7f, 72.6f}, {-58.6f, 75.5f}, {-68.5f, 76.1f}, {-71.4f, 77.0f}, {-66.8f, 77.4f}, {-73.3f, 78.0f}, {-65.7f, 79.4f}, {-68.0f, 80.1f}, {-62.7f, 81.8f}, {-44.5f, 81.7f}, {-46.8f, 82.6f}, {-35.1f, 83.6f}, {-27.1f, 83.5f}};
 static constexpr MapPolyline outlines[] = {
-    {north_america, sizeof(north_america) / sizeof(north_america[0])},
-    {south_america, sizeof(south_america) / sizeof(south_america[0])},
-    {europe, sizeof(europe) / sizeof(europe[0])},
-    {africa, sizeof(africa) / sizeof(africa[0])},
-    {asia, sizeof(asia) / sizeof(asia[0])},
-    {japan, sizeof(japan) / sizeof(japan[0])},
-    {uk, sizeof(uk) / sizeof(uk[0])},
-    {australia, sizeof(australia) / sizeof(australia[0])},
-    {greenland, sizeof(greenland) / sizeof(greenland[0])},
+    {ne_ring_0, sizeof(ne_ring_0) / sizeof(ne_ring_0[0])},
+    {ne_ring_1, sizeof(ne_ring_1) / sizeof(ne_ring_1[0])},
+    {ne_ring_2, sizeof(ne_ring_2) / sizeof(ne_ring_2[0])},
+    {ne_ring_3, sizeof(ne_ring_3) / sizeof(ne_ring_3[0])},
+    {ne_ring_4, sizeof(ne_ring_4) / sizeof(ne_ring_4[0])},
+    {ne_ring_5, sizeof(ne_ring_5) / sizeof(ne_ring_5[0])},
+    {ne_ring_6, sizeof(ne_ring_6) / sizeof(ne_ring_6[0])},
+    {ne_ring_7, sizeof(ne_ring_7) / sizeof(ne_ring_7[0])},
+    {ne_ring_8, sizeof(ne_ring_8) / sizeof(ne_ring_8[0])},
+    {ne_ring_9, sizeof(ne_ring_9) / sizeof(ne_ring_9[0])},
+    {ne_ring_10, sizeof(ne_ring_10) / sizeof(ne_ring_10[0])},
+    {ne_ring_11, sizeof(ne_ring_11) / sizeof(ne_ring_11[0])},
+    {ne_ring_12, sizeof(ne_ring_12) / sizeof(ne_ring_12[0])},
+    {ne_ring_13, sizeof(ne_ring_13) / sizeof(ne_ring_13[0])},
+    {ne_ring_14, sizeof(ne_ring_14) / sizeof(ne_ring_14[0])},
+    {ne_ring_15, sizeof(ne_ring_15) / sizeof(ne_ring_15[0])},
+    {ne_ring_16, sizeof(ne_ring_16) / sizeof(ne_ring_16[0])},
+    {ne_ring_17, sizeof(ne_ring_17) / sizeof(ne_ring_17[0])},
+    {ne_ring_18, sizeof(ne_ring_18) / sizeof(ne_ring_18[0])},
+    {ne_ring_19, sizeof(ne_ring_19) / sizeof(ne_ring_19[0])},
+    {ne_ring_20, sizeof(ne_ring_20) / sizeof(ne_ring_20[0])},
+    {ne_ring_21, sizeof(ne_ring_21) / sizeof(ne_ring_21[0])},
+    {ne_ring_22, sizeof(ne_ring_22) / sizeof(ne_ring_22[0])},
+    {ne_ring_23, sizeof(ne_ring_23) / sizeof(ne_ring_23[0])},
+    {ne_ring_24, sizeof(ne_ring_24) / sizeof(ne_ring_24[0])},
+    {ne_ring_25, sizeof(ne_ring_25) / sizeof(ne_ring_25[0])},
+    {ne_ring_26, sizeof(ne_ring_26) / sizeof(ne_ring_26[0])},
+    {ne_ring_27, sizeof(ne_ring_27) / sizeof(ne_ring_27[0])},
+    {ne_ring_28, sizeof(ne_ring_28) / sizeof(ne_ring_28[0])},
+    {ne_ring_29, sizeof(ne_ring_29) / sizeof(ne_ring_29[0])},
+    {ne_ring_30, sizeof(ne_ring_30) / sizeof(ne_ring_30[0])},
+    {ne_ring_31, sizeof(ne_ring_31) / sizeof(ne_ring_31[0])},
+    {ne_ring_32, sizeof(ne_ring_32) / sizeof(ne_ring_32[0])},
+    {ne_ring_33, sizeof(ne_ring_33) / sizeof(ne_ring_33[0])},
+    {ne_ring_34, sizeof(ne_ring_34) / sizeof(ne_ring_34[0])},
+    {ne_ring_35, sizeof(ne_ring_35) / sizeof(ne_ring_35[0])},
+    {ne_ring_36, sizeof(ne_ring_36) / sizeof(ne_ring_36[0])},
+    {ne_ring_37, sizeof(ne_ring_37) / sizeof(ne_ring_37[0])},
+    {ne_ring_38, sizeof(ne_ring_38) / sizeof(ne_ring_38[0])},
+    {ne_ring_39, sizeof(ne_ring_39) / sizeof(ne_ring_39[0])},
+    {ne_ring_40, sizeof(ne_ring_40) / sizeof(ne_ring_40[0])},
+    {ne_ring_41, sizeof(ne_ring_41) / sizeof(ne_ring_41[0])},
+    {ne_ring_42, sizeof(ne_ring_42) / sizeof(ne_ring_42[0])},
+    {ne_ring_43, sizeof(ne_ring_43) / sizeof(ne_ring_43[0])},
+    {ne_ring_44, sizeof(ne_ring_44) / sizeof(ne_ring_44[0])},
+    {ne_ring_45, sizeof(ne_ring_45) / sizeof(ne_ring_45[0])},
+    {ne_ring_46, sizeof(ne_ring_46) / sizeof(ne_ring_46[0])},
+    {ne_ring_47, sizeof(ne_ring_47) / sizeof(ne_ring_47[0])},
+    {ne_ring_48, sizeof(ne_ring_48) / sizeof(ne_ring_48[0])},
+    {ne_ring_49, sizeof(ne_ring_49) / sizeof(ne_ring_49[0])},
+    {ne_ring_50, sizeof(ne_ring_50) / sizeof(ne_ring_50[0])},
+    {ne_ring_51, sizeof(ne_ring_51) / sizeof(ne_ring_51[0])},
+    {ne_ring_52, sizeof(ne_ring_52) / sizeof(ne_ring_52[0])},
+    {ne_ring_53, sizeof(ne_ring_53) / sizeof(ne_ring_53[0])},
+    {ne_ring_54, sizeof(ne_ring_54) / sizeof(ne_ring_54[0])},
+    {ne_ring_55, sizeof(ne_ring_55) / sizeof(ne_ring_55[0])},
+    {ne_ring_56, sizeof(ne_ring_56) / sizeof(ne_ring_56[0])},
+    {ne_ring_57, sizeof(ne_ring_57) / sizeof(ne_ring_57[0])},
+    {ne_ring_58, sizeof(ne_ring_58) / sizeof(ne_ring_58[0])},
+    {ne_ring_59, sizeof(ne_ring_59) / sizeof(ne_ring_59[0])},
+    {ne_ring_60, sizeof(ne_ring_60) / sizeof(ne_ring_60[0])},
+    {ne_ring_61, sizeof(ne_ring_61) / sizeof(ne_ring_61[0])},
+    {ne_ring_62, sizeof(ne_ring_62) / sizeof(ne_ring_62[0])},
+    {ne_ring_63, sizeof(ne_ring_63) / sizeof(ne_ring_63[0])},
+    {ne_ring_64, sizeof(ne_ring_64) / sizeof(ne_ring_64[0])},
+    {ne_ring_65, sizeof(ne_ring_65) / sizeof(ne_ring_65[0])},
+    {ne_ring_66, sizeof(ne_ring_66) / sizeof(ne_ring_66[0])},
+    {ne_ring_67, sizeof(ne_ring_67) / sizeof(ne_ring_67[0])},
+    {ne_ring_68, sizeof(ne_ring_68) / sizeof(ne_ring_68[0])},
+    {ne_ring_69, sizeof(ne_ring_69) / sizeof(ne_ring_69[0])},
+    {ne_ring_70, sizeof(ne_ring_70) / sizeof(ne_ring_70[0])},
 };
 } // namespace
 const MapPolyline* tactical_map_world_outlines(size_t& out_count) {
