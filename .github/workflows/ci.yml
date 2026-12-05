@@ -63,6 +63,8 @@ jobs:
           /tmp/test_acv_config
           clang++ $FLAGS -DACV_FPS_UNIT_TEST port/tests/test_acv_fps.cpp port/acv_fps.cpp -o /tmp/test_acv_fps
           /tmp/test_acv_fps
+          clang++ $FLAGS -DACV_MO_SYNC_UNIT_TEST port/tests/test_acv_mo_sync.cpp port/acv_mo_sync.cpp -o /tmp/test_acv_mo_sync
+          /tmp/test_acv_mo_sync
           clang++ $FLAGS -DACV_INPUT_UNIT_TEST port/tests/test_acv_input.cpp port/acv_input.cpp -o /tmp/test_acv_input
           /tmp/test_acv_input
           clang++ $FLAGS -DACV_UI_MOUSE_UNIT_TEST port/tests/test_acv_ui_mouse.cpp port/acv_ui_mouse.cpp -o /tmp/test_acv_ui_mouse
@@ -81,7 +83,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py
 
-      - name: Verify ps3recomp patch series (0001..0050) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0052) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -119,6 +121,8 @@ jobs:
           Run-Checked .\test_acv_config.exe @()
           Run-Checked cl ($flags + @("/DACV_FPS_UNIT_TEST", "port/tests/test_acv_fps.cpp", "port/acv_fps.cpp", "/Fe:test_acv_fps.exe"))
           Run-Checked .\test_acv_fps.exe @()
+          Run-Checked cl ($flags + @("/DACV_MO_SYNC_UNIT_TEST", "port/tests/test_acv_mo_sync.cpp", "port/acv_mo_sync.cpp", "/Fe:test_acv_mo_sync.exe"))
+          Run-Checked .\test_acv_mo_sync.exe @()
           Run-Checked cl ($flags + @("/DACV_INPUT_UNIT_TEST", "port/tests/test_acv_input.cpp", "port/acv_input.cpp", "/Fe:test_acv_input.exe"))
           Run-Checked .\test_acv_input.exe @()
           Run-Checked cl ($flags + @("/DACV_UI_MOUSE_UNIT_TEST", "port/tests/test_acv_ui_mouse.cpp", "port/acv_ui_mouse.cpp", "/Fe:test_acv_ui_mouse.exe"))

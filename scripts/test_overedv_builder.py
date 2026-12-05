@@ -3,10 +3,13 @@
 detection, env file quoting, constructor stripping, and scan edge cases)."""
 import hashlib
 import json
+import os
 import struct
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -776,6 +779,137 @@ class TestOveredvBuilder(unittest.TestCase):
                         em,
                         label_prefix="Test Win LLVM",
                     )
+
+    def test_extract_fmod_msmp3_and_spu_schema_upgrade(self) -> None:
+        em = ob.Emitter(json_mode=False)
+
+        def _make_spu_elf(payload0: bytes, payload1: bytes, *, v0: int = 0x80, v1: int = 0x10000,
+                          memsz1: int = 0x3E0, entry: int = 0x74A0, machine: int = 23,
+                          ei_class: int = 1, ei_data: int = 2) -> bytes:
+            ehdr_sz = 52
+            phoff = ehdr_sz
+            phent = 32
+            phnum = 2
+            off0 = 0x100
+            off1 = off0 + ((len(payload0) + 0x7F) & ~0x7F)
+            buf = bytearray(off1 + len(payload1) + 0x400)
+            buf[0:4] = b"\x7fELF"
+            buf[4] = ei_class
+            buf[5] = ei_data
+            buf[6] = 1
+            struct.pack_into(">HHIIIIIHHHHHH", buf, 16,
+                             2, machine, 1, entry, phoff, 0, 0, ehdr_sz, phent, phnum, 0, 0, 0)
+            struct.pack_into(">IIIIIIII", buf, phoff,
+                             1, off0, v0, v0, len(payload0), len(payload0), 5, 0x80)
+            struct.pack_into(">IIIIIIII", buf, phoff + phent,
+                             1, off1, v1, v1, len(payload1), memsz1, 6, 0x80)
+            buf[off0 : off0 + len(payload0)] = payload0
+            buf[off1 : off1 + len(payload1)] = payload1
+            return bytes(buf)
+
+        # 1. Exact reference path (matches spu_table.json fnv & sha256)
+        raw0 = bytes((i * 17 + 3) & 0xFF for i in range(0xFF10))
+        raw1 = bytes((i * 29 + 7) & 0xFF for i in range(0x10))
+        pic_exact = _make_spu_elf(raw0, raw1)
+        exact_slice = pic_exact[0x100 : 0x100 + 66432]
+        table = {
+            "jobs": {
+                "fmod_msmp3": {
+                    "base": "0x19AF0",
+                    "entry": "0x20F10",
+                    "code_end": "0x248B0",
+                    "overlay_sig": True,
+                    "size": 66432,
+                    "fnv": f"0x{ob._spu_fnv1a64(exact_slice):016X}",
+                    "sha256": hashlib.sha256(exact_slice).hexdigest(),
+                }
+            }
+        }
+        res_exact = ob.extract_fmod_msmp3_from_flash(pic_exact, table, em)
+        self.assertIsNotNone(res_exact)
+        out_b, meta, is_exact = res_exact
+        self.assertTrue(is_exact)
+        self.assertEqual(out_b, exact_slice)
+        self.assertEqual(meta["base"], "0x19AF0")
+        self.assertEqual(meta["entry"], "0x20F10")
+        self.assertEqual(meta["code_end"], "0x248B0")
+        self.assertTrue(meta["overlay_sig"])
+
+        # 2. Modified firmware fallback (PT_LOAD assembly, entry rebased, no hardcoded code_end)
+        mod0 = bytes((i * 13 + 5) & 0xFF for i in range(0x4000))
+        mod1 = b"\xDE\xAD\xBE\xEF" * 4
+        pic_mod = _make_spu_elf(mod0, mod1, v0=0x100, v1=0x4200, memsz1=0x120, entry=0x1104)
+        res_mod = ob.extract_fmod_msmp3_from_flash(pic_mod, table, em)
+        self.assertIsNotNone(res_mod)
+        out_m, meta_m, is_exact_m = res_mod
+        self.assertFalse(is_exact_m)
+        self.assertEqual(len(out_m) % 128, 0)
+        self.assertEqual(out_m[:len(mod0)], mod0)
+        self.assertEqual(out_m[0x4200 - 0x100 : 0x4200 - 0x100 + len(mod1)], mod1)
+        self.assertEqual(meta_m["entry"], f"0x{0x19AF0 + (0x1104 - 0x100):X}")
+        self.assertNotIn("code_end", meta_m)
+        self.assertTrue(meta_m["overlay_sig"])
+
+        # 3. Invalid / non-SPU / truncated / hole / BSS / non-exec entry inputs safely return None
+        self.assertIsNone(ob.extract_fmod_msmp3_from_flash(b"not an elf", table, em))
+        self.assertIsNone(ob.extract_fmod_msmp3_from_flash(_make_spu_elf(mod0, mod1, machine=21), table, em))
+        self.assertIsNone(ob.extract_fmod_msmp3_from_flash(_make_spu_elf(mod0, mod1, ei_data=1), table, em))
+        self.assertIsNone(ob.extract_fmod_msmp3_from_flash(pic_mod[:40], table, em))
+        # Entry inside hole between PT_LOAD segments (0x4100..0x41FF)
+        self.assertIsNone(ob.extract_fmod_msmp3_from_flash(
+            _make_spu_elf(mod0, mod1, v0=0x100, v1=0x4200, memsz1=0x120, entry=0x4180), table, em))
+        # Entry inside RW- data/BSS segment (non-executable)
+        self.assertIsNone(ob.extract_fmod_msmp3_from_flash(
+            _make_spu_elf(mod0, mod1, v0=0x100, v1=0x4200, memsz1=0x120, entry=0x4240), table, em))
+
+        # 4. spu_schema upgrade detection + flashMP3.pic discovery + content-based fingerprint
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            mod_name = "overedv_game.dll" if os.name == "nt" else "overedv_game.so"
+            (data_dir / mod_name).write_bytes(b"fake-mod")
+            dev_ext = root / "dev_flash" / "sys" / "external"
+            dev_ext.mkdir(parents=True)
+            (dev_ext / "flashMP3.pic").write_bytes(pic_mod)
+
+            # Old v0.1.4-alpha manifest (no spu_schema) -> must report already_built=False
+            (data_dir / "build_manifest.json").write_text(
+                json.dumps({"version": ob.OVEREDV_MANIFEST_VERSION, "abi": ob.OVEREDV_SPLIT_ABI}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(ob, "find_rpcs3_dirs", return_value=[]):
+                info_old = ob.scan_environment(data_dir, ROOT, firmware_dir=str(root / "dev_flash"))
+            self.assertFalse(info_old["already_built"])
+            self.assertEqual(info_old["firmware"]["flash_mp3_pic"], str((dev_ext / "flashMP3.pic").resolve()))
+
+            # Updated manifest with current spu_schema -> already_built=True
+            (data_dir / "build_manifest.json").write_text(
+                json.dumps({
+                    "version": ob.OVEREDV_MANIFEST_VERSION,
+                    "abi": ob.OVEREDV_SPLIT_ABI,
+                    "spu_schema": ob.OVEREDV_SPU_SCHEMA,
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(ob, "find_rpcs3_dirs", return_value=[]):
+                info_new = ob.scan_environment(data_dir, ROOT, firmware_dir=str(root / "dev_flash"))
+            self.assertTrue(info_new["already_built"])
+
+            # Content-based toolkit fingerprint must survive mtime changes (AppImage rebuilds)
+            fake_src = root / "src"
+            fake_sdk = root / "sdk"
+            (fake_src / "port").mkdir(parents=True)
+            (fake_sdk / "include").mkdir(parents=True)
+            hdr = fake_sdk / "include" / "demo.h"
+            hdr.write_text("/* v1 */\n", encoding="utf-8")
+            fp1 = ob.compute_toolkit_fingerprint(fake_src, fake_sdk, mode="compile")
+            os.utime(hdr, (time.time() + 120, time.time() + 120))
+            fp2 = ob.compute_toolkit_fingerprint(fake_src, fake_sdk, mode="compile")
+            self.assertEqual(fp1, fp2)
+            hdr.write_text("/* v2 */\n", encoding="utf-8")
+            fp3 = ob.compute_toolkit_fingerprint(fake_src, fake_sdk, mode="compile")
+            self.assertNotEqual(fp1, fp3)
 
 
 if __name__ == "__main__":

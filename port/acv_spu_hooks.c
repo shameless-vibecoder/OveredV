@@ -86,6 +86,7 @@ extern volatile int g_spu_goto_slow;
 extern volatile int g_yz_lockstep_on;
 extern void* volatile g_pm_flow_ctx;
 
+u128 spu_rdch(spu_context* ctx, uint32_t channel);
 void spu_wrch_word(spu_context* ctx, uint32_t channel, uint32_t value);
 void spu_wrch_xfer_wait(spu_context* ctx, uint32_t cmd, uint32_t mode);
 int  spu_llar_noop_commit(spu_context* ctx, uint32_t lsa, uint32_t ea);
@@ -1201,5 +1202,270 @@ int acv_hook_ring_fetch(spu_context* ctx)
     if (!took) return 0;
     if (lmode) return acv_ring_loop(ctx, &f, &pend, lmode);
     acv_ring_fetch_regs(ctx, &f);
+    return 1;
+}
+
+/* ============================================================================
+ * FMOD Ex PS3 SPU mixer hooks (spu_0003_at_01AA1200.elf, image 4)
+ *
+ * Wired via spu_lifter.py --regions:
+ *   --native-block 0xF97C-0xF994=acv_hook_fmod_throttle
+ *   --native-block 0x5160-0x51E8=acv_hook_fmod_mix8
+ *
+ * Live knobs:
+ *   ACV_NATIVE_FMOD_THROTTLE=0|1 (default 1) skip 17,500x SPU_RdDec bus-yield spin
+ *   ACV_NATIVE_FMOD_MIX8=0|1     (default 1) SIMD 8-ch output float mix matrix
+ * ============================================================================ */
+
+static inline int acv_fmod_throttle_enabled(void)
+{
+    static int s_en = -1;
+    PS3_KNOB(s_en, getenv("ACV_NATIVE_FMOD_THROTTLE") ? atoi(getenv("ACV_NATIVE_FMOD_THROTTLE")) : 1);
+    return s_en != 0;
+}
+
+static inline int acv_fmod_mix8_enabled(void)
+{
+    static int s_en = -1;
+    PS3_KNOB(s_en, getenv("ACV_NATIVE_FMOD_MIX8") ? atoi(getenv("ACV_NATIVE_FMOD_MIX8")) : 1);
+    return s_en != 0;
+}
+
+/* 0xF97C..0xF994: PS3 EIB memory-bus throttle busy-wait loop.
+ * On PS3, FMOD accumulates elapsed mix ms in LS[0x145B0] via SPU_RdDec and,
+ * when > 1.0 ms, spins 17,500 iterations of `rdch $r2, SPU_RdDec` (~30 us on
+ * Cell SPU) before zeroing LS[0x145B0]. On host CPUs each SPU_RdDec calls
+ * clock_gettime(), turning the loop into a ~1.5-2 ms self-inflicted stall
+ * that triggers recursively during heavy combat and drops 5.33 ms audio blocks. */
+int acv_hook_fmod_throttle(spu_context* ctx)
+{
+    if (!acv_fmod_throttle_enabled() ||
+        g_spu_goto_slow || g_yz_lockstep_on || g_pm_flow_ctx)
+        return 0;
+    const uint32_t cur = ctx->gpr[3]._u32[0];
+    const uint32_t lim = ctx->gpr[4]._u32[0];
+    if (cur >= lim || lim != 17500u)
+        return 0;
+
+    ctx->gpr[3]  = ctx->gpr[4];
+    ctx->gpr[2]  = spu_rdch(ctx, SPU_RdDec);
+    ctx->gpr[49] = spu_ceq(ctx->gpr[3], ctx->gpr[4]);
+    ctx->gpr[50] = spu_zero();
+    spu_ls_write128(ctx, 0x145B0u, ctx->gpr[50]);
+    return 1;
+}
+
+/* 0x5160..0x51E8: FMOD 8-channel output float mix-matrix accumulate:
+ *   for s in 0..r86-1:
+ *     for j in 0..7:
+ *       out[s*8 + j] += sum_{k=0..7} in[s*in_stride + k] * mat[j*16 + k]
+ * Jumps directly to 0x51E8 (`br 0x5298`, function epilogue). */
+int acv_hook_fmod_mix8(spu_context* ctx)
+{
+    if (!acv_fmod_mix8_enabled() ||
+        g_spu_goto_slow || g_yz_lockstep_on || g_pm_flow_ctx)
+        return 0;
+
+    if (ctx->gpr[11]._u32[0] != 0u || ctx->gpr[17]._u32[0] != 0u)
+        return 0;
+
+    const uint32_t out_base = ctx->gpr[10]._u32[0];
+    if (ctx->gpr[82]._u32[0] != out_base)
+        return 0;
+
+    const uint32_t num_samples = ctx->gpr[86]._u32[0];
+    if (num_samples == 0u || num_samples > 4096u)
+        return 0;
+
+    const uint32_t in_base   = ctx->gpr[84]._u32[0];
+    const uint32_t in_stride = ctx->gpr[7]._u32[0];
+    const uint32_t mat_base  = ctx->gpr[1]._u32[0] + 64u;
+
+    /* Require 4-byte alignment and strictly in-bounds LS ranges (no wrap). */
+    if (((out_base | in_base | in_stride | mat_base) & 3u) != 0u)
+        return 0;
+    const uint64_t out_end = (uint64_t)out_base + (uint64_t)num_samples * 32ull;
+    const uint64_t in_end  = (uint64_t)in_base + (uint64_t)(num_samples - 1u) * (uint64_t)in_stride + 32ull;
+    const uint64_t mat_end = (uint64_t)mat_base + 512ull;
+    if (out_end > 0x40000ull || in_end > 0x40000ull || mat_end > 0x40000ull)
+        return 0;
+
+    /* Reject overlapping output buffer so transposed SIMD matches sequential order. */
+    if ((out_end > (uint64_t)in_base && in_end > (uint64_t)out_base) ||
+        (out_end > (uint64_t)mat_base && mat_end > (uint64_t)out_base))
+        return 0;
+
+    uint8_t* const ls = ctx->ls;
+
+    /* Safe exponent ceiling (exp < 177 -> |v| < 2^50 ~= 1.12e15): guarantees
+     * |out + sum(in[k]*mat[j][k])| < 2^104 << FLT_MAX, so neither IEEE NaN/Inf,
+     * nor SPU extended-exponent (0xFF) values, nor arithmetic overflow can occur.
+     * Any exceptional value falls back atomically to lifted SPU code BEFORE
+     * mutating a single byte of LS. */
+    const uint32_t max_safe_exp = 0x58800000u;
+
+    /* Load and transpose 8x8 mix matrix: mt[k][j] = mat[j][k] (64-byte row stride). */
+    float mt[8][8];
+    for (int j = 0; j < 8; j++) {
+        const uint8_t* row = ls + mat_base + (uint32_t)j * 64u;
+        for (int k = 0; k < 8; k++) {
+            uint32_t bits;
+            memcpy(&bits, row + (uint32_t)k * 4u, 4);
+            bits = SPU_BSWAP32(bits);
+            const uint32_t exp = bits & 0x7F800000u;
+            if (exp >= max_safe_exp)
+                return 0;
+            /* Flush subnormals and -0.0f to +0.0f to match SPU DAZ. */
+            if (exp == 0u)
+                bits = 0u;
+            float v;
+            memcpy(&v, &bits, 4);
+            mt[k][j] = v;
+        }
+    }
+
+#if defined(__SSE4_1__)
+    const __m128i bswap_mask = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+    const __m128i exp_mask = _mm_set1_epi32(0x7F800000);
+    const __m128i exp_lim  = _mm_set1_epi32(0x58000000); /* > 0x58000000 <=> >= 0x58800000 */
+    const __m128i zero_i   = _mm_setzero_si128();
+
+    /* Atomic pre-scan of all input and existing output samples before writing LS. */
+    {
+        __m128i bad = zero_i;
+        uint32_t ip = in_base;
+        uint32_t op = out_base;
+        for (uint32_t s = 0; s < num_samples; s++) {
+            __m128i i0 = _mm_and_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + ip)), bswap_mask), exp_mask);
+            __m128i i1 = _mm_and_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + ip + 16u)), bswap_mask), exp_mask);
+            __m128i o0 = _mm_and_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + op)), bswap_mask), exp_mask);
+            __m128i o1 = _mm_and_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + op + 16u)), bswap_mask), exp_mask);
+            bad = _mm_or_si128(bad, _mm_cmpgt_epi32(i0, exp_lim));
+            bad = _mm_or_si128(bad, _mm_cmpgt_epi32(i1, exp_lim));
+            bad = _mm_or_si128(bad, _mm_cmpgt_epi32(o0, exp_lim));
+            bad = _mm_or_si128(bad, _mm_cmpgt_epi32(o1, exp_lim));
+            ip += in_stride;
+            op += 32u;
+        }
+        if (_mm_movemask_epi8(bad) != 0)
+            return 0;
+    }
+
+    __m128 mlo[8], mhi[8];
+    for (int k = 0; k < 8; k++) {
+        mlo[k] = _mm_loadu_ps(&mt[k][0]);
+        mhi[k] = _mm_loadu_ps(&mt[k][4]);
+    }
+
+    uint32_t ip = in_base;
+    uint32_t op = out_base;
+    for (uint32_t s = 0; s < num_samples; s++) {
+        __m128i in0i = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + ip)), bswap_mask);
+        __m128i in1i = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + ip + 16u)), bswap_mask);
+        in0i = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(in0i, exp_mask), zero_i), in0i);
+        in1i = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(in1i, exp_mask), zero_i), in1i);
+        __m128 in0 = _mm_castsi128_ps(in0i);
+        __m128 in1 = _mm_castsi128_ps(in1i);
+
+        __m128 k0 = _mm_shuffle_ps(in0, in0, _MM_SHUFFLE(0, 0, 0, 0));
+        __m128 k1 = _mm_shuffle_ps(in0, in0, _MM_SHUFFLE(1, 1, 1, 1));
+        __m128 k2 = _mm_shuffle_ps(in0, in0, _MM_SHUFFLE(2, 2, 2, 2));
+        __m128 k3 = _mm_shuffle_ps(in0, in0, _MM_SHUFFLE(3, 3, 3, 3));
+        __m128 k4 = _mm_shuffle_ps(in1, in1, _MM_SHUFFLE(0, 0, 0, 0));
+        __m128 k5 = _mm_shuffle_ps(in1, in1, _MM_SHUFFLE(1, 1, 1, 1));
+        __m128 k6 = _mm_shuffle_ps(in1, in1, _MM_SHUFFLE(2, 2, 2, 2));
+        __m128 k7 = _mm_shuffle_ps(in1, in1, _MM_SHUFFLE(3, 3, 3, 3));
+
+        __m128 acc0 = _mm_mul_ps(k0, mlo[0]);
+        __m128 acc1 = _mm_mul_ps(k0, mhi[0]);
+#if defined(__FMA__)
+        acc0 = _mm_fmadd_ps(k1, mlo[1], acc0); acc1 = _mm_fmadd_ps(k1, mhi[1], acc1);
+        acc0 = _mm_fmadd_ps(k2, mlo[2], acc0); acc1 = _mm_fmadd_ps(k2, mhi[2], acc1);
+        acc0 = _mm_fmadd_ps(k3, mlo[3], acc0); acc1 = _mm_fmadd_ps(k3, mhi[3], acc1);
+        acc0 = _mm_fmadd_ps(k4, mlo[4], acc0); acc1 = _mm_fmadd_ps(k4, mhi[4], acc1);
+        acc0 = _mm_fmadd_ps(k5, mlo[5], acc0); acc1 = _mm_fmadd_ps(k5, mhi[5], acc1);
+        acc0 = _mm_fmadd_ps(k6, mlo[6], acc0); acc1 = _mm_fmadd_ps(k6, mhi[6], acc1);
+        acc0 = _mm_fmadd_ps(k7, mlo[7], acc0); acc1 = _mm_fmadd_ps(k7, mhi[7], acc1);
+#else
+        acc0 = _mm_add_ps(_mm_mul_ps(k1, mlo[1]), acc0); acc1 = _mm_add_ps(_mm_mul_ps(k1, mhi[1]), acc1);
+        acc0 = _mm_add_ps(_mm_mul_ps(k2, mlo[2]), acc0); acc1 = _mm_add_ps(_mm_mul_ps(k2, mhi[2]), acc1);
+        acc0 = _mm_add_ps(_mm_mul_ps(k3, mlo[3]), acc0); acc1 = _mm_add_ps(_mm_mul_ps(k3, mhi[3]), acc1);
+        acc0 = _mm_add_ps(_mm_mul_ps(k4, mlo[4]), acc0); acc1 = _mm_add_ps(_mm_mul_ps(k4, mhi[4]), acc1);
+        acc0 = _mm_add_ps(_mm_mul_ps(k5, mlo[5]), acc0); acc1 = _mm_add_ps(_mm_mul_ps(k5, mhi[5]), acc1);
+        acc0 = _mm_add_ps(_mm_mul_ps(k6, mlo[6]), acc0); acc1 = _mm_add_ps(_mm_mul_ps(k6, mhi[6]), acc1);
+        acc0 = _mm_add_ps(_mm_mul_ps(k7, mlo[7]), acc0); acc1 = _mm_add_ps(_mm_mul_ps(k7, mhi[7]), acc1);
+#endif
+        __m128i out0i = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + op)), bswap_mask);
+        __m128i out1i = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + op + 16u)), bswap_mask);
+        out0i = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(out0i, exp_mask), zero_i), out0i);
+        out1i = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(out1i, exp_mask), zero_i), out1i);
+        __m128i res0i = _mm_castps_si128(_mm_add_ps(_mm_castsi128_ps(out0i), acc0));
+        __m128i res1i = _mm_castps_si128(_mm_add_ps(_mm_castsi128_ps(out1i), acc1));
+        res0i = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(res0i, exp_mask), zero_i), res0i);
+        res1i = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(res1i, exp_mask), zero_i), res1i);
+        _mm_storeu_si128((__m128i*)(ls + op), _mm_shuffle_epi8(res0i, bswap_mask));
+        _mm_storeu_si128((__m128i*)(ls + op + 16u), _mm_shuffle_epi8(res1i, bswap_mask));
+
+        ip += in_stride;
+        op += 32u;
+    }
+#else
+    /* Atomic pre-scan of all input and existing output samples before writing LS. */
+    {
+        uint32_t ip = in_base;
+        uint32_t op = out_base;
+        for (uint32_t s = 0; s < num_samples; s++) {
+            for (int i = 0; i < 8; i++) {
+                uint32_t ib, ob;
+                memcpy(&ib, ls + ip + (uint32_t)i * 4u, 4);
+                memcpy(&ob, ls + op + (uint32_t)i * 4u, 4);
+                if ((SPU_BSWAP32(ib) & 0x7F800000u) >= max_safe_exp ||
+                    (SPU_BSWAP32(ob) & 0x7F800000u) >= max_safe_exp)
+                    return 0;
+            }
+            ip += in_stride;
+            op += 32u;
+        }
+    }
+    uint32_t ip = in_base;
+    uint32_t op = out_base;
+    for (uint32_t s = 0; s < num_samples; s++) {
+        float inv[8];
+        for (int k = 0; k < 8; k++) {
+            uint32_t bits;
+            memcpy(&bits, ls + ip + (uint32_t)k * 4u, 4);
+            bits = SPU_BSWAP32(bits);
+            if ((bits & 0x7F800000u) == 0u) bits = 0u;
+            memcpy(&inv[k], &bits, 4);
+        }
+        for (int j = 0; j < 8; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < 8; k++)
+                acc += inv[k] * mt[k][j];
+            uint32_t obits;
+            memcpy(&obits, ls + op + (uint32_t)j * 4u, 4);
+            obits = SPU_BSWAP32(obits);
+            if ((obits & 0x7F800000u) == 0u) obits = 0u;
+            float prev;
+            memcpy(&prev, &obits, 4);
+            float res = prev + acc;
+            uint32_t rbits;
+            memcpy(&rbits, &res, 4);
+            if ((rbits & 0x7F800000u) == 0u) rbits = 0u;
+            rbits = SPU_BSWAP32(rbits);
+            memcpy(ls + op + (uint32_t)j * 4u, &rbits, 4);
+        }
+        ip += in_stride;
+        op += 32u;
+    }
+#endif
+
+    /* Update loop-carried registers to match exit at 0x51E8 (`br 0x5298`). */
+    ctx->gpr[10] = spu_splat_u32(op);
+    ctx->gpr[82] = spu_splat_u32(op);
+    ctx->gpr[11] = spu_zero();
+    ctx->gpr[17] = spu_splat_u32(num_samples);
+    ctx->gpr[84] = spu_splat_u32(ip);
     return 1;
 }

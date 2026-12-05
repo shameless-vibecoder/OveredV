@@ -680,7 +680,15 @@ is_ready_to_play() {
         && [ -n "${EBOOT:-}" ] && [ -r "$EBOOT" ] \
         && [ -n "${PS3_VFS_ROOT:-}" ] && [ -d "$PS3_VFS_ROOT/PS3_GAME" ] \
         && [ -n "${PS3_LIBSRE_IMAGE:-}" ] && [ -r "$PS3_LIBSRE_IMAGE" ] \
-        && [ -n "${PS3_LIBSPURS_JQ_IMAGE:-}" ] && [ -r "$PS3_LIBSPURS_JQ_IMAGE" ]
+        && [ -n "${PS3_LIBSPURS_JQ_IMAGE:-}" ] && [ -r "$PS3_LIBSPURS_JQ_IMAGE" ] || return 1
+    # If built by Setup Wizard, verify manifest matches current ABI & SPU schema (e.g. lifted fmod_msmp3).
+    local mf
+    mf="$(dirname "$GAME_MOD")/build_manifest.json"
+    if [ -r "$mf" ]; then
+        grep -Eq '"abi"[[:space:]]*:[[:space:]]*4(,|[[:space:]]|$)' "$mf" || return 1
+        grep -Eq '"spu_schema"[[:space:]]*:[[:space:]]*2(,|[[:space:]]|$)' "$mf" || return 1
+    fi
+    return 0
 }
 
 resolve_game_paths
@@ -723,6 +731,7 @@ fi
 export PS3_TITLE="${PS3_TITLE:-OveredV - Armored Core V}"
 
 # Required ACV BLUS30516 v01.03 runtime settings
+export PS3_VERBOSE="${PS3_VERBOSE-0}"
 export SPU_INTERP_UNLIFTED=1
 export AUDIO_LAG_BLOCKS="${AUDIO_LAG_BLOCKS-2}"
 export YDKJ_NO_REENTRY_ISO=1

@@ -1,0 +1,38 @@
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -243,10 +243,13 @@
+     return 0;
+ }
+ 
++extern "C" void (*g_fs_pre_open_hook)(const char* guest_path);
++
+ static void cellFsOpen(ppu_context* ctx)
+ {
+     char gpath[1024], hpath[1100];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
++    if (g_fs_pre_open_hook) g_fs_pre_open_hook(gpath);
+     uint32_t flags  = (uint32_t)ctx->gpr[4];
+     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+     if (fs_hidden(gpath)) {
+@@ -353,7 +356,11 @@
+  * called with the guest path of every data file cellFsSdataOpen opens.
+  * Demon's Souls' DES_AUTO_CONTINUE stops pressing buttons once the level's
+  * script archive opens. */
+-extern "C" { void (*g_fs_open_hook)(const char* guest_path) = nullptr; }
++extern "C" {
++void (*g_fs_open_hook)(const char* guest_path) = nullptr;
++void (*g_fs_stat_hook)(const char* guest_path) = nullptr;
++void (*g_fs_pre_open_hook)(const char* guest_path) = nullptr;
++}
+ 
+ static void cellFsSdataOpen(ppu_context* ctx)
+ {
+@@ -669,6 +676,7 @@
+ {
+     char gpath[1024], hpath[1100];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
++    if (g_fs_stat_hook) g_fs_stat_hook(gpath);
+     uint32_t sb = (uint32_t)ctx->gpr[4];
+     host_path(hpath, sizeof hpath, gpath);
+     HOST_STAT_T st;

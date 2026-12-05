@@ -2147,6 +2147,19 @@ bool win_game_ready(const std::filesystem::path& data_dir,
     if (!fs::is_regular_file(utf8_to_wide(sre), ec)) return false;
     if (!fs::is_regular_file(utf8_to_wide(jq), ec)) return false;
     if (vfs.empty() || !fs::is_directory(fs::path(utf8_to_wide(vfs)) / "PS3_GAME", ec)) return false;
+    /* If built by Setup Wizard, ensure manifest matches current ABI & SPU schema (e.g. lifted fmod_msmp3). */
+    const fs::path mf_path = fs::path(utf8_to_wide(mod)).parent_path() / "build_manifest.json";
+    if (fs::is_regular_file(mf_path, ec)) {
+        std::ifstream mf_in(mf_path, std::ios::binary);
+        if (!mf_in) return false;
+        std::string mf_txt((std::istreambuf_iterator<char>(mf_in)), std::istreambuf_iterator<char>());
+        constexpr int kExpectedSplitAbi  = 4;
+        constexpr int kExpectedSpuSchema = 2;
+        if (static_cast<int>(json_get_number(mf_txt, "abi", 0.0)) != kExpectedSplitAbi ||
+            static_cast<int>(json_get_number(mf_txt, "spu_schema", 0.0)) != kExpectedSpuSchema) {
+            return false;
+        }
+    }
     env_out["PS3_GAME_MODULE"] = mod;
     env_out["ACV_EBOOT"] = eboot;
     env_out["PS3_LIBSRE_IMAGE"] = sre;
@@ -2186,6 +2199,7 @@ int win_launch_host(const std::filesystem::path& host_exe,
     set_ev_default("PS3_TITLE", "OveredV - Armored Core V");
 
     /* Required ACV BLUS30516 v01.03 runtime settings */
+    set_ev_default("PS3_VERBOSE", "0");
     set_ev("SPU_INTERP_UNLIFTED", "1");
     set_ev_default("AUDIO_LAG_BLOCKS", "2");
     set_ev("YDKJ_NO_REENTRY_ISO", "1");

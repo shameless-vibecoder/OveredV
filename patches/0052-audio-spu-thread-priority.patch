@@ -1,0 +1,192 @@
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -23,6 +23,9 @@
+ #include <stdlib.h>
+ #include <stdint.h>
+ #include <math.h>
++#if defined(__linux__)
++#include <sys/resource.h>
++#endif
+ 
+ /* Event-queue push/lookup (runtime/syscalls/sys_event.c). Forward-declared
+  * rather than including sys_event.h to avoid pulling PPU context/syscall
+@@ -1072,6 +1075,33 @@
+     return 0;
+ }
+ #else
++#if defined(__linux__)
++/* Raise the calling thread's priority up to what RLIMIT_NICE permits.
++ * SteamOS (15-proton-nice.conf) sets hard RLIMIT_NICE=-8 with soft=0, so
++ * SDL_SetThreadPriority(TIME_CRITICAL -> -20) fails with EACCES unless the
++ * soft limit is raised and the target nice is clamped to the hard ceiling. */
++static int audio_raise_linux_nice(int desired_nice, int* out_nice)
++{
++    struct rlimit rl;
++    int target = desired_nice;
++    if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_max > 0) {
++        if (rl.rlim_cur < rl.rlim_max) {
++            rl.rlim_cur = rl.rlim_max;
++            (void)setrlimit(RLIMIT_NICE, &rl);
++        }
++        if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max <= 40) {
++            int floor_nice = 20 - (int)rl.rlim_max;
++            if (target < floor_nice) target = floor_nice;
++        }
++    }
++    if (target < 0 && setpriority(PRIO_PROCESS, 0, target) == 0) {
++        if (out_nice) *out_nice = target;
++        return 1;
++    }
++    return 0;
++}
++#endif
++
+ static void* audio_mix_thread_func(void* arg)
+ {
+     (void)arg;
+@@ -1083,11 +1113,19 @@
+      * for that, asks RealtimeKit over D-Bus (the service PipeWire and
+      * PulseAudio use) for the best nice level it grants, -15 by default; the
+      * thread stays in the ordinary class, not a real-time one. (macOS: SDL's
+-     * round-robin class, as Apple asks of audio threads.) If neither works it
+-     * runs as before. */
+-    const int raised = SDL_SetThreadPriority(SDL_THREAD_PRIORITY_TIME_CRITICAL) == 0;
+-    fprintf(stderr, "[cellAudio] Mixing thread started (%s%s)\n", raised ? "raised priority" : "normal priority: ",
+-           raised ? "" : SDL_GetError());
++     * round-robin class, as Apple asks of audio threads.) If SDL fails on
++     * Linux (e.g. SteamOS hard nice=-8 with soft=0), fall back to raising
++     * RLIMIT_NICE and applying the highest permitted nice level directly. */
++    int raised = SDL_SetThreadPriority(SDL_THREAD_PRIORITY_TIME_CRITICAL) == 0;
++    int got_nice = 0;
++#if defined(__linux__)
++    if (!raised) raised = audio_raise_linux_nice(-15, &got_nice);
++#endif
++    if (raised && got_nice < 0)
++        fprintf(stderr, "[cellAudio] Mixing thread started (raised priority, nice %d)\n", got_nice);
++    else
++        fprintf(stderr, "[cellAudio] Mixing thread started (%s%s)\n", raised ? "raised priority" : "normal priority: ",
++               raised ? "" : SDL_GetError());
+ #else
+     printf("[cellAudio] Mixing thread started\n");
+ #endif
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -45,6 +45,9 @@
+ #else
+ #include <pthread.h>
+ #include <time.h>
++#if defined(__linux__)
++#include <sys/resource.h>
++#endif
+ #endif
+ 
+ /* ---------------------------------------------------------------------------
+@@ -2225,6 +2228,14 @@
+     fprintf(stderr, "[spurs-kern] \"%s\" spu%u worker live: ea=0x%08X pm=%s\n",
+             si->prefix, spu_num, si->ea, s_pm_off ? "DISABLED (PS3_NO_SPURS_PM)" : "enabled");
+     fflush(stderr);
++#if defined(__linux__)
++    /* Keep batch SPURS multi-SPU compute workers slightly below real-time audio
++     * and render threads so heavy JobQueue bursts never starve 5.33 ms audio
++     * mixing on 4-core handhelds; works unprivileged on all Linux systems. */
++    { const int pool_nice = ps3_env_int("SPURS_POOL_NICE", 4);
++      if (pool_nice > 0 && pool_nice <= 19)
++          (void)setpriority(PRIO_PROCESS, 0, pool_nice); }
++#endif
+ 
+     int prof = getenv("SPURS_PROF") ? 1 : 0;
+     const char* bn_env = getenv("SPURS_BUSY_NOSLEEP");
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -20,6 +20,9 @@
+ #else
+ #include <pthread.h>
+ #include <errno.h>
++#if defined(__linux__)
++#include <sys/resource.h>
++#endif
+ #include "../platform/win32_compat.h"   /* LONG, InterlockedExchange, Sleep */
+ #endif
+ #include "../platform/plat.h"         /* plat_thread_stack_range */
+@@ -1715,6 +1718,30 @@
+ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+ {
+     if (!taskset_ea || taskId >= 128) return 0;
++    /* Event-driven SPURS tasksets (such as FMOD's real-time audio mixer SPU
++     * task) park in WAIT_SIGNAL between 5.33 ms audio periods; raise their host
++     * priority once so heavy compute workers do not starve audio on 4-core CPUs. */
++    { static SPU_WL_TLS int t_prio_raised = 0;
++      if (!t_prio_raised) {
++          t_prio_raised = 1;
++#ifdef _WIN32
++          SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
++#elif defined(__linux__)
++          struct rlimit rl;
++          int target = -6;
++          if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_max > 0) {
++              if (rl.rlim_cur < rl.rlim_max) {
++                  rl.rlim_cur = rl.rlim_max;
++                  (void)setrlimit(RLIMIT_NICE, &rl);
++              }
++              if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max <= 40) {
++                  int floor_nice = 20 - (int)rl.rlim_max;
++                  if (target < floor_nice) target = floor_nice;
++              }
++          }
++          if (target < 0) (void)setpriority(PRIO_PROCESS, 0, target);
++#endif
++      } }
+     TS_TRACE(taskset_ea, "task %u WAIT_SIGNAL\n", taskId);
+     spu_hist('W', t_hist_image, taskset_ea, taskId, 0);
+     /* ran= is the wall time this task spent OUT of the wait (decode/mix work
+diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -43,6 +43,7 @@
+ #endif
+ #if defined(__linux__)
+ #include <SDL2/SDL.h>     /* SDL_LinuxSetThreadPriority: nice through RealtimeKit */
++#include <sys/resource.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ #endif
+@@ -102,12 +103,30 @@
+ static void ppu_host_raise_self(int level)
+ {
+ #if defined(__linux__)
+-    if (SDL_LinuxSetThreadPriority((Sint64)syscall(SYS_gettid), level > 1 ? -10 : -5) != 0) {
+-        static int told;
+-        if (!told) {
+-            told = 1;
+-            fprintf(stderr, "[SYS] guest threads ahead of the rest stay at normal priority: %s\n",
+-                    SDL_GetError());
++    const int want = level > 1 ? -10 : -5;
++    if (SDL_LinuxSetThreadPriority((Sint64)syscall(SYS_gettid), want) != 0) {
++        int raised = 0;
++        struct rlimit rl;
++        int target = want;
++        if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_max > 0) {
++            if (rl.rlim_cur < rl.rlim_max) {
++                rl.rlim_cur = rl.rlim_max;
++                (void)setrlimit(RLIMIT_NICE, &rl);
++            }
++            if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max <= 40) {
++                int floor_nice = 20 - (int)rl.rlim_max;
++                if (target < floor_nice) target = floor_nice;
++            }
++        }
++        if (target < 0 && setpriority(PRIO_PROCESS, 0, target) == 0)
++            raised = 1;
++        if (!raised) {
++            static int told;
++            if (!told) {
++                told = 1;
++                fprintf(stderr, "[SYS] guest threads ahead of the rest stay at normal priority: %s\n",
++                        SDL_GetError());
++            }
+         }
+     }
+ #else

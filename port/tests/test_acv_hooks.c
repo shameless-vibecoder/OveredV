@@ -76,6 +76,14 @@ void spu_wrch_word(spu_context* ctx, uint32_t channel, uint32_t value)
     }
 }
 
+static unsigned s_rdch_calls = 0;
+u128 spu_rdch(spu_context* ctx, uint32_t channel)
+{
+    (void)ctx;
+    s_rdch_calls++;
+    return spu_make_preferred_u32(channel == SPU_RdDec ? 0x12345678u : 0u);
+}
+
 int spu_llar_noop_commit(spu_context* ctx, uint32_t lsa, uint32_t ea)
 {
     memcpy(ctx->ls + (lsa & SPU_LS_MASK), vm_base + ea, 128u);
@@ -92,6 +100,8 @@ extern int acv_hook_get_wait(spu_context* ctx);
 extern int acv_hook_jq_trysync(spu_context* ctx);
 extern int acv_hook_jq_push(spu_context* ctx);
 extern int acv_hook_ring_post(spu_context* ctx);
+extern int acv_hook_fmod_throttle(spu_context* ctx);
+extern int acv_hook_fmod_mix8(spu_context* ctx);
 extern int acv_hook_ring_fetch(spu_context* ctx);
 
 static void put_be16(uint8_t* p, uint16_t v)
@@ -1025,6 +1035,125 @@ static void test_edge_spu_semantics_and_edges(void)
     printf("  [PASS] test_edge_spu_semantics_and_edges\n");
 }
 
+static void test_fmod_spu_hooks(void)
+{
+    spu_context* ctx = make_ctx();
+
+    /* 1. acv_hook_fmod_throttle: skips 17,500-iteration SPU_RdDec spin and zeroes LS[0x145B0] */
+    put_be32(ctx->ls + 0x145B0u, 0x3FC00000u); /* 1.5f ms */
+    ctx->gpr[3] = spu_zero();
+    ctx->gpr[4] = spu_splat_u32(17500u);
+    s_rdch_calls = 0;
+    assert(acv_hook_fmod_throttle(ctx) == 1);
+    assert(s_rdch_calls == 1u);
+    assert(ctx->gpr[3]._u32[0] == 17500u);
+    assert(ctx->gpr[2]._u32[0] == 0x12345678u);
+    assert(ctx->gpr[49]._u32[0] == 0xFFFFFFFFu);
+    assert(ctx->gpr[50]._u32[0] == 0u);
+    assert(get_be32(ctx->ls + 0x145B0u) == 0u);
+
+    /* Unexpected limit falls back to lifted loop (returns 0 without touching LS[0x145B0]) */
+    put_be32(ctx->ls + 0x145B0u, 0x3FC00000u);
+    ctx->gpr[3] = spu_zero();
+    ctx->gpr[4] = spu_splat_u32(1234u);
+    assert(acv_hook_fmod_throttle(ctx) == 0);
+    assert(get_be32(ctx->ls + 0x145B0u) == 0x3FC00000u);
+
+    /* 2. acv_hook_fmod_mix8: 256-sample 8x8 mix matrix accumulate with stride=40 (10-ch input) */
+    const uint32_t sp = 0x30000u;
+    const uint32_t mat_base = sp + 64u;
+    const uint32_t in_base = 0x10000u;
+    const uint32_t out_base = 0x20000u;
+    const uint32_t num_samples = 64u;
+    const uint32_t in_stride = 40u; /* 10 floats per input frame; reads first 8 */
+
+    float mat[8][8];
+    for (int j = 0; j < 8; j++) {
+        for (int k = 0; k < 8; k++) {
+            mat[j][k] = ((j == k) ? 0.75f : ((float)(j - k) * 0.0625f));
+            put_bef32(ctx->ls + mat_base + (uint32_t)j * 64u + (uint32_t)k * 4u, mat[j][k]);
+        }
+    }
+    float ref_out[64][8];
+    for (uint32_t s = 0; s < num_samples; s++) {
+        float inv[8];
+        for (int k = 0; k < 8; k++) {
+            inv[k] = sinf((float)(s * 8u + (uint32_t)k) * 0.17f) * 0.8f;
+            put_bef32(ctx->ls + in_base + s * in_stride + (uint32_t)k * 4u, inv[k]);
+        }
+        for (int j = 0; j < 8; j++) {
+            float prev = cosf((float)(s * 8u + (uint32_t)j) * 0.11f) * 0.25f;
+            put_bef32(ctx->ls + out_base + s * 32u + (uint32_t)j * 4u, prev);
+            float sum = 0.0f;
+            for (int k = 0; k < 8; k++)
+                sum = fmaf(inv[k], mat[j][k], sum);
+            ref_out[s][j] = prev + sum;
+        }
+    }
+
+    ctx->gpr[1]  = spu_splat_u32(sp);
+    ctx->gpr[7]  = spu_splat_u32(in_stride);
+    ctx->gpr[10] = spu_splat_u32(out_base);
+    ctx->gpr[11] = spu_zero();
+    ctx->gpr[17] = spu_zero();
+    ctx->gpr[82] = spu_splat_u32(out_base);
+    ctx->gpr[84] = spu_splat_u32(in_base);
+    ctx->gpr[86] = spu_splat_u32(num_samples);
+    assert(acv_hook_fmod_mix8(ctx) == 1);
+    assert(ctx->gpr[10]._u32[0] == out_base + num_samples * 32u);
+    assert(ctx->gpr[82]._u32[0] == out_base + num_samples * 32u);
+    assert(ctx->gpr[84]._u32[0] == in_base + num_samples * in_stride);
+    assert(ctx->gpr[17]._u32[0] == num_samples);
+    assert(ctx->gpr[11]._u32[0] == 0u);
+    for (uint32_t s = 0; s < num_samples; s++) {
+        for (int j = 0; j < 8; j++) {
+            float got = get_bef32(ctx->ls + out_base + s * 32u + (uint32_t)j * 4u);
+            assert(fabsf(got - ref_out[s][j]) < 1e-5f);
+        }
+    }
+
+    /* 3. Safety fallbacks: overlapping out/in, NaN matrix, unaligned ptr, goto_slow */
+    ctx->gpr[10] = spu_splat_u32(in_base + 16u);
+    ctx->gpr[82] = ctx->gpr[10];
+    ctx->gpr[84] = spu_splat_u32(in_base);
+    ctx->gpr[11] = spu_zero();
+    ctx->gpr[17] = spu_zero();
+    assert(acv_hook_fmod_mix8(ctx) == 0);
+
+    ctx->gpr[10] = spu_splat_u32(out_base);
+    ctx->gpr[82] = ctx->gpr[10];
+    put_be32(ctx->ls + mat_base + 4u, 0x7FC00000u); /* NaN in matrix */
+    assert(acv_hook_fmod_mix8(ctx) == 0);
+
+    put_bef32(ctx->ls + mat_base + 4u, 0.5f);
+    /* Exceptional input (SPU extended-range 0x7FC00000) must fall back atomically without mutating LS */
+    uint32_t saved_out0 = get_be32(ctx->ls + out_base);
+    put_be32(ctx->ls + in_base + (num_samples - 1u) * in_stride + 28u, 0x7FC00000u);
+    assert(acv_hook_fmod_mix8(ctx) == 0);
+    assert(get_be32(ctx->ls + out_base) == saved_out0);
+    put_bef32(ctx->ls + in_base + (num_samples - 1u) * in_stride + 28u, 0.25f);
+
+    /* Huge output (>= 2^50, potential overflow) must also fall back atomically without mutating LS */
+    uint32_t saved_out_last = get_be32(ctx->ls + out_base + (num_samples - 1u) * 32u);
+    put_be32(ctx->ls + out_base + (num_samples - 1u) * 32u, 0x60000000u);
+    assert(acv_hook_fmod_mix8(ctx) == 0);
+    assert(get_be32(ctx->ls + out_base) == saved_out0);
+    put_be32(ctx->ls + out_base + (num_samples - 1u) * 32u, saved_out_last);
+
+    ctx->gpr[10] = spu_splat_u32(out_base + 2u); /* unaligned */
+    ctx->gpr[82] = ctx->gpr[10];
+    assert(acv_hook_fmod_mix8(ctx) == 0);
+
+    ctx->gpr[10] = spu_splat_u32(out_base);
+    ctx->gpr[82] = ctx->gpr[10];
+    g_spu_goto_slow = 1;
+    assert(acv_hook_fmod_mix8(ctx) == 0);
+    g_spu_goto_slow = 0;
+
+    free(ctx);
+    printf("  [PASS] test_fmod_spu_hooks\n");
+}
+
 int main(void)
 {
     printf("Running ACV SPU & EdgeGeometry hook unit tests...\n");
@@ -1036,6 +1165,7 @@ int main(void)
     test_edge_spu_semantics_and_edges();
     test_spu_get_and_jq_backoff();
     test_spu_ring_post_and_loop();
+    test_fmod_spu_hooks();
     printf("ALL ACV HOOK TESTS PASSED!\n");
     return 0;
 }

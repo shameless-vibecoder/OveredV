@@ -377,6 +377,7 @@ def ensure_compiler(
 
 OVEREDV_SPLIT_ABI = 4
 OVEREDV_MANIFEST_VERSION = 1
+OVEREDV_SPU_SCHEMA = 2
 EXPECTED_TITLE_ID = "BLUS30516"
 DLC_RAP_NAME = "UP0700-BLUS30516_00-ACVDLC0000010000.rap"
 SAVE_DIR_NAME = "BLUS30516GAMEDAT0C8"
@@ -1238,6 +1239,106 @@ def extract_jq_pm_from_image(
     )
 
 
+def extract_fmod_msmp3_from_flash(
+    pic_bytes: bytes,
+    table: dict,
+    em: Emitter,
+) -> tuple[bytes, dict[str, object], bool] | None:
+    """Extract the PS3 firmware MP3 SPU decoder overlay (fmod_msmp3) from
+    dev_flash/sys/external/flashMP3.pic (unencrypted ELF32-BE EM_SPU).
+
+    Returns (raw_bytes, jobs_json_meta, is_exact_ref) or None on invalid input
+    (caller falls back cleanly to SPU_INTERP_UNLIFTED=1).
+    """
+    if len(pic_bytes) < 52 or pic_bytes[:4] != b"\x7fELF":
+        em.emit("log", line="WARNING: flashMP3.pic is not a valid ELF file; MP3 SPU decode will use interpreter fallback.")
+        return None
+    ei_class = pic_bytes[4]
+    ei_data = pic_bytes[5]
+    e_type, e_machine = struct.unpack_from(">HH", pic_bytes, 16)
+    if ei_class != 1 or ei_data != 2 or e_machine != 23:  # ELFCLASS32, ELFDATA2MSB, EM_SPU
+        em.emit(
+            "log",
+            line=f"WARNING: flashMP3.pic unexpected ELF header (class={ei_class}, data={ei_data}, machine={e_machine}); skipping.",
+        )
+        return None
+    e_entry, e_phoff, _e_shoff, _e_flags, _e_ehsize, e_phentsize, e_phnum = struct.unpack_from(">IIIIHHH", pic_bytes, 24)
+    if e_phnum < 1 or e_phentsize < 32 or e_phoff + e_phnum * e_phentsize > len(pic_bytes):
+        em.emit("log", line="WARNING: flashMP3.pic has invalid ELF program headers; skipping.")
+        return None
+
+    segs: list[tuple[int, int, int, int, int]] = []
+    for i in range(e_phnum):
+        p_type, p_off, p_vaddr, _p_paddr, p_filesz, p_memsz, p_flags, _p_align = struct.unpack_from(
+            ">IIIIIIII", pic_bytes, e_phoff + i * e_phentsize
+        )
+        if p_type != 1 or p_memsz == 0:  # PT_LOAD
+            continue
+        if p_filesz > p_memsz or p_off + p_filesz > len(pic_bytes):
+            em.emit("log", line="WARNING: flashMP3.pic has out-of-bounds PT_LOAD segment; skipping.")
+            return None
+        segs.append((p_off, p_vaddr, p_filesz, p_memsz, p_flags))
+    if not segs:
+        em.emit("log", line="WARNING: flashMP3.pic contains no PT_LOAD segments; skipping.")
+        return None
+
+    fmod_meta = (table.get("jobs") or {}).get("fmod_msmp3") or {}
+    base = int(str(fmod_meta.get("base", "0x19AF0")), 0)
+    ref_entry = int(str(fmod_meta.get("entry", "0x20F10")), 0)
+    ref_code_end = str(fmod_meta.get("code_end", "0x248B0"))
+    ref_size = int(fmod_meta.get("size", 66432))
+    ref_fnv = int(str(fmod_meta.get("fnv", "0x3AAF264145BDE663")), 16)
+    ref_sha = str(fmod_meta.get("sha256") or "").strip().lower()
+
+    # 1. Exact reference path (official PS3 4.8x - 4.92+ flashMP3.pic)
+    ph0_off = segs[0][0]
+    if ph0_off + ref_size <= len(pic_bytes):
+        cand = pic_bytes[ph0_off : ph0_off + ref_size]
+        if _spu_fnv1a64(cand) == ref_fnv and (not ref_sha or hashlib.sha256(cand).hexdigest() == ref_sha):
+            meta_out: dict[str, object] = {
+                "base": f"0x{base:X}",
+                "entry": f"0x{ref_entry:X}",
+                "code_end": ref_code_end,
+                "overlay_sig": True,
+            }
+            return cand, meta_out, True
+
+    # 2. General ELF PT_LOAD fallback for modified firmware revisions
+    min_vaddr = min(s[1] for s in segs)
+    max_end = max(s[1] + s[3] for s in segs)
+    raw_span = max_end - min_vaddr
+    if raw_span < 0x1000 or raw_span > 0x30000:
+        em.emit("log", line=f"WARNING: flashMP3.pic PT_LOAD span 0x{raw_span:X} out of expected range; skipping.")
+        return None
+    span = (raw_span + 127) & ~127
+    if base + span > 0x40000:
+        em.emit("log", line=f"WARNING: flashMP3.pic image (0x{span:X} bytes) exceeds 256 KiB SPU LS at 0x{base:X}; skipping.")
+        return None
+    entry_in_exec = any(
+        (p_flags & 1) != 0 and p_vaddr <= e_entry and e_entry + 4 <= p_vaddr + p_filesz
+        for _p_off, p_vaddr, p_filesz, _p_memsz, p_flags in segs
+    )
+    if not entry_in_exec or ((e_entry - min_vaddr) & 3) != 0:
+        em.emit("log", line=f"WARNING: flashMP3.pic entry 0x{e_entry:X} is not in file-backed executable PT_LOAD; skipping.")
+        return None
+
+    buf = bytearray(span)
+    for p_off, p_vaddr, p_filesz, _p_memsz, _p_flags in segs:
+        rel = p_vaddr - min_vaddr
+        buf[rel : rel + p_filesz] = pic_bytes[p_off : p_off + p_filesz]
+    if not any(buf[:16]):
+        em.emit("log", line="WARNING: flashMP3.pic produced empty overlay signature; skipping.")
+        return None
+
+    entry_lsa = base + (e_entry - min_vaddr)
+    meta_out = {
+        "base": f"0x{base:X}",
+        "entry": f"0x{entry_lsa:X}",
+        "overlay_sig": True,
+    }
+    return bytes(buf), meta_out, False
+
+
 def is_sce_encrypted(path: Path) -> bool:
     try:
         with path.open("rb") as f:
@@ -1352,20 +1453,31 @@ def compute_toolkit_fingerprint(
         except Exception:
             h.update(f"clang={clang_bin}\0".encode())
     watch_paths: list[Path] = []
-    if mode == "lift":
-        for rel in (
-            "scripts/overedv_builder.py",
-            "scripts/build_spu_jobs.py",
-            "scripts/gen_prx_glue.py",
-            "scripts/spu_table.json",
-        ):
-            p = src_root / rel
-            if p.is_file():
-                watch_paths.append(p)
+    if mode in ("lift", "lift_ppu", "lift_spu"):
+        if mode == "lift":
+            for rel in (
+                "scripts/overedv_builder.py",
+                "scripts/build_spu_jobs.py",
+                "scripts/gen_prx_glue.py",
+                "scripts/spu_table.json",
+            ):
+                p = src_root / rel
+                if p.is_file():
+                    watch_paths.append(p)
+        elif mode == "lift_spu":
+            for rel in ("scripts/overedv_builder.py", "scripts/build_spu_jobs.py", "scripts/spu_table.json"):
+                p = src_root / rel
+                if p.is_file():
+                    watch_paths.append(p)
         tools_dir = ps3recomp_dir / "tools"
         if tools_dir.is_dir():
             for p in sorted(tools_dir.rglob("*.py")):
                 if "__pycache__" in p.parts or "tests" in p.parts:
+                    continue
+                if mode == "lift_spu" and not (
+                    p.name.startswith("spu_")
+                    or p.name in ("extract_spu_images.py", "build_spu_workloads.py", "wrap_spu_elf.py")
+                ):
                     continue
                 watch_paths.append(p)
     else:
@@ -1384,8 +1496,10 @@ def compute_toolkit_fingerprint(
             watch_paths.append(k32)
     for p in watch_paths:
         try:
-            st = p.stat()
-            h.update(f"{p.name}:{st.st_size}:{st.st_mtime_ns}\0".encode())
+            data = p.read_bytes()
+            h.update(f"{p.name}:{len(data)}:".encode())
+            h.update(hashlib.sha256(data).digest())
+            h.update(b"\0")
         except OSError:
             pass
     return h.hexdigest()[:24]
@@ -1876,12 +1990,19 @@ def scan_environment(
     }
     fw_mismatch = False
     dev_flash_dir = None
+    flash_mp3_pic = None
     for d in fw_dirs:
         if not d.is_dir():
             continue
         if ((d / "libsre.sprx").is_file() or (d / "libsre.prx").is_file()) and d.name == "external" and d.parent.name == "sys":
             if not dev_flash_dir:
                 dev_flash_dir = str(d.parent.parent.resolve())
+        if not flash_mp3_pic:
+            for cand_name in ("flashMP3.pic", "flashmp3.pic"):
+                mp3_p = d / cand_name
+                if mp3_p.is_file() and is_elf_file(mp3_p):
+                    flash_mp3_pic = str(mp3_p.resolve())
+                    break
         for mod in ("libsre", "libspurs_jq"):
             if not fw_found[mod]["prx"]:
                 prx = d / f"{mod}.prx"
@@ -1962,7 +2083,11 @@ def scan_environment(
     if mod_path.is_file() and manifest_path.is_file():
         try:
             mf = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if mf.get("abi") == OVEREDV_SPLIT_ABI and mf.get("version") == OVEREDV_MANIFEST_VERSION:
+            if (
+                mf.get("abi") == OVEREDV_SPLIT_ABI
+                and mf.get("version") == OVEREDV_MANIFEST_VERSION
+                and mf.get("spu_schema") == OVEREDV_SPU_SCHEMA
+            ):
                 already_built = True
         except Exception:
             pass
@@ -1997,6 +2122,7 @@ def scan_environment(
             "libsre_sprx": fw_found["libsre"]["sprx"],
             "libspurs_jq_prx": fw_found["libspurs_jq"]["prx"],
             "libspurs_jq_sprx": fw_found["libspurs_jq"]["sprx"],
+            "flash_mp3_pic": flash_mp3_pic,
             "dev_flash": dev_flash_dir,
             "message": fw_msg,
         },
@@ -2400,15 +2526,11 @@ def compile_freestanding_game_module(
     tasks.append(("jobmods_register", jm_src, [*c_flags, "-DPS3_GAME_MODULE", f"-I{ps3recomp_dir / 'runtime' / 'spu'}"]))
 
     # 5. Native ACV SPU & EdgeGeometry SIMD hooks
-    tasks.append((
-        "acv_spu_hooks",
-        src_root / "port" / "acv_spu_hooks.c",
-        [*c_flags, f"-I{ps3recomp_dir / 'runtime' / 'spu'}", "-O3" if not is_win else "/clang:-O3"],
-    ))
-    edge_flags = [*c_flags, f"-I{ps3recomp_dir / 'runtime' / 'spu'}", "-O3" if not is_win else "/clang:-O3"]
+    spu_hook_flags = [*c_flags, f"-I{ps3recomp_dir / 'runtime' / 'spu'}", "-O3" if not is_win else "/clang:-O3"]
     if use_fma:
-        edge_flags.extend(["-mfma", "-mprefer-vector-width=128"] if not is_win else ["/clang:-mfma", "/clang:-mprefer-vector-width=128"])
-    tasks.append(("acv_edge_hooks", src_root / "port" / "acv_edge_hooks.c", edge_flags))
+        spu_hook_flags.extend(["-mfma", "-mprefer-vector-width=128"] if not is_win else ["/clang:-mfma", "/clang:-mprefer-vector-width=128"])
+    tasks.append(("acv_spu_hooks", src_root / "port" / "acv_spu_hooks.c", spu_hook_flags))
+    tasks.append(("acv_edge_hooks", src_root / "port" / "acv_edge_hooks.c", list(spu_hook_flags)))
 
     # 6. Freestanding module glue (game_module.c, game_libc.c, acv_game_module.cpp)
     tasks.append((
@@ -2470,7 +2592,12 @@ def compile_freestanding_game_module(
         src_size = src.stat().st_size
         key_h = hashlib.sha256()
         key_h.update(f"{toolkit_fp}\0{clang_bin}\0{OVEREDV_SPLIT_ABI}\0".encode())
-        key_h.update("\0".join(flags).encode())
+        # Normalize mount-specific prefixes (e.g. AppImage /tmp/.mount_OveredXXXXXX)
+        # so cached .o files stay reusable across AppImage launches and updates.
+        ps3_s = str(ps3recomp_dir)
+        src_s = str(src_root)
+        norm_flags = [f.replace(ps3_s, "<PS3RECOMP>").replace(src_s, "<SRC_ROOT>") for f in flags]
+        key_h.update("\0".join(norm_flags).encode())
         key_h.update(f"\0{src_size}\0{int(src.stat().st_mtime_ns)}".encode())
         key = key_h.hexdigest()
         if out_o.is_file() and stamp.is_file() and stamp.read_text().strip() == key:
@@ -2745,9 +2872,14 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     eboot_elf = work / "game" / "EBOOT.elf"
     libsre_prx = work / "firmware" / "libsre.prx"
     libspurs_jq_prx = work / "firmware" / "libspurs_jq.prx"
+    flash_mp3_pic_dst = work / "firmware" / "flashMP3.pic"
     stage_file(eboot_elf_src, eboot_elf)
     stage_file(libsre_src, libsre_prx)
     stage_file(libspurs_jq_src, libspurs_jq_prx)
+    if info["firmware"].get("flash_mp3_pic"):
+        stage_file(Path(info["firmware"]["flash_mp3_pic"]), flash_mp3_pic_dst)
+    else:
+        flash_mp3_pic_dst.unlink(missing_ok=True)
 
     # Verify exact SHA-256 of EBOOT.elf and firmware PRXs before lifting or offset extraction
     table = load_spu_table(src_root)
@@ -2822,7 +2954,10 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     # Step 1: Analyze & Lift PPU
     tools = ps3recomp_dir / "tools"
     jobs = recommended_jobs(args.jobs)
-    lift_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, mode="lift")
+    lift_ppu_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, mode="lift_ppu")
+    lift_spu_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, mode="lift_spu")
+    prx_glue_script = src_root / "scripts" / "gen_prx_glue.py"
+    prx_glue_sha = sha256_file(prx_glue_script)[:16] if prx_glue_script.is_file() else "none"
     loader_dir = work / "loader"
     recomp_dir = work / "recomp"
     loader_dir.mkdir(parents=True, exist_ok=True)
@@ -2831,7 +2966,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     em.emit("step", index=1, total=total_steps, name="Lifting PPU Code",
             detail="Analyzing ELF and lifting PowerPC functions to C++...")
     ppu_stamp = work / ".lift_ppu.stamp"
-    ppu_key = f"{got_sha}:{lift_fp}"
+    ppu_key = f"{got_sha}:{lift_ppu_fp}"
     if not (recomp_dir / "ppu_recomp.h").is_file() or not ppu_stamp.is_file() or ppu_stamp.read_text().strip() != ppu_key:
         _run_logged(
             [sys.executable, "-B", str(tools / "ppu_loader.py"), str(eboot_elf), "-o", str(loader_dir)],
@@ -2860,7 +2995,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     em.emit("step", index=2, total=total_steps, name="Lifting Firmware Modules",
             detail="Lifting libsre.prx and libspurs_jq.prx...")
     prx_stamp = work / ".lift_prx.stamp"
-    prx_key = f"{sha256_file(libsre_prx)}:{sha256_file(libspurs_jq_prx)}:{lift_fp}"
+    prx_key = f"{sha256_file(libsre_prx)}:{sha256_file(libspurs_jq_prx)}:{lift_ppu_fp}:{prx_glue_sha}"
     if (
         not (work / "gen" / "prx_glue.c").is_file()
         or not (work / "libsre" / "libsre_image.bin").is_file()
@@ -2925,7 +3060,8 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     spu_jobs_dir.mkdir(parents=True, exist_ok=True)
 
     spu_stamp = work / ".lift_spu.stamp"
-    spu_key = f"{got_sha}:{prx_key}"
+    flash_mp3_sha = sha256_file(flash_mp3_pic_dst) if flash_mp3_pic_dst.is_file() else "none"
+    spu_key = f"schema={OVEREDV_SPU_SCHEMA}:{got_sha}:{prx_key}:{lift_spu_fp}:{flash_mp3_sha}"
     if (
         not (spu_lifted_dir / "spu_workloads.c").is_file()
         or not (spu_lifted_dir / "jobmods_register.c").is_file()
@@ -2937,15 +3073,31 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             data_dir, em, label="Extracting SPU images from EBOOT.elf...",
         )
         em.emit("progress", fraction=0.2, done=1, total=5, label="Computing FMOD SPU return targets...")
+        spu3_elf = spu_raw_dir / "spu_0003_at_01AA1200.elf"
+        spu3_bytes = spu3_elf.read_bytes()
+        spu3_exec_ranges: list[tuple[int, int]] = []
+        if len(spu3_bytes) >= 52 and spu3_bytes[:4] == b"\x7fELF" and spu3_bytes[4] == 1 and spu3_bytes[5] == 2:
+            e_phoff = struct.unpack_from(">I", spu3_bytes, 28)[0]
+            e_phentsize, e_phnum = struct.unpack_from(">HH", spu3_bytes, 42)
+            for i in range(e_phnum):
+                off = e_phoff + i * e_phentsize
+                if off + 32 <= len(spu3_bytes):
+                    p_type, _p_off, p_vaddr, _p_pa, p_filesz, _p_memsz, p_flags, _p_al = struct.unpack_from(
+                        ">8I", spu3_bytes, off
+                    )
+                    if p_type == 1 and (p_flags & 1) and p_filesz > 0:
+                        spu3_exec_ranges.append((p_vaddr, p_vaddr + p_filesz))
         spu3_dis = subprocess.check_output(
-            [sys.executable, "-B", str(tools / "spu_disasm.py"), str(spu_raw_dir / "spu_0003_at_01AA1200.elf")],
+            [sys.executable, "-B", str(tools / "spu_disasm.py"), str(spu3_elf)],
             text=True,
         )
         spu3_rets = sorted({
-            int(m.group(1), 16) + 0x2F04
+            a
             for ln in spu3_dis.splitlines()
             for m in [re.match(r"^([0-9A-F]{8}):\s+[0-9A-F]{8}\s+(bisl|brsl|brasl|bisled)\b", ln, re.I)]
             if m
+            for a in [int(m.group(1), 16) + 0x2F04]
+            if not spu3_exec_ranges or any(lo <= a < hi for lo, hi in spu3_exec_ranges)
         })
         spu3_addrs = ",".join(f"0x{a:05X}" for a in spu3_rets)
 
@@ -2998,6 +3150,20 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             ],
             data_dir, em, label="Applying ACV graphics dispatcher SPU hooks...",
         )
+        _run_logged(
+            [
+                sys.executable, "-B", str(tools / "spu_lifter.py"),
+                "--auto-functions",
+                str(spu_raw_dir / "spu_0003_at_01AA1200.elf"),
+                "--regions",
+                "--symbol-prefix", "spu_0003_at_01AA1200_",
+                "--extra-funcs", spu3_addrs,
+                "--native-block", "0x5160-0x51E8=acv_hook_fmod_mix8",
+                "--native-block", "0xF97C-0xF994=acv_hook_fmod_throttle",
+                "-o", str(spu_lifted_dir / "spu_0003_at_01AA1200"),
+            ],
+            data_dir, em, label="Optimizing FMOD SPU mixer with region gotos & native hooks...",
+        )
 
         # Extract jq_pm.bin dynamically from relocated libspurs_jq_image.bin (works across PS3 4.8x-4.92+)
         jq_img = (work / "libspurs_jq" / "libspurs_jq_image.bin").read_bytes()
@@ -3007,8 +3173,35 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         if not jq_pm_exact:
             # Avoid injecting 4.88-specific extra_funcs if a different PS3 firmware modified jq_pm code
             jq_meta_out["extra_funcs"] = ""
+        jobs_manifest: dict[str, object] = {"jq_pm": jq_meta_out}
+
+        # Extract lifted MP3 SPU decoder overlay (fmod_msmp3) from PS3 firmware flashMP3.pic
+        # so FMOD music & SFX decode natively on SPU instead of hitting the slow interpreter.
+        fmod_bin_path = spu_jobs_dir / "fmod_msmp3.bin"
+        fmod_lifted_dir = spu_lifted_dir / "fmod_msmp3"
+        fmod_extracted = None
+        if flash_mp3_pic_dst.is_file():
+            fmod_extracted = extract_fmod_msmp3_from_flash(flash_mp3_pic_dst.read_bytes(), table, em)
+        if fmod_extracted is not None:
+            fmod_bytes, fmod_meta_out, fmod_exact = fmod_extracted
+            fmod_bin_path.write_bytes(fmod_bytes)
+            jobs_manifest["fmod_msmp3"] = fmod_meta_out
+            em.emit(
+                "log",
+                line=f"Extracted fmod_msmp3 SPU decoder overlay from flashMP3.pic ({len(fmod_bytes)} bytes, exact={fmod_exact}).",
+            )
+        else:
+            fmod_bin_path.unlink(missing_ok=True)
+            if fmod_lifted_dir.exists():
+                shutil.rmtree(fmod_lifted_dir, ignore_errors=True)
+            if not flash_mp3_pic_dst.is_file():
+                em.emit(
+                    "log",
+                    line="WARNING: dev_flash/sys/external/flashMP3.pic not found; MP3 audio will fall back to SPU interpreter.",
+                )
+
         (spu_jobs_dir / "jobs.json").write_text(
-            json.dumps({"jq_pm": jq_meta_out}) + "\n",
+            json.dumps(jobs_manifest) + "\n",
             encoding="utf-8",
         )
 
@@ -3067,6 +3260,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     manifest = {
         "version": OVEREDV_MANIFEST_VERSION,
         "abi": OVEREDV_SPLIT_ABI,
+        "spu_schema": OVEREDV_SPU_SCHEMA,
         "title_id": EXPECTED_TITLE_ID,
         "game_module": str(game_mod),
         "game_module_sha256": sha256_file(game_mod),

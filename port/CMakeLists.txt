@@ -194,7 +194,8 @@ else()
     endif()
 
     if(PORT_ENABLE_SPU AND SPU_SOURCES)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/spu_0001_at_01A20380/spu_recomp.c")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/spu_0001_at_01A20380/spu_recomp.c" OR
+           EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/spu_0003_at_01AA1200/spu_recomp.c")
             list(APPEND ACV_SPU_HOOK_SOURCES acv_spu_hooks.c)
         endif()
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/jq_edgegeom_a/spu_recomp.c" AND
@@ -210,6 +211,7 @@ add_executable(${PROJECT_NAME}
     stubs.cpp
     acv_config.cpp
     acv_fps.cpp
+    acv_mo_sync.cpp
     acv_input.cpp
     acv_ui_mouse.cpp
     acv_glyphs.cpp
@@ -296,7 +298,11 @@ if(SPU_SOURCES)
                     endif()
                 endif()
                 if("acv_spu_hooks.c" IN_LIST ACV_SPU_HOOK_SOURCES)
-                    set_source_files_properties(acv_spu_hooks.c PROPERTIES COMPILE_OPTIONS "/clang:-O3;/clang:-msse4.1")
+                    if(ACV_ENABLE_FMA)
+                        set_source_files_properties(acv_spu_hooks.c PROPERTIES COMPILE_OPTIONS "/clang:-O3;/clang:-msse4.1;/clang:-mfma;/clang:-mprefer-vector-width=128")
+                    else()
+                        set_source_files_properties(acv_spu_hooks.c PROPERTIES COMPILE_OPTIONS "/clang:-O3;/clang:-msse4.1")
+                    endif()
                 endif()
             else()
                 set(_acv_spu_daz "-DSPU_MXCSR_DAZ_FTZ")
@@ -315,7 +321,11 @@ if(SPU_SOURCES)
                     endif()
                 endif()
                 if("acv_spu_hooks.c" IN_LIST ACV_SPU_HOOK_SOURCES)
-                    set_source_files_properties(acv_spu_hooks.c PROPERTIES COMPILE_OPTIONS "-O3;-msse4.1")
+                    if(ACV_ENABLE_FMA)
+                        set_source_files_properties(acv_spu_hooks.c PROPERTIES COMPILE_OPTIONS "-O3;-msse4.1;-mfma;-mprefer-vector-width=128")
+                    else()
+                        set_source_files_properties(acv_spu_hooks.c PROPERTIES COMPILE_OPTIONS "-O3;-msse4.1")
+                    endif()
                 endif()
             endif()
         else()
