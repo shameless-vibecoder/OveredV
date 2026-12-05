@@ -1,0 +1,584 @@
+diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
+index 43c9224c..b80cc32f 100644
+--- a/libs/network/np_psnr.c
++++ b/libs/network/np_psnr.c
+@@ -35,6 +35,7 @@ static uint32_t     s_user_id;   /* ours, from HELLO: our own member entry needs
+ static int          s_tried;
+ static struct { uint32_t req; np_psnr_reply_fn fn; void* user; } s_pending[PENDING_MAX];
+ static void (*s_push_fn)(const psnr_msg*);
++static void (*s_invite_fn)(const psnr_msg*);
+ 
+ static void set_env(const char* k, const char* v)
+ {
+@@ -233,6 +234,11 @@ void np_psnr_on_push(void (*fn)(const psnr_msg*))
+     s_push_fn = fn;
+ }
+ 
++void np_psnr_on_invite(void (*fn)(const psnr_msg*))
++{
++    s_invite_fn = fn;
++}
++
+ static void (*s_tick_fn)(void);
+ void np_psnr_on_tick(void (*fn)(void))
+ {
+@@ -512,6 +518,10 @@ static int nat_push(const psnr_msg* m)
+         if (fd >= 0) s_stream_sink(fd, ip, port);
+         return 1;
+     }
++    if (m->type == PSNR_INVITE_RECEIVED) {
++        if (s_invite_fn) s_invite_fn(m);
++        return 1;
++    }
+     return 0;
+ }
+ 
+diff --git a/libs/network/np_psnr.h b/libs/network/np_psnr.h
+index 9bc2a366..c261fe60 100644
+--- a/libs/network/np_psnr.h
++++ b/libs/network/np_psnr.h
+@@ -67,6 +67,9 @@ uint32_t np_psnr_request(uint8_t type, const void* body, uint32_t len,
+ /* Where server pushes go (room events). One handler: Matching2. */
+ void np_psnr_on_push(void (*fn)(const psnr_msg* push));
+ 
++/* Where PSNR_INVITE_RECEIVED (0xA8) pushes go (host social overlay). */
++void np_psnr_on_invite(void (*fn)(const psnr_msg* push));
++
+ /* Called at the start of every np_psnr_pump(), for work that falls due over
+  * time rather than on a message (Matching2's deferred signaling). */
+ void np_psnr_on_tick(void (*fn)(void));
+diff --git a/libs/network/psnr/psnr.h b/libs/network/psnr/psnr.h
+index 35a7759f..5a6901fe 100644
+--- a/libs/network/psnr/psnr.h
++++ b/libs/network/psnr/psnr.h
+@@ -29,11 +29,11 @@ enum {
+     PSNR_HELLO = 0x01, PSNR_HEARTBEAT = 0x02,
+     PSNR_CREATE_ROOM = 0x10, PSNR_SEARCH_ROOMS = 0x11, PSNR_JOIN_ROOM = 0x12,
+     PSNR_LEAVE_ROOM = 0x13, PSNR_SET_ROOM_DATA = 0x14, PSNR_ROOM_MESSAGE = 0x15,
+-    PSNR_KICK_MEMBER = 0x16,
++    PSNR_KICK_MEMBER = 0x16, PSNR_QUERY_PRESENCE = 0x17, PSNR_SEND_INVITE = 0x18,
+     PSNR_RECORD_SCORE = 0x20, PSNR_GET_RANKING = 0x21, PSNR_GET_RANKING_BY_ID = 0x22,
+ 
+     PSNR_HELLO_ACK = 0x81, PSNR_ROOM_JOINED = 0x90, PSNR_ROOM_LIST = 0x91,
+-    PSNR_OK = 0x93, PSNR_SCORE_RECORDED = 0xB0, PSNR_RANKING = 0xB1,
++    PSNR_OK = 0x93, PSNR_PRESENCE_LIST = 0x97, PSNR_SCORE_RECORDED = 0xB0, PSNR_RANKING = 0xB1,
+     PSNR_ERROR = 0x8F,
+ 
+     PSNR_MEMBER_JOINED = 0xA1, PSNR_MEMBER_LEFT = 0xA2, PSNR_ROOM_DATA = 0xA3,
+@@ -41,7 +41,7 @@ enum {
+ 
+     /* the relay (docs/api.md, "Relay") */
+     PSNR_STREAM_CONNECT = 0x30, PSNR_STREAM_ACCEPT = 0x31, PSNR_STREAM_READY = 0x96,
+-    PSNR_STREAM_OFFER = 0xA6, PSNR_ROUTE = 0xA7
++    PSNR_STREAM_OFFER = 0xA6, PSNR_ROUTE = 0xA7, PSNR_INVITE_RECEIVED = 0xA8
+ };
+ #define PSNR_ROUTE_STREAM_RELAY 1   /* ROUTE flags: streams to that player go through the relay */
+ #define PSNR_ROUTE_UDP_RELAY    2   /* ROUTE flags: UDP datagrams to that player go through the relay immediately */
+diff --git a/libs/network/sceNp.c b/libs/network/sceNp.c
+index 2618c554..555c2dd3 100644
+--- a/libs/network/sceNp.c
++++ b/libs/network/sceNp.c
+@@ -9,6 +9,7 @@
+ #include "../../runtime/ps3_log.h"  /* ps3_log_verbose */
+ #include <stdio.h>
+ #include <string.h>
++#include <time.h>
+ #include <stdlib.h>   /* getenv (NP_NO_FIRE_CB) */
+ #include <stdint.h>
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
+@@ -418,3 +419,13 @@ s32 sceNpDrmIsAvailable(const void* k_licensee, const char* path)
+         return SCE_NP_ERROR_INVALID_ARGUMENT;
+     return CELL_OK;
+ }
++
++/* UTC network time in microseconds since the Unix epoch (SceRtcTick-compatible). */
++s32 sceNpManagerGetNetworkTime(u32 ticks_ea)
++{
++    if (!ticks_ea)
++        return SCE_NP_ERROR_INVALID_ARGUMENT;
++    u64 usec = (u64)time(NULL) * 1000000ull;
++    vm_write64(ticks_ea, usec);
++    return CELL_OK;
++}
+diff --git a/libs/network/sceNpBasic.c b/libs/network/sceNpBasic.c
+index 5ac1b5ea..8984a210 100644
+--- a/libs/network/sceNpBasic.c
++++ b/libs/network/sceNpBasic.c
+@@ -7,10 +7,24 @@
+  */
+ 
+ #include "sceNpBasic.h"
++#include "../system/cellSysutil.h"
+ #include <stdio.h>
+ #include <string.h>
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
+ 
++#ifdef _WIN32
++#  define WIN32_LEAN_AND_MEAN
++#  include <windows.h>
++static SRWLOCK s_gui_lock = SRWLOCK_INIT;
++#  define GUI_LOCK()   AcquireSRWLockExclusive(&s_gui_lock)
++#  define GUI_UNLOCK() ReleaseSRWLockExclusive(&s_gui_lock)
++#else
++#  include <pthread.h>
++static pthread_mutex_t s_gui_lock = PTHREAD_MUTEX_INITIALIZER;
++#  define GUI_LOCK()   pthread_mutex_lock(&s_gui_lock)
++#  define GUI_UNLOCK() pthread_mutex_unlock(&s_gui_lock)
++#endif
++
+ /* ---------------------------------------------------------------------------
+  * Internal state
+  * -----------------------------------------------------------------------*/
+@@ -21,6 +35,106 @@ static SceNpBasicPresenceHandler s_presence_handler = NULL;
+ static void* s_handler_arg = NULL;
+ static SceNpBasicPresence s_own_presence;
+ 
++/* Guest context-sensitive handler (OPD + guest arg) used by libsceNp2 titles */
++static u32 s_ctx_handler_opd = 0;
++static u32 s_ctx_handler_arg = 0;
++
++/* Pending XMB GUI overlay requests */
++static np_gui_profile_hook_fn s_profile_hook = NULL;
++static int s_profile_active = 0;
++static u32 s_profile_cb_opd = 0;
++static u32 s_profile_cb_arg = 0;
++
++static np_gui_invite_hook_fn s_invite_hook = NULL;
++static int s_invite_active = 0;
++static u16 s_invite_main_type = 3;
++
++/* Optional host social list providers (friends & block list) */
++static np_social_list_count_fn s_friend_count_fn = NULL;
++static np_social_list_entry_fn s_friend_entry_fn = NULL;
++static np_social_list_count_fn s_block_count_fn = NULL;
++static np_social_list_entry_fn s_block_entry_fn = NULL;
++static np_social_block_add_fn  s_block_add_fn = NULL;
++
++void np_gui_set_profile_hook(np_gui_profile_hook_fn fn)
++{
++    GUI_LOCK();
++    s_profile_hook = fn;
++    GUI_UNLOCK();
++}
++
++void np_gui_set_invite_hook(np_gui_invite_hook_fn fn)
++{
++    GUI_LOCK();
++    s_invite_hook = fn;
++    GUI_UNLOCK();
++}
++
++void np_social_set_friend_provider(np_social_list_count_fn count_fn, np_social_list_entry_fn entry_fn)
++{
++    GUI_LOCK();
++    s_friend_count_fn = count_fn;
++    s_friend_entry_fn = entry_fn;
++    GUI_UNLOCK();
++}
++
++void np_social_set_block_provider(np_social_list_count_fn count_fn, np_social_list_entry_fn entry_fn,
++                                  np_social_block_add_fn add_fn)
++{
++    GUI_LOCK();
++    s_block_count_fn = count_fn;
++    s_block_entry_fn = entry_fn;
++    s_block_add_fn = add_fn;
++    GUI_UNLOCK();
++}
++
++void np_gui_finish_profile(s32 result)
++{
++    u32 cb = 0, arg = 0;
++    int was_active = 0;
++    GUI_LOCK();
++    was_active = s_profile_active;
++    cb = s_profile_cb_opd;
++    arg = s_profile_cb_arg;
++    s_profile_active = 0;
++    s_profile_cb_opd = 0;
++    s_profile_cb_arg = 0;
++    GUI_UNLOCK();
++
++    if (!was_active) return;
++    if (cb) {
++        u64 args[8] = { (u64)(s64)result, (u64)arg, 0, 0, 0, 0, 0, 0 };
++        cellSysutilQueueGuestCallbackArgs(cb, args);
++    }
++    cellSysutilQueueEvent(0, CELL_SYSUTIL_SYSTEM_MENU_CLOSE, 0);
++    cellSysutilQueueEvent(0, CELL_SYSUTIL_DRAWING_END, 0);
++}
++
++void np_gui_finish_invite(s32 result)
++{
++    u32 cb = 0, arg = 0;
++    u16 main_type = 3;
++    int was_active = 0;
++    GUI_LOCK();
++    was_active = s_invite_active;
++    cb = s_ctx_handler_opd;
++    arg = s_ctx_handler_arg;
++    main_type = s_invite_main_type;
++    s_invite_active = 0;
++    GUI_UNLOCK();
++
++    if (!was_active) return;
++    if (cb) {
++        /* 19 = SCE_NP_BASIC_EVENT_SEND_CUSTOM_DATA_RESULT (ACV mainType=3),
++         * 7  = SCE_NP_BASIC_EVENT_SEND_ATTACHMENT_RESULT. */
++        u32 ev = (main_type == 3) ? 19u : 7u;
++        u64 args[8] = { (u64)ev, (u64)(s64)result, 0, (u64)arg, 0, 0, 0, 0 };
++        cellSysutilQueueGuestCallbackArgs(cb, args);
++    }
++    cellSysutilQueueEvent(0, CELL_SYSUTIL_SYSTEM_MENU_CLOSE, 0);
++    cellSysutilQueueEvent(0, CELL_SYSUTIL_DRAWING_END, 0);
++}
++
+ /* ---------------------------------------------------------------------------
+  * API implementations
+  * -----------------------------------------------------------------------*/
+@@ -109,19 +223,38 @@ s32 sceNpBasicGetFriendListEntryCount(u32* count)
+     if (!count)
+         return (s32)SCE_NP_BASIC_ERROR_INVALID_ARGUMENT;
+ 
+-    vm_write32((u32)(uintptr_t)count, (u32)0); /* offline -- no friends */
++    u32 n = 0;
++    GUI_LOCK();
++    np_social_list_count_fn fn = s_friend_count_fn;
++    GUI_UNLOCK();
++    if (fn) {
++        int c = fn();
++        if (c > 0) n = (u32)(c > SCE_NP_BASIC_MAX_FRIENDS ? SCE_NP_BASIC_MAX_FRIENDS : c);
++    }
++    vm_write32((u32)(uintptr_t)count, n);
+     return CELL_OK;
+ }
+ 
+ s32 sceNpBasicGetFriendListEntry(u32 index, SceNpBasicFriendListEntry* entry)
+ {
+-    (void)index;
+-    (void)entry;
+-
+-    if (!s_initialized)
+-        return (s32)SCE_NP_BASIC_ERROR_NOT_INITIALIZED;
+-
+-    return (s32)SCE_NP_BASIC_ERROR_DATA_NOT_FOUND;
++    if (!entry)
++        return (s32)SCE_NP_BASIC_ERROR_INVALID_ARGUMENT;
++    GUI_LOCK();
++    np_social_list_entry_fn fn = s_friend_entry_fn;
++    GUI_UNLOCK();
++    if (!fn)
++        return (s32)SCE_NP_BASIC_ERROR_DATA_NOT_FOUND;
++    char name[17];
++    u32 status = 0;
++    memset(name, 0, sizeof(name));
++    if (!fn(index, name, &status))
++        return (s32)SCE_NP_BASIC_ERROR_DATA_NOT_FOUND;
++    u32 ea = (u32)(uintptr_t)entry;
++    /* PS3 sceNpBasicGetFriendListEntry writes SceNpId (36 bytes, onlineId at +0). */
++    u8* dst = vm_ptr8(ea);
++    memset(dst, 0, 36);
++    memcpy(dst, name, 16);
++    return CELL_OK;
+ }
+ 
+ s32 sceNpBasicGetFriendPresence(const SceNpOnlineId* onlineId,
+@@ -221,20 +354,52 @@ s32 sceNpBasicGetBlockListEntryCount(u32* count)
+     if (!count)
+         return (s32)SCE_NP_BASIC_ERROR_INVALID_ARGUMENT;
+ 
+-    vm_write32((u32)(uintptr_t)count, (u32)0);
++    u32 n = 0;
++    GUI_LOCK();
++    np_social_list_count_fn fn = s_block_count_fn;
++    GUI_UNLOCK();
++    if (fn) {
++        int c = fn();
++        if (c > 0) n = (u32)(c > SCE_NP_BASIC_MAX_BLOCKLIST ? SCE_NP_BASIC_MAX_BLOCKLIST : c);
++    }
++    vm_write32((u32)(uintptr_t)count, n);
+     return CELL_OK;
+ }
+ 
+-s32 sceNpBasicAddBlockListEntry(const SceNpOnlineId* onlineId)
++s32 sceNpBasicGetBlockListEntry(u32 index, void* npId)
+ {
+-    onlineId = GUEST_PTR(onlineId, const SceNpOnlineId*);
+-    printf("[sceNpBasic] AddBlockListEntry(%.16s)\n",
+-           onlineId ? onlineId->data : "(null)");
+-
+-    if (!s_initialized)
+-        return (s32)SCE_NP_BASIC_ERROR_NOT_INITIALIZED;
++    if (!npId)
++        return (s32)SCE_NP_BASIC_ERROR_INVALID_ARGUMENT;
++    GUI_LOCK();
++    np_social_list_entry_fn fn = s_block_entry_fn;
++    GUI_UNLOCK();
++    if (!fn)
++        return (s32)SCE_NP_BASIC_ERROR_DATA_NOT_FOUND;
++    char name[17];
++    u32 status = 0;
++    memset(name, 0, sizeof(name));
++    if (!fn(index, name, &status))
++        return (s32)SCE_NP_BASIC_ERROR_DATA_NOT_FOUND;
++    u8* dst = vm_ptr8((u32)(uintptr_t)npId);
++    memset(dst, 0, 36);
++    memcpy(dst, name, 16);
++    return CELL_OK;
++}
+ 
+-    /* No-op in offline mode */
++s32 sceNpBasicAddBlockListEntry(const SceNpOnlineId* onlineId)
++{
++    u32 ea = (u32)(uintptr_t)onlineId;
++    char name[17];
++    memset(name, 0, sizeof(name));
++    if (ea) {
++        memcpy(name, vm_ptr8(ea), 16);
++        name[16] = '\0';
++    }
++    printf("[sceNpBasic] AddBlockListEntry(%s)\n", name[0] ? name : "(null)");
++    GUI_LOCK();
++    np_social_block_add_fn fn = s_block_add_fn;
++    GUI_UNLOCK();
++    if (fn && name[0]) fn(name);
+     return CELL_OK;
+ }
+ 
+@@ -257,6 +422,106 @@ s32 sceNpBasicAddPlayersHistoryAsync(const void* npids, u32 count, const void* d
+ 
+ s32 sceNpBasicRegisterContextSensitiveHandler(const void* context, void* handler, void* arg)
+ {
+-    (void)context; (void)handler; (void)arg;
++    (void)context;
++    GUI_LOCK();
++    s_ctx_handler_opd = (u32)(uintptr_t)handler;
++    s_ctx_handler_arg = (u32)(uintptr_t)arg;
++    GUI_UNLOCK();
++    printf("[sceNpBasic] RegisterContextSensitiveHandler(opd=0x%08X, arg=0x%08X)\n",
++           s_ctx_handler_opd, s_ctx_handler_arg);
++    return CELL_OK;
++}
++
++static void copy_guest_cstr(u32 ea, char* out, size_t cap)
++{
++    if (!out || cap == 0) return;
++    out[0] = '\0';
++    if (!ea) return;
++    const char* src = (const char*)vm_ptr8(ea);
++    size_t i = 0;
++    for (; i + 1 < cap && src[i] != '\0'; i++) {
++        out[i] = src[i];
++    }
++    out[i] = '\0';
++}
++
++/* SceNpBasicMessageDetails (PS3 32-bit ABI, verified against ACV func_01468EB0):
++ *   +0x00 u64 msgid;       +0x08 u16 mainType;   +0x0A u16 subType;
++ *   +0x0C u32 msgFeatures; +0x10 u32 npids_ea;   +0x14 u32 count;
++ *   +0x18 u32 subject_ea;  +0x1C u32 body_ea;
++ *   +0x20 u32 data_ea;     +0x24 u32 dataSize; */
++s32 sceNpBasicSendMessageGui(u32 msg_ea, s32 container)
++{
++    (void)container;
++    NpGuiInviteRequest req;
++    memset(&req, 0, sizeof(req));
++    if (msg_ea) {
++        req.main_type = vm_read16(msg_ea + 0x08);
++        req.sub_type  = vm_read16(msg_ea + 0x0A);
++        u32 subject_ea = vm_read32(msg_ea + 0x18);
++        u32 body_ea    = vm_read32(msg_ea + 0x1C);
++        u32 data_ea    = vm_read32(msg_ea + 0x20);
++        u32 data_size  = vm_read32(msg_ea + 0x24);
++        copy_guest_cstr(subject_ea, req.subject, sizeof(req.subject));
++        copy_guest_cstr(body_ea, req.body, sizeof(req.body));
++        if (data_ea && data_size > 0) {
++            u32 n = data_size > sizeof(req.data) ? (u32)sizeof(req.data) : data_size;
++            memcpy(req.data, vm_ptr8(data_ea), n);
++            req.data_size = n;
++            if (n >= 8) req.room_id = vm_read64(data_ea);
++        }
++    }
++    printf("[sceNpBasic] SendMessageGui(mainType=%u, subType=%u, room=%llu, dataSize=%u)\n",
++           (unsigned)req.main_type, (unsigned)req.sub_type,
++           (unsigned long long)req.room_id, (unsigned)req.data_size);
++
++    GUI_LOCK();
++    np_gui_invite_hook_fn hook = s_invite_hook;
++    s_invite_active = 1;
++    s_invite_main_type = req.main_type ? req.main_type : 3;
++    GUI_UNLOCK();
++
++    if (hook) {
++        cellSysutilQueueEvent(0, CELL_SYSUTIL_DRAWING_BEGIN, 0);
++        cellSysutilQueueEvent(0, CELL_SYSUTIL_SYSTEM_MENU_OPEN, 0);
++        hook(&req);
++    } else {
++        np_gui_finish_invite((s32)0x8002A670u); /* cancelled cleanly if no UI hook */
++    }
++    return CELL_OK;
++}
++
++s32 sceNpBasicAbortGui(void)
++{
++    printf("[sceNpBasic] AbortGui()\n");
++    np_gui_finish_invite((s32)0x8002A670u);
++    return CELL_OK;
++}
++
++s32 sceNpProfileCallGui(u32 npId_ea, u32 cb_opd, u32 userdata_ea, u32 option)
++{
++    (void)option;
++    char online_id[17];
++    memset(online_id, 0, sizeof(online_id));
++    if (npId_ea) {
++        memcpy(online_id, vm_ptr8(npId_ea), 16);
++        online_id[16] = '\0';
++    }
++    printf("[sceNpProfile] CallGui(onlineId=\"%s\", cb=0x%08X)\n", online_id, cb_opd);
++
++    GUI_LOCK();
++    np_gui_profile_hook_fn hook = s_profile_hook;
++    s_profile_active = 1;
++    s_profile_cb_opd = cb_opd;
++    s_profile_cb_arg = userdata_ea;
++    GUI_UNLOCK();
++
++    if (hook) {
++        cellSysutilQueueEvent(0, CELL_SYSUTIL_DRAWING_BEGIN, 0);
++        cellSysutilQueueEvent(0, CELL_SYSUTIL_SYSTEM_MENU_OPEN, 0);
++        hook(online_id);
++    } else {
++        np_gui_finish_profile(CELL_OK);
++    }
+     return CELL_OK;
+ }
+diff --git a/libs/network/sceNpBasic.h b/libs/network/sceNpBasic.h
+index 5e3e8de4..45afa9d4 100644
+--- a/libs/network/sceNpBasic.h
++++ b/libs/network/sceNpBasic.h
+@@ -113,8 +113,39 @@ s32 sceNpBasicRecvInGameInvitation(void* data, u32 dataMaxSize,
+ 
+ /* Block list */
+ s32 sceNpBasicGetBlockListEntryCount(u32* count);
++s32 sceNpBasicGetBlockListEntry(u32 index, void* npId);
+ s32 sceNpBasicAddBlockListEntry(const SceNpOnlineId* onlineId);
+ 
++/* XMB GUI overlays (Invite / Message GUI & Profile GUI) */
++s32 sceNpBasicSendMessageGui(u32 msg_ea, s32 container);
++s32 sceNpBasicAbortGui(void);
++s32 sceNpProfileCallGui(u32 npId_ea, u32 cb_opd, u32 userdata_ea, u32 option);
++
++/* Host overlay bridge for OveredV's native D3D12 Mini-XMB */
++typedef struct NpGuiInviteRequest {
++    u16  main_type;
++    u16  sub_type;
++    u64  room_id;
++    char subject[128];
++    char body[256];
++    u8   data[256];
++    u32  data_size;
++} NpGuiInviteRequest;
++
++typedef void (*np_gui_profile_hook_fn)(const char* online_id);
++typedef void (*np_gui_invite_hook_fn)(const NpGuiInviteRequest* req);
++typedef int  (*np_social_list_count_fn)(void);
++typedef int  (*np_social_list_entry_fn)(u32 index, char out_name[17], u32* out_status);
++typedef void (*np_social_block_add_fn)(const char* online_id);
++
++void np_gui_set_profile_hook(np_gui_profile_hook_fn fn);
++void np_gui_finish_profile(s32 result);
++void np_gui_set_invite_hook(np_gui_invite_hook_fn fn);
++void np_gui_finish_invite(s32 result);
++void np_social_set_friend_provider(np_social_list_count_fn count_fn, np_social_list_entry_fn entry_fn);
++void np_social_set_block_provider(np_social_list_count_fn count_fn, np_social_list_entry_fn entry_fn,
++                                  np_social_block_add_fn add_fn);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/network/sceNpLookup.c b/libs/network/sceNpLookup.c
+index 24cecef2..32287316 100644
+--- a/libs/network/sceNpLookup.c
++++ b/libs/network/sceNpLookup.c
+@@ -135,3 +135,14 @@ s32 sceNpLookupAvatarImage(s32 transId, u32 avatarUrl, u32 avatarImage, u32 opti
+ {
+     return sceNpLookupAvatarImageAsync(transId, avatarUrl, avatarImage, 0, option);
+ }
++
++/* Resolve an online ID (16-char handle) into a 36-byte SceNpId locally. */
++s32 sceNpLookupNpIdAsync(s32 transId, u32 onlineId, u32 npId, u32 option)
++{
++    (void)option;
++    if (!trans_ok(transId)) return (s32)LOOKUP_ERROR_INVALID_ID;
++    if (!onlineId || !npId) return (s32)SCE_NP_ERROR_INVALID_ARGUMENT;
++    memset(vm_ptr8(npId), 0, 36);
++    memcpy(vm_ptr8(npId), vm_ptr8(onlineId), 16);
++    return CELL_OK;
++}
+diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
+index 27890e44..e829a50a 100644
+--- a/libs/network/sceNpMatching2.c
++++ b/libs/network/sceNpMatching2.c
+@@ -1427,6 +1427,35 @@ s32 sceNpMatching2SignalingGetPingInfo(u16 ctxId, u32 req, u32 opt, u32 reqId)
+     return answer_now(op_new(c, ctxId, EV_SignalingGetPingInfo, opt, reqId), 0, &img);
+ }
+ 
++int np_matching2_get_room_snapshot(NpMatching2RoomSnapshot* out)
++{
++    if (!out) return 0;
++    memset(out, 0, sizeof(*out));
++    LOCK();
++    for (int i = 1; i <= SCE_NP_MATCHING2_CTX_MAX; i++) {
++        m2_ctx* c = &s_ctx[i];
++        if (!c->in_use || !c->room.in) continue;
++        out->in_room = 1;
++        out->room_id = c->room.id;
++        out->me_member_id = c->room.me;
++        out->owner_member_id = c->room.owner;
++        out->max_members = c->room.max;
++        out->flags = c->room.flags;
++        int n = c->room.n;
++        if (n > 16) n = 16;
++        out->member_count = n;
++        for (int k = 0; k < n; k++) {
++            memcpy(out->member_names[k], c->room.m[k].online_id, 17);
++            out->member_names[k][16] = '\0';
++            out->member_ids[k] = c->room.m[k].id;
++        }
++        UNLOCK();
++        return 1;
++    }
++    UNLOCK();
++    return 0;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Lobbies and the old stub's names: not served
+  * -----------------------------------------------------------------------*/
+diff --git a/libs/network/sceNpMatching2.h b/libs/network/sceNpMatching2.h
+index 5e789738..0de27873 100644
+--- a/libs/network/sceNpMatching2.h
++++ b/libs/network/sceNpMatching2.h
+@@ -91,6 +91,21 @@ s32 sceNpMatching2SignalingGetConnectionStatus(u16 ctxId, u64 roomId, u16 member
+                                                u32 connStatus, u32 peerAddr, u32 peerPort);
+ s32 sceNpMatching2SignalingGetPingInfo(u16 ctxId, u32 req, u32 opt, u32 reqId);
+ 
++/* Host overlay helper: read-only thread-safe snapshot of the active room. */
++typedef struct NpMatching2RoomSnapshot {
++    int  in_room;
++    u64  room_id;
++    u16  me_member_id;
++    u16  owner_member_id;
++    u8   max_members;
++    u32  flags;
++    int  member_count;
++    char member_names[16][17];
++    u16  member_ids[16];
++} NpMatching2RoomSnapshot;
++
++int np_matching2_get_room_snapshot(NpMatching2RoomSnapshot* out);
++
+ /* Not SDK exports. Kept so NID tables generated against the old stub still link. */
+ s32 sceNpMatching2SearchLobby(u16 ctxId, u32 opt, u32 reqId);
+ s32 sceNpMatching2JoinLobby(u16 ctxId, u64 lobbyId, u32 opt, u32 reqId);

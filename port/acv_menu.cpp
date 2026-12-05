@@ -6,6 +6,7 @@
 #include "acv_menu_nav.h"
 #include "acv_osk_logic.h"
 #include "acv_overlay_d3d12.h"
+#include "acv_social.h"
 #include "acv_tactical_map.h"
 #include "acv_ui_mouse.h"
 #include "acv_updater.h"
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -115,6 +117,7 @@ enum class ModalKind {
     EditServerHost,
     EditServerPort,
     EditP2PPort,
+    AddFriend,
 };
 
 struct HitRect {
@@ -176,6 +179,20 @@ enum ActionId {
     ACT_OSK_OK,
     ACT_OSK_CLEAR,
     ACT_OSK_CANCEL,
+    ACT_SOCIAL_SUBTAB,
+    ACT_SOCIAL_ADD_FRIEND,
+    ACT_SOCIAL_SELECT_PILOT,
+    ACT_SOCIAL_INVITE_ROW,
+    ACT_SOCIAL_SCROLL,
+    ACT_SOCIAL_CARD_TOGGLE_FRIEND,
+    ACT_SOCIAL_CARD_INVITE,
+    ACT_SOCIAL_CARD_TOGGLE_BLOCK,
+    ACT_SOCIAL_CARD_CLOSE,
+    ACT_SOCIAL_ROOM_MEMBER,
+    ACT_SOCIAL_COPY_ROOM,
+    ACT_SOCIAL_VIEW_INVITE,
+    ACT_SOCIAL_DISMISS_INVITE,
+    ACT_SOCIAL_REFRESH,
 };
 
 struct MenuState {
@@ -203,9 +220,20 @@ struct MenuState {
     std::string         pending_open_url;
 
     Tab                 tab = Tab::Profiles;
-    int                 overlay_page = 0; /* 0 = Display/FPS/Controls, 1 = Aim & Reticle */
+    int                 overlay_page = 0; /* 0 = Display/Controls, 1 = Aim & Reticle, 2 = Online & Friends */
     int                 selected_profile_row = 0;
     int                 profile_scroll = 0;
+
+    /* In-game Online & Friends (Mini-XMB) state */
+    int                 social_subtab = 0; /* 0 = Friends, 1 = Recent / Room */
+    int                 social_scroll = 0;
+    std::string         social_focus_pilot;
+    bool                social_invite_mode = false;
+    bool                social_invite_sent = false;
+    uint64_t            social_invite_room_id = 0;
+    std::vector<std::string>       social_visible_list;
+    std::vector<std::string>       social_room_members;
+    std::vector<acv::SocialInvite> social_invites_cache;
 
     ModalKind           modal = ModalKind::None;
     std::string         modal_input;
@@ -436,6 +464,7 @@ void commit_modal_locked()
     case ModalKind::EditOnlineId:
         if (acv::validate_online_id(g_menu.modal_input, &err)) {
             g_menu.cfg.online_id = g_menu.modal_input;
+            acv::social_set_self_online_id(g_menu.cfg.online_id);
             save_config_locked();
             set_status_locked("Online ID set to '" + g_menu.cfg.online_id + "'");
             g_menu.modal = ModalKind::None;
@@ -480,6 +509,19 @@ void commit_modal_locked()
             g_menu.modal_err.clear();
         } else {
             g_menu.modal_err = "P2P port must be an integer 1024..65535";
+        }
+        break;
+    }
+    case ModalKind::AddFriend: {
+        if (acv::social_add_friend(g_menu.modal_input, &err)) {
+            g_menu.social_focus_pilot = g_menu.modal_input;
+            g_menu.social_subtab = 0;
+            acv::social_request_presence_now();
+            set_status_locked("Added '" + g_menu.modal_input + "' to friends list");
+            g_menu.modal = ModalKind::None;
+            g_menu.modal_err.clear();
+        } else {
+            g_menu.modal_err = err;
         }
         break;
     }
@@ -562,10 +604,17 @@ void hide_ingame_overlay_unlocked(void* hwnd, bool wait_pad_release = false)
 {
     std::lock_guard<std::mutex> life_lk(g_menu.osk_lifecycle_mtx);
     bool did_hide = false;
+    bool invite_sent = false;
     {
         std::lock_guard<std::mutex> lk(g_menu.mtx);
         if (g_menu.mode == Mode::InGameOverlay) {
             g_menu.mode = Mode::InGameHidden;
+            g_menu.modal = ModalKind::None;
+            g_menu.modal_err.clear();
+            invite_sent = g_menu.social_invite_sent;
+            g_menu.social_invite_mode = false;
+            g_menu.social_invite_sent = false;
+            g_menu.social_invite_room_id = 0;
             g_menu.hits.clear();
             g_menu.focus_items.clear();
             g_menu.visible_fast.store(0, std::memory_order_release);
@@ -575,6 +624,7 @@ void hide_ingame_overlay_unlocked(void* hwnd, bool wait_pad_release = false)
         }
     }
     if (did_hide) {
+        acv::social_finish_active_gui(invite_sent);
         rsx_d3d12_overlay_repaint(0);
         if (!wait_pad_release) {
             acv::input_set_overlay_visible(false, hwnd ? hwnd : rsx_d3d12_hwnd());
@@ -660,13 +710,33 @@ bool should_install_osk_host()
     return true;
 }
 
+void social_gui_wake()
+{
+    rsx_d3d12_overlay_repaint(1);
+    rsx_d3d12_overlay_wake();
+}
+
 void install_osk_host_if_interactive()
 {
     if (!should_install_osk_host()) return;
     std::lock_guard<std::mutex> lk(g_menu.mtx);
     if (g_menu.osk_host_registered) return;
     cellOskDialog_set_host(&kOskHost);
+    acv::social_enable_gui_hooks(social_gui_wake);
     g_menu.osk_host_registered = true;
+}
+
+void start_tactical_map_fetch_for_host(const std::string& raw_host)
+{
+    if (ps3_no_user_input()) {
+        acv::tactical_map_clear();
+        return;
+    }
+    const std::string host = raw_host.empty() ? std::string("v.overed.link") : raw_host;
+    const bool is_ip_or_local = (host == "localhost") ||
+                                (!host.empty() && std::isdigit(static_cast<unsigned char>(host[0])) != 0);
+    const bool use_https = !is_ip_or_local;
+    acv::tactical_map_start_fetch(host, use_https ? 443 : 36101, use_https);
 }
 
 void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
@@ -677,7 +747,11 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         g_menu.tab = static_cast<Tab>(std::clamp(param, 0, 4));
         break;
     case ACT_OVERLAY_PAGE:
-        g_menu.overlay_page = std::clamp(param, 0, 1);
+        g_menu.overlay_page = std::clamp(param, 0, 2);
+        if (g_menu.overlay_page == 2) {
+            acv::social_request_presence_now();
+            start_tactical_map_fetch_for_host(g_menu.cfg.custom_server_host);
+        }
         break;
     case ACT_LAUNCH:
         save_config_locked();
@@ -1073,6 +1147,119 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             *osk_finish_gen = g_menu.osk.generation;
         }
         break;
+    case ACT_SOCIAL_SUBTAB:
+        g_menu.social_subtab = std::clamp(param, 0, 1);
+        g_menu.social_scroll = 0;
+        acv::social_request_presence_now();
+        break;
+    case ACT_SOCIAL_ADD_FRIEND:
+        g_menu.modal = ModalKind::AddFriend;
+        g_menu.modal_input.clear();
+        g_menu.modal_err.clear();
+        break;
+    case ACT_SOCIAL_SELECT_PILOT:
+        if (param >= 0 && static_cast<size_t>(param) < g_menu.social_visible_list.size()) {
+            g_menu.social_focus_pilot = g_menu.social_visible_list[static_cast<size_t>(param)];
+        }
+        break;
+    case ACT_SOCIAL_INVITE_ROW:
+        if (param >= 0 && static_cast<size_t>(param) < g_menu.social_visible_list.size()) {
+            const std::string target = g_menu.social_visible_list[static_cast<size_t>(param)];
+            std::string err;
+            if (acv::social_send_invite(target, g_menu.social_invite_room_id, &err)) {
+                g_menu.social_invite_sent = true;
+                set_status_locked("Sending room invite to " + target + "...");
+            } else {
+                set_status_locked(err, true);
+            }
+        }
+        break;
+    case ACT_SOCIAL_SCROLL:
+        g_menu.social_scroll = std::max(0, g_menu.social_scroll + (param < 0 ? -1 : 1));
+        break;
+    case ACT_SOCIAL_CARD_TOGGLE_FRIEND:
+        if (!g_menu.social_focus_pilot.empty()) {
+            if (acv::social_is_friend(g_menu.social_focus_pilot)) {
+                acv::social_remove_friend(g_menu.social_focus_pilot);
+                set_status_locked("Removed '" + g_menu.social_focus_pilot + "' from friends");
+            } else {
+                std::string err;
+                if (acv::social_add_friend(g_menu.social_focus_pilot, &err)) {
+                    acv::social_request_presence_now();
+                    set_status_locked("Added '" + g_menu.social_focus_pilot + "' to friends");
+                } else {
+                    set_status_locked(err, true);
+                }
+            }
+        }
+        break;
+    case ACT_SOCIAL_CARD_INVITE:
+        if (!g_menu.social_focus_pilot.empty()) {
+            std::string err;
+            if (acv::social_send_invite(g_menu.social_focus_pilot, g_menu.social_invite_room_id, &err)) {
+                g_menu.social_invite_sent = true;
+                set_status_locked("Sending room invite to " + g_menu.social_focus_pilot + "...");
+            } else {
+                set_status_locked(err, true);
+            }
+        }
+        break;
+    case ACT_SOCIAL_CARD_TOGGLE_BLOCK:
+        if (!g_menu.social_focus_pilot.empty()) {
+            if (acv::social_is_blocked(g_menu.social_focus_pilot)) {
+                acv::social_unblock_pilot(g_menu.social_focus_pilot);
+                set_status_locked("Unblocked '" + g_menu.social_focus_pilot + "'");
+            } else {
+                std::string err;
+                if (acv::social_block_pilot(g_menu.social_focus_pilot, &err)) {
+                    set_status_locked("Blocked '" + g_menu.social_focus_pilot + "'");
+                } else {
+                    set_status_locked(err, true);
+                }
+            }
+        }
+        break;
+    case ACT_SOCIAL_CARD_CLOSE:
+        if (acv::social_has_active_gui() && !g_menu.social_invite_mode) {
+            g_menu.social_focus_pilot.clear();
+            if (resume_req) *resume_req = true;
+        } else {
+            g_menu.social_focus_pilot.clear();
+        }
+        break;
+    case ACT_SOCIAL_ROOM_MEMBER:
+        if (param >= 0 && static_cast<size_t>(param) < g_menu.social_room_members.size()) {
+            g_menu.social_focus_pilot = g_menu.social_room_members[static_cast<size_t>(param)];
+        }
+        break;
+    case ACT_SOCIAL_COPY_ROOM: {
+        auto snap = acv::social_get_snapshot();
+        std::string txt = acv::social_format_room_share_text(
+            snap.room, snap.self_online_id.empty() ? g_menu.cfg.online_id : snap.self_online_id,
+            g_menu.cfg.custom_server_host, g_menu.cfg.custom_server_port);
+        if (acv::input_set_clipboard_text(txt.c_str())) {
+            set_status_locked("Copied room info to clipboard: " + txt);
+        } else {
+            set_status_locked(txt);
+        }
+        break;
+    }
+    case ACT_SOCIAL_VIEW_INVITE:
+        if (param >= 0 && static_cast<size_t>(param) < g_menu.social_invites_cache.size()) {
+            g_menu.social_focus_pilot = g_menu.social_invites_cache[static_cast<size_t>(param)].from_name;
+        }
+        break;
+    case ACT_SOCIAL_DISMISS_INVITE:
+        if (param >= 0) {
+            acv::social_dismiss_invite(static_cast<size_t>(param));
+            set_status_locked("Dismissed invite");
+        }
+        break;
+    case ACT_SOCIAL_REFRESH:
+        acv::social_request_presence_now();
+        start_tactical_map_fetch_for_host(g_menu.cfg.custom_server_host);
+        set_status_locked("Refreshing live presence & global pilot radar...");
+        break;
     default:
         break;
     }
@@ -1103,11 +1290,16 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
                 g_menu.focus_items.clear();
                 g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
             }
-        } else if (g_menu.mode == Mode::InGameOverlay && cmd.action == ACT_OVERLAY_PAGE &&
+        } else if (g_menu.mode == Mode::InGameOverlay && g_menu.modal == ModalKind::None &&
+                   cmd.action == ACT_OVERLAY_PAGE &&
                    g_menu.nav.focused_zone() == acv::kNavZoneTopTabs) {
-            const int next_page = std::clamp(cmd.param, 0, 1);
+            const int next_page = std::clamp(cmd.param, 0, 2);
             if (next_page != g_menu.overlay_page) {
                 g_menu.overlay_page = next_page;
+                if (g_menu.overlay_page == 2) {
+                    acv::social_request_presence_now();
+                    start_tactical_map_fetch_for_host(g_menu.cfg.custom_server_host);
+                }
                 g_menu.hits.clear();
                 g_menu.focus_items.clear();
                 g_menu.nav.focus_target(ACT_OVERLAY_PAGE, g_menu.overlay_page, acv::kNavZoneTopTabs);
@@ -1122,13 +1314,17 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
             if (is_osk_act) {
                 execute_action_locked(cmd.action, cmd.param, osk_finish_req, osk_finish_gen, nullptr);
             }
-        } else if (g_menu.mode == Mode::PrebootMenu && g_menu.modal != ModalKind::None) {
+        } else if (g_menu.modal != ModalKind::None) {
             if (is_modal_act) {
                 const ModalKind prev_modal = g_menu.modal;
                 execute_action_locked(cmd.action, cmd.param, nullptr, nullptr, resume_req);
                 if (g_menu.modal != prev_modal) {
                     clear_nav_targets_locked(true);
-                    g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                    if (g_menu.mode == Mode::PrebootMenu) {
+                        g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                    } else {
+                        g_menu.nav.focus_target(ACT_SOCIAL_SUBTAB, 0);
+                    }
                 }
             }
         } else if (!is_osk_act && !is_modal_act) {
@@ -1146,11 +1342,15 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
             }
             if (g_menu.mode == Mode::InGameOverlay && cmd.action == ACT_OVERLAY_PAGE &&
                 g_menu.nav.focused_zone() == acv::kNavZoneTopTabs) {
-                const int target_page = std::clamp(cmd.param, 0, 1);
+                const int target_page = std::clamp(cmd.param, 0, 2);
                 if (target_page == g_menu.overlay_page) {
                     g_menu.nav.focus_first_in_zone(acv::kNavZoneContent, g_menu.focus_items);
                 } else {
                     g_menu.overlay_page = target_page;
+                    if (g_menu.overlay_page == 2) {
+                        acv::social_request_presence_now();
+                        start_tactical_map_fetch_for_host(g_menu.cfg.custom_server_host);
+                    }
                     g_menu.nav.focus_target(ACT_OVERLAY_PAGE, g_menu.overlay_page, acv::kNavZoneTopTabs);
                 }
                 break;
@@ -1170,8 +1370,10 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
                 }
             } else if (g_menu.overlay_page != prev_page) {
                 clear_nav_targets_locked(true);
-                g_menu.nav.focus_target(g_menu.overlay_page == 0 ? ACT_CYCLE_SCALE
-                                                                 : ACT_TOGGLE_MOUSE_AIM_MODE, +1);
+                const int act = (g_menu.overlay_page == 0) ? ACT_CYCLE_SCALE
+                              : (g_menu.overlay_page == 1) ? ACT_TOGGLE_MOUSE_AIM_MODE
+                                                           : ACT_SOCIAL_SUBTAB;
+                g_menu.nav.focus_target(act, g_menu.overlay_page == 2 ? 0 : +1);
             }
         }
         break;
@@ -1181,11 +1383,17 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
             g_menu.tab = static_cast<Tab>((static_cast<int>(g_menu.tab) + 4) % 5);
             clear_nav_targets_locked(true);
             g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
-        } else if (g_menu.mode == Mode::InGameOverlay) {
-            g_menu.overlay_page = (g_menu.overlay_page + 1) % 2;
+        } else if (g_menu.mode == Mode::InGameOverlay && g_menu.modal == ModalKind::None) {
+            g_menu.overlay_page = (g_menu.overlay_page + 2) % 3;
+            if (g_menu.overlay_page == 2) {
+                acv::social_request_presence_now();
+                start_tactical_map_fetch_for_host(g_menu.cfg.custom_server_host);
+            }
             clear_nav_targets_locked(true);
-            g_menu.nav.focus_target(g_menu.overlay_page == 0 ? ACT_CYCLE_SCALE
-                                                             : ACT_TOGGLE_MOUSE_AIM_MODE, +1);
+            const int act = (g_menu.overlay_page == 0) ? ACT_CYCLE_SCALE
+                          : (g_menu.overlay_page == 1) ? ACT_TOGGLE_MOUSE_AIM_MODE
+                                                       : ACT_SOCIAL_SUBTAB;
+            g_menu.nav.focus_target(act, g_menu.overlay_page == 2 ? 0 : +1);
         }
         break;
     case acv::MenuNavCmdKind::NextTab:
@@ -1193,20 +1401,30 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
             g_menu.tab = static_cast<Tab>((static_cast<int>(g_menu.tab) + 1) % 5);
             clear_nav_targets_locked(true);
             g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
-        } else if (g_menu.mode == Mode::InGameOverlay) {
-            g_menu.overlay_page = (g_menu.overlay_page + 1) % 2;
+        } else if (g_menu.mode == Mode::InGameOverlay && g_menu.modal == ModalKind::None) {
+            g_menu.overlay_page = (g_menu.overlay_page + 1) % 3;
+            if (g_menu.overlay_page == 2) {
+                acv::social_request_presence_now();
+                start_tactical_map_fetch_for_host(g_menu.cfg.custom_server_host);
+            }
             clear_nav_targets_locked(true);
-            g_menu.nav.focus_target(g_menu.overlay_page == 0 ? ACT_CYCLE_SCALE
-                                                             : ACT_TOGGLE_MOUSE_AIM_MODE, +1);
+            const int act = (g_menu.overlay_page == 0) ? ACT_CYCLE_SCALE
+                          : (g_menu.overlay_page == 1) ? ACT_TOGGLE_MOUSE_AIM_MODE
+                                                       : ACT_SOCIAL_SUBTAB;
+            g_menu.nav.focus_target(act, g_menu.overlay_page == 2 ? 0 : +1);
         }
         break;
     case acv::MenuNavCmdKind::Cancel:
         if (g_menu.mode == Mode::InGameOsk) {
             execute_action_locked(ACT_OSK_CANCEL, 0, osk_finish_req, osk_finish_gen, nullptr);
-        } else if (g_menu.mode == Mode::PrebootMenu && g_menu.modal != ModalKind::None) {
+        } else if (g_menu.modal != ModalKind::None) {
             execute_action_locked(ACT_MODAL_CANCEL, 0);
             clear_nav_targets_locked(true);
-            g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+            if (g_menu.mode == Mode::PrebootMenu) {
+                g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+            } else {
+                g_menu.nav.focus_target(ACT_SOCIAL_ADD_FRIEND, 0);
+            }
         } else if (g_menu.mode == Mode::InGameOverlay) {
             execute_action_locked(ACT_INGAME_RESUME, 0, nullptr, nullptr, resume_req);
         } else if (g_menu.mode == Mode::PrebootMenu) {
@@ -1223,12 +1441,16 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
     case acv::MenuNavCmdKind::Start:
         if (g_menu.mode == Mode::InGameOsk) {
             execute_action_locked(ACT_OSK_OK, 0, osk_finish_req, osk_finish_gen, nullptr);
-        } else if (g_menu.mode == Mode::PrebootMenu && g_menu.modal != ModalKind::None) {
+        } else if (g_menu.modal != ModalKind::None) {
             const ModalKind prev_modal = g_menu.modal;
             execute_action_locked(ACT_MODAL_OK, 0);
             if (g_menu.modal != prev_modal) {
                 clear_nav_targets_locked(true);
-                g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                if (g_menu.mode == Mode::PrebootMenu) {
+                    g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                } else {
+                    g_menu.nav.focus_target(ACT_SOCIAL_SUBTAB, 0);
+                }
             }
         } else if (g_menu.mode == Mode::PrebootMenu) {
             execute_action_locked(ACT_LAUNCH, 0);
@@ -1268,6 +1490,7 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
         if (cancel_osk) {
             finish_osk_from_ui_unlocked(false, cancel_gen, hwnd);
         }
+        acv::social_finish_active_gui(false);
         acv::input_set_overlay_visible(true, hwnd);
         return 0; /* let backend close the window */
     }
@@ -1278,24 +1501,41 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
         std::lock_guard<std::mutex> life_lk(g_menu.osk_lifecycle_mtx);
         int toggled_to = -1; /* 1 = shown, 0 = hidden, -1 = not in-game */
         bool consume = false;
+        bool invite_sent = false;
         {
             std::lock_guard<std::mutex> lk(g_menu.mtx);
             if (g_menu.mode == Mode::InGameOsk) {
                 /* Let ESC cancel OSK below; ignore F1/L3+R3 while OSK is active. */
                 if (wp == kVkF1) return 1;
+            } else if (g_menu.mode == Mode::InGameOverlay && g_menu.modal != ModalKind::None) {
+                /* Close active in-game modal (e.g. Add Friend) before closing the overlay. */
+                g_menu.modal = ModalKind::None;
+                g_menu.modal_err.clear();
+                clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+                consume = true;
             } else if (g_menu.mode == Mode::InGameHidden) {
                 g_menu.mode = Mode::InGameOverlay;
                 g_menu.hits.clear();
                 g_menu.focus_items.clear();
                 g_menu.nav.reset(wp == kVkF1);
-                g_menu.nav.focus_target(g_menu.overlay_page == 0 ? ACT_CYCLE_SCALE
-                                                                 : ACT_TOGGLE_MOUSE_AIM_MODE, +1);
+                const int act = (g_menu.overlay_page == 0) ? ACT_CYCLE_SCALE
+                              : (g_menu.overlay_page == 1) ? ACT_TOGGLE_MOUSE_AIM_MODE
+                                                           : ACT_SOCIAL_SUBTAB;
+                g_menu.nav.focus_target(act, g_menu.overlay_page == 2 ? 0 : +1);
+                if (g_menu.overlay_page == 2) {
+                    acv::social_request_presence_now();
+                    start_tactical_map_fetch_for_host(g_menu.cfg.custom_server_host);
+                }
                 g_menu.pad_repeater.arm_suppress_on_next_poll();
                 g_menu.visible_fast.store(1, std::memory_order_release);
                 toggled_to = 1;
                 consume = true;
             } else if (g_menu.mode == Mode::InGameOverlay) {
                 g_menu.mode = Mode::InGameHidden;
+                invite_sent = g_menu.social_invite_sent;
+                g_menu.social_invite_mode = false;
+                g_menu.social_invite_sent = false;
+                g_menu.social_invite_room_id = 0;
                 g_menu.hits.clear();
                 g_menu.focus_items.clear();
                 g_menu.visible_fast.store(0, std::memory_order_release);
@@ -1309,6 +1549,7 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
             rsx_d3d12_overlay_repaint(1);
             rsx_d3d12_overlay_wake();
         } else if (toggled_to == 0) {
+            acv::social_finish_active_gui(invite_sent);
             g_menu.pad_release_guard_gen.store(0ull, std::memory_order_release);
             acv::input_set_overlay_visible(false, hwnd);
             rsx_d3d12_overlay_repaint(0);
@@ -1374,13 +1615,17 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                     const bool is_modal_act = (h.action == ACT_MODAL_OK || h.action == ACT_MODAL_CANCEL);
                     if (g_menu.mode == Mode::InGameOsk) {
                         if (is_osk_act) execute_action_locked(h.action, h.param, &osk_finish_req, &osk_finish_gen, nullptr);
-                    } else if (g_menu.mode == Mode::PrebootMenu && g_menu.modal != ModalKind::None) {
+                    } else if (g_menu.modal != ModalKind::None) {
                         if (is_modal_act) {
                             const ModalKind prev_modal = g_menu.modal;
                             execute_action_locked(h.action, h.param, nullptr, nullptr, &resume_overlay_req);
                             if (g_menu.modal != prev_modal) {
                                 clear_nav_targets_locked(false);
-                                g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                                if (g_menu.mode == Mode::PrebootMenu) {
+                                    g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                                } else if (g_menu.mode == Mode::InGameOverlay) {
+                                    g_menu.nav.focus_target(ACT_OVERLAY_PAGE, g_menu.overlay_page, acv::kNavZoneTopTabs);
+                                }
                             }
                         }
                     } else if (!is_osk_act && !is_modal_act) {
@@ -1418,6 +1663,10 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 int max_scroll = std::max(0, static_cast<int>(g_menu.cfg.profiles.size()) - 6);
                 if (delta < 0) g_menu.profile_scroll = std::min(max_scroll, g_menu.profile_scroll + 1);
                 else if (delta > 0) g_menu.profile_scroll = std::max(0, g_menu.profile_scroll - 1);
+            } else if (g_menu.mode == Mode::InGameOverlay && g_menu.overlay_page == 2 && g_menu.modal == ModalKind::None) {
+                int max_scroll = std::max(0, static_cast<int>(g_menu.social_visible_list.size()) - 4);
+                if (delta < 0) g_menu.social_scroll = std::min(max_scroll, g_menu.social_scroll + 1);
+                else if (delta > 0) g_menu.social_scroll = std::max(0, g_menu.social_scroll - 1);
             }
         } else if (msg == kMsgChar) {
             if (g_menu.mode == Mode::InGameOsk) {
@@ -1425,7 +1674,7 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
             } else if (g_menu.modal != ModalKind::None && g_menu.modal != ModalKind::DeleteConfirm) {
                 unsigned ch = static_cast<unsigned>(wp);
                 if (ch >= 32 && ch < 127) {
-                    size_t max_len = (g_menu.modal == ModalKind::EditOnlineId) ? 16
+                    size_t max_len = (g_menu.modal == ModalKind::EditOnlineId || g_menu.modal == ModalKind::AddFriend) ? 16
                                    : (g_menu.modal == ModalKind::EditServerPort || g_menu.modal == ModalKind::EditP2PPort) ? 5
                                    : (g_menu.modal == ModalKind::EditServerHost) ? 128 : 32;
                     bool ok = true;
@@ -1455,13 +1704,21 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 if (wp == kVkEscape) {
                     execute_action_locked(ACT_MODAL_CANCEL, 0);
                     clear_nav_targets_locked(g_menu.nav.pad_focus_active());
-                    g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                    if (g_menu.mode == Mode::PrebootMenu) {
+                        g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                    } else if (g_menu.mode == Mode::InGameOverlay) {
+                        g_menu.nav.focus_target(ACT_OVERLAY_PAGE, g_menu.overlay_page, acv::kNavZoneTopTabs);
+                    }
                 } else if (wp == kVkReturn) {
                     const ModalKind prev_modal = g_menu.modal;
                     execute_action_locked(ACT_MODAL_OK, 0);
                     if (g_menu.modal != prev_modal) {
                         clear_nav_targets_locked(g_menu.nav.pad_focus_active());
-                        g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                        if (g_menu.mode == Mode::PrebootMenu) {
+                            g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
+                        } else if (g_menu.mode == Mode::InGameOverlay) {
+                            g_menu.nav.focus_target(ACT_OVERLAY_PAGE, g_menu.overlay_page, acv::kNavZoneTopTabs);
+                        }
                     }
                 } else if (wp == kVkBack && g_menu.modal != ModalKind::DeleteConfirm) {
                     if (!g_menu.modal_input.empty()) g_menu.modal_input.pop_back();
@@ -2097,6 +2354,8 @@ void draw_aim_reticle_rows(const DrawCtx& d, float x, float y, float w, float ro
                       cfg.mouse_invert_y ? "ON" : "OFF", ACT_TOGGLE_MOUSE_INVERT_Y);
 }
 
+void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h);
+
 void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 {
     const char* default_help =
@@ -2494,50 +2753,290 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.acv_button(1042, 660, 184, 28, "REPORT BUG / GITHUB", ACT_OPEN_GITHUB_ISSUES, 0, 0, 0.84f, 30);
     }
 
-    /* Modal dialog (ACV Basic Guide chamfered cyan HUD dialog) */
-    if (g_menu.modal != ModalKind::None) {
-        d.suppress_focus = false;
-        d.focus_zone = acv::kNavZoneDefault;
-        acv_ui_rect(d.ui, 0, 0, static_cast<float>(win_w), static_cast<float>(win_h), kColBackdrop);
-        d.add_hit(0, 0, 1280, 720, ACT_NONE, 0);
+    draw_modal_dialog_locked(d, win_w, win_h);
+}
 
-        const float mx = 340.0f, my = 208.0f, mw = 600.0f, mh = 286.0f;
-        d.grad(mx, my, mw, mh, 0x161E28F6u, 0x0A0E14F6u);
-        d.acv_chamfer_frame(mx, my, mw, mh, 16.0f, kColCyan);
+void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
+{
+    if (g_menu.modal == ModalKind::None) return;
+    d.suppress_focus = false;
+    d.focus_zone = acv::kNavZoneDefault;
+    acv_ui_rect(d.ui, 0, 0, static_cast<float>(win_w), static_cast<float>(win_h), kColBackdrop);
+    d.add_hit(0, 0, 1280, 720, ACT_NONE, 0);
 
-        const char* title = "INPUT";
-        if (g_menu.modal == ModalKind::NewProfile)         title = "CREATE NEW SAVE PROFILE";
-        else if (g_menu.modal == ModalKind::CloneProfile)  title = "CLONE SAVE PROFILE";
-        else if (g_menu.modal == ModalKind::DeleteConfirm) title = "CONFIRM PROFILE DELETION";
-        else if (g_menu.modal == ModalKind::EditOnlineId)  title = "EDIT ONLINE ID (CALLSIGN)";
-        else if (g_menu.modal == ModalKind::EditServerHost) title = "EDIT CUSTOM SERVER HOST";
-        else if (g_menu.modal == ModalKind::EditServerPort) title = "EDIT CUSTOM SERVER PORT";
-        else if (g_menu.modal == ModalKind::EditP2PPort)    title = "EDIT P2P UDP PORT";
+    const float mx = 340.0f, my = 208.0f, mw = 600.0f, mh = 286.0f;
+    d.grad(mx, my, mw, mh, 0x161E28F6u, 0x0A0E14F6u);
+    d.acv_chamfer_frame(mx, my, mw, mh, 16.0f, kColCyan);
 
-        d.grad(mx + 22, my + 16, mw - 44, 34, 0x1E3D58EEu, 0x0D1E2EEEu);
-        d.border(mx + 22, my + 16, mw - 44, 34, 1.0f, 0x62B8DCAAu);
-        d.text(mx + 36, my + 24, 1.15f, kColTitleOrange, title, mw - 72.0f);
+    const char* title = "INPUT";
+    if (g_menu.modal == ModalKind::NewProfile)          title = "CREATE NEW SAVE PROFILE";
+    else if (g_menu.modal == ModalKind::CloneProfile)   title = "CLONE SAVE PROFILE";
+    else if (g_menu.modal == ModalKind::DeleteConfirm)  title = "CONFIRM PROFILE DELETION";
+    else if (g_menu.modal == ModalKind::EditOnlineId)   title = "EDIT ONLINE ID (CALLSIGN)";
+    else if (g_menu.modal == ModalKind::EditServerHost) title = "EDIT CUSTOM SERVER HOST";
+    else if (g_menu.modal == ModalKind::EditServerPort) title = "EDIT CUSTOM SERVER PORT";
+    else if (g_menu.modal == ModalKind::EditP2PPort)    title = "EDIT P2P UDP PORT";
+    else if (g_menu.modal == ModalKind::AddFriend)      title = "ADD FRIEND BY ONLINE ID";
 
-        if (g_menu.modal == ModalKind::DeleteConfirm) {
-            std::string q = "Permanently delete profile '" + g_menu.modal_target_id + "' and its saves?";
-            d.text(mx + 28, my + 82, 1.0f, kColText, q.c_str(), mw - 56.0f);
-            d.text(mx + 28, my + 114, 0.95f, kColTextDim, "This action cannot be undone. Default profile is untouched.");
+    d.grad(mx + 22, my + 16, mw - 44, 34, 0x1E3D58EEu, 0x0D1E2EEEu);
+    d.border(mx + 22, my + 16, mw - 44, 34, 1.0f, 0x62B8DCAAu);
+    d.text(mx + 36, my + 24, 1.15f, kColTitleOrange, title, mw - 72.0f);
+
+    if (g_menu.modal == ModalKind::DeleteConfirm) {
+        std::string q = "Permanently delete profile '" + g_menu.modal_target_id + "' and its saves?";
+        d.text(mx + 28, my + 82, 1.0f, kColText, q.c_str(), mw - 56.0f);
+        d.text(mx + 28, my + 114, 0.95f, kColTextDim, "This action cannot be undone. Default profile is untouched.");
+    } else {
+        d.text(mx + 28, my + 70, 0.92f, kColTextDim, "Type (or STEAM+X)  |  A / Enter: Confirm  |  B / Esc: Cancel", mw - 56.0f);
+        d.rect(mx + 28, my + 100, mw - 56, 46, kColInsetBg);
+        d.border(mx + 28, my + 100, mw - 56, 46, 1.5f, kColCyan);
+        std::string disp = g_menu.modal_input + "_";
+        d.text(mx + 42, my + 115, 1.0f, kColText, disp.c_str(), mw - 84.0f);
+    }
+
+    if (!g_menu.modal_err.empty()) {
+        d.text(mx + 28, my + 160, 0.95f, kColDangerHover, g_menu.modal_err.c_str(), mw - 56.0f);
+    }
+
+    bool is_del = (g_menu.modal == ModalKind::DeleteConfirm);
+    d.acv_button(mx + 28,  my + 210, 260, 48, is_del ? "DELETE" : "CONFIRM", ACT_MODAL_OK, 0,
+                 is_del ? 2 : 1, 1.0f, 20);
+    d.acv_button(mx + 312, my + 210, 260, 48, "CANCEL", ACT_MODAL_CANCEL, 0, 0, 1.0f, 20);
+}
+
+void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, float grp_h)
+{
+    const auto snap = acv::social_get_snapshot();
+    g_menu.social_invites_cache = snap.invites;
+    g_menu.social_room_members = snap.room.members;
+
+    const float col_w = 532.0f;
+    const float lx = px + 22.0f;
+    const float rx = px + 22.0f + col_w + 20.0f;
+
+    /* ---- Left Column: FRIENDS, RECENT PILOTS & INCOMING INVITES ---- */
+    d.acv_bracket_group(lx, top_y, col_w, grp_h);
+    d.text(lx + 14, top_y + 8, 0.90f, kColTitleOrange,
+           g_menu.social_invite_mode ? "INVITE FRIEND TO ACTIVE ROOM" : "FRIENDS, RECENT PILOTS & INVITES");
+
+    char ftab[32], rtab[32];
+    std::snprintf(ftab, sizeof(ftab), "FRIENDS (%zu)", snap.friends.size());
+    std::snprintf(rtab, sizeof(rtab), "RECENT (%zu)", snap.recent.size());
+    d.acv_button(lx + 12,  top_y + 30, 158, 28, ftab, ACT_SOCIAL_SUBTAB, 0, g_menu.social_subtab == 0 ? 1 : 0, 0.84f);
+    d.acv_button(lx + 178, top_y + 30, 158, 28, rtab, ACT_SOCIAL_SUBTAB, 1, g_menu.social_subtab == 1 ? 1 : 0, 0.84f);
+    d.acv_button(lx + 344, top_y + 30, 176, 28, "+ ADD FRIEND", ACT_SOCIAL_ADD_FRIEND, 0, 1, 0.84f);
+
+    float list_y = top_y + 66.0f;
+    int max_rows = 5;
+
+    /* Incoming invite banner (if any pending) */
+    if (!snap.invites.empty()) {
+        const auto& inv = snap.invites[0];
+        d.grad(lx + 12, list_y, col_w - 24, 42, 0x3D2E14EEu, 0x1D160BEEu);
+        d.border(lx + 12, list_y, col_w - 24, 42, 1.2f, kColTitleOrange);
+        char iline[128];
+        std::snprintf(iline, sizeof(iline), "INVITE: %s -> Room #%llu (%u/%u)",
+                      inv.from_name.c_str(), static_cast<unsigned long long>(inv.room_id),
+                      static_cast<unsigned>(inv.cur_players), static_cast<unsigned>(inv.max_players));
+        d.text(lx + 22, list_y + 6, 0.86f, kColTitleOrange, iline, 344.0f);
+        d.text(lx + 22, list_y + 23, 0.78f, kColTextDim,
+               "Join via Free Battle -> Search Rooms", 344.0f);
+        d.acv_button(lx + 374, list_y + 7, 72, 28, "CARD", ACT_SOCIAL_VIEW_INVITE, 0, 0, 0.80f);
+        d.acv_button(lx + 452, list_y + 7, 62, 28, "HIDE", ACT_SOCIAL_DISMISS_INVITE, 0, 2, 0.80f);
+        list_y += 48.0f;
+        max_rows = 4;
+    }
+
+    const auto& src_list = (g_menu.social_subtab == 0) ? snap.friends : snap.recent;
+    g_menu.social_visible_list.clear();
+    for (const auto& p : src_list) g_menu.social_visible_list.push_back(p.online_id);
+
+    const int total = static_cast<int>(src_list.size());
+    const int max_scroll = std::max(0, total - max_rows);
+    g_menu.social_scroll = std::clamp(g_menu.social_scroll, 0, max_scroll);
+
+    const bool can_invite_now = snap.psnr_connected && (snap.room.in_room || g_menu.social_invite_room_id != 0);
+
+    if (src_list.empty()) {
+        d.rect(lx + 12, list_y + 6, col_w - 24, 96, kColInsetBg);
+        d.border(lx + 12, list_y + 6, col_w - 24, 96, 1.0f, 0x2F3B48FFu);
+        d.text(lx + 26, list_y + 24, 0.92f, kColCyanSoft,
+               g_menu.social_subtab == 0 ? "No friends saved yet." : "No recent pilots met yet.", col_w - 52);
+        d.text(lx + 26, list_y + 50, 0.84f, kColTextDim,
+               g_menu.social_subtab == 0
+                   ? "Click + ADD FRIEND above or select a pilot in a room to add them."
+                   : "Pilots you meet in Free Battle rooms appear here automatically.",
+               col_w - 52);
+    } else {
+        const float row_h = 46.0f;
+        const float row_step = 50.0f;
+        for (int i = 0; i < max_rows && (g_menu.social_scroll + i) < total; i++) {
+            const int idx = g_menu.social_scroll + i;
+            const auto& p = src_list[static_cast<size_t>(idx)];
+            const float ry = list_y + static_cast<float>(i) * row_step;
+            const bool selected = (!g_menu.social_focus_pilot.empty() &&
+                                   g_menu.social_focus_pilot == p.online_id);
+            const bool show_inv = can_invite_now && (p.status != acv::PilotPresenceStatus::Offline);
+            const float main_w = show_inv ? (col_w - 122.0f) : (col_w - 24.0f);
+
+            bool pad_f = false;
+            const bool hov = d.add_focus_hit(lx + 12, ry, main_w, row_h, ACT_SOCIAL_SELECT_PILOT, idx,
+                                             0, false, &pad_f, selected);
+            d.acv_gloss_bar(lx + 12, ry, main_w, row_h, selected, hov, true);
+            if (pad_f) d.draw_focus_frame(lx + 12, ry, main_w, row_h);
+
+            uint32_t dot_col = 0x5A6674FFu;
+            char st_txt[64] = "OFFLINE";
+            if (p.status == acv::PilotPresenceStatus::InMatch) {
+                dot_col = kColTitleOrange;
+                std::snprintf(st_txt, sizeof(st_txt), "IN MATCH  |  Room #%llu (%u/%u)",
+                              static_cast<unsigned long long>(p.room_id),
+                              static_cast<unsigned>(p.cur_players), static_cast<unsigned>(p.max_players));
+            } else if (p.status == acv::PilotPresenceStatus::InRoom) {
+                dot_col = kColCyan;
+                std::snprintf(st_txt, sizeof(st_txt), "IN ROOM #%llu (%u/%u)",
+                              static_cast<unsigned long long>(p.room_id),
+                              static_cast<unsigned>(p.cur_players), static_cast<unsigned>(p.max_players));
+            } else if (p.status == acv::PilotPresenceStatus::Online) {
+                dot_col = 0x4CE88CFFu;
+                std::snprintf(st_txt, sizeof(st_txt), "ONLINE");
+            }
+            d.rect(lx + 24, ry + 17, 10, 10, dot_col);
+            d.text(lx + 42, ry + 7, 0.94f, (selected || hov) ? 0xFFFFFFFFu : kColText, p.online_id.c_str(), main_w - 42);
+            d.text(lx + 42, ry + 26, 0.80f, dot_col, st_txt, main_w - 42);
+
+            if (show_inv) {
+                d.acv_button(lx + 12 + main_w + 8, ry + 6, 90, 34, "INVITE", ACT_SOCIAL_INVITE_ROW, idx, 1, 0.84f);
+            }
+        }
+        if (max_scroll > 0) {
+            const float sy = top_y + grp_h - 32.0f;
+            d.acv_button(lx + 12,  sy, 90, 24, "^ UP",   ACT_SOCIAL_SCROLL, -1, 0, 0.78f);
+            d.acv_button(lx + 108, sy, 90, 24, "v DOWN", ACT_SOCIAL_SCROLL, +1, 0, 0.78f);
+            char sc[48];
+            std::snprintf(sc, sizeof(sc), "Showing %d-%d of %d",
+                          g_menu.social_scroll + 1, std::min(total, g_menu.social_scroll + max_rows), total);
+            d.text(lx + 210, sy + 5, 0.80f, kColTextDim, sc, 300.0f);
+        }
+    }
+
+    /* ---- Right Column Top: PILOT PROFILE CARD or ACTIVE ROOM HUB ---- */
+    const float card_h = 248.0f;
+    d.acv_bracket_group(rx, top_y, col_w, card_h);
+    if (!g_menu.social_focus_pilot.empty()) {
+        const std::string& pid = g_menu.social_focus_pilot;
+        const auto pinfo = acv::social_lookup_pilot(pid);
+        const bool is_fr = acv::social_is_friend(pid);
+        const bool is_bl = acv::social_is_blocked(pid);
+
+        d.text(rx + 14, top_y + 8, 0.90f, kColTitleOrange, "PILOT PROFILE CARD (OVEREDV MINI-XMB)");
+        d.rect(rx + 14, top_y + 32, col_w - 28, 86, kColInsetBg);
+        d.border(rx + 14, top_y + 32, col_w - 28, 86, 1.0f, kColCyan);
+
+        d.text(rx + 28, top_y + 42, 1.24f, 0xFFFFFFFFu, pid.c_str(), 320.0f);
+        if (is_fr) d.text(rx + col_w - 118, top_y + 46, 0.84f, 0x4CE88CFFu, "[FRIEND]", 96.0f);
+        else if (is_bl) d.text(rx + col_w - 126, top_y + 46, 0.84f, kColDangerHover, "[BLOCKED]", 104.0f);
+
+        uint32_t scol = kColTextDim;
+        char sline[96] = "Status: Offline (or on another server)";
+        if (pinfo.status == acv::PilotPresenceStatus::InMatch) {
+            scol = kColTitleOrange;
+            std::snprintf(sline, sizeof(sline), "Status: IN MATCH  (Room #%llu, %u/%u pilots)",
+                          static_cast<unsigned long long>(pinfo.room_id),
+                          static_cast<unsigned>(pinfo.cur_players), static_cast<unsigned>(pinfo.max_players));
+        } else if (pinfo.status == acv::PilotPresenceStatus::InRoom) {
+            scol = kColCyan;
+            std::snprintf(sline, sizeof(sline), "Status: IN LOBBY  (Room #%llu, %u/%u pilots)",
+                          static_cast<unsigned long long>(pinfo.room_id),
+                          static_cast<unsigned>(pinfo.cur_players), static_cast<unsigned>(pinfo.max_players));
+        } else if (pinfo.status == acv::PilotPresenceStatus::Online) {
+            scol = 0x4CE88CFFu;
+            std::snprintf(sline, sizeof(sline), "Status: ONLINE on %s", g_menu.cfg.custom_server_host.c_str());
+        }
+        d.text(rx + 28, top_y + 74, 0.88f, scol, sline, col_w - 56);
+        d.text(rx + 28, top_y + 96, 0.80f, kColTextDim,
+               "Peer IP protected by forced relay (198.18.x.x virtual endpoint)", col_w - 56);
+
+        d.acv_button(rx + 14,  top_y + 132, 246, 42, is_fr ? "REMOVE FRIEND" : "+ ADD FRIEND",
+                     ACT_SOCIAL_CARD_TOGGLE_FRIEND, 0, is_fr ? 0 : 1, 0.90f);
+        d.acv_button(rx + 272, top_y + 132, 246, 42, "INVITE TO ROOM",
+                     ACT_SOCIAL_CARD_INVITE, 0, can_invite_now ? 1 : 0, 0.90f);
+        d.acv_button(rx + 14,  top_y + 186, 246, 42, is_bl ? "UNBLOCK PILOT" : "BLOCK PILOT",
+                     ACT_SOCIAL_CARD_TOGGLE_BLOCK, 0, is_bl ? 0 : 2, 0.90f);
+        d.acv_button(rx + 272, top_y + 186, 246, 42,
+                     (acv::social_has_active_gui() && !g_menu.social_invite_mode) ? "CLOSE PROFILE -> GAME" : "BACK TO ROOM HUB",
+                     ACT_SOCIAL_CARD_CLOSE, 0, 0, 0.88f);
+    } else {
+        d.text(rx + 14, top_y + 8, 0.90f, kColTitleOrange, "ACTIVE ONLINE SESSION & ROOM HUB");
+        d.rect(rx + 14, top_y + 32, col_w - 28, 152, kColInsetBg);
+        d.border(rx + 14, top_y + 32, col_w - 28, 152, 1.0f, 0x364452FFu);
+
+        const std::string self_id = snap.self_online_id.empty() ? g_menu.cfg.online_id : snap.self_online_id;
+        char srv_line[128];
+        if (snap.psnr_connected) {
+            std::snprintf(srv_line, sizeof(srv_line), "ONLINE: %s  @  %s:%d (Forced Relay)",
+                          self_id.c_str(), g_menu.cfg.custom_server_host.c_str(), g_menu.cfg.custom_server_port);
+        } else if (g_menu.cfg.active_server_idx == 0) {
+            std::snprintf(srv_line, sizeof(srv_line), "OFFLINE MODE  (Switch to Online in Pre-Boot Menu)");
         } else {
-            d.text(mx + 28, my + 70, 0.92f, kColTextDim, "Type (or STEAM+X)  |  A / Enter: Confirm  |  B / Esc: Cancel", mw - 56.0f);
-            d.rect(mx + 28, my + 100, mw - 56, 46, kColInsetBg);
-            d.border(mx + 28, my + 100, mw - 56, 46, 1.5f, kColCyan);
-            std::string disp = g_menu.modal_input + "_";
-            d.text(mx + 42, my + 115, 1.0f, kColText, disp.c_str(), mw - 84.0f);
+            std::snprintf(srv_line, sizeof(srv_line), "CONNECTING / STANDBY: %s:%d",
+                          g_menu.cfg.custom_server_host.c_str(), g_menu.cfg.custom_server_port);
+        }
+        d.text(rx + 26, top_y + 42, 0.86f, snap.psnr_connected ? 0x4CE88CFFu : kColTextDim, srv_line, col_w - 52);
+
+        if (snap.room.in_room) {
+            const bool in_match = ((snap.room.flags & 0x40000001u) != 0);
+            char rline[128];
+            std::snprintf(rline, sizeof(rline), "ACTIVE ROOM #%llu  |  %zu / %u Pilots  |  %s",
+                          static_cast<unsigned long long>(snap.room.room_id),
+                          snap.room.members.size(), static_cast<unsigned>(snap.room.max_members),
+                          in_match ? "IN SORTIE" : "LOBBY");
+            d.text(rx + 26, top_y + 68, 0.90f, in_match ? kColTitleOrange : kColCyan, rline, col_w - 52);
+            d.text(rx + 26, top_y + 92, 0.80f, kColTextDim, "Room Pilots (click to view Pilot Card / Add Friend):", col_w - 52);
+            float cx = rx + 26.0f;
+            float cy = top_y + 114.0f;
+            for (size_t i = 0; i < snap.room.members.size() && i < 6; i++) {
+                const float chip_w = 152.0f;
+                d.acv_button(cx, cy, chip_w, 28, snap.room.members[i].c_str(),
+                             ACT_SOCIAL_ROOM_MEMBER, static_cast<int>(i), 0, 0.82f);
+                cx += chip_w + 8.0f;
+                if (cx + chip_w > rx + col_w - 20.0f) {
+                    cx = rx + 26.0f;
+                    cy += 34.0f;
+                }
+            }
+        } else {
+            d.text(rx + 26, top_y + 74, 0.88f, kColText, "Not currently in a Free Battle room.", col_w - 52);
+            d.text(rx + 26, top_y + 98, 0.82f, kColTextDim,
+                   "Create or join a Free Battle room in ACV to invite friends directly.", col_w - 52);
+            d.text(rx + 26, top_y + 122, 0.82f, kColCyanSoft,
+                   "Tip: Clicking a pilot or 'Invite Friend' in ACV opens this panel cleanly.", col_w - 52);
         }
 
-        if (!g_menu.modal_err.empty()) {
-            d.text(mx + 28, my + 160, 0.95f, kColDangerHover, g_menu.modal_err.c_str(), mw - 56.0f);
-        }
+        d.acv_button(rx + 14,  top_y + 196, 332, 38, "COPY ROOM & SERVER INFO TO CLIPBOARD",
+                     ACT_SOCIAL_COPY_ROOM, 0, 1, 0.84f);
+        d.acv_button(rx + 356, top_y + 196, 162, 38, "REFRESH", ACT_SOCIAL_REFRESH, 0, 0, 0.84f);
+    }
 
-        bool is_del = (g_menu.modal == ModalKind::DeleteConfirm);
-        d.acv_button(mx + 28,  my + 210, 260, 48, is_del ? "DELETE" : "CONFIRM", ACT_MODAL_OK, 0,
-                     is_del ? 2 : 1, 1.0f, 20);
-        d.acv_button(mx + 312, my + 210, 260, 48, "CANCEL", ACT_MODAL_CANCEL, 0, 0, 1.0f, 20);
+    /* ---- Right Column Bottom: LIVE ONLINE SETTINGS & GLOBAL RADAR ---- */
+    const float bot_y = top_y + card_h + 12.0f;
+    const float bot_h = grp_h - card_h - 12.0f;
+    d.acv_bracket_group(rx, bot_y, col_w, bot_h);
+    d.text(rx + 14, bot_y + 8, 0.90f, kColTitleOrange, "ONLINE SETTINGS & GLOBAL PILOT MAP");
+    d.acv_setting_row(rx + 12, bot_y + 32, col_w - 24, 34, "Discord Rich Presence (Optional)",
+                      g_menu.cfg.discord_rpc ? "ON (Auto)" : "OFF", ACT_TOGGLE_DISCORD_RPC);
+    const auto msnap = acv::tactical_map_snapshot();
+    char mline[128];
+    if (msnap.valid) {
+        std::snprintf(mline, sizeof(mline), "Global Radar (overed.link): %d online  |  %d open rooms  |  %d in match",
+                      msnap.total_pilots, msnap.open_rooms, msnap.in_match);
+    } else {
+        std::snprintf(mline, sizeof(mline), "Global Radar: https://overed.link/  (click REFRESH to poll)");
+    }
+    d.text(rx + 18, bot_y + 78, 0.82f, kColCyanSoft, mline, col_w - 36);
+    if (!snap.last_feedback.empty()) {
+        d.text(rx + 18, bot_y + 96, 0.80f, snap.last_feedback_err ? kColDangerHover : 0x4CE88CFFu,
+               snap.last_feedback.c_str(), col_w - 36);
     }
 }
 
@@ -2545,6 +3044,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
 {
     /* Semi-transparent dark tactical backdrop over live game frame */
     acv_ui_rect(d.ui, 0, 0, static_cast<float>(win_w), static_cast<float>(win_h), 0x05080CB2u);
+    d.suppress_focus = (g_menu.modal != ModalKind::None);
 
     const float px = 76.0f, py = 36.0f, pw = 1128.0f, ph = 648.0f;
     d.grad(px, py, pw, ph, 0x151D26ECu, 0x090D13EEu);
@@ -2564,42 +3064,60 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     kx += d.acv_keycap(kx, py + 23, "L1/R1", "Page");
     d.acv_keycap(kx, py + 23, "B / ESC / L3+R3", "Close");
 
-    /* Top Page Switcher + Live Telemetry Strip */
+    /* Top Page Switcher (3 Pages) + Live Telemetry Strip */
     d.focus_zone = acv::kNavZoneTopTabs;
-    const float tab_w = 276.0f;
+    const auto ssnap_hdr = acv::social_get_snapshot();
+    const size_t n_inv = ssnap_hdr.invites.size();
+
     bool pad_p0 = false;
-    const bool hov_p0 = d.add_focus_hit(px + 22.0f, py + 58.0f, tab_w, 32.0f, ACT_OVERLAY_PAGE, 0,
+    const bool hov_p0 = d.add_focus_hit(px + 22.0f, py + 58.0f, 206.0f, 32.0f, ACT_OVERLAY_PAGE, 0,
                                         0, false, &pad_p0, g_menu.overlay_page == 0);
-    d.acv_gloss_bar(px + 22.0f, py + 58.0f, tab_w, 32.0f, g_menu.overlay_page == 0, hov_p0, true);
-    if (pad_p0) d.draw_focus_frame(px + 22.0f, py + 58.0f, tab_w, 32.0f);
-    d.text(px + 40.0f, py + 66.0f, 0.95f, (g_menu.overlay_page == 0 || hov_p0) ? 0xF8FDFFFFu : 0xD2E2F0FFu,
-           "DISPLAY, FPS & CONTROLS");
+    d.acv_gloss_bar(px + 22.0f, py + 58.0f, 206.0f, 32.0f, g_menu.overlay_page == 0, hov_p0, true);
+    if (pad_p0) d.draw_focus_frame(px + 22.0f, py + 58.0f, 206.0f, 32.0f);
+    d.text(px + 34.0f, py + 66.0f, 0.90f, (g_menu.overlay_page == 0 || hov_p0) ? 0xF8FDFFFFu : 0xD2E2F0FFu,
+           "DISPLAY & CONTROLS");
 
     bool pad_p1 = false;
-    const bool hov_p1 = d.add_focus_hit(px + 308.0f, py + 58.0f, tab_w, 32.0f, ACT_OVERLAY_PAGE, 1,
+    const bool hov_p1 = d.add_focus_hit(px + 236.0f, py + 58.0f, 176.0f, 32.0f, ACT_OVERLAY_PAGE, 1,
                                         0, false, &pad_p1, g_menu.overlay_page == 1);
-    d.acv_gloss_bar(px + 308.0f, py + 58.0f, tab_w, 32.0f, g_menu.overlay_page == 1, hov_p1, true);
-    if (pad_p1) d.draw_focus_frame(px + 308.0f, py + 58.0f, tab_w, 32.0f);
-    d.text(px + 332.0f, py + 66.0f, 0.95f, (g_menu.overlay_page == 1 || hov_p1) ? 0xF8FDFFFFu : 0xD2E2F0FFu,
-           "AIM & RETICLE CALIBRATION");
+    d.acv_gloss_bar(px + 236.0f, py + 58.0f, 176.0f, 32.0f, g_menu.overlay_page == 1, hov_p1, true);
+    if (pad_p1) d.draw_focus_frame(px + 236.0f, py + 58.0f, 176.0f, 32.0f);
+    d.text(px + 252.0f, py + 66.0f, 0.90f, (g_menu.overlay_page == 1 || hov_p1) ? 0xF8FDFFFFu : 0xD2E2F0FFu,
+           "AIM & RETICLE");
+
+    char p2_lbl[40];
+    if (n_inv > 0) std::snprintf(p2_lbl, sizeof(p2_lbl), "ONLINE & FRIENDS (%zu)", n_inv);
+    else           std::snprintf(p2_lbl, sizeof(p2_lbl), "ONLINE & FRIENDS");
+    bool pad_p2 = false;
+    const bool hov_p2 = d.add_focus_hit(px + 420.0f, py + 58.0f, 224.0f, 32.0f, ACT_OVERLAY_PAGE, 2,
+                                        0, false, &pad_p2, g_menu.overlay_page == 2);
+    d.acv_gloss_bar(px + 420.0f, py + 58.0f, 224.0f, 32.0f, g_menu.overlay_page == 2, hov_p2, true);
+    if (n_inv > 0 && g_menu.overlay_page != 2) {
+        d.border(px + 420.0f, py + 58.0f, 224.0f, 32.0f, 1.4f, kColTitleOrange);
+    }
+    if (pad_p2) d.draw_focus_frame(px + 420.0f, py + 58.0f, 224.0f, 32.0f);
+    d.text(px + 434.0f, py + 66.0f, 0.90f,
+           (n_inv > 0 && g_menu.overlay_page != 2) ? kColTitleOrange
+           : ((g_menu.overlay_page == 2 || hov_p2) ? 0xF8FDFFFFu : 0xD2E2F0FFu),
+           p2_lbl, 204.0f);
 
     int pidx = acv::active_profile_index(g_menu.cfg);
     std::string pname = (pidx >= 0) ? g_menu.cfg.profiles[static_cast<size_t>(pidx)].display_name : "Default";
     int sidx = std::clamp(g_menu.cfg.active_server_idx, 0,
                           std::max(0, static_cast<int>(g_menu.cfg.servers.size()) - 1));
     std::string sstr = (sidx == 0) ? "Offline"
-        : (g_menu.cfg.custom_server_host + ":" + std::to_string(g_menu.cfg.custom_server_port) + " (Exp.)");
+        : (g_menu.cfg.custom_server_host + ":" + std::to_string(g_menu.cfg.custom_server_port));
     const float live_fps = acv::fps_get_measured_fps();
     char fps_chip[32];
     if (live_fps >= 1.0f) std::snprintf(fps_chip, sizeof(fps_chip), "%.1f FPS", live_fps);
     else std::snprintf(fps_chip, sizeof(fps_chip), "%s", acv::effective_sp_60fps(g_menu.cfg) ? "60* FPS" : "30 FPS");
-    const float tx_bar = px + 596.0f;
+    const float tx_bar = px + 654.0f;
     const float tw_bar = (px + pw - 22.0f) - tx_bar;
     d.rect(tx_bar, py + 58.0f, tw_bar, 32.0f, 0x090D13D8u);
     d.border(tx_bar, py + 58.0f, tw_bar, 32.0f, 1.0f, 0x2F3B48FFu);
-    d.text(tx_bar + 12.0f, py + 66.0f, 0.86f, kColCyan, pname.c_str(), 120.0f);
-    d.text(tx_bar + 140.0f, py + 66.0f, 0.86f, sidx == 0 ? kColCyanSoft : kColAccent, sstr.c_str(), 220.0f);
-    d.text(tx_bar + tw_bar - 84.0f, py + 66.0f, 0.88f,
+    d.text(tx_bar + 10.0f, py + 66.0f, 0.84f, kColCyan, pname.c_str(), 104.0f);
+    d.text(tx_bar + 120.0f, py + 66.0f, 0.84f, sidx == 0 ? kColCyanSoft : kColAccent, sstr.c_str(), 240.0f);
+    d.text(tx_bar + tw_bar - 82.0f, py + 66.0f, 0.86f,
            acv::effective_sp_60fps(g_menu.cfg) ? kColAccent : kColCyanSoft, fps_chip, 76.0f);
 
     d.focus_zone = acv::kNavZoneContent;
@@ -2663,7 +3181,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         /* Direct jump to Aim & Reticle Calibration page */
         d.acv_button(rx + 12, r0 + rs * 7, col_w - 24, 36.0f, "OPEN AIM & RETICLE CALIBRATION ->",
                      ACT_OVERLAY_PAGE, 1, 0, 0.94f);
-    } else {
+    } else if (g_menu.overlay_page == 1) {
         /* Page 1: DEDICATED AIM & RETICLE CALIBRATION (LIVE) */
         const float lw = 640.0f;
         const float lx = px + 22.0f;
@@ -2677,6 +3195,9 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         draw_aim_reticle_preview(d, pv_x, top_y, pv_w, grp_h - 46.0f, g_menu.cfg);
         d.acv_button(pv_x, top_y + grp_h - 38.0f, pv_w, 38.0f, "RESET AIM & RETICLE DEFAULTS",
                      ACT_RESET_AIM_DEFAULTS, 0, 0, 0.94f);
+    } else {
+        /* Page 2: ONLINE & FRIENDS (OVEREDV MINI-XMB) */
+        draw_ingame_online_page_locked(d, px, top_y, grp_h);
     }
 
     /* Compact KB+M quick-reference / live status strip */
@@ -2697,6 +3218,8 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     d.acv_button(px + 22,  py + 550, 396, 48, "RESUME GAME  (B / ESC / L3+R3)", ACT_INGAME_RESUME, 0, 1, 1.05f, 30);
     d.acv_button(px + 434, py + 550, 420, 48, "MAIN MENU / SWITCH PROFILE (RESTART)", ACT_INGAME_RESTART_MENU, 0, 0, 0.95f, 30);
     d.acv_button(px + 870, py + 550, 236, 48, "QUIT GAME", ACT_QUIT, 0, 2, 1.0f, 30);
+
+    draw_modal_dialog_locked(d, win_w, win_h);
 }
 
 void draw_ingame_osk_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
@@ -2833,13 +3356,63 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         acv::input_post_overlay_toggle(rsx_d3d12_hwnd());
     }
 
+    /* Drive OveredV Mini-XMB social presence + room sync + auto-open on ACV Profile / Invite GUI. */
+    acv::social_tick(g_menu.visible_fast.load(std::memory_order_acquire) != 0);
+    const auto np_gui = acv::social_take_pending_gui_open();
+    if (np_gui.kind != acv::PendingNpGuiKind::None) {
+        const bool has_pad = acv::input_has_connected_gamepad(false);
+        bool opened_gui = false;
+        std::string poll_host;
+        {
+            std::lock_guard<std::mutex> life_lk(g_menu.osk_lifecycle_mtx);
+            std::lock_guard<std::mutex> lk(g_menu.mtx);
+            if (g_menu.mode == Mode::InGameHidden || g_menu.mode == Mode::InGameOverlay) {
+                g_menu.mode = Mode::InGameOverlay;
+                g_menu.overlay_page = 2;
+                g_menu.modal = ModalKind::None;
+                g_menu.modal_err.clear();
+                g_menu.social_focus_pilot = np_gui.target_online_id;
+                g_menu.social_invite_mode = (np_gui.kind == acv::PendingNpGuiKind::Invite);
+                g_menu.social_invite_room_id = np_gui.room_id;
+                g_menu.social_invite_sent = false;
+                g_menu.hits.clear();
+                g_menu.focus_items.clear();
+                g_menu.nav.reset(has_pad);
+                if (g_menu.social_invite_mode) {
+                    g_menu.nav.focus_target(ACT_SOCIAL_SUBTAB, 0);
+                    set_status_locked("Select an online friend below to send a room invite (or close with B / ESC)");
+                } else {
+                    g_menu.nav.focus_target(ACT_SOCIAL_CARD_CLOSE, 0);
+                    set_status_locked("Viewing Pilot Card for '" + np_gui.target_online_id + "' (press B / ESC to return to ACV)");
+                }
+                g_menu.pad_repeater.arm_suppress_on_next_poll();
+                g_menu.pad_release_guard_gen.store(0ull, std::memory_order_release);
+                g_menu.visible_fast.store(1, std::memory_order_release);
+                poll_host = g_menu.cfg.custom_server_host;
+                opened_gui = true;
+            }
+        }
+        if (opened_gui) {
+            acv::social_request_presence_now();
+            start_tactical_map_fetch_for_host(poll_host);
+            acv::input_set_overlay_visible(true, rsx_d3d12_hwnd());
+            rsx_d3d12_overlay_repaint(1);
+            rsx_d3d12_overlay_wake();
+        } else {
+            /* Never let ACV hang waiting on an NP GUI if we're in OSK/Preboot. */
+            acv::social_finish_active_gui(false);
+        }
+    }
+
     if (!g_menu.visible_fast.load(std::memory_order_acquire)) {
         poll_pad_release_guard_unlocked();
         const acv::AimReticleState ret = acv::input_get_aim_reticle();
         const acv::UiHoverOverlay  hov = ui_mouse_debug_on()
             ? acv::ui_mouse_get_hover_overlay() : acv::UiHoverOverlay{};
         const bool show_welcome_bar = acv::welcome_is_active_now();
-        if (!ret.visible && !(hov.active && hov.has_hit) && !show_welcome_bar) return;
+        const auto ssnap = acv::social_get_snapshot();
+        const bool show_toast = ssnap.toast.active;
+        if (!ret.visible && !(hov.active && hov.has_hit) && !show_welcome_bar && !show_toast) return;
         if (!g_menu.ui) {
             g_menu.ui = acv_ui_create(rsx_d3d12_device(), rsx_d3d12_queue(), rsx_d3d12_back_buffer_count());
             if (!g_menu.ui) return;
@@ -2847,6 +3420,23 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         acv_ui_begin(g_menu.ui, width, height);
         if (ret.visible || (hov.active && hov.has_hit)) {
             draw_hud_cursors(g_menu.ui, width, height, ret, hov);
+        }
+        if (show_toast) {
+            const float sx = static_cast<float>(width) / 1280.0f;
+            const float sy = static_cast<float>(height) / 720.0f;
+            const float s  = std::min(sx, sy);
+            const float ox = (static_cast<float>(width)  - 1280.0f * s) * 0.5f;
+            const float oy = (static_cast<float>(height) -  720.0f * s) * 0.5f;
+            auto px = [&](float x) { return ox + x * s; };
+            auto py = [&](float y) { return oy + y * s; };
+            const float tx = 796.0f, ty = 18.0f, tw = 466.0f, th = 64.0f;
+            acv_ui_rect_grad_v(g_menu.ui, px(tx), py(ty), tw * s, th * s, 0x1B2532EEu, 0x0B1018F2u);
+            acv_ui_border(g_menu.ui, px(tx), py(ty), tw * s, th * s, std::max(1.2f, 1.6f * s), kColTitleOrange);
+            acv_ui_rect(g_menu.ui, px(tx), py(ty), 5.0f * s, th * s, kColTitleOrange);
+            acv_ui_text_clipped(g_menu.ui, px(tx + 16.0f), py(ty + 11.0f), 0.92f * s, (tw - 28.0f) * s,
+                                kColTitleOrange, ssnap.toast.title.c_str());
+            acv_ui_text_clipped(g_menu.ui, px(tx + 16.0f), py(ty + 36.0f), 0.82f * s, (tw - 28.0f) * s,
+                                kColCyanSoft, ssnap.toast.detail.c_str());
         }
         if (show_welcome_bar) {
             /* Interactive Welcome Screen footer bar: matches acv::kWelcomeGithubBtnRect in virtual 1280x720. */
@@ -2995,6 +3585,12 @@ extern "C" void acv_launcher_options_init(void)
     std::lock_guard<std::mutex> lk(g_menu.mtx);
     if (g_menu.cfg_ready) return;
     acv::config_init(g_menu.cfg, std::getenv("PS3_SAVEDATA_ROOT"));
+    {
+        std::string gamedata_dir;
+        const size_t sep = g_menu.cfg.ini_path.find_last_of("/\\");
+        if (sep != std::string::npos) gamedata_dir = g_menu.cfg.ini_path.substr(0, sep);
+        acv::social_init(gamedata_dir, g_menu.cfg.online_id);
+    }
     /* Apply persisted env BEFORE ppu_sysprx_register() selects host/offline socket handlers. */
     acv::config_apply_env(g_menu.cfg);
     acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, is_online_60fps_locked(g_menu.cfg));

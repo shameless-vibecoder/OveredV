@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #ifndef OVEREDV_VERSION_STR
-#define OVEREDV_VERSION_STR "v0.1.10-alpha"
+#define OVEREDV_VERSION_STR "v0.1.11-alpha"
 #endif
 
 namespace acv {
@@ -17,7 +17,7 @@ inline constexpr uint32_t kWelcomeNoticeBodyId   = 1008u;
 inline constexpr const char* kWelcomeNoticeHeaderText = "OveredV - Welcome";
 inline constexpr const char* kWelcomeNoticeBodyText =
     "OveredV " OVEREDV_VERSION_STR "\n"
-    "Live online relay (v.overed.link), pilot map & visual clarity.\n"
+    "Mini-XMB friends/invites, v.overed.link relay & pilot map.\n"
     "GitHub / bug reports:\n"
     "https://github.com/shameless-vibecoder/OveredV";
 

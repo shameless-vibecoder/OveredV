@@ -278,6 +278,62 @@ func TestHelloRoomsPrivacy(t *testing.T) {
 		t.Fatal("room not deleted")
 	}
 }
+func TestPresenceAndInvites(t *testing.T) {
+	s := launch(t, DefaultConfig())
+	a := dial(t, s, "HostPilot")
+	b := dial(t, s, "FriendPilot")
+	id := create(a, 4)
+
+	var q enc
+	q.b(3)
+	q.fixed("HostPilot", 16)
+	q.fixed("FriendPilot", 16)
+	q.fixed("OfflinePilot", 16)
+	resp := b.call(QueryPresence, q, PresenceList)
+	d := dec{b: resp}
+	if d.b8() != 3 {
+		t.Fatalf("presence count")
+	}
+	// HostPilot: in_room (2), room id, 1/4
+	if strings.TrimRight(string(d.take(16)), "\x00") != "HostPilot" || d.b8() != 2 || d.n64() != id || d.b8() != 1 || d.b8() != 4 {
+		t.Fatalf("bad host presence %x", resp)
+	}
+	// FriendPilot: online (1), room 0, 0/0
+	if strings.TrimRight(string(d.take(16)), "\x00") != "FriendPilot" || d.b8() != 1 || d.n64() != 0 || d.b8() != 0 || d.b8() != 0 {
+		t.Fatalf("bad friend presence %x", resp)
+	}
+	// OfflinePilot: offline (0)
+	if strings.TrimRight(string(d.take(16)), "\x00") != "OfflinePilot" || d.b8() != 0 || d.n64() != 0 || d.b8() != 0 || d.b8() != 0 || !d.done() {
+		t.Fatalf("bad offline presence %x", resp)
+	}
+
+	// Send invite from HostPilot -> FriendPilot with 8-byte room payload
+	var inv enc
+	inv.fixed("FriendPilot", 16)
+	inv.n64(id)
+	var payload enc
+	payload.n64(id)
+	inv.blob(payload)
+	a.call(SendInvite, inv, OK)
+	got := b.push(InviteReceived)
+	pd := dec{b: got}
+	if pd.n32() != a.id || strings.TrimRight(string(pd.take(16)), "\x00") != "HostPilot" || pd.n64() != id || pd.b8() != 1 || pd.b8() != 4 || !bytes.Equal(pd.blob(), payload) || !pd.done() {
+		t.Fatalf("bad invite push %x", got)
+	}
+
+	// Self-invite returns BAD_REQUEST; non-member returns NOT_IN_ROOM; offline target returns NOT_FOUND
+	assertError(t, b, SendInvite, inv, EBadRequest)
+	var nonMem enc
+	nonMem.fixed("HostPilot", 16)
+	nonMem.n64(id)
+	nonMem.blob(payload)
+	assertError(t, b, SendInvite, nonMem, ENotInRoom)
+	var miss enc
+	miss.fixed("OfflinePilot", 16)
+	miss.n64(id)
+	miss.blob(nil)
+	assertError(t, a, SendInvite, miss, ENotFound)
+}
 func TestErrorsAndIsolation(t *testing.T) {
 	s := launch(t, DefaultConfig())
 	a := dial(t, s, "A")

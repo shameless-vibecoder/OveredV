@@ -3,6 +3,22 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.1.11-alpha] - 2026-12-06
+
+### Integrated OveredV Mini-XMB (`ONLINE & FRIENDS` Overlay Page)
+- **Fixed Blank-Screen Hangs on Player Profile & Invite Friend (`patches/0056-np-profile-basic-gui-and-invites.patch`):**
+  - Implemented all 6 previously missing `sceNp` NIDs ACV imports (`sceNpProfileCallGui`, `sceNpBasicSendMessageGui`, `sceNpBasicAbortGui`, `sceNpBasicGetBlockListEntry`, `sceNpLookupNpIdAsync`, `sceNpManagerGetNetworkTime`).
+  - Clicking a pilot's profile or **"Invite Friend"** inside ACV now wakes and opens the native OveredV overlay directly on **Page 2 (`ONLINE & FRIENDS`)** instead of getting stuck on a blank PSN loading screen, and always completes ACV's `SceNpProfileCallback` / `SceNpBasicEventHandler` (`SEND_CUSTOM_DATA_RESULT`) + `SYSTEM_MENU_CLOSE` on close (with a non-blocking headless fallback).
+- **Unified In-Game Social & Online Hub (`port/acv_social.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Expanded the `ESC` / `L3+R3` in-game overlay to 3 pages (**`DISPLAY & CONTROLS`**, **`AIM & RETICLE`**, **`ONLINE & FRIENDS`**) with an unread invite count badge.
+  - Added **Friends**, **Recent Pilots** (auto-populated from Free Battle rooms), and **Block List** persisted atomically to `gamedata/social.ini` and bridged directly to ACV's `sceNpBasicGetFriendList*` / `sceNpBasicGetBlockList*`.
+  - Added live presence badges (**Offline / Online / In Room `#id` / In Match**), one-click **Invite** buttons, **Pilot Profile Cards**, clickable room member chips, **Copy Room & Server Info to Clipboard** (SDL2 on Linux, Win32 Unicode clipboard on Windows), live **Discord Rich Presence** toggle, and **Global Pilot Radar** summary.
+  - Added a non-blocking top-right **In-Game Invite Toast** during gameplay when another pilot invites you to a room.
+- **Backward-Compatible Presence & Invite Server Opcodes (`server/`):**
+  - Added `QUERY_PRESENCE` (`0x17`) -> `PRESENCE_LIST` (`0x97`) and `SEND_INVITE` (`0x18`) -> `INVITE_RECEIVED` (`0xA8`) push to `overedv-server` (live on `v.overed.link:36100` while remaining 100% compatible with `v0.1.10-alpha` clients).
+
+---
+
 ## [v0.1.10-alpha] - 2026-12-05
 
 ### Live Forced-Relay Online Multiplayer (PC + Steam Deck Verified)

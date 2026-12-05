@@ -431,6 +431,92 @@ func (s *Server) request(c *client, t byte, req uint32, p []byte) {
 			s.remove(v, r)
 		}
 		s.send(c, OK, req, nil)
+	case QueryPresence:
+		count := int(d.b8())
+		if d.bad || count > 64 {
+			fail(EBadRequest)
+			return
+		}
+		names := make([]string, count)
+		for i := 0; i < count; i++ {
+			names[i] = strings.TrimRight(string(d.take(16)), "\x00")
+		}
+		if !d.done() {
+			fail(EBadRequest)
+			return
+		}
+		byName := make(map[string]*client, len(s.users))
+		for _, v := range s.users {
+			if v.title == c.title {
+				byName[v.name] = v
+			}
+		}
+		var e enc
+		e.b(byte(count))
+		for _, nm := range names {
+			e.fixed(nm, 16)
+			v := byName[nm]
+			if v == nil {
+				e.b(0)
+				e.n64(0)
+				e.b(0)
+				e.b(0)
+				continue
+			}
+			var status byte = 1
+			var rid uint64
+			var cur, mx byte
+			for id := range v.rooms {
+				if r := s.rooms[id]; r != nil && (rid == 0 || id < rid) {
+					rid = id
+					cur = byte(len(r.members))
+					mx = r.max
+					if s.cfg.MatchFlag != 0 && r.flags&s.cfg.MatchFlag != 0 {
+						status = 3
+					} else {
+						status = 2
+					}
+				}
+			}
+			e.b(status)
+			e.n64(rid)
+			e.b(cur)
+			e.b(mx)
+		}
+		s.send(c, PresenceList, req, e)
+	case SendInvite:
+		targetName := strings.TrimRight(string(d.take(16)), "\x00")
+		rid := d.n64()
+		payload := d.blob()
+		if !d.done() || targetName == "" || targetName == c.name || len(payload) > 256 {
+			fail(EBadRequest)
+			return
+		}
+		r := s.rooms[rid]
+		if r == nil || r.title != c.title || c.rooms[rid] == 0 {
+			fail(ENotInRoom)
+			return
+		}
+		var target *client
+		for _, v := range s.users {
+			if v.title == c.title && v.name == targetName {
+				target = v
+				break
+			}
+		}
+		if target == nil {
+			fail(ENotFound)
+			return
+		}
+		var push enc
+		push.n32(c.id)
+		push.fixed(c.name, 16)
+		push.n64(r.id)
+		push.b(byte(len(r.members)))
+		push.b(r.max)
+		push.blob(payload)
+		s.send(target, InviteReceived, 0, push)
+		s.send(c, OK, req, nil)
 	case RecordScore, GetRanking, GetRankingByID:
 		s.scoreRequest(c, t, req, p)
 	default:

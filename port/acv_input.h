@@ -265,5 +265,7 @@ void            input_post_overlay_toggle(void* hwnd);
 /* Install / apply the custom ACV orange chevron cursor on the window thread.
  * Returns 1 if a WM_SETCURSOR message was handled (Windows), 0 otherwise. */
 int             input_apply_custom_cursor(void* hwnd, unsigned msg, long long lp, long long* result);
+/* Copy UTF-8 text to the OS clipboard (SDL2 on Linux/Deck, Win32 on Windows). */
+bool            input_set_clipboard_text(const char* text);
 
 } // namespace acv

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.1.10
+    VERSION 0.1.11
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -220,6 +220,7 @@ add_executable(${PROJECT_NAME}
     acv_visual_clarity.cpp
     acv_discord.cpp
     acv_tactical_map.cpp
+    acv_social.cpp
     acv_menu.cpp
     acv_overlay_d3d12.c
     ${ACV_SPLIT_HOST_SOURCES}
@@ -370,6 +371,9 @@ if(NOT WIN32)
     endif()
 endif()
 
+set_source_files_properties(acv_social.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/network"
+)
 set_source_files_properties(acv_menu.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/misc"
 )

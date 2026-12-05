@@ -17,6 +17,8 @@ const (
 	SetRoomData    byte   = 0x14
 	RoomMessage    byte   = 0x15
 	KickMember     byte   = 0x16
+	QueryPresence  byte   = 0x17
+	SendInvite     byte   = 0x18
 	RecordScore    byte   = 0x20
 	GetRanking     byte   = 0x21
 	GetRankingByID byte   = 0x22
@@ -28,6 +30,7 @@ const (
 	RoomList       byte   = 0x91
 	OK             byte   = 0x93
 	StreamReady    byte   = 0x96
+	PresenceList   byte   = 0x97
 	MemberJoined   byte   = 0xa1
 	MemberLeft     byte   = 0xa2
 	RoomData       byte   = 0xa3
@@ -35,6 +38,7 @@ const (
 	Kicked         byte   = 0xa5
 	StreamOffer    byte   = 0xa6
 	Route          byte   = 0xa7
+	InviteReceived byte   = 0xa8
 	ScoreRecorded  byte   = 0xb0
 	Ranking        byte   = 0xb1
 	EBadRequest    uint32 = 1

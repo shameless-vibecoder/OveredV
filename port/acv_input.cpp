@@ -2396,6 +2396,37 @@ int input_apply_custom_cursor(void* hwnd, unsigned msg, long long lp, long long*
 #endif
 }
 
+bool input_set_clipboard_text(const char* text)
+{
+    if (!text) return false;
+#if !defined(_WIN32)
+#  if defined(ACV_HAVE_SDL2)
+    return SDL_SetClipboardText(text) == 0;
+#  else
+    (void)text;
+    return false;
+#  endif
+#else
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+    if (wlen <= 0) return false;
+    if (!OpenClipboard(nullptr)) return false;
+    EmptyClipboard();
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, static_cast<size_t>(wlen) * sizeof(wchar_t));
+    if (!hmem) { CloseClipboard(); return false; }
+    wchar_t* dst = static_cast<wchar_t*>(GlobalLock(hmem));
+    if (!dst) { GlobalFree(hmem); CloseClipboard(); return false; }
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, dst, wlen);
+    GlobalUnlock(hmem);
+    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+        GlobalFree(hmem);
+        CloseClipboard();
+        return false;
+    }
+    CloseClipboard();
+    return true;
+#endif
+}
+
 #endif /* ACV_INPUT_UNIT_TEST */
 
 } // namespace acv
