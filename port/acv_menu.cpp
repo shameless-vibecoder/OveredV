@@ -2,6 +2,7 @@
 #include "acv_config.h"
 #include "acv_fps.h"
 #include "acv_input.h"
+#include "acv_menu_nav.h"
 #include "acv_osk_logic.h"
 #include "acv_overlay_d3d12.h"
 #include "acv_ui_mouse.h"
@@ -177,8 +178,10 @@ struct MenuState {
 
     Mode                mode = Mode::InGameHidden;
     Mode                osk_prev_mode = Mode::InGameHidden;
-    std::atomic<int>    visible_fast{0};
-    std::atomic<int>    reticle_color_fast{0};
+    std::atomic<int>      visible_fast{0};
+    std::atomic<uint64_t> pad_release_guard_gen{0};
+    uint64_t              pad_release_guard_seq = 0;
+    std::atomic<int>      reticle_color_fast{0};
     std::atomic<int>    reticle_opacity_fast{65};
     bool                launch_requested = false;
     bool                quit_requested = false;
@@ -200,12 +203,15 @@ struct MenuState {
     std::string         status_msg;
     bool                status_is_err = false;
 
-    /* Pointer + hit-testing state (updated on render thread, read on window thread under mtx) */
-    float               mouse_x = -1.0f;
-    float               mouse_y = -1.0f;
-    unsigned            last_win_w = 1280;
-    unsigned            last_win_h = 720;
-    std::vector<HitRect> hits;
+    /* Pointer + hit-testing + controller navigation state (updated on render thread, read under mtx) */
+    float                         mouse_x = -1.0f;
+    float                         mouse_y = -1.0f;
+    unsigned                      last_win_w = 1280;
+    unsigned                      last_win_h = 720;
+    std::vector<HitRect>          hits;
+    std::vector<acv::MenuFocusItem> focus_items;
+    acv::MenuNavState             nav;
+    acv::MenuPadRepeater          pad_repeater;
 
     /* Render-thread-only D3D12 drawer */
     AcvUiDraw*          ui = nullptr;
@@ -420,7 +426,39 @@ void commit_modal_locked()
     }
 }
 
-void finish_osk_from_ui_unlocked(bool ok, uint64_t expected_gen, void* hwnd)
+void clear_nav_targets_locked(bool activate_pad_focus)
+{
+    g_menu.hits.clear();
+    g_menu.focus_items.clear();
+    g_menu.nav.reset(activate_pad_focus);
+}
+
+void poll_pad_release_guard_unlocked()
+{
+    const uint64_t gen = g_menu.pad_release_guard_gen.load(std::memory_order_acquire);
+    if (gen == 0ull) return;
+    constexpr uint32_t kCloseBtns =
+        acv::kMenuPadAccept | acv::kMenuPadCancel | acv::kMenuPadStart;
+    if ((acv::input_poll_menu_gamepad_raw(false) & kCloseBtns) != 0u) {
+        return;
+    }
+    std::lock_guard<std::mutex> life_lk(g_menu.osk_lifecycle_mtx);
+    bool should_release = false;
+    {
+        std::lock_guard<std::mutex> lk(g_menu.mtx);
+        if (g_menu.mode == Mode::InGameHidden &&
+            g_menu.pad_release_guard_gen.load(std::memory_order_relaxed) == gen) {
+            g_menu.pad_release_guard_gen.store(0ull, std::memory_order_release);
+            should_release = true;
+        }
+    }
+    if (should_release) {
+        acv::input_set_overlay_visible(false, rsx_d3d12_hwnd());
+    }
+}
+
+void finish_osk_from_ui_unlocked(bool ok, uint64_t expected_gen, void* hwnd,
+                                 bool wait_pad_release = false)
 {
     static const CellOskDialogChar kEmpty = 0;
     std::lock_guard<std::mutex> life_lk(g_menu.osk_lifecycle_mtx);
@@ -434,15 +472,23 @@ void finish_osk_from_ui_unlocked(bool ok, uint64_t expected_gen, void* hwnd)
                   ? Mode::InGameOverlay : Mode::InGameHidden;
         g_menu.osk_prev_mode = Mode::InGameHidden;
         g_menu.mode = prev;
-        g_menu.hits.clear();
+        clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+        g_menu.pad_repeater.arm_suppress_on_next_poll();
         restore_overlay = (prev == Mode::InGameOverlay);
         g_menu.visible_fast.store(restore_overlay ? 1 : 0, std::memory_order_release);
+        if (!restore_overlay && wait_pad_release) {
+            g_menu.pad_release_guard_gen.store(++g_menu.pad_release_guard_seq, std::memory_order_release);
+        } else {
+            g_menu.pad_release_guard_gen.store(0ull, std::memory_order_release);
+        }
     }
 
     rsx_d3d12_overlay_repaint(restore_overlay ? 1 : 0);
-    acv::input_set_overlay_visible(restore_overlay, hwnd ? hwnd : rsx_d3d12_hwnd());
     if (restore_overlay) {
+        acv::input_set_overlay_visible(true, hwnd ? hwnd : rsx_d3d12_hwnd());
         rsx_d3d12_overlay_wake();
+    } else if (!wait_pad_release) {
+        acv::input_set_overlay_visible(false, hwnd ? hwnd : rsx_d3d12_hwnd());
     }
     /* Pass a non-null empty buffer on ok+empty so cellOskDialog clears s_text instead of keeping init_text. */
     const CellOskDialogChar* ptr = ok ? (out_text.empty() ? &kEmpty : out_text.data()) : nullptr;
@@ -450,7 +496,7 @@ void finish_osk_from_ui_unlocked(bool ok, uint64_t expected_gen, void* hwnd)
     cellOskDialog_host_finish(ok ? 1 : 0, ptr, n);
 }
 
-void hide_ingame_overlay_unlocked(void* hwnd)
+void hide_ingame_overlay_unlocked(void* hwnd, bool wait_pad_release = false)
 {
     std::lock_guard<std::mutex> life_lk(g_menu.osk_lifecycle_mtx);
     bool did_hide = false;
@@ -459,13 +505,18 @@ void hide_ingame_overlay_unlocked(void* hwnd)
         if (g_menu.mode == Mode::InGameOverlay) {
             g_menu.mode = Mode::InGameHidden;
             g_menu.hits.clear();
+            g_menu.focus_items.clear();
             g_menu.visible_fast.store(0, std::memory_order_release);
+            g_menu.pad_release_guard_gen.store(wait_pad_release ? ++g_menu.pad_release_guard_seq : 0ull,
+                                               std::memory_order_release);
             did_hide = true;
         }
     }
     if (did_hide) {
         rsx_d3d12_overlay_repaint(0);
-        acv::input_set_overlay_visible(false, hwnd ? hwnd : rsx_d3d12_hwnd());
+        if (!wait_pad_release) {
+            acv::input_set_overlay_visible(false, hwnd ? hwnd : rsx_d3d12_hwnd());
+        }
     }
 }
 
@@ -493,7 +544,9 @@ void osk_host_open(const CellOskDialogChar* prompt, const CellOskDialogChar* tex
         }
         g_menu.osk.open(prompt, text, limit);
         g_menu.mode = Mode::InGameOsk;
-        g_menu.hits.clear();
+        clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+        g_menu.pad_repeater.arm_suppress_on_next_poll();
+        g_menu.pad_release_guard_gen.store(0ull, std::memory_order_release);
         g_menu.visible_fast.store(1, std::memory_order_release);
     }
     acv::input_set_overlay_visible(true, rsx_d3d12_hwnd());
@@ -515,7 +568,9 @@ void osk_host_close(void)
                       ? Mode::InGameOverlay : Mode::InGameHidden;
             g_menu.osk_prev_mode = Mode::InGameHidden;
             g_menu.mode = prev;
-            g_menu.hits.clear();
+            clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+            g_menu.pad_repeater.arm_suppress_on_next_poll();
+            g_menu.pad_release_guard_gen.store(0ull, std::memory_order_release);
             restore_overlay = (prev == Mode::InGameOverlay);
             g_menu.visible_fast.store(restore_overlay ? 1 : 0, std::memory_order_release);
         }
@@ -910,6 +965,90 @@ bool point_in(const HitRect& r, float px, float py)
     return px >= r.x && px <= (r.x + r.w) && py >= r.y && py <= (r.y + r.h);
 }
 
+void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
+                           uint64_t* osk_finish_gen = nullptr, bool* resume_req = nullptr)
+{
+    if (triggered == acv::kMenuPadNone) return;
+    if (g_menu.mode == Mode::InGameHidden) return;
+
+    const acv::MenuNavCommand cmd = g_menu.nav.handle_input(triggered, g_menu.focus_items);
+    switch (cmd.kind) {
+    case acv::MenuNavCmdKind::None:
+        break;
+    case acv::MenuNavCmdKind::Activate: {
+        const bool is_osk_act = (cmd.action == ACT_OSK_OK || cmd.action == ACT_OSK_CLEAR ||
+                                 cmd.action == ACT_OSK_CANCEL);
+        const bool is_modal_act = (cmd.action == ACT_MODAL_OK || cmd.action == ACT_MODAL_CANCEL);
+        if (g_menu.mode == Mode::InGameOsk) {
+            if (is_osk_act) {
+                execute_action_locked(cmd.action, cmd.param, osk_finish_req, osk_finish_gen, nullptr);
+            }
+        } else if (g_menu.mode == Mode::PrebootMenu && g_menu.modal != ModalKind::None) {
+            if (is_modal_act) {
+                const ModalKind prev_modal = g_menu.modal;
+                execute_action_locked(cmd.action, cmd.param, nullptr, nullptr, resume_req);
+                if (g_menu.modal != prev_modal) {
+                    clear_nav_targets_locked(true);
+                }
+            }
+        } else if (!is_osk_act && !is_modal_act) {
+            const ModalKind prev_modal = g_menu.modal;
+            const Tab prev_tab = g_menu.tab;
+            const int prev_page = g_menu.overlay_page;
+            execute_action_locked(cmd.action, cmd.param, nullptr, nullptr, resume_req);
+            if (g_menu.modal != prev_modal || g_menu.tab != prev_tab || g_menu.overlay_page != prev_page) {
+                clear_nav_targets_locked(true);
+            }
+        }
+        break;
+    }
+    case acv::MenuNavCmdKind::PrevTab:
+        if (g_menu.mode == Mode::PrebootMenu && g_menu.modal == ModalKind::None) {
+            g_menu.tab = static_cast<Tab>((static_cast<int>(g_menu.tab) + 4) % 5);
+            clear_nav_targets_locked(true);
+        } else if (g_menu.mode == Mode::InGameOverlay) {
+            g_menu.overlay_page = (g_menu.overlay_page + 1) % 2;
+            clear_nav_targets_locked(true);
+        }
+        break;
+    case acv::MenuNavCmdKind::NextTab:
+        if (g_menu.mode == Mode::PrebootMenu && g_menu.modal == ModalKind::None) {
+            g_menu.tab = static_cast<Tab>((static_cast<int>(g_menu.tab) + 1) % 5);
+            clear_nav_targets_locked(true);
+        } else if (g_menu.mode == Mode::InGameOverlay) {
+            g_menu.overlay_page = (g_menu.overlay_page + 1) % 2;
+            clear_nav_targets_locked(true);
+        }
+        break;
+    case acv::MenuNavCmdKind::Cancel:
+        if (g_menu.mode == Mode::InGameOsk) {
+            execute_action_locked(ACT_OSK_CANCEL, 0, osk_finish_req, osk_finish_gen, nullptr);
+        } else if (g_menu.mode == Mode::PrebootMenu && g_menu.modal != ModalKind::None) {
+            execute_action_locked(ACT_MODAL_CANCEL, 0);
+            clear_nav_targets_locked(true);
+        } else if (g_menu.mode == Mode::InGameOverlay) {
+            execute_action_locked(ACT_INGAME_RESUME, 0, nullptr, nullptr, resume_req);
+        } else if (g_menu.mode == Mode::PrebootMenu) {
+            /* In Preboot top-level, B focuses QUIT rather than exiting immediately on one tap. */
+            g_menu.nav.focus_target(ACT_QUIT, 0);
+            g_menu.nav.set_pad_focus_active(true);
+        }
+        break;
+    case acv::MenuNavCmdKind::Start:
+        if (g_menu.mode == Mode::InGameOsk) {
+            execute_action_locked(ACT_OSK_OK, 0, osk_finish_req, osk_finish_gen, nullptr);
+        } else if (g_menu.mode == Mode::PrebootMenu && g_menu.modal != ModalKind::None) {
+            execute_action_locked(ACT_MODAL_OK, 0);
+            clear_nav_targets_locked(true);
+        } else if (g_menu.mode == Mode::PrebootMenu) {
+            execute_action_locked(ACT_LAUNCH, 0);
+        } else if (g_menu.mode == Mode::InGameOverlay) {
+            execute_action_locked(ACT_INGAME_RESUME, 0, nullptr, nullptr, resume_req);
+        }
+        break;
+    }
+}
+
 /* ---------------------------------------------------------------------------
  * Window-thread input callback (s_overlay.wndproc)
  * -----------------------------------------------------------------------*/
@@ -957,22 +1096,28 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
             } else if (g_menu.mode == Mode::InGameHidden) {
                 g_menu.mode = Mode::InGameOverlay;
                 g_menu.hits.clear();
+                g_menu.focus_items.clear();
+                g_menu.nav.reset(wp == kVkF1);
+                g_menu.pad_repeater.arm_suppress_on_next_poll();
                 g_menu.visible_fast.store(1, std::memory_order_release);
                 toggled_to = 1;
                 consume = true;
             } else if (g_menu.mode == Mode::InGameOverlay) {
                 g_menu.mode = Mode::InGameHidden;
                 g_menu.hits.clear();
+                g_menu.focus_items.clear();
                 g_menu.visible_fast.store(0, std::memory_order_release);
                 toggled_to = 0;
                 consume = true;
             }
         }
         if (toggled_to == 1) {
+            g_menu.pad_release_guard_gen.store(0ull, std::memory_order_release);
             acv::input_set_overlay_visible(true, hwnd);
             rsx_d3d12_overlay_repaint(1);
             rsx_d3d12_overlay_wake();
         } else if (toggled_to == 0) {
+            g_menu.pad_release_guard_gen.store(0ull, std::memory_order_release);
             acv::input_set_overlay_visible(false, hwnd);
             rsx_d3d12_overlay_repaint(0);
         }
@@ -1010,7 +1155,13 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
         if (msg == kMsgMouseMove) {
             const float rx = static_cast<float>(static_cast<int16_t>(lp & 0xFFFF));
             const float ry = static_cast<float>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
-            scale_mouse_to_drawable(rx, ry, &g_menu.mouse_x, &g_menu.mouse_y);
+            float nx = rx, ny = ry;
+            scale_mouse_to_drawable(rx, ry, &nx, &ny);
+            if (std::fabs(nx - g_menu.mouse_x) >= 2.0f || std::fabs(ny - g_menu.mouse_y) >= 2.0f) {
+                g_menu.nav.set_pad_focus_active(false);
+            }
+            g_menu.mouse_x = nx;
+            g_menu.mouse_y = ny;
             return 1;
         }
         if (msg == kMsgLButtonDown) {
@@ -1020,16 +1171,35 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
             scale_mouse_to_drawable(rx, ry, &mx, &my);
             g_menu.mouse_x = mx;
             g_menu.mouse_y = my;
+            g_menu.nav.set_pad_focus_active(false);
             /* Search back-to-front so modals override underlying controls; restrict actions to current mode. */
             for (int i = static_cast<int>(g_menu.hits.size()) - 1; i >= 0; --i) {
                 const auto& h = g_menu.hits[static_cast<size_t>(i)];
                 if (point_in(h, mx, my)) {
                     const bool is_osk_act = (h.action == ACT_OSK_OK || h.action == ACT_OSK_CLEAR ||
                                              h.action == ACT_OSK_CANCEL);
+                    const bool is_modal_act = (h.action == ACT_MODAL_OK || h.action == ACT_MODAL_CANCEL);
                     if (g_menu.mode == Mode::InGameOsk) {
                         if (is_osk_act) execute_action_locked(h.action, h.param, &osk_finish_req, &osk_finish_gen, nullptr);
-                    } else if (!is_osk_act) {
+                    } else if (g_menu.mode == Mode::PrebootMenu && g_menu.modal != ModalKind::None) {
+                        if (is_modal_act) {
+                            const ModalKind prev_modal = g_menu.modal;
+                            execute_action_locked(h.action, h.param, nullptr, nullptr, &resume_overlay_req);
+                            if (g_menu.modal != prev_modal) {
+                                clear_nav_targets_locked(false);
+                            }
+                        }
+                    } else if (!is_osk_act && !is_modal_act) {
+                        const ModalKind prev_modal = g_menu.modal;
+                        const Tab prev_tab = g_menu.tab;
+                        const int prev_page = g_menu.overlay_page;
+                        if (h.action != ACT_NONE) {
+                            g_menu.nav.focus_target(h.action, h.param < 0 ? +1 : h.param);
+                        }
                         execute_action_locked(h.action, h.param, nullptr, nullptr, &resume_overlay_req);
+                        if (g_menu.modal != prev_modal || g_menu.tab != prev_tab || g_menu.overlay_page != prev_page) {
+                            clear_nav_targets_locked(false);
+                        }
                     }
                     break;
                 }
@@ -1084,8 +1254,10 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
             } else if (g_menu.modal != ModalKind::None) {
                 if (wp == kVkEscape) {
                     execute_action_locked(ACT_MODAL_CANCEL, 0);
+                    clear_nav_targets_locked(g_menu.nav.pad_focus_active());
                 } else if (wp == kVkReturn) {
                     execute_action_locked(ACT_MODAL_OK, 0);
+                    clear_nav_targets_locked(g_menu.nav.pad_focus_active());
                 } else if (wp == kVkBack && g_menu.modal != ModalKind::DeleteConfirm) {
                     if (!g_menu.modal_input.empty()) g_menu.modal_input.pop_back();
                     g_menu.modal_err.clear();
@@ -1094,44 +1266,28 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 if (wp == kVkTab) {
                     int nt = (static_cast<int>(g_menu.tab) + 1) % 5;
                     g_menu.tab = static_cast<Tab>(nt);
+                    clear_nav_targets_locked(g_menu.nav.pad_focus_active());
                 } else if (wp == kVkReturn) {
-                    execute_action_locked(ACT_LAUNCH, 0);
+                    if (g_menu.nav.pad_focus_active()) {
+                        apply_menu_nav_locked(acv::kMenuPadAccept, nullptr, nullptr, &resume_overlay_req);
+                    } else {
+                        execute_action_locked(ACT_LAUNCH, 0);
+                    }
                 } else if (wp == kVkEscape) {
                     execute_action_locked(ACT_QUIT, 0);
-                } else if (g_menu.tab == Tab::Profiles) {
-                    int n = static_cast<int>(g_menu.cfg.profiles.size());
-                    if (wp == kVkUp && n > 0) {
-                        g_menu.selected_profile_row = (g_menu.selected_profile_row + n - 1) % n;
-                        execute_action_locked(ACT_SELECT_PROFILE, g_menu.selected_profile_row);
-                    } else if (wp == kVkDown && n > 0) {
-                        g_menu.selected_profile_row = (g_menu.selected_profile_row + 1) % n;
-                        execute_action_locked(ACT_SELECT_PROFILE, g_menu.selected_profile_row);
-                    } else if (wp == kVkDelete) {
-                        execute_action_locked(ACT_DELETE_PROFILE, 0);
-                    }
-                } else if (g_menu.tab == Tab::Server) {
-                    int n = static_cast<int>(g_menu.cfg.servers.size());
-                    if ((wp == kVkUp || wp == kVkDown) && n > 0) {
-                        int nxt = (g_menu.cfg.active_server_idx + 1) % n;
-                        execute_action_locked(ACT_SELECT_SERVER, nxt);
-                    }
-                } else if (g_menu.tab == Tab::Settings) {
-                    if (wp == kVkLeft) {
-                        execute_action_locked(ACT_CYCLE_SCALE, -1);
-                    } else if (wp == kVkRight) {
-                        execute_action_locked(ACT_CYCLE_SCALE, +1);
-                    }
-                } else if (g_menu.tab == Tab::Controls) {
-                    if (wp == kVkLeft) {
-                        execute_action_locked(ACT_CYCLE_BUTTON_GLYPHS, -1);
-                    } else if (wp == kVkRight) {
-                        execute_action_locked(ACT_CYCLE_BUTTON_GLYPHS, +1);
-                    }
-                } else if (g_menu.tab == Tab::AimReticle) {
-                    if (wp == kVkLeft) {
-                        execute_action_locked(ACT_CYCLE_CHASE_ELASTICITY, -1);
-                    } else if (wp == kVkRight) {
-                        execute_action_locked(ACT_CYCLE_CHASE_ELASTICITY, +1);
+                } else if (wp == kVkUp) {
+                    apply_menu_nav_locked(acv::kMenuPadUp, nullptr, nullptr, &resume_overlay_req);
+                } else if (wp == kVkDown) {
+                    apply_menu_nav_locked(acv::kMenuPadDown, nullptr, nullptr, &resume_overlay_req);
+                } else if (wp == kVkLeft) {
+                    apply_menu_nav_locked(acv::kMenuPadLeft, nullptr, nullptr, &resume_overlay_req);
+                } else if (wp == kVkRight) {
+                    apply_menu_nav_locked(acv::kMenuPadRight, nullptr, nullptr, &resume_overlay_req);
+                } else if (wp == kVkDelete && g_menu.tab == Tab::Profiles) {
+                    const ModalKind prev_modal = g_menu.modal;
+                    execute_action_locked(ACT_DELETE_PROFILE, 0);
+                    if (g_menu.modal != prev_modal) {
+                        clear_nav_targets_locked(g_menu.nav.pad_focus_active());
                     }
                 }
             } else if (g_menu.mode == Mode::InGameOverlay) {
@@ -1139,6 +1295,17 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                     execute_action_locked(ACT_INGAME_RESUME, 0, nullptr, nullptr, &resume_overlay_req);
                 } else if (wp == kVkTab) {
                     g_menu.overlay_page = (g_menu.overlay_page + 1) % 2;
+                    clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+                } else if (wp == kVkUp) {
+                    apply_menu_nav_locked(acv::kMenuPadUp, nullptr, nullptr, &resume_overlay_req);
+                } else if (wp == kVkDown) {
+                    apply_menu_nav_locked(acv::kMenuPadDown, nullptr, nullptr, &resume_overlay_req);
+                } else if (wp == kVkLeft) {
+                    apply_menu_nav_locked(acv::kMenuPadLeft, nullptr, nullptr, &resume_overlay_req);
+                } else if (wp == kVkRight) {
+                    apply_menu_nav_locked(acv::kMenuPadRight, nullptr, nullptr, &resume_overlay_req);
+                } else if (wp == kVkReturn) {
+                    apply_menu_nav_locked(acv::kMenuPadAccept, nullptr, nullptr, &resume_overlay_req);
                 }
             }
             need_restart = g_menu.restart_requested;
@@ -1169,12 +1336,15 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
  * Render-thread ACV-native HUD UI drawing helpers
  * -----------------------------------------------------------------------*/
 struct DrawCtx {
-    AcvUiDraw* ui;
-    float      sx, sy;   /* virtual 1280x720 -> window pixels */
-    float      ox, oy;   /* letterboxed origin inside window */
-    float      s;        /* uniform scale */
-    float      mx, my;   /* mouse in virtual coordinates */
-    std::vector<HitRect>* hits;
+    AcvUiDraw*                      ui;
+    float                           sx, sy;   /* virtual 1280x720 -> window pixels */
+    float                           ox, oy;   /* letterboxed origin inside window */
+    float                           s;        /* uniform scale */
+    float                           mx, my;   /* mouse in virtual coordinates */
+    std::vector<HitRect>*           hits;
+    std::vector<acv::MenuFocusItem>* focus_items;
+    const acv::MenuNavState*        nav;
+    mutable bool                    suppress_focus = false;
 
     float px(float vx) const { return std::floor(ox + vx * s); }
     float py(float vy) const { return std::floor(oy + vy * s); }
@@ -1211,7 +1381,26 @@ struct DrawCtx {
     {
         HitRect r{ px(x), py(y), w * s, h * s, action, param };
         hits->push_back(r);
+        if (nav && nav->pad_focus_active()) return false;
         return mx >= x && mx <= (x + w) && my >= y && my <= (y + h);
+    }
+    bool add_focus_hit(float x, float y, float w, float h, int action, int param = 0,
+                       int group = 0, bool is_stepper = false, bool* out_pad_focused = nullptr) const
+    {
+        const bool mouse_hov = add_hit(x, y, w, h, action, param);
+        const bool pad_foc = (!suppress_focus && nav && nav->is_focused(action, param));
+        if (!suppress_focus && focus_items) {
+            focus_items->push_back(acv::MenuFocusItem{ x, y, w, h, action, param, group, is_stepper });
+        }
+        if (out_pad_focused) *out_pad_focused = pad_foc;
+        return (nav && nav->pad_focus_active()) ? pad_foc : mouse_hov;
+    }
+    void draw_focus_frame(float x, float y, float w, float h) const
+    {
+        /* Crisp glowing ACV ice-cyan outer frame + left-edge orange chevron for controller focus. */
+        border(x - 2.0f, y - 2.0f, w + 4.0f, h + 4.0f, 2.0f, 0x9CF8FFFFu);
+        const float cy = y + h * 0.5f;
+        tri(x + 4.0f, cy - 5.0f, x + 4.0f, cy + 5.0f, x + 10.0f, cy, kColTitleOrange);
     }
 
     /* ACV Options-style cyan top & bottom bracket rules with short vertical end-ticks. */
@@ -1292,8 +1481,10 @@ struct DrawCtx {
                          uint32_t swatch_rgba = 0u) const
     {
         /* Full-row base hit advances (+1); left arrow / left half of value zone steps backward (-1)! */
-        const bool hov = add_hit(x, y, w, h, action, +1);
+        bool pad_foc = false;
+        const bool hov = add_focus_hit(x, y, w, h, action, +1, 0, true, &pad_foc);
         acv_gloss_bar(x, y, w, h, false, hov, false);
+        if (pad_foc) draw_focus_frame(x, y, w, h);
 
         const float th = static_cast<float>(ACV_UI_FONT_H);
         const float ty = y + (h - th) * 0.5f;
@@ -1361,10 +1552,13 @@ struct DrawCtx {
 
     /* ACV glossy metallic action button (Options Default / Screen Settings style). */
     void acv_button(float x, float y, float w, float h, const char* label,
-                    int action, int param, int style = 0, float text_scale = 1.0f) const
+                    int action, int param, int style = 0, float text_scale = 1.0f,
+                    int focus_group = 0) const
     {
         /* style: 0=ACV dark steel w/ orange text, 1=Primary orange LAUNCH, 2=Danger red, 3=Disabled */
-        const bool hov = (style != 3) && add_hit(x, y, w, h, action, param);
+        bool pad_foc = false;
+        const bool hov = (style != 3) &&
+                         add_focus_hit(x, y, w, h, action, param, focus_group, false, &pad_foc);
         const float half = std::floor(h * 0.48f);
         uint32_t fg = kColAccent;
         if (style == 1) {
@@ -1387,6 +1581,7 @@ struct DrawCtx {
             acv_gloss_bar(x, y, w, h, false, hov, false);
             fg = hov ? 0xF8FDFFFFu : kColAccent;
         }
+        if (pad_foc) draw_focus_frame(x, y, w, h);
 
         const float max_w = std::max(8.0f, w - 16.0f);
         float use_scale = text_scale;
@@ -1442,10 +1637,10 @@ struct DrawCtx {
         rect(45, 23, 1190, 1, 0x000000CCu);
         text(62, 31, 1.35f, kColTitleOrange, title);
         text(308, 36, 0.92f, 0x62B8CCFFu, "// OVEREDV v0.1  |  BLUS30516 v01.03");
-        float kx = 708.0f;
-        kx += acv_keycap(kx, 33, "TAB", "Section");
-        kx += acv_keycap(kx, 33, "ESC / L3+R3", "Overlay");
-        acv_keycap(kx, 33, "ENT", "Launch");
+        float kx = 640.0f;
+        kx += acv_keycap(kx, 33, "L1/R1", "Section");
+        kx += acv_keycap(kx, 33, "D-PAD / A", "Navigate");
+        acv_keycap(kx, 33, "START / ENT", "Launch");
 
         /* Main Inner Screen Display Viewport */
         grad(44, 74, 1192, 570, kColScreenTop, kColScreenBot);
@@ -1732,11 +1927,10 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.text(vx, iy + 14.0f, 0.90f, info[i].c, info[i].v.c_str(), 214.0f);
     }
 
-    /* Primary LAUNCH & QUIT buttons */
-    d.acv_button(60, 508, 244, 58, "LAUNCH GAME", ACT_LAUNCH, 0, 1, 1.45f);
-    d.acv_button(60, 578, 244, 44, "QUIT", ACT_QUIT, 0, 0, 1.0f);
+    /* When a modal is open, suppress background items from controller focus so focus stays in modal. */
+    d.suppress_focus = (g_menu.modal != ModalKind::None);
 
-    /* Right Content Area */
+    /* Right Content Area (registered BEFORE LAUNCH/QUIT so controller focus starts on active tab!) */
     const float rx = 324.0f;
     const float rw = 894.0f;
 
@@ -1750,16 +1944,36 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         const int visible_rows = 7;
         const int total = static_cast<int>(g_menu.cfg.profiles.size());
         int max_scroll = std::max(0, total - visible_rows);
+        if (g_menu.nav.pad_focus_active()) {
+            for (int idx = 0; idx < total; ++idx) {
+                if (g_menu.nav.is_focused(ACT_SELECT_PROFILE, idx)) {
+                    if (idx < g_menu.profile_scroll) g_menu.profile_scroll = idx;
+                    else if (idx >= g_menu.profile_scroll + visible_rows)
+                        g_menu.profile_scroll = idx - visible_rows + 1;
+                    break;
+                }
+            }
+        }
         g_menu.profile_scroll = std::clamp(g_menu.profile_scroll, 0, max_scroll);
 
-        for (int r = 0; r < visible_rows && (g_menu.profile_scroll + r) < total; r++) {
-            int idx = g_menu.profile_scroll + r;
+        for (int idx = 0; idx < total; ++idx) {
+            const bool visible = (idx >= g_menu.profile_scroll && idx < g_menu.profile_scroll + visible_rows);
+            if (!visible) {
+                if (!d.suppress_focus && d.focus_items) {
+                    d.focus_items->push_back(acv::MenuFocusItem{
+                        rx + 14, 148.0f, rw - 28, 46, ACT_SELECT_PROFILE, idx, 0, false });
+                }
+                continue;
+            }
+            const int r = idx - g_menu.profile_scroll;
             const auto& prof = g_menu.cfg.profiles[static_cast<size_t>(idx)];
             const float ry = 148.0f + static_cast<float>(r) * 56.0f;
             const bool is_active = (prof.id == g_menu.cfg.active_profile);
-            const bool hov = d.add_hit(rx + 14, ry, rw - 28, 46, ACT_SELECT_PROFILE, idx);
+            bool pad_foc = false;
+            const bool hov = d.add_focus_hit(rx + 14, ry, rw - 28, 46, ACT_SELECT_PROFILE, idx, 0, false, &pad_foc);
 
             d.acv_gloss_bar(rx + 14, ry, rw - 28, 46, is_active, hov, false);
+            if (pad_foc) d.draw_focus_frame(rx + 14, ry, rw - 28, 46);
             d.text(rx + 30, ry + 15.0f, 1.0f, (is_active || hov) ? 0xF8FDFFFFu : kColText,
                    prof.display_name.c_str(), 280.0f);
             if (is_active) {
@@ -1775,11 +1989,11 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                    meta.c_str(), 420.0f);
         }
 
-        d.acv_button(rx,       570, 210, 48, "+ NEW PROFILE",  ACT_NEW_PROFILE, 0, 0, 1.0f);
-        d.acv_button(rx + 226, 570, 210, 48, "CLONE SELECTED", ACT_CLONE_PROFILE, 0, 0, 1.0f);
+        d.acv_button(rx,       570, 210, 48, "+ NEW PROFILE",  ACT_NEW_PROFILE, 0, 0, 1.0f, 10);
+        d.acv_button(rx + 226, 570, 210, 48, "CLONE SELECTED", ACT_CLONE_PROFILE, 0, 0, 1.0f, 10);
         bool can_del = (pidx >= 0 && !g_menu.cfg.profiles[static_cast<size_t>(pidx)].is_default);
         d.acv_button(rx + 452, 570, 210, 48, "DELETE PROFILE", ACT_DELETE_PROFILE, 0,
-                     can_del ? 2 : 3, 1.0f);
+                     can_del ? 2 : 3, 1.0f, 10);
     } else if (g_menu.tab == Tab::Server) {
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
         d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
@@ -1791,8 +2005,10 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             const auto& srv = g_menu.cfg.servers[i];
             const float ry = 148.0f + static_cast<float>(i) * 76.0f;
             const bool sel = (g_menu.cfg.active_server_idx == static_cast<int>(i));
-            const bool hov = d.add_hit(rx + 14, ry, rw - 28, 66, ACT_SELECT_SERVER, static_cast<int>(i));
+            bool pad_foc = false;
+            const bool hov = d.add_focus_hit(rx + 14, ry, rw - 28, 66, ACT_SELECT_SERVER, static_cast<int>(i), 0, false, &pad_foc);
             d.acv_gloss_bar(rx + 14, ry, rw - 28, 66, sel, hov, false);
+            if (pad_foc) d.draw_focus_frame(rx + 14, ry, rw - 28, 66);
             d.text(rx + 32, ry + 13.0f, 1.05f, (sel || hov) ? 0xF8FDFFFFu : kColText, srv.name.c_str());
             d.text(rx + 32, ry + 39.0f, 0.92f, (sel || hov) ? 0xD8F2FFFFu : kColTextDim, srv.note.c_str());
             if (sel) {
@@ -1803,7 +2019,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         }
 
         d.acv_bracket_group(rx, 324, rw, 294);
-        d.text(rx + 16, 336, 0.95f, kColCyanSoft, "PILOT & SERVER PARAMETERS (CLICK ANY ROW TO EDIT)");
+        d.text(rx + 16, 336, 0.95f, kColCyanSoft, "PILOT & SERVER PARAMETERS (CLICK OR PRESS A TO EDIT)");
 
         struct FieldRow { const char* lbl; std::string val; int act; const char* hint; };
         FieldRow fields[4] = {
@@ -1814,8 +2030,10 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         };
         for (int i = 0; i < 4; i++) {
             const float fy = 368.0f + static_cast<float>(i) * 58.0f;
-            const bool hov = d.add_hit(rx + 14, fy, rw - 28, 46, fields[i].act, 0);
+            bool pad_foc = false;
+            const bool hov = d.add_focus_hit(rx + 14, fy, rw - 28, 46, fields[i].act, 0, 0, false, &pad_foc);
             d.acv_gloss_bar(rx + 14, fy, rw - 28, 46, false, hov, false);
+            if (pad_foc) d.draw_focus_frame(rx + 14, fy, rw - 28, 46);
             d.text(rx + 30, fy + 15.0f, 1.0f, hov ? 0xF8FDFFFFu : kColText, fields[i].lbl);
             d.rect(rx + 266, fy + 8.0f, 310, 30, 0x070B10DDu);
             d.border(rx + 266, fy + 8.0f, 310, 30, 1.0f, hov ? kColCyan : 0x4E5C6BFFu);
@@ -1932,8 +2150,13 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         draw_aim_reticle_preview(d, pv_x, 134.0f, pv_w, 486.0f, g_menu.cfg);
     }
 
+    /* Primary LAUNCH & QUIT buttons (drawn on left rail; registered after active tab items for focus flow) */
+    d.acv_button(60, 508, 244, 58, "LAUNCH GAME", ACT_LAUNCH, 0, 1, 1.45f);
+    d.acv_button(60, 578, 244, 44, "QUIT", ACT_QUIT, 0, 0, 1.0f);
+
     /* Modal dialog (ACV Basic Guide chamfered cyan HUD dialog) */
     if (g_menu.modal != ModalKind::None) {
+        d.suppress_focus = false;
         d.rect(0, 0, 1280, 720, kColBackdrop);
         d.add_hit(0, 0, 1280, 720, ACT_NONE, 0);
 
@@ -1959,7 +2182,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             d.text(mx + 28, my + 82, 1.0f, kColText, q.c_str(), mw - 56.0f);
             d.text(mx + 28, my + 114, 0.95f, kColTextDim, "This action cannot be undone. Default profile is untouched.");
         } else {
-            d.text(mx + 28, my + 70, 0.95f, kColTextDim, "Type value and press Enter (Esc to cancel):");
+            d.text(mx + 28, my + 70, 0.92f, kColTextDim, "Type (or STEAM+X)  |  A / Enter: Confirm  |  B / Esc: Cancel", mw - 56.0f);
             d.rect(mx + 28, my + 100, mw - 56, 46, kColInsetBg);
             d.border(mx + 28, my + 100, mw - 56, 46, 1.5f, kColCyan);
             std::string disp = g_menu.modal_input + "_";
@@ -1972,8 +2195,8 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 
         bool is_del = (g_menu.modal == ModalKind::DeleteConfirm);
         d.acv_button(mx + 28,  my + 210, 260, 48, is_del ? "DELETE" : "CONFIRM", ACT_MODAL_OK, 0,
-                     is_del ? 2 : 1, 1.0f);
-        d.acv_button(mx + 312, my + 210, 260, 48, "CANCEL", ACT_MODAL_CANCEL, 0, 0, 1.0f);
+                     is_del ? 2 : 1, 1.0f, 20);
+        d.acv_button(mx + 312, my + 210, 260, 48, "CANCEL", ACT_MODAL_CANCEL, 0, 0, 1.0f, 20);
     }
 }
 
@@ -1994,10 +2217,10 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     d.border(px + 22, py + 14, pw - 44, 38, 1.0f, 0x364452FFu);
     d.text(px + 38, py + 23, 1.25f, kColTitleOrange, "ARMORED CORE V");
     d.text(px + 258, py + 27, 0.92f, kColCyanSoft, "// OVEREDV LIVE SETTINGS");
-    float kx = px + pw - 524.0f;
-    kx += d.acv_keycap(kx, py + 23, "TAB", "Page");
-    kx += d.acv_keycap(kx, py + 23, "ESC / L3+R3", "Close");
-    d.acv_keycap(kx, py + 23, "F2", "Mouse-Look");
+    float kx = px + pw - 580.0f;
+    kx += d.acv_keycap(kx, py + 23, "L1/R1", "Page");
+    kx += d.acv_keycap(kx, py + 23, "D-PAD / A", "Edit");
+    d.acv_keycap(kx, py + 23, "B / ESC / L3+R3", "Close");
 
     /* Top Page Switcher + Live Telemetry Strip */
     const float tab_w = 276.0f;
@@ -2126,9 +2349,9 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
            "LShift:HiBoost  C/Bksp:Scan/Back  R:Bay  Ctrl:Glide  V:Recon  Tab:Pause/View  P:Guide  Alt+Enter:Borderless", pw - 72.0f);
 
     /* Bottom Action Buttons */
-    d.acv_button(px + 22,  py + 550, 396, 48, "RESUME GAME  (ESC / L3+R3)", ACT_INGAME_RESUME, 0, 1, 1.05f);
-    d.acv_button(px + 434, py + 550, 420, 48, "MAIN MENU / SWITCH PROFILE (RESTART)", ACT_INGAME_RESTART_MENU, 0, 0, 0.95f);
-    d.acv_button(px + 870, py + 550, 236, 48, "QUIT GAME", ACT_QUIT, 0, 2, 1.0f);
+    d.acv_button(px + 22,  py + 550, 396, 48, "RESUME GAME  (B / ESC / L3+R3)", ACT_INGAME_RESUME, 0, 1, 1.05f, 30);
+    d.acv_button(px + 434, py + 550, 420, 48, "MAIN MENU / SWITCH PROFILE (RESTART)", ACT_INGAME_RESTART_MENU, 0, 0, 0.95f, 30);
+    d.acv_button(px + 870, py + 550, 236, 48, "QUIT GAME", ACT_QUIT, 0, 2, 1.0f, 30);
 }
 
 void draw_ingame_osk_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
@@ -2151,8 +2374,8 @@ void draw_ingame_osk_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                   static_cast<unsigned>(g_menu.osk.limit));
     d.text(px + pw - 118, py + 26, 0.95f, kColCyan, cnt_buf, 92.0f);
 
-    d.text(px + 28, py + 70, 0.92f, kColTextDim,
-           "Type with keyboard  |  Enter: Confirm  |  Del: Clear  |  Esc: Cancel", pw - 56.0f);
+    d.text(px + 28, py + 70, 0.90f, kColTextDim,
+           "Type (or STEAM+X)  |  D-Pad / A: Select  |  Start / Ent: Confirm  |  B / Esc: Cancel", pw - 56.0f);
 
     d.rect(px + 28, py + 102, pw - 56, 52, kColInsetBg);
     d.border(px + 28, py + 102, pw - 56, 52, 1.5f, kColCyan);
@@ -2166,9 +2389,9 @@ void draw_ingame_osk_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     d.text(px + 28, py + 170, 0.90f, kColTextDim,
            "PS3 On-Screen Keyboard (OveredV Native Input)", pw - 56.0f);
 
-    d.acv_button(px + 28,  py + 212, 224, 48, "CONFIRM (ENTER)", ACT_OSK_OK, 0, 1, 1.0f);
-    d.acv_button(px + 268, py + 212, 160, 48, "CLEAR", ACT_OSK_CLEAR, 0, 0, 1.0f);
-    d.acv_button(px + 444, py + 212, 208, 48, "CANCEL (ESC)", ACT_OSK_CANCEL, 0, 0, 1.0f);
+    d.acv_button(px + 28,  py + 212, 224, 48, "CONFIRM (START)", ACT_OSK_OK, 0, 1, 1.0f, 40);
+    d.acv_button(px + 268, py + 212, 160, 48, "CLEAR", ACT_OSK_CLEAR, 0, 0, 1.0f, 40);
+    d.acv_button(px + 444, py + 212, 208, 48, "CANCEL (B)", ACT_OSK_CANCEL, 0, 0, 1.0f, 40);
 }
 
 bool ui_mouse_debug_on()
@@ -2266,6 +2489,7 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
     }
 
     if (!g_menu.visible_fast.load(std::memory_order_acquire)) {
+        poll_pad_release_guard_unlocked();
         const acv::AimReticleState ret = acv::input_get_aim_reticle();
         const acv::UiHoverOverlay  hov = ui_mouse_debug_on()
             ? acv::ui_mouse_get_hover_overlay() : acv::UiHoverOverlay{};
@@ -2290,10 +2514,38 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         std::lock_guard<std::mutex> lk(g_menu.mtx);
         if (g_menu.mode == Mode::InGameHidden) return;
         is_preboot = (g_menu.mode == Mode::PrebootMenu);
+    }
+
+    /* Poll physical gamepads outside g_menu.mtx so SDL/XInput never nests inside UI locks. */
+    const uint32_t raw_pad = acv::input_poll_menu_gamepad_raw(is_preboot);
+    const uint64_t now_us  = acv::input_now_us();
+
+    bool need_restart = false;
+    bool restart_clear_pad_keys = false;
+    bool resume_overlay_req = false;
+    std::string restart_savedata_dir;
+    int osk_finish_req = 0;
+    uint64_t osk_finish_gen = 0;
+
+    {
+        std::lock_guard<std::mutex> lk(g_menu.mtx);
+        if (g_menu.mode == Mode::InGameHidden) return;
+        is_preboot = (g_menu.mode == Mode::PrebootMenu);
+
+        const uint32_t triggered = g_menu.pad_repeater.poll(raw_pad, now_us);
+        if (triggered != acv::kMenuPadNone) {
+            apply_menu_nav_locked(triggered, &osk_finish_req, &osk_finish_gen, &resume_overlay_req);
+            need_restart = g_menu.restart_requested;
+            if (need_restart) {
+                restart_savedata_dir = g_menu.cfg.default_savedata_dir;
+                restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
+            }
+        }
 
         g_menu.last_win_w = width;
         g_menu.last_win_h = height;
         g_menu.hits.clear();
+        g_menu.focus_items.clear();
 
         const float sx = static_cast<float>(width) / 1280.0f;
         const float sy = static_cast<float>(height) / 720.0f;
@@ -2311,6 +2563,8 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         d.mx = (g_menu.mouse_x - ox) / s;
         d.my = (g_menu.mouse_y - oy) / s;
         d.hits = &g_menu.hits;
+        d.focus_items = &g_menu.focus_items;
+        d.nav = &g_menu.nav;
 
         acv_ui_begin(g_menu.ui, width, height);
         if (g_menu.mode == Mode::PrebootMenu) {
@@ -2320,7 +2574,18 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         } else if (g_menu.mode == Mode::InGameOsk) {
             draw_ingame_osk_locked(d, width, height);
         }
+        g_menu.nav.sync_items(g_menu.focus_items);
         acv_ui_end_and_submit(g_menu.ui, back_buffer, index, width, height);
+    }
+
+    if (osk_finish_req != 0) {
+        finish_osk_from_ui_unlocked(osk_finish_req > 0, osk_finish_gen, rsx_d3d12_hwnd(), true);
+    }
+    if (resume_overlay_req) {
+        hide_ingame_overlay_unlocked(rsx_d3d12_hwnd(), true);
+    }
+    if (need_restart) {
+        trigger_restart(restart_savedata_dir, false, restart_clear_pad_keys);
     }
     /* Pace pre-boot menu to ~60 Hz so it does not spin a core at 150+ FPS while idle. */
     if (is_preboot) {
@@ -2351,6 +2616,7 @@ extern "C" void acv_launcher_options_init(void)
     g_menu.reticle_opacity_fast.store(std::clamp(g_menu.cfg.reticle_opacity, 25, 100),
                                       std::memory_order_release);
     acv::input_init(g_menu.cfg);
+    acv::input_set_pad_release_guard_hook(poll_pad_release_guard_unlocked);
     g_menu.boot_server_idx = g_menu.cfg.active_server_idx;
     g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
     if (const char* itab = std::getenv("ACV_MENU_INITIAL_TAB"); itab && itab[0]) {
@@ -2411,10 +2677,13 @@ extern "C" void acv_launcher_prework(void)
         g_menu.mode = Mode::PrebootMenu;
         g_menu.launch_requested = false;
         g_menu.quit_requested = false;
+        g_menu.nav.reset(false);
+        g_menu.pad_repeater.arm_suppress_on_next_poll();
         g_menu.visible_fast.store(1, std::memory_order_release);
         acv::input_set_overlay_visible(true, nullptr);
         if (g_menu.cfg.borderless) rsx_d3d12_set_borderless(1);
     }
+    acv::input_set_preboot_gamepad_active(true);
     rsx_d3d12_set_overlay(&ov);
     rsx_d3d12_overlay_repaint(1);
     rsx_d3d12_overlay_wake();
@@ -2438,10 +2707,13 @@ extern "C" void acv_launcher_prework(void)
             acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, is_online_60fps_locked(g_menu.cfg));
             acv::input_apply_config(g_menu.cfg);
             g_menu.mode = Mode::InGameHidden;
+            g_menu.hits.clear();
+            g_menu.focus_items.clear();
             g_menu.visible_fast.store(0, std::memory_order_release);
             acv::input_set_overlay_visible(false, nullptr);
         }
     }
+    acv::input_set_preboot_gamepad_active(false);
     rsx_d3d12_overlay_repaint(0);
 
     if (quit) {

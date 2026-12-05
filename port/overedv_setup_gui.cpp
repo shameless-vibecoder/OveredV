@@ -2191,11 +2191,13 @@ int win_launch_host(const std::filesystem::path& host_exe,
     fs::create_directories(gd / "dev_hdd0", ec);
     fs::create_directories(gd / "dev_hdd1", ec);
     fs::create_directories(gd / "savedata", ec);
+    fs::create_directories(data_dir / "shader_cache", ec);
 
     for (const auto& kv : env_map) set_ev(kv.first.c_str(), kv.second);
     set_ev_default("PS3_HDD0_ROOT", wide_to_utf8((gd / "dev_hdd0").wstring()));
     set_ev_default("PS3_HDD1_ROOT", wide_to_utf8((gd / "dev_hdd1").wstring()));
     set_ev_default("PS3_SAVEDATA_ROOT", wide_to_utf8((gd / "savedata").wstring()));
+    set_ev_default("PS3_SHADER_CACHE", wide_to_utf8((data_dir / "shader_cache").wstring()));
     set_ev_default("PS3_TITLE", "OveredV - Armored Core V");
 
     /* Required ACV BLUS30516 v01.03 runtime settings */
@@ -2208,6 +2210,7 @@ int win_launch_host(const std::filesystem::path& host_exe,
     set_ev_default("SPURS_BOOST_MULTI_SPUS", "4");
     set_ev_default("SPURS_ROUND_NOTIFY_SKIP", "40459180,01D7A980,01D7AA00");
     set_ev_default("GCM_JUMP_PARK_WAIT_MS", "3000");
+    set_ev_default("RSX_WRITE_COLOR_MAX_LOCAL_PX", "65536");
     set_ev("LIBSRE_LLE", "1");
     set_ev("LIBSRE_LLE_ONLY",
            "0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,"

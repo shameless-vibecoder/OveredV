@@ -74,6 +74,7 @@ export PS3_VFS_ROOT
 export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$DIR/gamedata/dev_hdd0}"    # /dev_hdd0: game/BLUS30516 = 01.03 update
 export PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$DIR/gamedata/dev_hdd1}"    # /dev_hdd1: game cache
 export PS3_SAVEDATA_ROOT="${PS3_SAVEDATA_ROOT:-$DIR/gamedata/savedata}"
+export PS3_SHADER_CACHE="${PS3_SHADER_CACHE:-$DIR/work/shader_cache}"
 if [ -n "${PS3_DEV_FLASH:-}" ]; then
     export PS3_DEV_FLASH
 fi
@@ -89,6 +90,7 @@ export SPURS_PM_YIELD_AFTER=64 # JobQueue PM idle poll yield threshold
 export SPURS_BOOST_MULTI_SPUS="${SPURS_BOOST_MULTI_SPUS-4}"
 export SPURS_ROUND_NOTIFY_SKIP="${SPURS_ROUND_NOTIFY_SKIP-40459180,01D7A980,01D7AA00}"
 export GCM_JUMP_PARK_WAIT_MS="${GCM_JUMP_PARK_WAIT_MS-3000}"
+export RSX_WRITE_COLOR_MAX_LOCAL_PX="${RSX_WRITE_COLOR_MAX_LOCAL_PX-65536}"
 export LIBSRE_LLE=1
 export LIBSRE_LLE_ONLY=0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F
 
@@ -113,6 +115,9 @@ fi
 
 export PS3_DEBUG="${PS3_DEBUG:-$DIR/work/dbg.txt}"
 mkdir -p "$(dirname "$PS3_DEBUG")" "$PS3_HDD1_ROOT" "$PS3_SAVEDATA_ROOT" "$DIR/work/runs"
+if [ -n "$PS3_SHADER_CACHE" ] && [ "$PS3_SHADER_CACHE" != "0" ]; then
+    mkdir -p "$PS3_SHADER_CACHE"
+fi
 : > "$PS3_DEBUG"
 LOG="$DIR/work/runs/run-$(date +%Y%m%d-%H%M%S).log"
 echo "log: $LOG"

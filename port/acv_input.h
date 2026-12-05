@@ -249,6 +249,15 @@ int             input_handle_window_msg(void* hwnd, unsigned msg, unsigned long 
 bool            input_query_window_size(void* hwnd, unsigned* out_w, unsigned* out_h);
 /* Poll physical gamepads for L3+R3 (both sticks clicked simultaneously); returns true once per press. */
 bool            input_poll_stick_chord_toggle();
+/* Enable/disable pre-boot SDL2 game controller polling (before cellPadInit runs on Linux). */
+void            input_set_preboot_gamepad_active(bool active);
+/* Poll physical gamepads (SDL2 on Linux/Deck; XInput + Sony HID on Windows) into MenuPadBits. */
+uint32_t        input_poll_menu_gamepad_raw(bool is_preboot);
+/* Monotonic host microsecond clock for menu input repeaters. */
+uint64_t        input_now_us();
+/* Register a lightweight callback polled from cellPadGetData(0) so menu pad-release
+ * guards still clear promptly even if the game pauses rendering while waiting on input. */
+void            input_set_pad_release_guard_hook(void (*cb)());
 /* Post an overlay toggle event safely onto the window thread (Linux SDL / Windows Win32). */
 void            input_post_overlay_toggle(void* hwnd);
 /* Install / apply the custom ACV orange chevron cursor on the window thread.

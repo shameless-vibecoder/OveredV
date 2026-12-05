@@ -73,6 +73,8 @@ jobs:
           /tmp/test_acv_glyphs
           clang++ $FLAGS port/tests/test_acv_osk.cpp -o /tmp/test_acv_osk
           /tmp/test_acv_osk
+          clang++ $FLAGS port/tests/test_acv_menu_nav.cpp -o /tmp/test_acv_menu_nav
+          /tmp/test_acv_menu_nav
           clang++ $FLAGS port/tests/test_acv_welcome.cpp -o /tmp/test_acv_welcome
           /tmp/test_acv_welcome
           clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
@@ -83,7 +85,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py
 
-      - name: Verify ps3recomp patch series (0001..0052) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0053) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -131,6 +133,8 @@ jobs:
           Run-Checked .\test_acv_glyphs.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_osk.cpp", "/Fe:test_acv_osk.exe"))
           Run-Checked .\test_acv_osk.exe @()
+          Run-Checked cl ($flags + @("port/tests/test_acv_menu_nav.cpp", "/Fe:test_acv_menu_nav.exe"))
+          Run-Checked .\test_acv_menu_nav.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_welcome.cpp", "/Fe:test_acv_welcome.exe"))
           Run-Checked .\test_acv_welcome.exe @()
 

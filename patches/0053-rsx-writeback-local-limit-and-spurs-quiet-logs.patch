@@ -1,0 +1,155 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -9649,6 +9649,19 @@
+     return on;
+ }
+ 
++/* RSX_WRITE_COLOR_MAX_LOCAL_PX=<px> (default 0 = unlimited): when GPU-direct
++ * write-back is unavailable (e.g. Linux/vkd3d), skip CPU readback and software
++ * byte-swapping of RSX-local (VRAM) offscreen targets larger than <px> pixels
++ * whose contents are only sampled on-GPU via off_rt_find(). Host-DMA targets
++ * (CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) and small local targets (<= <px>,
++ * e.g. exposure probes) still write back normally. */
++static int write_color_max_local_px(void)
++{
++    static int lim = -1;
++    PS3_KNOB(lim, ps3_env_int("RSX_WRITE_COLOR_MAX_LOCAL_PX", 0));
++    return lim;
++}
++
+ /* RSX_WRITE_COLOR_DEFER (default 1): store the frame's write-back copies at the
+  * start of the next frame, after the GPU wait that frame makes anyway, instead
+  * of waiting for the GPU between submit and Present. That wait held up both the
+@@ -9988,6 +10001,35 @@
+             if (wbg_mode() != 2) continue;
+             r->gpu_check = 1;   /* and the CPU store's copy, to compare */
+         }
++        const int max_local_px = write_color_max_local_px();
++        if (max_local_px > 0 && !r->gpu_check &&
++            r->gdma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER &&
++            (u64)r->w * (u64)r->h > (u64)max_local_px) {
++            if (!r->gsum_ok) {
++                extern uint8_t* vm_base;
++                extern u32 cellGcmResolveLocated(int local, u32 offset);
++                if (vm_base) {
++                    const u32 bpp = rt_guest_bpp(r->gdxgi);
++                    const u32 swz = ((r->gfmt >> 8) & 0xF) == 2;
++                    const u32 lw = (r->gfmt >> 16) & 0xFF, lh = (r->gfmt >> 24) & 0xFF;
++                    const u32 gp = r->gpitch;
++                    const int ok_dim = swz ? (lw < 14 && lh < 14 && (1u << lw) >= r->w && (1u << lh) >= r->h)
++                                           : (gp >= r->w * bpp && gp <= 0x10000);
++                    if (ok_dim) {
++                        const u32 dst = cellGcmResolveLocated(1, r->off);
++                        const u64 len64 = swz ? ((u64)1u << (lw + lh)) * bpp : (u64)gp * r->h;
++                        if (dst >= 0xC0000000u && dst != 0xFFFFFFFFu && len64 > 0 &&
++                            (u64)(dst - 0xC0000000u) + len64 <= 0x10000000u) {
++                            r->gaddr = dst;
++                            r->glen = (u32)len64;
++                            r->gsum = tex_csum(vm_base + dst, (u32)len64);
++                            r->gsum_ok = 1;
++                        }
++                    }
++                }
++            }
++            continue;
++        }
+         /* A scaled target, or a promoted one (HDR), goes through the draw down
+          * to the guest's size and format. */
+         const int scaled = r->hw != r->w || r->hh != r->h || r->dxgi != r->gdxgi;
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -1254,7 +1254,7 @@
+     { extern void spu_taskset_created(uint32_t); spu_taskset_created(taskset_ea); }
+ 
+     g_ydkj_real_spurs_ea = spurs_ea;   /* capture for the taskset-policy handoff (LS[0x1C0]) */
+-    printf("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X (real BE layout)\n", taskset_ea, spurs_ea);
++    if (ps3_log_verbose()) printf("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X (real BE layout)\n", taskset_ea, spurs_ea);
+     return CELL_OK;
+ }
+ 
+@@ -1272,7 +1272,7 @@
+     if (!taskset)
+         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+ 
+-    printf("[cellSpurs] DestroyTaskset()\n");
++    if (ps3_log_verbose()) printf("[cellSpurs] DestroyTaskset()\n");
+     return CELL_OK;
+ }
+ 
+@@ -1291,7 +1291,7 @@
+         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+ 
+     spu_taskset_shutdown(taskset_ea);
+-    printf("[cellSpurs] ShutdownTaskset() ea=0x%08X\n", taskset_ea);
++    if (ps3_log_verbose()) printf("[cellSpurs] ShutdownTaskset() ea=0x%08X\n", taskset_ea);
+     return CELL_OK;
+ }
+ 
+@@ -1306,8 +1306,9 @@
+      * the joining PPU thread for good. */
+     int live = spu_taskset_join(taskset_ea, 20000);
+     ef_sync_release_taskset(taskset_ea);
+-    printf("[cellSpurs] JoinTaskset() ea=0x%08X%s\n", taskset_ea,
+-           live ? " -- tasks still running after 20s" : "");
++    if (live || ps3_log_verbose())
++        printf("[cellSpurs] JoinTaskset() ea=0x%08X%s\n", taskset_ea,
++               live ? " -- tasks still running after 20s" : "");
+     return CELL_OK;
+ }
+ 
+@@ -1735,7 +1736,7 @@
+     attr = GUEST_PTR(attr, CellSpursTasksetAttribute*);
+     memset(attr, 0, sizeof(CellSpursTasksetAttribute));
+     attr->revision = revision ? revision : 1;
+-    printf("[cellSpurs] _TasksetAttributeInitialize(rev=%u)\n", revision);
++    if (ps3_log_verbose()) printf("[cellSpurs] _TasksetAttributeInitialize(rev=%u)\n", revision);
+     return CELL_OK;
+ }
+ 
+@@ -1745,7 +1746,7 @@
+     (void)taskset;
+     s32* exitCode_h = GUEST_PTR(exitCode, s32*);
+ 
+-    printf("[cellSpurs] JoinTask(id=%u)\n", taskId);
++    if (ps3_log_verbose()) printf("[cellSpurs] JoinTask(id=%u)\n", taskId);
+ 
+     /* Find the task and mark as completed */
+     for (u32 i = 0; i < CELL_SPURS_MAX_TASK; i++) {
+@@ -2846,7 +2847,7 @@
+         return CELL_SPURS_TASK_ERROR_NOMEM;
+     }
+ 
+-    printf("[cellSpurs] EventFlagInitialize(clearMode=%u, direction=%u) flagEA=0x%08X taskset=0x%08X\n",
++    if (ps3_log_verbose()) printf("[cellSpurs] EventFlagInitialize(clearMode=%u, direction=%u) flagEA=0x%08X taskset=0x%08X\n",
+            clearMode, direction, eventFlag_ea, taskset_ea);
+     return CELL_OK;
+ }
+@@ -2855,7 +2856,7 @@
+ {
+     eventFlag = GUEST_PTR(eventFlag, CellSpursEventFlag*);
+     if (!eventFlag) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+-    printf("[cellSpurs] EventFlagAttachLv2EventQueue()\n");
++    if (ps3_log_verbose()) printf("[cellSpurs] EventFlagAttachLv2EventQueue()\n");
+     return CELL_OK;
+ }
+ 
+@@ -2863,7 +2864,7 @@
+ {
+     eventFlag = GUEST_PTR(eventFlag, CellSpursEventFlag*);
+     if (!eventFlag) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+-    printf("[cellSpurs] EventFlagDetachLv2EventQueue()\n");
++    if (ps3_log_verbose()) printf("[cellSpurs] EventFlagDetachLv2EventQueue()\n");
+     return CELL_OK;
+ }
+ 
+@@ -3130,7 +3131,7 @@
+                                     u32 clearMode, u32 direction)
+ {
+     (void)spurs; (void)taskset;
+-    printf("[cellSpurs] _EventFlagInitialize(clearMode=%u, dir=%u)\n",
++    if (ps3_log_verbose()) printf("[cellSpurs] _EventFlagInitialize(clearMode=%u, dir=%u)\n",
+            clearMode, direction);
+     if (!eventFlag) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+     /* Forward raw guest pointers; cellSpursEventFlagInitialize translates them

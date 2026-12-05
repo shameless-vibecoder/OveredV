@@ -1,6 +1,7 @@
 #include "acv_input.h"
 #include "acv_config.h"
 #include "acv_glyphs.h"
+#include "acv_menu_nav.h"
 #include "acv_ui_mouse.h"
 
 #include <algorithm>
@@ -1682,6 +1683,7 @@ bool poll_physical_both_sticks_pressed()
 
 std::mutex      g_stick_chord_mtx;
 StickChordState g_stick_chord;
+std::atomic<void (*)()> g_pad_release_guard_hook{nullptr};
 
 bool poll_physical_gamepad_activity(GlyphScheme* out_scheme)
 {
@@ -1763,6 +1765,9 @@ unsigned acv_pad_title_hook_cb()
     {
         std::lock_guard<std::mutex> lk(g_input_mtx);
         bits = g_input ? g_input->poll_pad_hook() : 0u;
+    }
+    if (auto cb = g_pad_release_guard_hook.load(std::memory_order_acquire)) {
+        cb();
     }
     GlyphScheme pad_scheme = GlyphScheme::PlayStation;
     if (!host_no_user_input() && poll_physical_gamepad_activity(&pad_scheme)) {
@@ -1967,6 +1972,186 @@ bool input_poll_stick_chord_toggle()
     const bool both = poll_physical_both_sticks_pressed();
     std::lock_guard<std::mutex> lk(g_stick_chord_mtx);
     return g_stick_chord.update(both, host_now_us());
+}
+
+#ifndef _WIN32
+namespace {
+std::mutex           g_preboot_gc_mtx;
+SDL_GameController*  g_preboot_gcs[4]{};
+bool                 g_preboot_gc_active = false;
+
+void sync_preboot_gcs_locked()
+{
+    if (!(SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER)) {
+        if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
+            return;
+        }
+    }
+    SDL_LockJoysticks();
+    for (int s = 0; s < 4; ++s) {
+        if (g_preboot_gcs[s] && !SDL_GameControllerGetAttached(g_preboot_gcs[s])) {
+            SDL_GameControllerClose(g_preboot_gcs[s]);
+            g_preboot_gcs[s] = nullptr;
+        }
+    }
+    const int njoy = SDL_NumJoysticks();
+    for (int i = 0; i < njoy; ++i) {
+        if (!SDL_IsGameController(i)) continue;
+        const SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(i);
+        if (jid < 0) continue;
+        int vacant = -1;
+        bool present = false;
+        for (int s = 0; s < 4; ++s) {
+            if (!g_preboot_gcs[s]) {
+                if (vacant < 0) vacant = s;
+            } else {
+                SDL_Joystick* js = SDL_GameControllerGetJoystick(g_preboot_gcs[s]);
+                if (js && SDL_JoystickInstanceID(js) == jid) {
+                    present = true;
+                    break;
+                }
+            }
+        }
+        if (!present && vacant >= 0) {
+            g_preboot_gcs[vacant] = SDL_GameControllerOpen(i);
+        }
+    }
+    SDL_UnlockJoysticks();
+}
+
+uint32_t read_sdl_gc_menu_bits(SDL_GameController* gc)
+{
+    if (!gc || !SDL_GameControllerGetAttached(gc)) return kMenuPadNone;
+    uint32_t bits = kMenuPadNone;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_UP))        bits |= kMenuPadUp;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_DOWN))      bits |= kMenuPadDown;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_LEFT))      bits |= kMenuPadLeft;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_RIGHT))     bits |= kMenuPadRight;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_A))              bits |= kMenuPadAccept;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_B))              bits |= kMenuPadCancel;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))   bits |= kMenuPadPrevTab;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER))  bits |= kMenuPadNextTab;
+    if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_START))          bits |= kMenuPadStart;
+    const int32_t lx = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX);
+    const int32_t ly = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY);
+    bits |= menu_stick_to_dir_bits(lx, ly);
+    return bits;
+}
+} // namespace
+#endif
+
+void input_set_preboot_gamepad_active(bool active)
+{
+#ifndef _WIN32
+    std::lock_guard<std::mutex> lk(g_preboot_gc_mtx);
+    g_preboot_gc_active = active;
+    if (active) {
+        if (!host_no_user_input()) {
+            sync_preboot_gcs_locked();
+        }
+    } else {
+        if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER) {
+            SDL_LockJoysticks();
+            for (int s = 0; s < 4; ++s) {
+                if (g_preboot_gcs[s]) {
+                    SDL_GameControllerClose(g_preboot_gcs[s]);
+                    g_preboot_gcs[s] = nullptr;
+                }
+            }
+            SDL_UnlockJoysticks();
+        }
+    }
+#else
+    (void)active;
+#endif
+}
+
+uint32_t input_poll_menu_gamepad_raw(bool is_preboot)
+{
+    if (host_no_user_input() || !cellPad_host_pads_on()) {
+        return kMenuPadNone;
+    }
+    uint32_t bits = kMenuPadNone;
+#ifndef _WIN32
+    if (is_preboot) {
+        std::lock_guard<std::mutex> lk(g_preboot_gc_mtx);
+        if (!g_preboot_gc_active) return kMenuPadNone;
+        sync_preboot_gcs_locked();
+        if (!(SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER)) {
+            return kMenuPadNone;
+        }
+        SDL_GameControllerUpdate();
+        SDL_LockJoysticks();
+        for (int s = 0; s < 4; ++s) {
+            bits |= read_sdl_gc_menu_bits(g_preboot_gcs[s]);
+        }
+        SDL_UnlockJoysticks();
+        return bits;
+    }
+    if (!(SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER)) {
+        return kMenuPadNone;
+    }
+    SDL_GameControllerUpdate();
+    SDL_LockJoysticks();
+    const int njoy = SDL_NumJoysticks();
+    for (int i = 0; i < njoy; ++i) {
+        if (!SDL_IsGameController(i)) continue;
+        const SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(i);
+        if (jid < 0) continue;
+        SDL_GameController* gc = SDL_GameControllerFromInstanceID(jid);
+        bits |= read_sdl_gc_menu_bits(gc);
+    }
+    SDL_UnlockJoysticks();
+    return bits;
+#else
+    (void)is_preboot;
+    auto fn = get_xinput_get_state();
+    if (fn) {
+        for (DWORD u = 0; u < 4; ++u) {
+            XInputStateRaw xs{};
+            if (fn(u, &xs) != ERROR_SUCCESS) continue;
+            const WORD w = xs.Gamepad.wButtons;
+            if (w & 0x0001u) bits |= kMenuPadUp;
+            if (w & 0x0002u) bits |= kMenuPadDown;
+            if (w & 0x0004u) bits |= kMenuPadLeft;
+            if (w & 0x0008u) bits |= kMenuPadRight;
+            if (w & 0x0010u) bits |= kMenuPadStart;
+            if (w & 0x0100u) bits |= kMenuPadPrevTab;
+            if (w & 0x0200u) bits |= kMenuPadNextTab;
+            if (w & 0x1000u) bits |= kMenuPadAccept;
+            if (w & 0x2000u) bits |= kMenuPadCancel;
+            bits |= menu_stick_to_dir_bits(
+                static_cast<int32_t>(xs.Gamepad.sThumbLX),
+                -static_cast<int32_t>(xs.Gamepad.sThumbLY));
+        }
+    }
+    PadHidSonyState hid[4]{};
+    const int nhid = pad_hid_sony_poll(hid, 4);
+    for (int k = 0; k < nhid; ++k) {
+        const uint16_t b = hid[k].buttons;
+        if (b & 0x0010u) bits |= kMenuPadUp;
+        if (b & 0x0040u) bits |= kMenuPadDown;
+        if (b & 0x0080u) bits |= kMenuPadLeft;
+        if (b & 0x0020u) bits |= kMenuPadRight;
+        if (b & 0x4000u) bits |= kMenuPadAccept;
+        if (b & 0x2000u) bits |= kMenuPadCancel;
+        if (b & 0x0400u) bits |= kMenuPadPrevTab;
+        if (b & 0x0800u) bits |= kMenuPadNextTab;
+        if (b & 0x0008u) bits |= kMenuPadStart;
+        bits |= menu_stick_u8_to_dir_bits(hid[k].lx, hid[k].ly);
+    }
+    return bits;
+#endif
+}
+
+uint64_t input_now_us()
+{
+    return host_now_us();
+}
+
+void input_set_pad_release_guard_hook(void (*cb)())
+{
+    g_pad_release_guard_hook.store(cb, std::memory_order_release);
 }
 
 void input_post_overlay_toggle(void* hwnd)
