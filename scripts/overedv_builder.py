@@ -139,6 +139,103 @@ def _safe_extract_tar(tar_path: Path, dst_dir: Path) -> None:
                     os.chmod(target, 0o644)
 
 
+def _find_system_curl() -> str | None:
+    if os.name == "nt":
+        sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        sys_curl = sys_root / "System32" / "curl.exe"
+        if sys_curl.is_file():
+            return str(sys_curl)
+        return shutil.which("curl.exe") or shutil.which("curl")
+    return shutil.which("curl")
+
+
+def _download_with_curl(
+    url: str,
+    dl_tmp: Path,
+    exp_size: int,
+    em: Emitter,
+    label_prefix: str,
+    progress_scale: float,
+    timeout_s: float,
+) -> tuple[int, str]:
+    """Download via system curl (Windows Schannel / OS CA store fallback when Python OpenSSL
+    hits CERTIFICATE_VERIFY_FAILED on fresh Windows before root CAs are cached)."""
+    curl_bin = _find_system_curl()
+    if not curl_bin:
+        raise OSError("System curl not available for fallback")
+    dl_tmp.unlink(missing_ok=True)
+    cmd = [
+        curl_bin,
+        "-fSL",
+        "--silent",
+        "--show-error",
+        "--connect-timeout", "30",
+        "--max-time", str(max(60, int(timeout_s))),
+        "-A", "OveredV-Setup/0.1",
+        "-o", str(dl_tmp),
+        url,
+    ]
+    env = clean_host_env(strip_appimage=True)
+    t0 = time.monotonic()
+    last_emit = 0.0
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    try:
+        while proc.poll() is None:
+            now = time.monotonic()
+            if now - t0 > timeout_s:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise RuntimeError(f"{label_prefix} download timed out after {int(timeout_s)} seconds")
+            got_now = 0
+            try:
+                if dl_tmp.is_file():
+                    got_now = dl_tmp.stat().st_size
+            except OSError:
+                got_now = 0
+            if got_now > exp_size:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise RuntimeError(f"{label_prefix} download exceeded expected size ({exp_size} bytes)")
+            if now - last_emit >= 0.25:
+                last_emit = now
+                frac = min(1.0, got_now / float(max(1, exp_size)))
+                elapsed = max(0.05, now - t0)
+                eta = (elapsed / frac - elapsed) if frac > 0.02 else None
+                em.emit(
+                    "progress",
+                    fraction=frac * progress_scale,
+                    done=got_now,
+                    total=exp_size,
+                    eta_s=eta,
+                    label=f"Downloading {label_prefix}: {got_now / (1024*1024):.1f} / {exp_size / (1024*1024):.1f} MB",
+                )
+            time.sleep(0.15)
+        stderr_out = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            raise OSError(f"{Path(curl_bin).name} failed (exit {proc.returncode}): {stderr_out or 'download error'}")
+        if not dl_tmp.is_file():
+            raise OSError(f"{Path(curl_bin).name} exited 0 without creating output file")
+        got = dl_tmp.stat().st_size
+        if got > exp_size:
+            raise RuntimeError(f"{label_prefix} download exceeded expected size ({exp_size} bytes)")
+        got_sha = sha256_file(dl_tmp)
+        em.emit(
+            "progress",
+            fraction=min(1.0, got / float(max(1, exp_size))) * progress_scale,
+            done=got,
+            total=exp_size,
+            eta_s=0.0,
+            label=f"Downloading {label_prefix}: {got / (1024*1024):.1f} / {exp_size / (1024*1024):.1f} MB",
+        )
+        return got, got_sha
+    finally:
+        if proc.stderr:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+
 def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_prefix: str = "Portable LLVM") -> None:
     url = str(entry.get("url") or "").strip()
     exp_sha = str(entry.get("sha256") or "").strip().lower()
@@ -159,42 +256,47 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
         last_dl_err: Exception | None = None
         got = 0
         got_sha = ""
+        use_curl_fallback = False
+        is_http = url.lower().startswith(("http://", "https://"))
         for attempt in range(1, 4):
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.1"})
-                h = hashlib.sha256()
-                got = 0
-                t0 = time.monotonic()
-                last_emit = 0.0
-                with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
-                    while True:
-                        if time.monotonic() - t0 > 600.0:
-                            raise RuntimeError(f"{label_prefix} download timed out after 600 seconds")
-                        chunk = resp.read(256 * 1024)
-                        if not chunk:
-                            break
-                        if got + len(chunk) > exp_size:
-                            raise RuntimeError(
-                                f"{label_prefix} download exceeded expected size ({exp_size} bytes)"
-                            )
-                        out.write(chunk)
-                        h.update(chunk)
-                        got += len(chunk)
-                        now = time.monotonic()
-                        if now - last_emit >= 0.25 or got >= exp_size:
-                            last_emit = now
-                            frac = min(1.0, got / float(exp_size))
-                            elapsed = max(0.05, now - t0)
-                            eta = (elapsed / frac - elapsed) if frac > 0.02 else None
-                            em.emit(
-                                "progress",
-                                fraction=frac * 0.85,
-                                done=got,
-                                total=exp_size,
-                                eta_s=eta,
-                                label=f"Downloading {label_prefix}: {got / (1024*1024):.1f} / {exp_size / (1024*1024):.1f} MB",
-                            )
-                got_sha = h.hexdigest().lower()
+                if use_curl_fallback and is_http:
+                    got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
+                else:
+                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.1"})
+                    h = hashlib.sha256()
+                    got = 0
+                    t0 = time.monotonic()
+                    last_emit = 0.0
+                    with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
+                        while True:
+                            if time.monotonic() - t0 > 600.0:
+                                raise RuntimeError(f"{label_prefix} download timed out after 600 seconds")
+                            chunk = resp.read(256 * 1024)
+                            if not chunk:
+                                break
+                            if got + len(chunk) > exp_size:
+                                raise RuntimeError(
+                                    f"{label_prefix} download exceeded expected size ({exp_size} bytes)"
+                                )
+                            out.write(chunk)
+                            h.update(chunk)
+                            got += len(chunk)
+                            now = time.monotonic()
+                            if now - last_emit >= 0.25 or got >= exp_size:
+                                last_emit = now
+                                frac = min(1.0, got / float(exp_size))
+                                elapsed = max(0.05, now - t0)
+                                eta = (elapsed / frac - elapsed) if frac > 0.02 else None
+                                em.emit(
+                                    "progress",
+                                    fraction=frac * 0.85,
+                                    done=got,
+                                    total=exp_size,
+                                    eta_s=eta,
+                                    label=f"Downloading {label_prefix}: {got / (1024*1024):.1f} / {exp_size / (1024*1024):.1f} MB",
+                                )
+                    got_sha = h.hexdigest().lower()
                 if got < exp_size and attempt < 3:
                     raise OSError(f"Incomplete download ({got} / {exp_size} bytes)")
                 last_dl_err = None
@@ -203,7 +305,14 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 last_dl_err = exc
                 dl_tmp.unlink(missing_ok=True)
                 if attempt < 3:
-                    em.emit("log", line=f"{label_prefix} download attempt {attempt}/3 failed ({exc}); retrying...")
+                    if not use_curl_fallback and is_http and _find_system_curl():
+                        use_curl_fallback = True
+                        em.emit(
+                            "log",
+                            line=f"{label_prefix} download attempt {attempt}/3 failed ({exc}); retrying via system curl...",
+                        )
+                    else:
+                        em.emit("log", line=f"{label_prefix} download attempt {attempt}/3 failed ({exc}); retrying...")
                     time.sleep(2.0 * attempt)
                 else:
                     raise RuntimeError(f"Failed downloading {label_prefix} from {url}:\n{exc}") from exc
@@ -655,53 +764,72 @@ def ensure_update_0103_pkg(
             try:
                 got = 0
                 got_sha256 = ""
+                use_curl_fallback = False
                 for attempt in range(1, 4):
                     try:
-                        req = urllib.request.Request(
-                            UPDATE_0103_PKG_URL,
-                            headers={"User-Agent": "OveredV-Setup/0.1"},
-                        )
-                        h256 = hashlib.sha256()
-                        got = 0
-                        t0 = time.monotonic()
-                        last_emit = 0.0
-                        with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
-                            while True:
-                                if time.monotonic() - t0 > 300.0:
-                                    raise RuntimeError("Update 01.03 PKG download timed out after 300 seconds")
-                                chunk = resp.read(256 * 1024)
-                                if not chunk:
-                                    break
-                                if got + len(chunk) > UPDATE_0103_PKG_SIZE:
-                                    raise RuntimeError(
-                                        f"Update 01.03 PKG download exceeded expected size ({UPDATE_0103_PKG_SIZE} bytes)"
-                                    )
-                                out.write(chunk)
-                                h256.update(chunk)
-                                got += len(chunk)
-                                now = time.monotonic()
-                                if now - last_emit >= 0.20 or got >= UPDATE_0103_PKG_SIZE:
-                                    last_emit = now
-                                    frac = min(1.0, got / float(UPDATE_0103_PKG_SIZE))
-                                    elapsed = max(0.05, now - t0)
-                                    eta = (elapsed / frac - elapsed) if frac > 0.02 else None
-                                    em.emit(
-                                        "progress",
-                                        fraction=frac * 0.60,
-                                        done=got,
-                                        total=UPDATE_0103_PKG_SIZE,
-                                        eta_s=eta,
-                                        label=f"Downloading Update 01.03: {got / (1024*1024):.1f} / "
-                                              f"{UPDATE_0103_PKG_SIZE / (1024*1024):.1f} MB",
-                                    )
-                        got_sha256 = h256.hexdigest().lower()
+                        if use_curl_fallback:
+                            got, got_sha256 = _download_with_curl(
+                                UPDATE_0103_PKG_URL,
+                                dl_tmp,
+                                UPDATE_0103_PKG_SIZE,
+                                em,
+                                "Update 01.03",
+                                0.60,
+                                300.0,
+                            )
+                        else:
+                            req = urllib.request.Request(
+                                UPDATE_0103_PKG_URL,
+                                headers={"User-Agent": "OveredV-Setup/0.1"},
+                            )
+                            h256 = hashlib.sha256()
+                            got = 0
+                            t0 = time.monotonic()
+                            last_emit = 0.0
+                            with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
+                                while True:
+                                    if time.monotonic() - t0 > 300.0:
+                                        raise RuntimeError("Update 01.03 PKG download timed out after 300 seconds")
+                                    chunk = resp.read(256 * 1024)
+                                    if not chunk:
+                                        break
+                                    if got + len(chunk) > UPDATE_0103_PKG_SIZE:
+                                        raise RuntimeError(
+                                            f"Update 01.03 PKG download exceeded expected size ({UPDATE_0103_PKG_SIZE} bytes)"
+                                        )
+                                    out.write(chunk)
+                                    h256.update(chunk)
+                                    got += len(chunk)
+                                    now = time.monotonic()
+                                    if now - last_emit >= 0.20 or got >= UPDATE_0103_PKG_SIZE:
+                                        last_emit = now
+                                        frac = min(1.0, got / float(UPDATE_0103_PKG_SIZE))
+                                        elapsed = max(0.05, now - t0)
+                                        eta = (elapsed / frac - elapsed) if frac > 0.02 else None
+                                        em.emit(
+                                            "progress",
+                                            fraction=frac * 0.60,
+                                            done=got,
+                                            total=UPDATE_0103_PKG_SIZE,
+                                            eta_s=eta,
+                                            label=f"Downloading Update 01.03: {got / (1024*1024):.1f} / "
+                                                  f"{UPDATE_0103_PKG_SIZE / (1024*1024):.1f} MB",
+                                        )
+                            got_sha256 = h256.hexdigest().lower()
                         if got < UPDATE_0103_PKG_SIZE and attempt < 3:
                             raise OSError(f"Incomplete PKG download ({got} / {UPDATE_0103_PKG_SIZE} bytes)")
                         break
                     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
                         dl_tmp.unlink(missing_ok=True)
                         if attempt < 3:
-                            em.emit("log", line=f"Update 01.03 download attempt {attempt}/3 failed ({exc}); retrying...")
+                            if not use_curl_fallback and _find_system_curl():
+                                use_curl_fallback = True
+                                em.emit(
+                                    "log",
+                                    line=f"Update 01.03 download attempt {attempt}/3 failed ({exc}); retrying via system curl...",
+                                )
+                            else:
+                                em.emit("log", line=f"Update 01.03 download attempt {attempt}/3 failed ({exc}); retrying...")
                             time.sleep(2.0 * attempt)
                         else:
                             raise RuntimeError(
@@ -1266,6 +1394,13 @@ def compute_toolkit_fingerprint(
 def host_has_fma() -> bool:
     if platform.machine().lower() not in ("x86_64", "amd64"):
         return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            # PF_AVX2_INSTRUCTIONS_AVAILABLE (40, Win10 2004+ / Win11); every AVX2 x86-64 CPU has FMA3.
+            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
+        except Exception:
+            return False
     cpuinfo = Path("/proc/cpuinfo")
     if cpuinfo.is_file():
         try:
@@ -1277,6 +1412,29 @@ def host_has_fma() -> bool:
 
 
 def available_memory_mb() -> int:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            st = _MemoryStatusEx()
+            st.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return max(512, int(st.ullAvailPhys // (1024 * 1024)))
+        except Exception:
+            pass
     meminfo = Path("/proc/meminfo")
     if meminfo.is_file():
         try:
@@ -2407,18 +2565,22 @@ def compile_freestanding_game_module(
     obj_paths.sort(key=lambda p: p.name)
     rsp.write_text("\n".join(f'"{p}"' for p in obj_paths) + "\n", encoding="utf-8")
 
+    k32_lib: Path | None = None
+    implib_tmp: Path | None = None
     try:
         if is_win:
             k32_def = ps3recomp_dir / "runtime" / "ppu" / "game_libc_kernel32.def"
             if not k32_def.is_file():
                 raise RuntimeError(f"Missing Windows import definition: {k32_def}")
             k32_lib = obj_dir / f"kernel32_min.{os.getpid()}.lib"
+            implib_tmp = obj_dir / f"overedv_game.{os.getpid()}.lib"
             _run_logged(
                 [lld_bin, "/lib", "/machine:x64", f"/def:{k32_def}", f"/out:{k32_lib}"],
                 data_dir, em, label="Generating minimal kernel32 import library...", env=comp_env,
             )
             link_cmd = [
                 lld_bin, "/dll", "/nodefaultlib", "/noentry", "/opt:ref",
+                f"/implib:{implib_tmp}",
                 f"/out:{tmp_mod}", f"@{rsp}", str(k32_lib),
             ]
         else:
@@ -2439,6 +2601,11 @@ def compile_freestanding_game_module(
     finally:
         rsp.unlink(missing_ok=True)
         tmp_mod.unlink(missing_ok=True)
+        if k32_lib is not None:
+            k32_lib.unlink(missing_ok=True)
+        if implib_tmp is not None:
+            implib_tmp.unlink(missing_ok=True)
+            implib_tmp.with_suffix(".exp").unlink(missing_ok=True)
     em.emit("progress", fraction=1.0, done=1, total=1, label=f"Linked {mod_name}")
     return out_mod
 

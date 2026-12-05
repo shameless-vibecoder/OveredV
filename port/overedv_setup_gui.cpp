@@ -1852,8 +1852,8 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             if (app.import_save) fill_rect(r, 54, oy + 16, 10, 10, kColOrange);
             font.draw(76, static_cast<float>(oy + 13), 0.88f, kColText, "Import my RPCS3 save data");
         } else {
-            font.draw(50, static_cast<float>(oy + 12), 0.84f, kColTextDim,
-                      "Optional: DLC .rap & saves are detected automatically from RPCS3.");
+            font.draw_clipped(50, static_cast<float>(oy + 13), 0.84f, kColTextDim,
+                              "Optional: RPCS3 DLC .rap & saves auto-detected.", 318.0f);
         }
         std::string dd = "Data folder: " + app.data_dir;
         font.draw_clipped(380, static_cast<float>(oy + 13), 0.84f, kColTextDim, dd, static_cast<float>(kWinW - 430));

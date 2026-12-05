@@ -730,6 +730,53 @@ class TestOveredvBuilder(unittest.TestCase):
                 self.assertEqual(res[f2].name, "libsre.prx")
                 self.assertGreaterEqual(len(calls), 5)
 
+    def test_curl_fallback_on_urllib_tls_failure(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            z_ok = root / "tool.zip"
+            with zipfile.ZipFile(z_ok, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("bin/clang-cl.exe", b"fake-clang-cl")
+            ok_bytes = z_ok.read_bytes()
+            ok_sha = hashlib.sha256(ok_bytes).hexdigest()
+            em = ob.Emitter(json_mode=False)
+
+            curl_calls: list[str] = []
+
+            def fake_curl(url, dl_tmp, exp_size, _em, _lbl, _scale, _timeout):
+                curl_calls.append(url)
+                dl_tmp.write_bytes(ok_bytes)
+                return len(ok_bytes), ok_sha
+
+            dst = root / "out" / "llvm"
+            with mock.patch.object(ob.urllib.request, "urlopen",
+                                   side_effect=ob.urllib.error.URLError("SSL: CERTIFICATE_VERIFY_FAILED")), \
+                 mock.patch.object(ob, "_find_system_curl", return_value="curl.exe"), \
+                 mock.patch.object(ob, "_download_with_curl", side_effect=fake_curl), \
+                 mock.patch.object(ob.time, "sleep", return_value=None):
+                ob.download_and_extract_tool(
+                    {"url": "https://example.invalid/llvm.zip", "size": len(ok_bytes), "sha256": ok_sha},
+                    dst,
+                    em,
+                    label_prefix="Test Win LLVM",
+                )
+            self.assertEqual(curl_calls, ["https://example.invalid/llvm.zip"])
+            self.assertEqual((dst / "bin" / "clang-cl.exe").read_bytes(), b"fake-clang-cl")
+
+            # Integrity check must still reject wrong SHA-256 even after curl fallback
+            with mock.patch.object(ob.urllib.request, "urlopen",
+                                   side_effect=ob.urllib.error.URLError("SSL: CERTIFICATE_VERIFY_FAILED")), \
+                 mock.patch.object(ob, "_find_system_curl", return_value="curl.exe"), \
+                 mock.patch.object(ob, "_download_with_curl", side_effect=fake_curl), \
+                 mock.patch.object(ob.time, "sleep", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    ob.download_and_extract_tool(
+                        {"url": "https://example.invalid/llvm.zip", "size": len(ok_bytes), "sha256": "f" * 64},
+                        root / "out" / "llvm_bad",
+                        em,
+                        label_prefix="Test Win LLVM",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

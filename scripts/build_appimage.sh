@@ -605,11 +605,15 @@ resolve_game_paths() {
         done
     fi
 
-    # 3. Auto-discover RPCS3 config dir
+    # 3. Auto-discover RPCS3 config dir (standard, Flatpak, Steam Deck / EmuDeck)
     if [ -z "${RPCS3_DIR:-}" ]; then
+        MEDIA_ROOT="/run/media"
         for cand in \
             "$HOME/.config/rpcs3" \
-            "$HOME/.var/app/net.rpcs3.RPCS3/config/rpcs3"; do
+            "$HOME/.var/app/net.rpcs3.RPCS3/config/rpcs3" \
+            "$HOME/Emulation/storage/rpcs3" \
+            "$MEDIA_ROOT"/*/Emulation/storage/rpcs3 \
+            "$MEDIA_ROOT"/*/*/Emulation/storage/rpcs3; do
             if [ -d "$cand" ]; then
                 RPCS3_DIR="$cand"
                 break

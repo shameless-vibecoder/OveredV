@@ -965,6 +965,17 @@ void config_apply_env(const LauncherConfig& cfg)
         ps3_setenv("PAD_KEYS", cfg.kbm_enabled ? kDefaultPadKeys : "");
         ps3_setenv("ACV_LAUNCHER_PAD_KEYS", "1");
     }
+
+    // In Steam Deck Gaming Mode (Gamescope / SteamGamepadUI), Steam's Desktop Layout
+    // lizard-mode (which double-fires gamepad buttons as Esc/LMB/RMB) is inactive, so
+    // enable PAD_KEYBOARD_WITH_PAD=1 by default when KB+M is enabled unless overridden.
+    if (cfg.kbm_enabled && std::getenv("PAD_KEYBOARD_WITH_PAD") == nullptr) {
+        const char* gs = std::getenv("GAMESCOPE_WAYLAND_DISPLAY");
+        const char* sgui = std::getenv("SteamGamepadUI");
+        if ((gs && *gs) || (sgui && std::strcmp(sgui, "1") == 0)) {
+            ps3_setenv("PAD_KEYBOARD_WITH_PAD", "1");
+        }
+    }
 }
 
 bool should_skip_boot_menu(const LauncherConfig& cfg)

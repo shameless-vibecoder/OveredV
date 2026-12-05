@@ -19,6 +19,66 @@ extern "C" int bcmp(const void* a, const void* b, size_t n)
 {
     return memcmp(a, b, n);
 }
+
+/* port/acv_edge_hooks.c calls fmaf() unconditionally; when compiled without -mfma
+ * (e.g. older CPUs or fallback builds) Clang emits calls to fmaf, which is not in
+ * PS3_GAME_HOST_CRT_FUNCS. Exact IEEE-754 single-precision FMA via binary64 2Sum +
+ * round-to-odd (Boldo & Melquiond 2005): for finite float inputs, a*b is exact in
+ * double (48 <= 53 bits) and exponents stay within [-298, 257], avoiding double
+ * rounding across normal, subnormal, and overflow boundaries. */
+extern "C" __attribute__((no_builtin)) float fmaf(float a, float b, float c)
+{
+    const double xy = static_cast<double>(a) * static_cast<double>(b);
+    const double z  = static_cast<double>(c);
+    const double s  = xy + z;
+    if (!(s - s == 0.0)) return static_cast<float>(s); /* Inf or NaN */
+    const double v  = s - xy;
+    const double e  = (xy - (s - v)) + (z - v);
+    if (e != 0.0) {
+        uint64_t bits = 0;
+        memcpy(&bits, &s, sizeof(bits));
+        if ((bits & 1ull) == 0ull) {
+            if ((e > 0.0) == (s > 0.0)) ++bits;
+            else                        --bits;
+            double adjusted = 0.0;
+            memcpy(&adjusted, &bits, sizeof(adjusted));
+            return static_cast<float>(adjusted);
+        }
+    }
+    return static_cast<float>(s);
+}
+
+#ifdef _WIN64
+/* Windows x64 ABI requires __chkstk for stack frames >= 4 KB (e.g. edge_skin_impl
+ * and edge_cull_impl in port/acv_edge_hooks.c). Input: RAX = bytes to allocate.
+ * Probes every 4096-byte page from caller's RSP down to (RSP - RAX) in descending
+ * order so Windows commits guard pages safely, preserving RAX and all GPRs. */
+__asm__(
+    ".att_syntax prefix\n\t"
+    ".text\n\t"
+    ".globl __chkstk\n\t"
+    ".def __chkstk; .scl 2; .type 32; .endef\n\t"
+    ".p2align 4\n"
+    "__chkstk:\n\t"
+    "pushq %rcx\n\t"
+    "pushq %rax\n\t"
+    "cmpq $0x1000, %rax\n\t"
+    "leaq 24(%rsp), %rcx\n\t"
+    "jb 1f\n"
+    "2:\n\t"
+    "subq $0x1000, %rcx\n\t"
+    "testb $0, (%rcx)\n\t"
+    "subq $0x1000, %rax\n\t"
+    "cmpq $0x1000, %rax\n\t"
+    "ja 2b\n"
+    "1:\n\t"
+    "subq %rax, %rcx\n\t"
+    "testb $0, (%rcx)\n\t"
+    "popq %rax\n\t"
+    "popq %rcx\n\t"
+    "retq\n"
+);
+#endif
 #endif
 
 extern "C" {

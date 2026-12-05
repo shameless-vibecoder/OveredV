@@ -480,6 +480,49 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
     std::printf("  [PASS] test_4k_filters_and_reticle_config\n");
 }
 
+static void test_steam_deck_gaming_mode_env(const fs::path& base)
+{
+    fs::path save_dir = base / "deck_gaming";
+    fs::create_directories(save_dir);
+    unsetenv("PAD_KEYBOARD_WITH_PAD");
+    unsetenv("GAMESCOPE_WAYLAND_DISPLAY");
+    unsetenv("SteamGamepadUI");
+
+    /* Desktop / normal session: never forces PAD_KEYBOARD_WITH_PAD */
+    {
+        g_set_env.clear();
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        acv::config_apply_env(cfg);
+        assert(g_set_env.find("PAD_KEYBOARD_WITH_PAD") == g_set_env.end());
+    }
+
+    /* Gaming Mode (Gamescope): enables PAD_KEYBOARD_WITH_PAD=1 when kbm_enabled=true */
+    setenv("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-0", 1);
+    {
+        g_set_env.clear();
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        acv::config_apply_env(cfg);
+        assert(g_set_env["PAD_KEYBOARD_WITH_PAD"] == "1");
+    }
+
+    /* Explicit user override PAD_KEYBOARD_WITH_PAD=0 is respected even in Gaming Mode */
+    setenv("PAD_KEYBOARD_WITH_PAD", "0", 1);
+    {
+        g_set_env.clear();
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        acv::config_apply_env(cfg);
+        assert(g_set_env.find("PAD_KEYBOARD_WITH_PAD") == g_set_env.end());
+    }
+
+    unsetenv("PAD_KEYBOARD_WITH_PAD");
+    unsetenv("GAMESCOPE_WAYLAND_DISPLAY");
+    unsetenv("SteamGamepadUI");
+    std::printf("  [PASS] test_steam_deck_gaming_mode_env\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
@@ -488,6 +531,7 @@ int main()
     std::printf("Running ACV launcher config unit tests...\n");
     test_validators();
     test_profiles_and_ini_roundtrip(tmp);
+    test_steam_deck_gaming_mode_env(tmp);
     test_network_env_preservation(tmp);
     test_4k_filters_and_reticle_config(tmp);
     fs::remove_all(tmp);

@@ -302,12 +302,133 @@ void InputController::clear_mouse_state(void* hwnd)
     if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
 }
 
+void parse_pad_keys_mouse_bindings(const char* pad_keys, unsigned out_masks[5])
+{
+    for (int i = 0; i < 5; ++i) out_masks[i] = 0u;
+    if (!pad_keys || !*pad_keys) return;
+
+    auto ieq = [](const char* s, size_t n, const char* lit) -> bool {
+        size_t k = 0;
+        while (k < n && lit[k]) {
+            char c = s[k];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c | 0x20);
+            if (c != lit[k]) return false;
+            ++k;
+        }
+        return k == n && lit[k] == '\0';
+    };
+
+    static constexpr const char* kPadNames[16] = {
+        "select", "l3", "r3", "start",
+        "up", "right", "down", "left",
+        "l2", "r2", "l1", "r1",
+        "triangle", "circle", "cross", "square",
+    };
+
+    uint8_t target_mouse[16]{};
+    const char* p = pad_keys;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == ';') ++p;
+        if (!*p) break;
+        const char* end = p;
+        while (*end && *end != ',' && *end != ' ' && *end != ';') ++end;
+        const char* eq = p;
+        while (eq < end && *eq != '=') ++eq;
+        if (eq < end) {
+            int target = -1;
+            const size_t tlen = static_cast<size_t>(eq - p);
+            for (int t = 0; t < 16; ++t) {
+                if (ieq(p, tlen, kPadNames[t])) {
+                    target = t;
+                    break;
+                }
+            }
+            if (target >= 0) {
+                target_mouse[target] = 0u;
+                int nbind = 0;
+                const char* v = eq + 1;
+                while (v < end && nbind < 4) {
+                    const char* alt = v;
+                    while (alt < end && *alt != '|') ++alt;
+                    const size_t alen = static_cast<size_t>(alt - v);
+                    /* Plain non-menu, non-chord mouse1..mouse5 bindings only, respecting
+                     * cellPad's PAD_BIND_MAX (4) per-target binding cap. */
+                    bool has_plus = false;
+                    for (const char* q = v; q < alt; ++q) {
+                        if (*q == '+') { has_plus = true; break; }
+                    }
+                    const bool is_menu = (alen > 5 && ieq(v, 5, "menu:"));
+                    const bool is_none = (!is_menu && !has_plus && ieq(v, alen, "none"));
+                    if (alen > 0 && !is_none) {
+                        ++nbind;
+                        if (!has_plus && !is_menu && alen == 6 && ieq(v, 5, "mouse") &&
+                            v[5] >= '1' && v[5] <= '5') {
+                            const unsigned idx = static_cast<unsigned>(v[5] - '1');
+                            target_mouse[target] |= static_cast<uint8_t>(1u << idx);
+                        }
+                    }
+                    v = (alt < end) ? (alt + 1) : end;
+                }
+            }
+        }
+        p = end;
+    }
+
+    for (int t = 0; t < 16; ++t) {
+        for (unsigned m = 0; m < 5u; ++m) {
+            if (target_mouse[t] & (1u << m)) {
+                out_masks[m] |= (1u << t);
+            }
+        }
+    }
+}
+
+void InputController::record_mouse_motion(bool has_xy, int x, int y)
+{
+    if (has_xy) {
+        if (!have_mouse_pos_ || x != last_mouse_x_ || y != last_mouse_y_) {
+            last_mouse_x_ = x;
+            last_mouse_y_ = y;
+            have_mouse_pos_ = true;
+            mouse_motion_seen_ = true;
+        }
+    } else {
+        mouse_motion_seen_ = true;
+    }
+}
+
+bool InputController::keys_out_pointer_active(bool has_xy, int x, int y) const
+{
+    if (!(ops_.keys_out && ops_.keys_out())) return true;
+    if (captured_ || orbit_drag_active_) return true;
+    if (mouse_motion_seen_) return true;
+    if (has_xy && have_mouse_pos_ && (x != last_mouse_x_ || y != last_mouse_y_)) {
+        return true;
+    }
+    return false;
+}
+
+unsigned InputController::keys_out_combat_buttons() const
+{
+    if (!(ops_.keys_out && ops_.keys_out()) || mouse_mask_ == 0u) return 0u;
+    if (!ops_.get_pad_keys) return 0u;
+    unsigned map[5]{};
+    parse_pad_keys_mouse_bindings(ops_.get_pad_keys(), map);
+    unsigned bits = 0u;
+    for (unsigned m = 0; m < 5u; ++m) {
+        if (mouse_mask_ & (1u << m)) bits |= map[m];
+    }
+    return bits;
+}
+
 void InputController::set_capture(void* hwnd, bool on)
 {
     if (on) {
         if (overlay_visible_ || !cfg_.enabled || !cfg_.mouse_look) return;
         if (ops_.no_user_input && ops_.no_user_input()) return;
-        if (ops_.keys_out && ops_.keys_out()) return;
+        if (ops_.keys_out && ops_.keys_out() && !keys_out_pointer_active()) {
+            return;
+        }
         if (captured_) return;
         if (ops_.set_relative_mouse && ops_.set_relative_mouse(hwnd, 1) != 0) {
             return;
@@ -527,10 +648,6 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
         if (captured_ || os_relative_) set_capture(hwnd, false);
         return 0;
     }
-    if (ops_.keys_out && ops_.keys_out()) {
-        if (captured_ || os_relative_) set_capture(hwnd, false);
-        return 0;
-    }
     if (!cfg_.enabled) {
         if (captured_ || os_relative_) set_capture(hwnd, false);
         else if (mouse_mask_ != 0) clear_mouse_state();
@@ -538,6 +655,47 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
     }
     if (!cfg_.mouse_look && (captured_ || os_relative_)) {
         set_capture(hwnd, false);
+    }
+
+    const bool keys_out = (ops_.keys_out && ops_.keys_out() != 0);
+
+    /* Track real pointer activity so Steam Deck Desktop Mode (where cellPad sets
+     * keys_out=1 to avoid Steam Desktop Layout double-firing gamepad triggers as
+     * mouse clicks) still supports real mice, trackpads, and touchscreens while
+     * suppressing lizard-mode R2->LMB / L2->RMB button presses. */
+    if (msg == kMsgMouseMove) {
+        const int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
+        const int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+        record_mouse_motion(true, imx, imy);
+    } else if (msg == kMsgRsxMouseMotion) {
+        if (wp != 0 || lp != 0) record_mouse_motion(false, 0, 0);
+    } else if (msg == kMsgMouseWheel) {
+        if (((wp >> 16) & 0xFFFFu) != 0) record_mouse_motion(false, 0, 0);
+    } else if (keys_out &&
+               (msg == kMsgLButtonDown || msg == kMsgRButtonDown ||
+                msg == kMsgMButtonDown || msg == kMsgXButtonDown)) {
+        /* Suppress Steam Desktop Layout lizard-mode synthetic clicks (R2->LMB,
+         * L2->RMB) whenever the matching physical gamepad trigger is held -- even
+         * after recent pointer motion or while captured/dragging. */
+        const unsigned trig = ops_.pad_triggers_held ? ops_.pad_triggers_held() : 0u;
+        if ((msg == kMsgLButtonDown && (trig & 1u) != 0u) ||
+            (msg == kMsgRButtonDown && (trig & 2u) != 0u)) {
+            if (!captured_ && !orbit_drag_active_) {
+                mouse_motion_seen_ = false;
+            }
+            return 0;
+        }
+        const int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
+        const int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+        if (!keys_out_pointer_active(true, imx, imy)) {
+            return 0;
+        }
+        if (!have_mouse_pos_ || imx != last_mouse_x_ || imy != last_mouse_y_) {
+            last_mouse_x_ = imx;
+            last_mouse_y_ = imy;
+            have_mouse_pos_ = true;
+            mouse_motion_seen_ = true;
+        }
     }
 
     /* Keep Tier-1 UI viewport aligned to logical mouse-event window coordinates
@@ -777,6 +935,9 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
     case kMsgKeyDown: {
         const bool repeat = (lp & (1LL << 30)) != 0;
         if (!repeat && wp == kVkF2 && cfg_.mouse_look) {
+            if (keys_out && !captured_) {
+                return 0;
+            }
             restore_capture_after_menu_ = false;
             set_capture(hwnd, !captured_);
             return 1;
@@ -941,8 +1102,7 @@ unsigned InputController::poll_pad_hook()
     if (overlay_visible_ || !cfg_.enabled) {
         return 0u;
     }
-    if ((ops_.no_user_input && ops_.no_user_input()) ||
-        (ops_.keys_out && ops_.keys_out())) {
+    if (ops_.no_user_input && ops_.no_user_input()) {
         return 0u;
     }
 
@@ -1019,12 +1179,14 @@ unsigned InputController::poll_pad_hook()
         return 0u;
     }
 
+    const unsigned combat_btn_bits = keys_out_combat_buttons();
+
     if (!captured_ || !cfg_.mouse_look) {
-        return 0u;
+        return combat_btn_bits;
     }
 
     if (last_poll_us_ != 0 && now >= last_poll_us_ && (now - last_poll_us_) < kPollMinIntervalUs) {
-        return 0u;
+        return combat_btn_bits;
     }
 
     float dt = 1.0f / 30.0f;
@@ -1200,7 +1362,7 @@ unsigned InputController::poll_pad_hook()
                 if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
             }
         }
-        return 0u;
+        return combat_btn_bits;
     }
 
     /* Fixed Direct Stick mode: short leaky velocity integrator prevents empty sub-frame
@@ -1243,7 +1405,7 @@ unsigned InputController::poll_pad_hook()
             if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
         }
     }
-    return 0u;
+    return combat_btn_bits;
 }
 
 /* ===========================================================================
@@ -1641,6 +1803,58 @@ bool host_query_lock_sight(CameraSightSample* out)
     return ls.active;
 }
 
+unsigned host_pad_triggers_held()
+{
+    if (host_no_user_input() || !cellPad_host_pads_on()) {
+        return 0u;
+    }
+    unsigned mask = 0u;
+#ifndef _WIN32
+    if (!(SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER)) {
+        return 0u;
+    }
+    SDL_LockJoysticks();
+    const int njoy = SDL_NumJoysticks();
+    for (int i = 0; i < njoy; i++) {
+        if (!SDL_IsGameController(i)) continue;
+        const SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(i);
+        if (jid < 0) continue;
+        SDL_GameController* gc = SDL_GameControllerFromInstanceID(jid);
+        if (!gc) continue;
+        if (SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 2000) {
+            mask |= 1u;
+        }
+        if (SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 2000) {
+            mask |= 2u;
+        }
+    }
+    SDL_UnlockJoysticks();
+#else
+    auto fn = get_xinput_get_state();
+    if (fn) {
+        for (DWORD u = 0; u < 4; u++) {
+            XInputStateRaw xs{};
+            if (fn(u, &xs) == ERROR_SUCCESS) {
+                if (xs.Gamepad.bRightTrigger > 25) mask |= 1u;
+                if (xs.Gamepad.bLeftTrigger  > 25) mask |= 2u;
+            }
+        }
+    }
+    PadHidSonyState hid[4]{};
+    const int nhid = pad_hid_sony_poll(hid, 4);
+    for (int k = 0; k < nhid; k++) {
+        if (hid[k].r2 > 25 || (hid[k].buttons & 0x0200u)) mask |= 1u;
+        if (hid[k].l2 > 25 || (hid[k].buttons & 0x0100u)) mask |= 2u;
+    }
+#endif
+    return mask;
+}
+
+const char* host_get_pad_keys()
+{
+    return std::getenv("PAD_KEYS");
+}
+
 void ensure_input_locked()
 {
     if (!g_input) {
@@ -1651,6 +1865,8 @@ void ensure_input_locked()
         ops.set_stick            = cellPad_host_stick;
         ops.keys_out             = cellPad_host_keys_out;
         ops.no_user_input        = host_no_user_input;
+        ops.pad_triggers_held    = host_pad_triggers_held;
+        ops.get_pad_keys         = host_get_pad_keys;
         ops.set_relative_mouse   = host_set_relative_mouse;
         ops.set_drag_capture     = host_set_drag_capture;
         ops.now_us               = host_now_us;

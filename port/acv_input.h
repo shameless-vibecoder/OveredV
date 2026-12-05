@@ -77,6 +77,10 @@ StickBytePair compute_mouse_stick(int dx, int dy, float dt_sec, const MouseLookC
  * 1280x720 pixels into deadzone-compensated PS3 right-stick byte coordinates. */
 StickBytePair compute_chase_stick(float aim_x, float aim_y, const MouseLookConfig& cfg);
 
+/* Parse plain (non-chord, non-menu:) mouse1..mouse5 bindings from a cellPad PAD_KEYS
+ * string into per-button PS3 digital masks (CELL_PAD_CTRL_*). */
+void parse_pad_keys_mouse_bindings(const char* pad_keys, unsigned out_masks[5]);
+
 /* Dependency-injection hooks so the input controller state machine can be unit-tested
  * without linking SDL2, ps3recomp's cellPad runtime, or guest RAM. */
 struct InputHostOps {
@@ -86,6 +90,8 @@ struct InputHostOps {
     void (*set_stick)(int stick, uint8_t x, uint8_t y, unsigned reads) = nullptr;
     int  (*keys_out)(void) = nullptr;
     int  (*no_user_input)(void) = nullptr;
+    unsigned (*pad_triggers_held)(void) = nullptr;
+    const char* (*get_pad_keys)(void) = nullptr;
     int  (*set_relative_mouse)(void* hwnd, int on) = nullptr;
     int  (*set_drag_capture)(void* hwnd, int on) = nullptr;
     uint64_t (*now_us)(void) = nullptr;
@@ -142,6 +148,9 @@ private:
     bool is_3d_gameplay_active(CameraSightSample* out_cam = nullptr) const;
     void poll_orbit_drag(float dt);
     void sync_menu_handoff(void* hwnd, bool menu_active, bool in_3d);
+    void record_mouse_motion(bool has_xy, int x, int y);
+    bool keys_out_pointer_active(bool has_xy = false, int x = 0, int y = 0) const;
+    unsigned keys_out_combat_buttons() const;
 
     InputHostOps    ops_;
     MouseLookConfig cfg_;
@@ -190,6 +199,13 @@ private:
 
     uint64_t        last_poll_us_               = 0;
     int             wheel_rem_                  = 0;
+
+    /* Steam Deck / keys_out real-pointer activity tracking (distinguishes genuine
+     * mouse/trackpad/touch input from Steam Desktop Layout lizard-mode R2->LMB). */
+    bool            have_mouse_pos_             = false;
+    bool            mouse_motion_seen_          = false;
+    int             last_mouse_x_               = 0;
+    int             last_mouse_y_               = 0;
 #ifdef _WIN32
     int             win_center_x_               = 0;
     int             win_center_y_               = 0;

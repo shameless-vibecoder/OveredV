@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic vectors verified against RPCS3's compiled rap_to_rif reference.
-Run: python3 -B scripts/test_rap2rifkey.py (requires openssl).
+Run: python3 -B scripts/test_rap2rifkey.py (pure Python, zero external deps).
 """
 import os
 import tempfile

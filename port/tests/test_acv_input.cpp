@@ -24,6 +24,8 @@ struct MockHost {
     unsigned last_reads = 0;
     int      keys_out = 0;
     int      no_user_input = 0;
+    unsigned pad_triggers_held = 0;
+    const char* pad_keys = acv::kDefaultPadKeys;
     int      rel_mouse = 0;
     int      rel_mouse_fail = 0;
     int      drag_capture = 0;
@@ -68,6 +70,8 @@ void mock_set_stick(int stick, uint8_t x, uint8_t y, unsigned reads)
 }
 int mock_keys_out() { return g_mock.keys_out; }
 int mock_no_user_input() { return g_mock.no_user_input; }
+unsigned mock_pad_triggers_held() { return g_mock.pad_triggers_held; }
+const char* mock_get_pad_keys() { return g_mock.pad_keys; }
 int mock_set_relative_mouse(void*, int on)
 {
     if (on && g_mock.rel_mouse_fail) return -1;
@@ -131,6 +135,8 @@ acv::InputHostOps make_ops()
     ops.set_stick           = mock_set_stick;
     ops.keys_out            = mock_keys_out;
     ops.no_user_input       = mock_no_user_input;
+    ops.pad_triggers_held   = mock_pad_triggers_held;
+    ops.get_pad_keys        = mock_get_pad_keys;
     ops.set_relative_mouse  = mock_set_relative_mouse;
     ops.set_drag_capture    = mock_set_drag_capture;
     ops.now_us              = mock_now_us;
@@ -952,6 +958,146 @@ void test_stick_chord_detector()
     std::printf("  [PASS] test_stick_chord_detector\n");
 }
 
+void test_steam_deck_keys_out_mouse()
+{
+    g_mock = MockHost{};
+    g_mock.keys_out = 1;
+    g_mock.ui_active = true;
+    g_mock.logical_w = 1280;
+    g_mock.logical_h = 720;
+    acv::InputController ic(make_ops());
+    void* fake_hwnd = reinterpret_cast<void*>(0x1234);
+
+    /* 0. Verify PAD_KEYS mouse binding parser (defaults, empty, overrides, chords/menu). */
+    {
+        unsigned m[5]{};
+        acv::parse_pad_keys_mouse_bindings(acv::kDefaultPadKeys, m);
+        assert(m[0] == (1u << 9));  /* mouse1 -> R2 */
+        assert(m[1] == (1u << 8));  /* mouse2 -> L2 */
+        assert(m[2] == (1u << 11)); /* mouse3 -> R1 */
+        assert(m[3] == (1u << 10)); /* mouse4 -> L1 */
+        assert(m[4] == (1u << 11)); /* mouse5 -> R1 */
+
+        acv::parse_pad_keys_mouse_bindings("", m);
+        for (int i = 0; i < 5; ++i) assert(m[i] == 0u);
+
+        acv::parse_pad_keys_mouse_bindings(nullptr, m);
+        for (int i = 0; i < 5; ++i) assert(m[i] == 0u);
+
+        acv::parse_pad_keys_mouse_bindings("r2=mouse1,r2=none,r1=mouse1|shift+mouse2,l1=menu:mouse2|mouse2", m);
+        assert(m[0] == (1u << 11)); /* mouse1 -> R1 (R2 cleared by none) */
+        assert(m[1] == (1u << 10)); /* mouse2 -> L1 (chord/menu ignored) */
+        assert(m[2] == 0u && m[3] == 0u && m[4] == 0u);
+
+        /* Respects cellPad's PAD_BIND_MAX (4) cap per target. */
+        acv::parse_pad_keys_mouse_bindings("r2=a|b|c|d|mouse1,l2=a|b|c|mouse2", m);
+        assert(m[0] == 0u);
+        assert(m[1] == (1u << 8));
+    }
+
+    /* 1. Before any pointer motion, static lizard-mode R2->LMB / L2->RMB clicks are suppressed. */
+    const long long p1 = (static_cast<long long>(300) << 16) | 450;
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p1) == 0);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0204, 0, p1) == 0);
+    assert(g_mock.ui_lclicks == 0 && g_mock.ui_rclicks == 0);
+
+    /* 2. Genuine mouse/trackpad movement activates hover, click, wheel, and menu pad pulses. */
+    ic.handle_window_msg(fake_hwnd, 0x0200, 0, p1);
+    assert(g_mock.ui_moves == 1 && g_mock.ui_last_x == 450.0f && g_mock.ui_last_y == 300.0f);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p1) == 1);
+    assert(g_mock.ui_lclicks == 1);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0202, 0, p1) == 1);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0204, 0, p1) == 1);
+    assert(g_mock.ui_rclicks == 1);
+    assert(ic.handle_window_msg(fake_hwnd, 0x020A, static_cast<unsigned long long>(static_cast<uint16_t>(120)) << 16, 0) == 1);
+    assert(g_mock.ui_wheel == 1);
+    g_mock.ui_pad_bits = 0x4000u;
+    assert(ic.poll_pad_hook() == 0x4000u);
+    g_mock.ui_pad_bits = 0u;
+
+    /* 3. Stationary genuine-mouse clicks keep working indefinitely (>10s later, no motion needed). */
+    g_mock.clock_us += 15000000ull;
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p1) == 1);
+    assert(g_mock.ui_lclicks == 2);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0202, 0, p1) == 1);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p1) == 1);
+    assert(g_mock.ui_lclicks == 3);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0202, 0, p1) == 1);
+
+    /* 4. Lizard-mode trigger clicks (R2->LMB, L2->RMB) are suppressed EVEN right after pointer motion
+     *    and reset the pointer latch so follow-up synthetic clicks stay blocked until real motion. */
+    g_mock.pad_triggers_held = 1u; /* physical R2 pressed */
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p1) == 0);
+    assert(g_mock.ui_lclicks == 3);
+    g_mock.pad_triggers_held = 0u;
+    /* Follow-up click at same coords stays blocked until pointer moves or taps a new coordinate. */
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p1) == 0);
+    assert(g_mock.ui_lclicks == 3);
+
+    /* Tap/click at a DIFFERENT coordinate re-activates immediately (e.g. touchscreen tap). */
+    const long long p2 = (static_cast<long long>(360) << 16) | 520;
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p2) == 1);
+    assert(g_mock.ui_lclicks == 4);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0202, 0, p2) == 1);
+
+    /* L2->RMB lizard-mode suppression right after active pointer. */
+    g_mock.pad_triggers_held = 2u; /* physical L2 pressed */
+    assert(ic.handle_window_msg(fake_hwnd, 0x0204, 0, p2) == 0);
+    assert(g_mock.ui_rclicks == 1);
+    g_mock.pad_triggers_held = 0u;
+
+    /* 5. In 3D combat after real motion, click captures mouse-look, drives stick, and respects PAD_KEYS. */
+    g_mock.ui_active = false;
+    g_mock.wire_lock_sight = true;
+    g_mock.cam.active = true;
+    g_mock.cam.seq = 1;
+    ic.handle_window_msg(fake_hwnd, 0x0200, 0, p1);
+    /* Physical R2 trigger cannot accidentally capture mouse-look even right after trackpad motion. */
+    g_mock.pad_triggers_held = 1u;
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p1) == 0);
+    assert(!ic.mouse_captured());
+    g_mock.pad_triggers_held = 0u;
+
+    /* Real mouse motion + click captures cleanly. */
+    ic.handle_window_msg(fake_hwnd, 0x0200, 0, p2);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p2) == 1);
+    assert(ic.mouse_captured() && g_mock.rel_mouse == 1);
+    ic.handle_window_msg(fake_hwnd, 0x0202, 0, p2);
+
+    /* Even while captured, physical R2/L2 trigger clicks do not leak into mouse_mask_. */
+    g_mock.pad_triggers_held = 1u;
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p2) == 0);
+    assert(ic.mouse_buttons_mask() == 0u);
+    g_mock.pad_triggers_held = 0u;
+
+    /* Default PAD_KEYS: LMB -> R2 (0x0200), RMB -> L2 (0x0100). */
+    ic.handle_window_msg(fake_hwnd, 0x8053, 25, 0);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0201, 0, p2) == 1);
+    assert(ic.handle_window_msg(fake_hwnd, 0x0204, 0, p2) == 1);
+    g_mock.clock_us += 16000;
+    const unsigned combat_bits = ic.poll_pad_hook();
+    assert((combat_bits & 0x0200u) != 0u && (combat_bits & 0x0100u) != 0u);
+    assert(g_mock.stick_calls >= 1 && g_mock.last_sx > 128);
+
+    /* Explicit empty PAD_KEYS suppresses combat mouse fallback cleanly. */
+    g_mock.pad_keys = "";
+    g_mock.clock_us += 16000;
+    assert(ic.poll_pad_hook() == 0u);
+
+    /* Custom PAD_KEYS remaps combat mouse fallback cleanly (LMB->R1, RMB->L1). */
+    g_mock.pad_keys = "r1=mouse1,l1=mouse2";
+    g_mock.clock_us += 16000;
+    assert(ic.poll_pad_hook() == ((1u << 11) | (1u << 10)));
+
+    g_mock.pad_keys = acv::kDefaultPadKeys;
+    ic.handle_window_msg(fake_hwnd, 0x0202, 0, p2);
+    ic.handle_window_msg(fake_hwnd, 0x0205, 0, p2);
+    g_mock.clock_us += 16000;
+    assert(ic.poll_pad_hook() == 0u);
+
+    std::printf("  [PASS] test_steam_deck_keys_out_mouse\n");
+}
+
 } // namespace
 
 int main()
@@ -968,6 +1114,7 @@ int main()
     test_tier1_menu_handoff();
     test_default_pad_keys_format();
     test_stick_chord_detector();
+    test_steam_deck_keys_out_mouse();
     std::printf("ALL acv_input TESTS PASSED\n");
     return 0;
 }
