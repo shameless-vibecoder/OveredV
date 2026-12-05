@@ -57,7 +57,9 @@ if not exist "%PS3_VFS_ROOT%\PS3_GAME" (
 if not defined PS3_HDD0_ROOT set "PS3_HDD0_ROOT=%DIR%\gamedata\dev_hdd0"
 if not defined PS3_HDD1_ROOT set "PS3_HDD1_ROOT=%DIR%\gamedata\dev_hdd1"
 if not defined PS3_SAVEDATA_ROOT set "PS3_SAVEDATA_ROOT=%DIR%\gamedata\savedata"
+if not defined PS3_SHADER_CACHE set "PS3_SHADER_CACHE=%DIR%\work\shader_cache"
 if not defined PS3_TITLE set "PS3_TITLE=OveredV - Armored Core V"
+if not defined PS3_VERBOSE set "PS3_VERBOSE=0"
 
 rem Required ACV BLUS30516 v01.03 runtime settings
 set "SPU_INTERP_UNLIFTED=1"
@@ -68,6 +70,7 @@ set "SPURS_PM_YIELD_AFTER=64"
 if not defined SPURS_BOOST_MULTI_SPUS set "SPURS_BOOST_MULTI_SPUS=4"
 if not defined SPURS_ROUND_NOTIFY_SKIP set "SPURS_ROUND_NOTIFY_SKIP=40459180,01D7A980,01D7AA00"
 if not defined GCM_JUMP_PARK_WAIT_MS set "GCM_JUMP_PARK_WAIT_MS=3000"
+if not defined RSX_WRITE_COLOR_MAX_LOCAL_PX set "RSX_WRITE_COLOR_MAX_LOCAL_PX=65536"
 set "LIBSRE_LLE=1"
 set "LIBSRE_LLE_ONLY=0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F"
 
@@ -88,6 +91,7 @@ if not defined PS3_RIF_KEY if defined RAP call :derive_rif_key "%RAP%"
 
 if not exist "%PS3_HDD1_ROOT%" mkdir "%PS3_HDD1_ROOT%"
 if not exist "%PS3_SAVEDATA_ROOT%" mkdir "%PS3_SAVEDATA_ROOT%"
+if not "%PS3_SHADER_CACHE%"=="0" if not exist "%PS3_SHADER_CACHE%" mkdir "%PS3_SHADER_CACHE%"
 
 "%EXE%" "%DIR%\work\game\EBOOT.elf" %*
 exit /b %ERRORLEVEL%

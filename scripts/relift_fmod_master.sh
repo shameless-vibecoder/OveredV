@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Re-lift the FMOD SPURS master image (spu_0003) with a function entry at every call return
 # address. FMOD relocates its codec/DSP plugins into local store and calls them; the runtime
 # interprets that code and must resume lifted code exactly at the return address, which only

@@ -47,7 +47,9 @@ def main(argv=None):
             wrap_fn = _wrap
         return wrap_fn
 
-    manifest = json.load(open(os.path.join(a.jobs, "jobs.json")))
+    _win_no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    with open(os.path.join(a.jobs, "jobs.json"), encoding="utf-8") as fp:
+        manifest = json.load(fp)
     regs = []
     sig_regs = []
     ovl_regs = []
@@ -72,7 +74,7 @@ def main(argv=None):
         if extra_funcs:
             cmd += ["--extra-funcs", str(extra_funcs)]
         print("+", " ".join(os.path.basename(c) if c.endswith(".py") else c for c in cmd), flush=True)
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_win_no_win)
         if r.returncode != 0:
             print(r.stdout[-2000:], r.stderr[-2000:], file=sys.stderr)
             return 1
@@ -199,7 +201,7 @@ def main(argv=None):
                 for h_off, h_sym in native_hooks:
                     cmd += ["--native-hook", f"0x{lsa + h_off:X}={h_sym.format(slot=slot)}"]
                 print("+", vname, f"ea=0x{ea:08X} lsa=0x{lsa:05X} size={sz}", flush=True)
-                r = subprocess.run(cmd, capture_output=True, text=True)
+                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_win_no_win)
                 if r.returncode != 0:
                     print(r.stdout[-2000:], r.stderr[-2000:], file=sys.stderr)
                     return 1
@@ -234,7 +236,7 @@ def main(argv=None):
             cmd = [sys.executable, os.path.join(tools, "spu_lifter.py"), "--auto-functions", elf, "--regions",
                    "--symbol-prefix", name + "_", "-o", out]
             print("+", name, f"ea=0x{ea:08X} base=0x0 size={sz}", flush=True)
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_win_no_win)
             if r.returncode != 0:
                 print(r.stdout[-2000:], r.stderr[-2000:], file=sys.stderr)
                 return 1
@@ -276,7 +278,8 @@ def main(argv=None):
           "#ifndef PS3_GAME_MODULE",
           "__attribute__((constructor)) static void acv_spu_jobs_autoreg(void) { acv_spu_jobs_register_all(); }",
           "#endif", ""]
-    open(os.path.join(a.lifted, "jobmods_register.c"), "w").write("\n".join(L))
+    with open(os.path.join(a.lifted, "jobmods_register.c"), "w", encoding="utf-8") as fp:
+        fp.write("\n".join(L))
     for name, fp, ent, n in regs:
         print(f"  {name}: fp=0x{fp:016X} entry=0x{ent:X} ({n} bytes)")
     print(f"  + {len(ovl_regs)} streamed JQ job overlays registered (ids {a.first_id + len(regs)}..{next_id - 1})")

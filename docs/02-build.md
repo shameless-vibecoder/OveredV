@@ -2,7 +2,7 @@
 
 Checkouts (not in git; clone them beside this file's folder):
 
-- `ps3recomp/`: https://github.com/JonathanDC64/ps3recomp at commit
+- `ps3recomp/`: https://github.com/sp00nznet/ps3recomp at commit
   `9ff4bd239f6c22ec03efc3fc0de52993ded21fbc` (tag `des-0.14.0-4`, the one Soulbrandt 0.1.0 shipped with).
 - `soulbrandt-ref/`: https://github.com/JonathanDC64/Soulbrandt, for reference only (its `port/` is the
   Demon's Souls host; its `docs/` describe the Linux build and the split game library).
@@ -19,7 +19,7 @@ spirv-tools, python.
 
 ## Build
 
-`port/` is ps3recomp's `templates/project` with these changes: the executable is `ACVRecomp`, the lifted
+`port/` is ps3recomp's `templates/project` with these changes: the executable is `OveredV`, the lifted
 sources come from `../work/recomp`, SPU from `../work/spu-lifted`, the runner is ps3recomp's
 instrumented `runtime/ppu/tests/boot_main.cpp` (crash filter, watchdog, debug console) rather than the
 template's bare `main.cpp`, and the lifted chunks compile at `-O1 -msse4.1 -fwrapv` (fast to build; raise
@@ -37,4 +37,4 @@ SPIRV-Tools, Vulkan-Headers and volk, so it is left for later.
 
 ## Run
 
-    PS3_VFS_ROOT=<folder holding PS3_GAME> ./build/ACVRecomp work/game/EBOOT.elf
+    PS3_VFS_ROOT=<folder holding PS3_GAME> ./build/OveredV work/game/EBOOT.elf

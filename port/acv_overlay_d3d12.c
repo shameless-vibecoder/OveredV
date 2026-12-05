@@ -92,7 +92,7 @@ static const char s_ui_vs[] =
 static const char s_ui_ps[] =
     "Texture2D<float> atlas : register(t0);\n"
     "SamplerState smp : register(s0);\n"
-    "cbuffer UiCB : register(b0) { float2 inv_size; float ui_scale; float hdr_srgb; };\n"
+    "cbuffer UiCB : register(b0) { float2 inv_size; float ui_scale; float hdr_mode; };\n"
     "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
     "float3 srgb_to_lin(float3 c) {\n"
     "    return (c <= 0.04045) ? (c / 12.92) : pow(max((c + 0.055) / 1.055, 0.0), 2.4);\n"
@@ -102,8 +102,8 @@ static const char s_ui_ps[] =
     "    float w = clamp(fwidth(d) * 0.65, 0.014, 0.24);\n"
     "    float cov = smoothstep(0.502 - w, 0.502 + w, d);\n"
     "    float3 rgb = i.col.rgb;\n"
-    "    if (hdr_srgb > 0.5) rgb = srgb_to_lin(rgb) * ui_scale;\n"
-    "    else if (ui_scale != 1.0) rgb = pow(max(rgb, 0.0), 2.2) * ui_scale;\n"
+    "    if (hdr_mode > 1.5) rgb = srgb_to_lin(rgb) * ui_scale;\n"
+    "    else if (hdr_mode > 0.5) rgb = pow(max(rgb, 0.0), 2.2) * ui_scale;\n"
     "    return float4(rgb, i.col.a * cov);\n"
     "}\n";
 
@@ -147,9 +147,11 @@ static int acv_ui_build_pipelines(AcvUiDraw* ui)
     ID3DBlob *vb = NULL, *pb = NULL, *rsb = NULL, *err = NULL;
     HRESULT hr = D3DCompile(s_ui_vs, sizeof(s_ui_vs) - 1, "acv_ui_vs", NULL, NULL,
                             "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vb, &err);
-    if (SUCCEEDED(hr))
+    if (SUCCEEDED(hr)) {
+        if (err) { err->lpVtbl->Release(err); err = NULL; }
         hr = D3DCompile(s_ui_ps, sizeof(s_ui_ps) - 1, "acv_ui_ps", NULL, NULL,
                         "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pb, &err);
+    }
     if (FAILED(hr)) {
         fprintf(stderr, "[ACV-UI] shader compile failed: %s\n",
                 err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?");
@@ -184,6 +186,7 @@ static int acv_ui_build_pipelines(AcvUiDraw* ui)
     rsd.pStaticSamplers = &smp;
     rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
+    if (err) { err->lpVtbl->Release(err); err = NULL; }
     hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err);
     if (SUCCEEDED(hr))
         hr = ui->dev->lpVtbl->CreateRootSignature(ui->dev, 0,
@@ -680,8 +683,15 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
     ui->cl->lpVtbl->ResourceBarrier(ui->cl, 1, &br);
 
     const unsigned fmt = rsx_d3d12_back_buffer_format();
-    ID3D12PipelineState* pso = (fmt == (unsigned)DXGI_FORMAT_R16G16B16A16_FLOAT && ui->pso_fp16)
+    ID3D12PipelineState* pso = (fmt == (unsigned)DXGI_FORMAT_R16G16B16A16_FLOAT)
                              ? ui->pso_fp16 : ui->pso_rgba8;
+    if (!pso) {
+        br.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        br.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        ui->cl->lpVtbl->ResourceBarrier(ui->cl, 1, &br);
+        ui->cl->lpVtbl->Close(ui->cl);
+        return;
+    }
     float ui_scale = 1.0f;
     int srgb = 0;
     const int hdr = rsx_d3d12_hdr(&ui_scale, &srgb);
@@ -689,7 +699,7 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
         1.0f / (float)win_w,
         1.0f / (float)win_h,
         hdr ? ui_scale : 1.0f,
-        (hdr && srgb) ? 1.0f : 0.0f
+        hdr ? (srgb ? 2.0f : 1.0f) : 0.0f
     };
 
     const D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)win_w, (float)win_h, 0.0f, 1.0f };

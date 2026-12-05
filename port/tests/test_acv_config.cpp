@@ -122,7 +122,7 @@ static void test_profiles_and_ini_roundtrip(const fs::path& tmp)
 
     cfg.rsx_scale = 150;
     cfg.active_server_idx = 1;
-    cfg.custom_server_host = "192.168.1.50";
+    cfg.custom_server_host = "198.51.100.50";
     cfg.custom_server_port = 36100;
     cfg.p2p_port = 36581;
     cfg.online_id = "Nineball";
@@ -141,7 +141,7 @@ static void test_profiles_and_ini_roundtrip(const fs::path& tmp)
     assert(cfg2.active_profile == "Backup01");
     assert(cfg2.rsx_scale == 150);
     assert(cfg2.active_server_idx == 1);
-    assert(cfg2.custom_server_host == "192.168.1.50");
+    assert(cfg2.custom_server_host == "198.51.100.50");
     assert(cfg2.custom_server_port == 36100);
     assert(cfg2.p2p_port == 36581);
     assert(cfg2.online_id == "Nineball");
@@ -204,23 +204,23 @@ static void test_network_env_preservation(const fs::path& tmp)
         assert(g_set_env.find("SPURS_ROUND_NOTIFY_SKIP") == g_set_env.end());
     }
 
-    /* Case 2: --psnr / PSNR_SERVER=10.0.0.5:36123 preserved over default Offline */
+    /* Case 2: --psnr / PSNR_SERVER=203.0.113.5:36123 preserved over default Offline */
     clear_net_env();
     setenv("PS3_NET_ONLINE", "1", 1);
-    setenv("PSNR_SERVER", "10.0.0.5:36123", 1);
+    setenv("PSNR_SERVER", "203.0.113.5:36123", 1);
     setenv("PS3_NP_ONLINE_ID", "RavenTest", 1);
     setenv("PS3_NET_P2P_PORT", "36599", 1);
     {
         acv::LauncherConfig cfg;
         acv::config_init(cfg, save_dir.string().c_str());
         assert(cfg.active_server_idx == 1);
-        assert(cfg.custom_server_host == "10.0.0.5");
+        assert(cfg.custom_server_host == "203.0.113.5");
         assert(cfg.custom_server_port == 36123);
         assert(cfg.p2p_port == 36599);
         assert(cfg.online_id == "RavenTest");
         acv::config_apply_env(cfg);
         assert(g_set_env["PS3_NET_ONLINE"] == "1");
-        assert(g_set_env["PSNR_SERVER"] == "10.0.0.5:36123");
+        assert(g_set_env["PSNR_SERVER"] == "203.0.113.5:36123");
         assert(g_set_env["PS3_NET_P2P_PORT"] == "36599");
         assert(g_set_env["PS3_NP_ONLINE_ID"] == "RavenTest");
     }

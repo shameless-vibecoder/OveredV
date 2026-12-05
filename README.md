@@ -56,6 +56,19 @@ Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) 
 - **RPCS3** (used once during setup to decrypt your files), or already-decrypted `EBOOT.elf` + `.prx` files.
 - A 64-bit x86-64 Linux (Vulkan GPU) or Windows 10/11 (DirectX 12 GPU) PC with SSE4.1 (and an internet connection on first run if portable build tools need to be fetched).
 
+## Troubleshooting & Bug Reports
+
+- **Where are logs and saves stored?**
+  - **Linux:** `~/.local/share/OveredV/` (game log: `overedv.log`, setup build log: `work/build.log`, saves: `gamedata/savedata/`). Create an empty `OveredV-x86_64.AppImage.home/` folder beside the AppImage for portable mode.
+  - **Windows:** `%LOCALAPPDATA%\OveredV\` (game log: `overedv.log`, setup build log: `work\build.log`, saves: `gamedata\savedata\`). Create an empty `portable.txt` beside `OveredV.exe` for portable mode.
+- **Linux AppImage won't start / FUSE / Wayland / Vulkan:**
+  - If your system blocks FUSE mounts (containers, restricted kernels), run `APPIMAGE_EXTRACT_AND_RUN=1 ./OveredV-x86_64.AppImage`.
+  - Requires a Vulkan 1.1+ driver (`vulkan-radeon` / `mesa-vulkan-drivers` for AMD/Intel, or proprietary NVIDIA Vulkan drivers).
+- **Windows SmartScreen / Defender / RPCS3:**
+  - Unsigned alpha binaries trigger Windows SmartScreen (**More info → Run anyway**). If Windows Defender slows or locks files during local compilation, temporarily exclude `%LOCALAPPDATA%\OveredV`.
+  - If you use a portable RPCS3 folder, browse to `rpcs3.exe` (or its folder) in the Setup Wizard.
+- **Filing a bug report:** Please use the [Bug Report template](https://github.com/shameless-vibecoder/OveredV/issues/new?template=bug_report.yml) and attach `overedv.log` (or `work/build.log` for setup failures).
+
 ## Building from Source & Utilities
 
 For developers, manual CLI setup, controls reference, and the `GPROG.DAT` save editor (`scripts/acv_save_edit.py`), see:
@@ -63,7 +76,6 @@ For developers, manual CLI setup, controls reference, and the `GPROG.DAT` save e
 - [`CHANGELOG.md`](CHANGELOG.md) — Version patch notes.
 - [`docs/setup-guide.md`](docs/setup-guide.md) — Building from source, AppImage packaging, and CLI options.
 - [`docs/03-boot-status.md`](docs/03-boot-status.md) — Detailed feature & compatibility notes.
-- [`docs/07-resume.md`](docs/07-resume.md) — Engineering changelog.
 
 ## Legal & Credits
 

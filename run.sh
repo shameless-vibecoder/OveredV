@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Portable launcher for OveredV — Armored Core V (BLUS30516 v01.03) static recompilation.
 # Mounts the user's BLUS30516 disc dump (PS3_GAME) read-only and overlays the 01.03
 # update + save data from ./gamedata/.
@@ -70,6 +70,8 @@ if [ -z "${PS3_VFS_ROOT:-}" ] || [ ! -d "$PS3_VFS_ROOT/PS3_GAME" ]; then
     exit 1
 fi
 
+export LC_NUMERIC=C
+export PS3_VERBOSE="${PS3_VERBOSE:-0}"
 export PS3_VFS_ROOT
 export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$DIR/gamedata/dev_hdd0}"    # /dev_hdd0: game/BLUS30516 = 01.03 update
 export PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$DIR/gamedata/dev_hdd1}"    # /dev_hdd1: game cache

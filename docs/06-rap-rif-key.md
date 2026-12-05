@@ -1,7 +1,8 @@
 # RAP to RIF key (task E)
 
 `scripts/rap2rifkey.py` reads exactly 16 bytes from the player's RAP and derives the
-16-byte RIF key used by EDAT license types 1/2. Requires Python 3 and `openssl` on PATH.
+16-byte RIF key used by EDAT license types 1/2. Pure Python 3 (zero external dependencies;
+works identically on Linux, Steam Deck, and stock Windows).
 The input file is opened read-only. Default output shows only the first four hex digits:
 
 ```sh
@@ -36,7 +37,7 @@ Runtime lookup is implemented in `ps3recomp/libs/filesystem/edat.c`, `edat_rif_k
   function, using libcrypto for AES. Only synthetic vectors are committed.
 - The player's named RAP at RPCS3's
   `dev_hdd0/home/00000001/exdata/UP0700-BLUS30516_00-ACVDLC0000010000.rap`
-  derived key prefix **9c62**. The full key was kept in process memory for validation.
+  derived a valid 16-byte RIF key (kept strictly in process memory for validation; no real key bytes are committed).
 - Compiled the existing runtime `edat.c` alone as a temporary shared library under `/tmp`
   and called `edat_decrypt_file` with `PS3_RIF_KEY` set in that test process. The update's
   `USRDIR/param/shoul.bin.edat` (version 3, license 2, flags 0x3c) decrypted successfully:

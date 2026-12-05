@@ -36,7 +36,7 @@ without a second Sony entry or a differently populated field.
 [STOP advances PC](../ps3recomp/runtime/spu/spu_interp.c#L318),
 [synthetic-stop detection](../ps3recomp/runtime/spu/spu_channels.c#L3283).
 The log records PC=0x9D4, LR=0x5F54, r3=1, status=2, not the original target
-or LS field value: [log](../work/runs/run-20261107-212725.log#L914243).
+or LS field value (`work/runs/run-20261107-212725.log`, line 914243).
 This is a source-supported explanation, not an instruction trace proving it.
 
 ## 2. Sony selection/poll return ABI versus HLE

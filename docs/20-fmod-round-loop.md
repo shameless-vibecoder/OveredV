@@ -2,8 +2,8 @@
 
 Read-only source/log analysis, 2026-11-08; no build, game execution, or commit.
 Read docs/16, 17, 18 and docs/03's 00:45 section first. Citations use current workspace lines.
-L = [001836 log](../work/runs/run-20261108-001836.log),
-S = [002626 log](../work/runs/run-20261108-002626.log).
+L = `work/runs/run-20261108-001836.log`,
+S = `work/runs/run-20261108-002626.log`.
 
 **The supplied negative facts do not match these files.** L has three mixer
 WAIT_SIGNAL entries (1282, 1514, 1576), but S has six (1125, 1355, 1436,
@@ -14,11 +14,11 @@ L77862: [spu-depth] img=4 pc=0x11670 lr=0x10874 host_depth=2000 -- lifted call r
 L77869: [spu_workload] async image=4 RETURNED rc=0 (job ran to completion, did not loop)
 ```
 
-[L77858–77873](../work/runs/run-20261108-001836.log#L77858) also shows the last
+`L77858–77873` (`run-20261108-001836.log`) also shows the last
 A980 PUTLLC, a real Wait EXIT, then a synthetic round-notify/SetFromSPU after
 termination, another Wait EXIT, and a new Wait ENTER. Thus this log does not
 demonstrate that the stated synthetic-notify exclusion was effective on that exit path.
-The subsequent [L93253 BLOCKED](../work/runs/run-20261108-001836.log#L93253)
+The subsequent `L93253 BLOCKED` (`run-20261108-001836.log`)
 is downstream of a stopped producer, not evidence of an SPU asleep on AA80.
 
 ## 1. Work wait: immediate atomic receive or taskset WAIT_SIGNAL

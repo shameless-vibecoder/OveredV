@@ -108,6 +108,7 @@ static void acv_register_all_spu_and_jobs(void)
 
 extern "C" ACV_GAME_EXPORT int overedv_game_init(const ps3_host_api* host, ps3_game_api* game)
 {
+    if (!host || !game || !host->title_fn) return 3;
     const int rc = ps3_game_module_init(host, game);
     if (rc != 0) return rc;
 

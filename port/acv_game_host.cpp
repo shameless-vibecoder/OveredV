@@ -40,15 +40,27 @@ void (*find_lifted(const LiftEntry* t, uint64_t n, uint64_t addr))(ppu_context*)
 
 extern "C" int ps3_game_title_loaded(const void* func_table, uint64_t count)
 {
+    if (!func_table && count > 0) {
+        std::fprintf(stderr, "[overedv-host] invalid null function table from game module; re-run Setup (--setup).\n");
+        return 1;
+    }
     const auto* t = static_cast<const LiftEntry*>(func_table);
     int missing = 0;
 #define ACV_GAME_CALL_RESOLVE_(HEX)                                              \
     if (!(acv_game_calls::p_##HEX = find_lifted(t, count, 0x##HEX##ull))) {      \
-        std::fprintf(stderr, "[overedv-host] func_%s missing from game module\n", #HEX); \
+        if (missing < 8) {                                                       \
+            std::fprintf(stderr, "[overedv-host] func_%s missing from game module\n", #HEX); \
+        }                                                                        \
         missing++;                                                               \
     }
     ACV_ALL_GAME_CALLS(ACV_GAME_CALL_RESOLVE_)
 #undef ACV_GAME_CALL_RESOLVE_
+    if (missing > 0) {
+        std::fprintf(stderr,
+            "[overedv-host] game module is missing %d required BLUS30516 v01.03 function(s).\n"
+            "[overedv-host] Ensure you used US Armored Core V (BLUS30516) with Update 01.03 and re-run OveredV with --setup.\n",
+            missing);
+    }
     return missing;
 }
 #endif /* PS3_GAME_SPLIT */

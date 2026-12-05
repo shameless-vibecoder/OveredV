@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to publish (e.g. v0.1.0-alpha)'
+        description: 'Release tag to publish (e.g. v0.1.8-alpha)'
         required: true
-        default: 'v0.1.0-alpha'
+        default: 'v0.1.8-alpha'
         type: string
       prerelease:
         description: 'Mark GitHub Release as pre-release'
@@ -35,8 +35,11 @@ env:
   FFMPEG_SIZE: '11732036'
   FFMPEG_SHA256: '7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3'
   SDL2_VERSION: '2.32.8'
+  SDL2_SRC_SIZE: '7627356'
+  SDL2_SRC_SHA256: '0ca83e9c9b31e18288c7ec811108e58bac1f1bb5ec6577ad386830eac51c787e'
   SDL2_WIN_SIZE: '6184152'
   SDL2_WIN_SHA256: 'a16e5f0e5de87a804e3c240a7d92aca0318fda176b22d95550c6512fc4f18172'
+  THIRD_PARTY_SOURCES_URL: 'https://github.com/shameless-vibecoder/OveredV/releases/tag/third-party-sources'
 
 jobs:
   build-linux:
@@ -46,6 +49,7 @@ jobs:
     env:
       DEPS_DIR: ${{ github.workspace }}/.ci-cache/vkd3d
       FFMPEG_DIR: ${{ github.workspace }}/.ci-cache/ffmpeg
+      SDL2_DIR: ${{ github.workspace }}/.ci-cache/sdl2
     steps:
       - uses: actions/checkout@v4
 
@@ -53,17 +57,71 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld cmake ninja-build pkg-config libsdl2-dev libvulkan-dev \
+            clang lld cmake ninja-build pkg-config libvulkan-dev \
             glslang-dev glslang-tools spirv-tools spirv-headers \
             bison flex libjson-perl nasm desktop-file-utils libfuse2 \
-            curl ca-certificates git python3 xz-utils
+            curl ca-certificates git python3 xz-utils \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxinerama-dev libxxf86vm-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libdecor-0-dev \
+            libegl1-mesa-dev libpipewire-0.3-dev libpulse-dev libasound2-dev \
+            libdrm-dev libgbm-dev libudev-dev libdbus-1-dev
+
+      - name: Restore portable SDL2 2.32.8 cache
+        id: sdl2-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SDL2_DIR }}
+          key: overedv-sdl2-${{ env.SDL2_SRC_SHA256 }}-dlopen-ubuntu-22.04-v1
+
+      - name: Build portable SDL2 2.32.8 (dlopen desktop/audio backends)
+        if: steps.sdl2-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -o "SDL2-$SDL2_VERSION.tar.gz" \
+            "https://github.com/libsdl-org/SDL/releases/download/release-$SDL2_VERSION/SDL2-$SDL2_VERSION.tar.gz"
+          test "$(stat -c %s "SDL2-$SDL2_VERSION.tar.gz")" = "$SDL2_SRC_SIZE"
+          echo "$SDL2_SRC_SHA256  SDL2-$SDL2_VERSION.tar.gz" | sha256sum -c -
+          tar xf "SDL2-$SDL2_VERSION.tar.gz"
+          cmake -S "SDL2-$SDL2_VERSION" -B "SDL2-$SDL2_VERSION/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$SDL2_DIR" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DSDL_SHARED=ON \
+            -DSDL_STATIC=OFF \
+            -DSDL_TEST=OFF \
+            -DSDL_X11=ON -DSDL_X11_SHARED=ON \
+            -DSDL_WAYLAND=ON -DSDL_WAYLAND_SHARED=ON \
+            -DSDL_WAYLAND_LIBDECOR=ON -DSDL_WAYLAND_LIBDECOR_SHARED=ON \
+            -DSDL_PIPEWIRE=ON -DSDL_PIPEWIRE_SHARED=ON \
+            -DSDL_PULSEAUDIO=ON -DSDL_PULSEAUDIO_SHARED=ON \
+            -DSDL_ALSA=ON -DSDL_ALSA_SHARED=ON \
+            -DSDL_KMSDRM=ON -DSDL_KMSDRM_SHARED=ON \
+            -DSDL_HIDAPI=ON -DSDL_HIDAPI_LIBUSB=OFF -DSDL_HIDAPI_JOYSTICK=ON \
+            -DSDL_LIBSAMPLERATE=OFF \
+            -DSDL_JACK=OFF -DSDL_SNDIO=OFF -DSDL_OSS=OFF -DSDL_DIRECTFB=OFF
+          cmake --build "SDL2-$SDL2_VERSION/build" -j "$(nproc)"
+          cmake --install "SDL2-$SDL2_VERSION/build"
+          mkdir -p "$SDL2_DIR/share/licenses/SDL2"
+          cp "SDL2-$SDL2_VERSION/LICENSE.txt" "$SDL2_DIR/share/licenses/SDL2/"
+          # Verify libSDL2-2.0.so.0 only links base glibc libs (all desktop/audio backends dlopen'd)
+          python3 -B - "$SDL2_DIR/lib/libSDL2-2.0.so.0" <<'PY'
+          import re, subprocess, sys
+          out = subprocess.run(["readelf", "-d", sys.argv[1]], capture_output=True, text=True, check=True).stdout
+          needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", out)
+          allowed = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "ld-linux-x86-64.so.2"}
+          extra = [n for n in needed if n not in allowed]
+          print("Built libSDL2-2.0.so.0 DT_NEEDED:", needed)
+          assert not extra, f"Portable SDL2 has unexpected non-base DT_NEEDED libs: {extra}"
+          PY
 
       - name: Restore vkd3d + Vulkan Headers cache
         id: vkd3d-cache
         uses: actions/cache@v4
         with:
           path: ${{ env.DEPS_DIR }}
-          key: overedv-vkd3d-${{ env.VKD3D_VERSION }}-vk-${{ env.VULKAN_HEADERS_VERSION }}-ubuntu-22.04-v1
+          key: overedv-vkd3d-${{ env.VKD3D_VERSION }}-vk-${{ env.VULKAN_HEADERS_VERSION }}-ubuntu-22.04-v2
 
       - name: Build vkd3d 2.1 + Vulkan Headers v1.3.275
         if: steps.vkd3d-cache.outputs.cache-hit != 'true'
@@ -90,7 +148,8 @@ jobs:
           cp LICENSE COPYING AUTHORS "$DEPS_DIR/share/licenses/vkd3d/"
           {
             echo "vkd3d $VKD3D_VERSION, unchanged, LGPL 2.1 or later."
-            echo "Source: https://dl.winehq.org/vkd3d/source/vkd3d-$VKD3D_VERSION.tar.xz (SHA-256 $VKD3D_SHA256)"
+            echo "Corresponding source (same-site): $THIRD_PARTY_SOURCES_URL (vkd3d-$VKD3D_VERSION.tar.xz, SHA-256 $VKD3D_SHA256)"
+            echo "Upstream source: https://dl.winehq.org/vkd3d/source/vkd3d-$VKD3D_VERSION.tar.xz"
           } > "$DEPS_DIR/share/licenses/vkd3d/README.txt"
 
       - name: Restore minimal LGPL FFmpeg cache
@@ -98,7 +157,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.FFMPEG_DIR }}
-          key: overedv-ffmpeg-${{ env.FFMPEG_SHA256 }}-mpeg2-ubuntu-22.04-v1
+          key: overedv-ffmpeg-${{ env.FFMPEG_SHA256 }}-mpeg2-ubuntu-22.04-v2
 
       - name: Build minimal LGPL MPEG-2 FFmpeg (libavcodec + libavutil)
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
@@ -126,7 +185,8 @@ jobs:
           cp COPYING.LGPLv2.1 LICENSE.md CREDITS "$FFMPEG_DIR/share/licenses/ffmpeg/"
           {
             echo "FFmpeg $FFMPEG_VERSION, unchanged: libavcodec + libavutil (MPEG-2 video only), LGPL 2.1 or later."
-            echo "Source: https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz (SHA-256 $FFMPEG_SHA256)"
+            echo "Corresponding source (same-site): $THIRD_PARTY_SOURCES_URL (ffmpeg-$FFMPEG_VERSION.tar.xz, SHA-256 $FFMPEG_SHA256)"
+            echo "Upstream source: https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz"
             echo "Configured with: ./configure ${opts[*]}"
           } > "$FFMPEG_DIR/share/licenses/ffmpeg/README.txt"
 
@@ -139,11 +199,13 @@ jobs:
       - name: Build clean-room split host & Setup Wizard
         run: |
           set -euo pipefail
-          PKG_CONFIG_PATH="$DEPS_DIR/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+          PKG_CONFIG_PATH="$DEPS_DIR/lib/pkgconfig:$SDL2_DIR/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
             cmake -S port -B work/build_host -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_C_COMPILER=clang \
               -DCMAKE_CXX_COMPILER=clang++ \
+              -DCMAKE_PREFIX_PATH="$SDL2_DIR" \
+              -DSDL2_DIR="$SDL2_DIR/lib/cmake/SDL2" \
               -DPS3RECOMP_DIR="$PWD/ps3recomp" \
               -DOVEREDV_SPLIT=ON \
               -DPS3RECOMP_RSX_D3D12_VKD3D=ON \
@@ -156,15 +218,21 @@ jobs:
       - name: Package & verify OveredV-x86_64.AppImage
         run: |
           set -euo pipefail
-          mkdir -p dist
-          LD_LIBRARY_PATH="$DEPS_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          mkdir -p dist "$RUNNER_TEMP/extra-licenses/glslang" "$RUNNER_TEMP/extra-licenses/spirv-tools"
+          for p in /usr/share/doc/glslang-dev/copyright /usr/share/doc/libglslang*/copyright; do
+            if [ -f "$p" ]; then cp "$p" "$RUNNER_TEMP/extra-licenses/glslang/copyright"; break; fi
+          done
+          for p in /usr/share/doc/spirv-tools/copyright; do
+            if [ -f "$p" ]; then cp "$p" "$RUNNER_TEMP/extra-licenses/spirv-tools/copyright"; break; fi
+          done
+          LD_LIBRARY_PATH="$DEPS_DIR/lib:$SDL2_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
           OVEREDV_BUNDLE_FFMPEG_DIR="$FFMPEG_DIR/lib" \
-          OVEREDV_BUNDLE_LICENSES_DIRS="$FFMPEG_DIR/share/licenses/ffmpeg:$DEPS_DIR/share/licenses/vkd3d" \
+          OVEREDV_BUNDLE_LICENSES_DIRS="$FFMPEG_DIR/share/licenses/ffmpeg:$DEPS_DIR/share/licenses/vkd3d:$SDL2_DIR/share/licenses/SDL2:$RUNNER_TEMP/extra-licenses/glslang:$RUNNER_TEMP/extra-licenses/spirv-tools" \
             ./scripts/build_appimage.sh \
               --host-build work/build_host \
               --out dist/OveredV-x86_64.AppImage
 
-          # Verify glibc floor <= 2.35 and bundled MPEG-2 FFmpeg libs
+          # Verify glibc floor <= 2.35, portable SDL2 DT_NEEDED, bundled libs, and license notices
           python3 -B - work/AppDir <<'PY'
           import re, subprocess, sys
           from pathlib import Path
@@ -175,7 +243,21 @@ jobs:
           assert any(n.startswith("libavcodec.so.") for n in names), f"Missing bundled libavcodec: {names}"
           assert any(n.startswith("libavutil.so.") for n in names), f"Missing bundled libavutil: {names}"
           assert any(n.startswith("libvkd3d.so.") for n in names), f"Missing bundled libvkd3d: {names}"
-          assert any(n.startswith("libSDL2") for n in names), f"Missing bundled libSDL2: {names}"
+          assert "libSDL2-2.0.so.0" in names, f"Missing bundled libSDL2-2.0.so.0: {names}"
+
+          sdl_out = subprocess.run(
+              ["readelf", "-d", str(appdir / "usr/lib/libSDL2-2.0.so.0")],
+              capture_output=True, text=True, check=True,
+          ).stdout
+          sdl_needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", sdl_out)
+          allowed_sdl = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "ld-linux-x86-64.so.2"}
+          bad_sdl = [n for n in sdl_needed if n not in allowed_sdl]
+          assert not bad_sdl, f"Bundled libSDL2 has non-base DT_NEEDED (breaks cross-distro portability): {bad_sdl}"
+          print("Verified bundled libSDL2 DT_NEEDED:", sdl_needed)
+
+          lic_root = appdir / "usr/share/licenses"
+          for req in ("overedv", "ps3recomp", "at3_standalone", "mbedtls", "monocypher", "smaa", "volk", "SDL2", "ffmpeg", "vkd3d"):
+              assert (lic_root / req).is_dir() and any((lic_root / req).iterdir()), f"Missing license bundle: {req}"
 
           files = [appdir / "usr/bin/OveredV", appdir / "usr/bin/overedv-setup"] + libs
           max_ver = (0, 0, 0)
@@ -342,7 +424,14 @@ jobs:
           # Top-level double-click launcher (overedv-setup.exe -> OveredV.exe)
           Copy-Item work\build_host\overedv-setup.exe "$stage\OveredV.exe"
           Copy-Item "$env:SDL2_ROOT\lib\x64\SDL2.dll" "$stage\SDL2.dll"
-          if (Test-Path "$env:SDL2_ROOT\COPYING.txt") { Copy-Item "$env:SDL2_ROOT\COPYING.txt" "$stage\licenses\SDL2\" }
+          $sdlLicFound = $false
+          foreach ($lic in @("LICENSE.txt", "COPYING.txt")) {
+            if (Test-Path "$env:SDL2_ROOT\$lic") {
+              Copy-Item "$env:SDL2_ROOT\$lic" "$stage\licenses\SDL2\"
+              $sdlLicFound = $true
+            }
+          }
+          if (-not $sdlLicFound) { throw "SDL2 license file missing in $env:SDL2_ROOT" }
 
           # Clean-room split host + auto-downloaded LGPL MPEG-2 FFmpeg DLLs
           Copy-Item work\build_host\OveredV.exe "$stage\bin\OveredV-Host.exe"
@@ -351,8 +440,26 @@ jobs:
             Copy-Item "$ffBin\avcodec-*.dll", "$ffBin\avutil-*.dll" "$stage\bin\"
             if (Test-Path "work\build_host\ffmpeg-win64\share\licenses\ffmpeg") {
               Copy-Item -Recurse "work\build_host\ffmpeg-win64\share\licenses\ffmpeg" "$stage\licenses\ffmpeg"
+              @(
+                "FFmpeg $env:FFMPEG_VERSION, unchanged: avcodec + avutil (MPEG-2 video decoder & parser only), LGPL 2.1 or later."
+                "Corresponding source (same-site): $env:THIRD_PARTY_SOURCES_URL (ffmpeg-$env:FFMPEG_VERSION.tar.xz, SHA-256 $env:FFMPEG_SHA256)"
+                "Upstream source: https://ffmpeg.org/releases/ffmpeg-$env:FFMPEG_VERSION.tar.xz"
+              ) | Set-Content -Path "$stage\licenses\ffmpeg\README.txt" -Encoding utf8
             }
           }
+
+          # Bundle ps3recomp & vendored third-party licenses
+          New-Item -ItemType Directory -Force `
+            "$stage\licenses\ps3recomp", `
+            "$stage\licenses\at3_standalone", `
+            "$stage\licenses\mbedtls", `
+            "$stage\licenses\monocypher", `
+            "$stage\licenses\smaa" | Out-Null
+          Copy-Item "ps3recomp\LICENSE" "$stage\licenses\ps3recomp\"
+          Copy-Item "ps3recomp\third_party\at3_standalone\COPYING.LGPLv2.1", "ps3recomp\third_party\at3_standalone\README.txt" "$stage\licenses\at3_standalone\"
+          Copy-Item "ps3recomp\third_party\mbedtls\LICENSE", "ps3recomp\third_party\mbedtls\README.txt" "$stage\licenses\mbedtls\"
+          Copy-Item "ps3recomp\third_party\monocypher\LICENCE.md", "ps3recomp\third_party\monocypher\README.txt" "$stage\licenses\monocypher\"
+          Copy-Item "ps3recomp\third_party\smaa\LICENSE.txt", "ps3recomp\third_party\smaa\README.txt" "$stage\licenses\smaa\"
 
           # Clean-room scripts, glue & ps3recomp lifters/headers
           foreach ($f in @("overedv_builder.py","ps3_iso.py","acv_setup.py","build_spu_jobs.py","gen_prx_glue.py","rap2rifkey.py","spu_table.json","toolchain.json")) {
@@ -428,6 +535,12 @@ jobs:
           assert (root / "SDL2.dll").is_file()
           assert list((root / "bin").glob("avcodec-*.dll")), "Missing bundled FFmpeg avcodec DLL!"
           assert list((root / "bin").glob("avutil-*.dll")), "Missing bundled FFmpeg avutil DLL!"
+          for lic_dir in ("SDL2", "ffmpeg", "ps3recomp", "at3_standalone", "mbedtls", "monocypher", "smaa"):
+              d = root / "licenses" / lic_dir
+              assert d.is_dir() and any(d.iterdir()), f"Missing Windows license dir: {d}"
+          for exe in (root / "OveredV.exe", host):
+              data = exe.read_bytes()
+              assert b"UTF-8" in data and b"PerMonitorV2" in data, f"Missing embedded UTF-8/DPI manifest in {exe}"
           print(f"Verified Windows clean-room bundle: OveredV-Host.exe = {mb:.2f} MB")
           '@ | python -B - "$stage"
           if ($LASTEXITCODE -ne 0) { throw "Windows clean-room verification failed" }

@@ -181,6 +181,26 @@ for f in LICENSE THIRD_PARTY_NOTICES.md; do
         install -m 0644 "$DIR/$f" "$APPDIR/usr/share/licenses/overedv/$f"
     fi
 done
+stage_lic() {
+    local dst="$APPDIR/usr/share/licenses/$1"
+    shift
+    local copied=0
+    local f
+    for f in "$@"; do
+        if [ -f "$f" ]; then
+            mkdir -p "$dst"
+            install -m 0644 "$f" "$dst/$(basename "$f")"
+            copied=1
+        fi
+    done
+    return 0
+}
+stage_lic ps3recomp "$DIR/ps3recomp/LICENSE"
+stage_lic at3_standalone "$DIR/ps3recomp/third_party/at3_standalone/COPYING.LGPLv2.1" "$DIR/ps3recomp/third_party/at3_standalone/README.txt"
+stage_lic mbedtls "$DIR/ps3recomp/third_party/mbedtls/LICENSE" "$DIR/ps3recomp/third_party/mbedtls/README.txt"
+stage_lic monocypher "$DIR/ps3recomp/third_party/monocypher/LICENCE.md" "$DIR/ps3recomp/third_party/monocypher/README.txt"
+stage_lic smaa "$DIR/ps3recomp/third_party/smaa/LICENSE.txt" "$DIR/ps3recomp/third_party/smaa/README.txt"
+stage_lic volk "$DIR/ps3recomp/third_party/volk/LICENSE.md" "$DIR/ps3recomp/third_party/volk/README.txt"
 if [ -n "${OVEREDV_BUNDLE_LICENSES_DIRS:-}" ]; then
     IFS=':' read -r -a _lic_dirs <<< "$OVEREDV_BUNDLE_LICENSES_DIRS"
     for _ld in "${_lic_dirs[@]}"; do
@@ -357,6 +377,10 @@ PY
     if [ -n "$MAX_GLIBC" ]; then
         echo "  i host ABI floor: $MAX_GLIBC (build on oldest target distro/container for older glibc systems)"
     fi
+    if [ -r "$APPDIR/usr/lib/libSDL2-2.0.so.0" ]; then
+        SDL2_NEEDED="$(readelf -d "$APPDIR/usr/lib/libSDL2-2.0.so.0" 2>/dev/null | awk '/\(NEEDED\)/ {gsub(/[\[\]]/, "", $5); printf "%s ", $5}')"
+        echo "  i bundled libSDL2-2.0.so.0 DT_NEEDED: ${SDL2_NEEDED:-<none>}"
+    fi
 fi
 
 # Clean-room integrity check: guarantee zero game/firmware binaries or monolithic lifted code in AppDir
@@ -479,6 +503,8 @@ with open(out_path, "wb") as f:
 PY
 fi
 cp "$APPDIR/overedv.png" "$APPDIR/.DirIcon"
+mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+cp "$APPDIR/overedv.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/overedv.png"
 
 cat > "$APPDIR/OveredV.desktop" <<'EOF'
 [Desktop Entry]
@@ -489,6 +515,7 @@ Comment=All-in-one setup wizard and native PC static recompilation of Armored Co
 Exec=OveredV
 Icon=overedv
 Categories=Game;ActionGame;
+StartupWMClass=OveredV
 Terminal=false
 EOF
 
@@ -508,6 +535,30 @@ set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ORIG_PWD="$PWD"
+
+# Preserve X11 authority path before portable <AppImage>.home overrides HOME.
+if [ -z "${XAUTHORITY:-}" ] && [ -n "${HOME:-}" ] && [ -r "$HOME/.Xauthority" ]; then
+    export XAUTHORITY="$HOME/.Xauthority"
+fi
+
+# Keep floating-point formatting/parsing locale-independent across all distros.
+export LC_NUMERIC=C
+
+# Help standalone/portable Python HTTPS find the host distro CA bundle on
+# Fedora/RHEL, openSUSE, Debian/Ubuntu, Arch, and NixOS.
+if [ -z "${SSL_CERT_FILE:-}" ]; then
+    for _ca in \
+        "${NIX_SSL_CERT_FILE:-}" \
+        /etc/ssl/certs/ca-certificates.crt \
+        /etc/pki/tls/certs/ca-bundle.crt \
+        /etc/ssl/ca-bundle.pem \
+        /etc/ssl/cert.pem; do
+        if [ -n "$_ca" ] && [ -r "$_ca" ]; then
+            export SSL_CERT_FILE="$_ca"
+            break
+        fi
+    done
+fi
 
 APPIMAGE_HOME=""
 if [ -n "${APPIMAGE:-}" ]; then
@@ -605,15 +656,18 @@ resolve_game_paths() {
         done
     fi
 
-    # 3. Auto-discover RPCS3 config dir (standard, Flatpak, Steam Deck / EmuDeck)
+    # 3. Auto-discover RPCS3 config dir (standard, XDG, Flatpak, Steam Deck / EmuDeck)
     if [ -z "${RPCS3_DIR:-}" ]; then
         MEDIA_ROOT="/run/media"
         for cand in \
+            "${XDG_CONFIG_HOME:-$HOME/.config}/rpcs3" \
             "$HOME/.config/rpcs3" \
             "$HOME/.var/app/net.rpcs3.RPCS3/config/rpcs3" \
             "$HOME/Emulation/storage/rpcs3" \
             "$MEDIA_ROOT"/*/Emulation/storage/rpcs3 \
-            "$MEDIA_ROOT"/*/*/Emulation/storage/rpcs3; do
+            "$MEDIA_ROOT"/*/*/Emulation/storage/rpcs3 \
+            /media/*/Emulation/storage/rpcs3 \
+            /media/*/*/Emulation/storage/rpcs3; do
             if [ -d "$cand" ]; then
                 RPCS3_DIR="$cand"
                 break
@@ -694,14 +748,12 @@ is_ready_to_play() {
 resolve_game_paths
 
 if [ "$FORCE_SETUP" = "1" ] || ! is_ready_to_play; then
-    set +e
     "$HERE/usr/bin/overedv-setup" \
         --src-root "$HERE/usr/share/overedv" \
         --ps3recomp "$HERE/usr/share/overedv/ps3recomp" \
         --data-dir "$DATA_BASE" \
         "${SETUP_EXTRA_ARGS[@]}"
     SETUP_RC=$?
-    set -e
     # Exit code 42 means the user clicked "LAUNCH OVEREDV" after a completed build.
     if [ "$SETUP_RC" -ne 42 ]; then
         exit "$SETUP_RC"
@@ -760,19 +812,26 @@ else
         fi
     done
     PY_BIN=""
-    if command -v python3 >/dev/null 2>&1; then
-        PY_BIN="python3"
-    elif [ -x "$DATA_BASE/tools/python/bin/python3" ]; then
+    if [ -x "$DATA_BASE/tools/python/bin/python3" ]; then
         PY_BIN="$DATA_BASE/tools/python/bin/python3"
+    elif command -v python3 >/dev/null 2>&1; then
+        PY_BIN="python3"
     fi
     if [ -n "$RAP" ] && [ -n "$PY_BIN" ]; then
-        PS3_RIF_KEY="$("$PY_BIN" -B "$HERE/usr/share/overedv/scripts/rap2rifkey.py" "$RAP" --hex)" && export PS3_RIF_KEY
+        if _rif="$("$PY_BIN" -B "$HERE/usr/share/overedv/scripts/rap2rifkey.py" "$RAP" --hex 2>/dev/null)" && [ -n "$_rif" ]; then
+            export PS3_RIF_KEY="$_rif"
+        fi
     fi
 fi
 
 mkdir -p "$PS3_HDD1_ROOT" "$PS3_SAVEDATA_ROOT"
 if [ -n "$PS3_SHADER_CACHE" ] && [ "$PS3_SHADER_CACHE" != "0" ]; then
     mkdir -p "$PS3_SHADER_CACHE"
+fi
+# Capture session output to overedv.log when launched from a desktop icon,
+# file manager, or Steam (non-TTY stdout). Set OVEREDV_STDOUT=1 to keep stdout.
+if [ ! -t 1 ] && [ -z "${OVEREDV_STDOUT:-}" ]; then
+    exec >"$DATA_BASE/overedv.log" 2>&1
 fi
 exec "$HERE/usr/bin/OveredV" "$EBOOT" "${GAME_ARGS[@]}"
 EOF

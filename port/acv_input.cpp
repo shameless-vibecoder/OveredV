@@ -101,9 +101,8 @@ uint8_t clamp_stick_byte(float v)
 
 float wrap_delta_deg(float d)
 {
-    while (d > 180.0f) d -= 360.0f;
-    while (d < -180.0f) d += 360.0f;
-    return d;
+    if (!std::isfinite(d)) return 0.0f;
+    return std::remainderf(d, 360.0f);
 }
 
 StickBytePair map_vector_to_stick(float vx, float vy, float mag, float deadzone, float gamma)
@@ -222,9 +221,13 @@ void InputController::set_config(const MouseLookConfig& cfg)
     }
     if (!cfg_.enabled || !cfg_.mouse_look) {
         restore_capture_after_menu_ = false;
-        if (captured_) {
+        if (captured_ || os_relative_) {
             clear_mouse_state();
             captured_ = false;
+            if (os_relative_) {
+                if (ops_.set_relative_mouse) ops_.set_relative_mouse(nullptr, 0);
+                os_relative_ = false;
+            }
             if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
         } else if (stick_active_) {
             stick_active_ = false;
@@ -711,16 +714,21 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
         }
     };
 
-    if (msg == kMsgSize) {
-        if (wp == 1 /* SIZE_MINIMIZED */) {
+    if (msg == kMsgSize || msg == 0x0003u /* WM_MOVE */) {
+        if (msg == kMsgSize && wp == 1 /* SIZE_MINIMIZED */) {
             restore_capture_after_menu_ = false;
             set_capture(hwnd, false);
         } else {
-            const unsigned lw = static_cast<unsigned>(lp & 0xFFFFu);
-            const unsigned lh = static_cast<unsigned>((lp >> 16) & 0xFFFFu);
-            sync_logical_viewport(lw, lh);
+            if (msg == kMsgSize) {
+                const unsigned lw = static_cast<unsigned>(lp & 0xFFFFu);
+                const unsigned lh = static_cast<unsigned>((lp >> 16) & 0xFFFFu);
+                sync_logical_viewport(lw, lh);
+            }
 #ifdef _WIN32
             have_win_center_ = false;
+            if (captured_ && hwnd && ops_.set_relative_mouse) {
+                ops_.set_relative_mouse(hwnd, 1);
+            }
 #endif
         }
         return 0;
@@ -1524,7 +1532,29 @@ int host_no_user_input()
     return (e && e[0] && e[0] != '0') ? 1 : 0;
 }
 
-int host_set_relative_mouse(void* hwnd, int on)
+extern "C" void rsx_d3d12_post_message(unsigned msg, unsigned long long wp, long long lp);
+
+constexpr unsigned kMsgAcvSyncRelativeMouse = 0x8000u + 0x54u; /* WM_APP + 0x54 */
+constexpr unsigned kMsgAcvSyncDragCapture   = 0x8000u + 0x55u; /* WM_APP + 0x55 */
+
+std::atomic<unsigned long long> g_win_thread_id{0};
+
+unsigned long long current_thread_tag()
+{
+#ifndef _WIN32
+    return static_cast<unsigned long long>(SDL_ThreadID());
+#else
+    return static_cast<unsigned long long>(GetCurrentThreadId());
+#endif
+}
+
+bool on_window_thread()
+{
+    const unsigned long long wt = g_win_thread_id.load(std::memory_order_acquire);
+    return wt != 0 && wt == current_thread_tag();
+}
+
+int host_set_relative_mouse_impl(void* hwnd, int on)
 {
 #ifndef _WIN32
     (void)hwnd;
@@ -1548,17 +1578,25 @@ int host_set_relative_mouse(void* hwnd, int on)
         RECT clip{ tl.x, tl.y, br.x, br.y };
         ClipCursor(&clip);
         SetCursorPos((tl.x + br.x) / 2, (tl.y + br.y) / 2);
-        while (ShowCursor(FALSE) >= 0) {}
+        SetCursor(NULL);
         return 0;
     } else {
         ClipCursor(NULL);
-        while (ShowCursor(TRUE) < 0) {}
         return 0;
     }
 #endif
 }
 
-int host_set_drag_capture(void* hwnd, int on)
+int host_set_relative_mouse(void* hwnd, int on)
+{
+    if (!on_window_thread()) {
+        rsx_d3d12_post_message(kMsgAcvSyncRelativeMouse, 0ull, on ? 1LL : 0LL);
+        return 0;
+    }
+    return host_set_relative_mouse_impl(hwnd, on);
+}
+
+int host_set_drag_capture_impl(void* hwnd, int on)
 {
 #ifndef _WIN32
     (void)hwnd;
@@ -1569,11 +1607,20 @@ int host_set_drag_capture(void* hwnd, int on)
         SetCapture(static_cast<HWND>(hwnd));
         return 0;
     }
-    if (hwnd && GetCapture() == static_cast<HWND>(hwnd)) {
+    if (!hwnd || GetCapture() == static_cast<HWND>(hwnd)) {
         ReleaseCapture();
     }
     return 0;
 #endif
+}
+
+int host_set_drag_capture(void* hwnd, int on)
+{
+    if (!on_window_thread()) {
+        rsx_d3d12_post_message(kMsgAcvSyncDragCapture, 0ull, on ? 1LL : 0LL);
+        return 0;
+    }
+    return host_set_drag_capture_impl(hwnd, on);
 }
 
 bool host_query_window_size(void* hwnd, unsigned* out_w, unsigned* out_h)
@@ -1741,17 +1788,30 @@ bool poll_physical_gamepad_activity(GlyphScheme* out_scheme)
     return active;
 #else
     auto fn = get_xinput_get_state();
-    if (!fn) return false;
-    for (DWORD u = 0; u < 4; u++) {
-        XInputStateRaw xs{};
-        if (fn(u, &xs) != ERROR_SUCCESS) continue;
-        if (xs.Gamepad.wButtons != 0 ||
-            xs.Gamepad.bLeftTrigger > 60 || xs.Gamepad.bRightTrigger > 60 ||
-            xs.Gamepad.sThumbLX > 10000 || xs.Gamepad.sThumbLX < -10000 ||
-            xs.Gamepad.sThumbLY > 10000 || xs.Gamepad.sThumbLY < -10000 ||
-            xs.Gamepad.sThumbRX > 10000 || xs.Gamepad.sThumbRX < -10000 ||
-            xs.Gamepad.sThumbRY > 10000 || xs.Gamepad.sThumbRY < -10000) {
-            if (out_scheme) *out_scheme = GlyphScheme::Xbox360;
+    if (fn) {
+        for (DWORD u = 0; u < 4; u++) {
+            XInputStateRaw xs{};
+            if (fn(u, &xs) != ERROR_SUCCESS) continue;
+            if (xs.Gamepad.wButtons != 0 ||
+                xs.Gamepad.bLeftTrigger > 60 || xs.Gamepad.bRightTrigger > 60 ||
+                xs.Gamepad.sThumbLX > 10000 || xs.Gamepad.sThumbLX < -10000 ||
+                xs.Gamepad.sThumbLY > 10000 || xs.Gamepad.sThumbLY < -10000 ||
+                xs.Gamepad.sThumbRX > 10000 || xs.Gamepad.sThumbRX < -10000 ||
+                xs.Gamepad.sThumbRY > 10000 || xs.Gamepad.sThumbRY < -10000) {
+                if (out_scheme) *out_scheme = GlyphScheme::Xbox360;
+                return true;
+            }
+        }
+    }
+    PadHidSonyState hid[4]{};
+    const int nhid = pad_hid_sony_poll(hid, 4);
+    for (int k = 0; k < nhid; k++) {
+        if (hid[k].buttons != 0 || hid[k].l2 > 60 || hid[k].r2 > 60 ||
+            std::abs(static_cast<int>(hid[k].lx) - 128) > 40 ||
+            std::abs(static_cast<int>(hid[k].ly) - 128) > 40 ||
+            std::abs(static_cast<int>(hid[k].rx) - 128) > 40 ||
+            std::abs(static_cast<int>(hid[k].ry) - 128) > 40) {
+            if (out_scheme) *out_scheme = GlyphScheme::PlayStation;
             return true;
         }
     }
@@ -2233,11 +2293,19 @@ void input_post_overlay_toggle(void* hwnd)
 #endif
 }
 
-int input_apply_custom_cursor(void* /*hwnd*/, unsigned msg, long long lp, long long* result)
+int input_apply_custom_cursor(void* hwnd, unsigned msg, long long lp, long long* result)
 {
+    g_win_thread_id.store(current_thread_tag(), std::memory_order_release);
+    if (msg == kMsgAcvSyncRelativeMouse) {
+        host_set_relative_mouse_impl(hwnd, lp != 0 ? 1 : 0);
+        return 1;
+    }
+    if (msg == kMsgAcvSyncDragCapture) {
+        host_set_drag_capture_impl(hwnd, lp != 0 ? 1 : 0);
+        return 1;
+    }
     if (host_no_user_input()) return 0;
 #ifndef _WIN32
-    (void)msg;
     (void)lp;
     (void)result;
     static SDL_Cursor* s_cursor = nullptr;
@@ -2253,17 +2321,17 @@ int input_apply_custom_cursor(void* /*hwnd*/, unsigned msg, long long lp, long l
             SDL_FreeSurface(surf);
             if (s_cursor) {
                 SDL_SetCursor(s_cursor);
-                std::atexit([]() {
-                    if (s_cursor && (SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) {
-                        SDL_FreeCursor(s_cursor);
-                    }
-                    s_cursor = nullptr;
-                });
             }
+        }
+    } else if (s_cursor && (msg == kMsgSetFocus || msg == kMsgMouseMove) &&
+               !SDL_GetRelativeMouseMode()) {
+        if (SDL_GetCursor() != s_cursor) {
+            SDL_SetCursor(s_cursor);
         }
     }
     return 0;
 #else
+    (void)hwnd;
     static HCURSOR s_hcur = nullptr;
     static bool s_tried = false;
     if (!s_tried) {
@@ -2310,16 +2378,15 @@ int input_apply_custom_cursor(void* /*hwnd*/, unsigned msg, long long lp, long l
         if (hcolor) DeleteObject(hcolor);
         if (s_hcur) {
             SetCursor(s_hcur);
-            std::atexit([]() {
-                if (s_hcur) {
-                    DestroyCursor(s_hcur);
-                    s_hcur = nullptr;
-                }
-            });
         }
     }
-    if (msg == 0x0020u /* WM_SETCURSOR */ && (lp & 0xFFFFLL) == 1 /* HTCLIENT */ && s_hcur) {
-        if (!input_is_mouse_captured()) {
+    if (msg == 0x0020u /* WM_SETCURSOR */ && (lp & 0xFFFFLL) == 1 /* HTCLIENT */) {
+        if (input_is_mouse_captured()) {
+            SetCursor(NULL);
+            if (result) *result = 1;
+            return 1;
+        }
+        if (s_hcur) {
             SetCursor(s_hcur);
             if (result) *result = 1;
             return 1;

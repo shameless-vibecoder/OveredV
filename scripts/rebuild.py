@@ -10,7 +10,7 @@ import sys
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--dry-run', action='store_true')
-parser.add_argument('--jobs', type=int, default=14)
+parser.add_argument('--jobs', type=int, default=max(1, min(8, (os.cpu_count() or 4) // 2)))
 a = parser.parse_args()
 if a.jobs < 1:
     parser.error('--jobs must be positive')

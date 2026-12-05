@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <locale>
 #include <sstream>
 #include <system_error>
 #include <filesystem>
@@ -33,6 +34,43 @@ namespace fs = std::filesystem;
 namespace acv {
 
 namespace {
+
+std::string path_to_u8(const fs::path& p)
+{
+    try {
+        const auto u8 = p.u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    } catch (...) {
+        return {};
+    }
+}
+
+fs::path u8_to_path(const std::string& s)
+{
+    return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+bool is_ascii_alpha(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+bool is_ascii_alnum(unsigned char c)
+{
+    return is_ascii_alpha(c) || (c >= '0' && c <= '9');
+}
+
+#ifdef _WIN32
+std::wstring utf8_to_wide_cfg(const std::string& s)
+{
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+#endif
 
 std::string to_lower_ascii(const std::string& s)
 {
@@ -67,9 +105,9 @@ std::string format_time(std::time_t t)
     if (t <= 0) return "Empty";
     std::tm tm_buf{};
 #ifdef _WIN32
-    localtime_s(&tm_buf, &t);
+    if (localtime_s(&tm_buf, &t) != 0) return "Unknown";
 #else
-    localtime_r(&t, &tm_buf);
+    if (!localtime_r(&t, &tm_buf)) return "Unknown";
 #endif
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d",
@@ -95,10 +133,11 @@ void inspect_profile_dir(SaveProfileInfo& info)
     info.mtime_str = "Empty";
 
     std::error_code ec;
-    if (!fs::exists(info.path, ec) || !fs::is_directory(info.path, ec)) return;
+    const fs::path info_path = u8_to_path(info.path);
+    if (!fs::exists(info_path, ec) || !fs::is_directory(info_path, ec)) return;
 
     fs::recursive_directory_iterator it(
-        info.path, fs::directory_options::skip_permission_denied, ec);
+        info_path, fs::directory_options::skip_permission_denied, ec);
     fs::recursive_directory_iterator end;
     while (!ec && it != end) {
         std::error_code st_ec;
@@ -112,7 +151,7 @@ void inspect_profile_dir(SaveProfileInfo& info)
                 std::time_t mt = file_time_to_time_t(wt);
                 if (mt > info.mtime) info.mtime = mt;
             }
-            std::string fn = to_lower_ascii(it->path().filename().string());
+            std::string fn = to_lower_ascii(path_to_u8(it->path().filename()));
             if (fn == "gprog.dat" || fn == "param.sfo" || fn.find(".dat") != std::string::npos || sz > 0) {
                 info.has_save = true;
             }
@@ -152,7 +191,7 @@ void init_default_servers(LauncherConfig& cfg)
         true
     });
     cfg.servers.push_back({
-        "Custom Server (Experimental — psnr)",
+        "Custom Server (Experimental -- psnr)",
         NetMode::Custom,
         cfg.custom_server_host,
         cfg.custom_server_port,
@@ -177,13 +216,13 @@ bool validate_profile_name(const std::string& name, std::string* err)
         if (err) *err = "Name must be 1-32 characters";
         return false;
     }
-    if (!std::isalnum(static_cast<unsigned char>(name[0]))) {
+    if (!is_ascii_alnum(static_cast<unsigned char>(name[0]))) {
         if (err) *err = "Name must start with a letter or digit";
         return false;
     }
     for (char c : name) {
         unsigned char uc = static_cast<unsigned char>(c);
-        if (!(std::isalnum(uc) || c == '_' || c == '-')) {
+        if (!(is_ascii_alnum(uc) || c == '_' || c == '-')) {
             if (err) *err = "Use only letters, digits, '_' or '-'";
             return false;
         }
@@ -201,13 +240,13 @@ bool validate_online_id(const std::string& id, std::string* err)
         if (err) *err = "Online ID must be 3-16 characters";
         return false;
     }
-    if (!std::isalpha(static_cast<unsigned char>(id[0]))) {
+    if (!is_ascii_alpha(static_cast<unsigned char>(id[0]))) {
         if (err) *err = "Online ID must start with a letter";
         return false;
     }
     for (char c : id) {
         unsigned char uc = static_cast<unsigned char>(c);
-        if (!(std::isalnum(uc) || c == '_' || c == '-')) {
+        if (!(is_ascii_alnum(uc) || c == '_' || c == '-')) {
             if (err) *err = "Online ID allows letters, digits, '_' or '-'";
             return false;
         }
@@ -341,7 +380,7 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     std::string base = (canonical_base && canonical_base[0]) ? canonical_base
                      : (base_savedata_dir && base_savedata_dir[0]) ? base_savedata_dir
                      : "./gamedata/savedata";
-    fs::path save_p(base);
+    fs::path save_p = u8_to_path(base);
     std::error_code ec;
     save_p = save_p.lexically_normal();
     if (save_p.filename().empty() && save_p.has_parent_path()) {
@@ -349,10 +388,10 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     }
     fs::path gd_root = save_p.has_parent_path() ? save_p.parent_path() : fs::path("./gamedata");
 
-    cfg.default_savedata_dir = save_p.string();
-    cfg.gamedata_root = gd_root.string();
-    cfg.profiles_root = (gd_root / "profiles").string();
-    cfg.ini_path = (gd_root / "acv_launcher.ini").string();
+    cfg.default_savedata_dir = path_to_u8(save_p);
+    cfg.gamedata_root = path_to_u8(gd_root);
+    cfg.profiles_root = path_to_u8(gd_root / "profiles");
+    cfg.ini_path = path_to_u8(gd_root / "acv_launcher.ini");
 
     // Seed defaults from current env vars so run.sh defaults are respected on first launch.
     if (const char* e = std::getenv("AUDIO_LAG_BLOCKS"); e && *e) {
@@ -451,20 +490,21 @@ void profiles_refresh(LauncherConfig& cfg)
     cfg.profiles.push_back(std::move(def));
 
     std::error_code ec;
-    if (fs::exists(cfg.profiles_root, ec) && fs::is_directory(cfg.profiles_root, ec)) {
+    const fs::path prof_root = u8_to_path(cfg.profiles_root);
+    if (fs::exists(prof_root, ec) && fs::is_directory(prof_root, ec)) {
         std::vector<SaveProfileInfo> custom;
-        for (const auto& entry : fs::directory_iterator(cfg.profiles_root, ec)) {
+        for (const auto& entry : fs::directory_iterator(prof_root, ec)) {
             if (ec) break;
             std::error_code st_ec;
             auto st = entry.symlink_status(st_ec);
             if (st_ec || !fs::is_directory(st) || fs::is_symlink(st)) continue;
-            std::string name = entry.path().filename().string();
+            std::string name = path_to_u8(entry.path().filename());
             if (!validate_profile_name(name)) continue;
 
             SaveProfileInfo p;
             p.id = name;
             p.display_name = name;
-            p.path = entry.path().string();
+            p.path = path_to_u8(entry.path());
             p.is_default = false;
             inspect_profile_dir(p);
             custom.push_back(std::move(p));
@@ -656,7 +696,7 @@ bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err
 
 bool config_load(LauncherConfig& cfg)
 {
-    std::ifstream in(cfg.ini_path);
+    std::ifstream in(u8_to_path(cfg.ini_path));
     if (!in.is_open()) return false;
 
     std::string line;
@@ -760,12 +800,13 @@ bool config_load(LauncherConfig& cfg)
 bool config_save(const LauncherConfig& cfg, std::string* err)
 {
     std::error_code ec;
-    fs::path p(cfg.ini_path);
+    fs::path p = u8_to_path(cfg.ini_path);
     if (p.has_parent_path()) {
         fs::create_directories(p.parent_path(), ec);
     }
 
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     oss << "# Armored Core V (ps3recomp) launcher configuration\n";
     oss << "[launcher]\n";
     oss << "active_profile=" << cfg.active_profile << "\n";
@@ -849,11 +890,14 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     }
 #else
     const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+    const std::wstring ini_w = utf8_to_wide_cfg(cfg.ini_path);
+    std::wstring tmp_w;
     HANDLE h = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 32; attempt++) {
         uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
         tmp_path = cfg.ini_path + "." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp";
-        h = CreateFileA(tmp_path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
+        tmp_w = utf8_to_wide_cfg(tmp_path);
+        h = CreateFileW(tmp_w.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
                         FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         if (GetLastError() != ERROR_FILE_EXISTS) break;
@@ -867,8 +911,20 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
               written == static_cast<DWORD>(data.size()) &&
               FlushFileBuffers(h);
     CloseHandle(h);
-    if (!ok || !MoveFileExA(tmp_path.c_str(), cfg.ini_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileA(tmp_path.c_str());
+    BOOL moved = FALSE;
+    if (ok) {
+        for (int r = 0; r < 10; ++r) {
+            if (MoveFileExW(tmp_w.c_str(), ini_w.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                moved = TRUE;
+                break;
+            }
+            const DWORD le = GetLastError();
+            if (le != ERROR_ACCESS_DENIED && le != ERROR_SHARING_VIOLATION) break;
+            Sleep(30u * static_cast<DWORD>(r + 1));
+        }
+    }
+    if (!ok || !moved) {
+        DeleteFileW(tmp_w.c_str());
         if (err) *err = ok ? "Failed committing launcher config" : "Failed writing launcher config";
         return false;
     }

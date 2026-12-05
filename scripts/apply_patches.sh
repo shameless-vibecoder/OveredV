@@ -11,12 +11,14 @@ if [[ -n "$(git -C "$checkout" status --porcelain)" ]]; then
     echo "Refusing to change a dirty runtime checkout: $checkout" >&2
     exit 1
 fi
+export LC_ALL=C
 shopt -s nullglob
 patches=("$root"/patches/*.patch)
 if (( ${#patches[@]} == 0 )); then
     echo 'No patches found' >&2
     exit 1
 fi
+git -C "$checkout" config core.autocrlf false
 git -C "$checkout" checkout 9ff4bd239f6c22ec03efc3fc0de52993ded21fbc
 for patch in "${patches[@]}"; do
     echo "Applying ${patch##*/}"

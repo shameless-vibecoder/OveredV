@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Setup Guide & Troubleshooting
+    url: https://github.com/shameless-vibecoder/OveredV/blob/main/docs/setup-guide.md
+    about: End-user setup guide, CLI options, and save editor documentation.

@@ -504,15 +504,33 @@ def extract_ps3_game_from_iso(
             backup = dst_vfs_root / f".PS3_GAME.old.{os.getpid()}"
             if backup.exists():
                 shutil.rmtree(backup)
+            def _safe_replace(a: Path, b: Path) -> None:
+                if os.name != "nt":
+                    os.replace(a, b)
+                    return
+                import time as _t
+                for attempt in range(12):
+                    try:
+                        os.replace(a, b)
+                        return
+                    except PermissionError:
+                        if attempt == 11:
+                            raise
+                        _t.sleep(min(0.5, 0.05 * (attempt + 1)))
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) not in (5, 32) or attempt == 11:
+                            raise
+                        _t.sleep(min(0.5, 0.05 * (attempt + 1)))
+
             if final_dir.is_symlink():
                 final_dir.unlink()
             elif final_dir.exists():
-                os.replace(final_dir, backup)
+                _safe_replace(final_dir, backup)
             try:
-                os.replace(stage_dir, final_dir)
+                _safe_replace(stage_dir, final_dir)
             except Exception:
                 if backup.exists() and not final_dir.exists():
-                    os.replace(backup, final_dir)
+                    _safe_replace(backup, final_dir)
                 raise
             if backup.exists():
                 shutil.rmtree(backup, ignore_errors=True)

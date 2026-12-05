@@ -38,15 +38,19 @@ def decode_stub_entry(img, base, slot):
 
 
 def load_module(name, src, bridge):
-    d = json.load(open(os.path.join(src, f"{name}_exports.json")))
+    with open(os.path.join(src, f"{name}_exports.json"), encoding="utf-8") as fp:
+        d = json.load(fp)
     base, toc = int(str(d["base"]), 16), int(str(d["toc"]), 16)
     exports = sorted((int(str(n), 16), int(str(ea), 16) - base, lib)
                      for lib, fns in d["exports"].items() for n, ea in fns.items())
-    img = open(os.path.join(src, f"{name}_image.bin"), "rb").read()
+    with open(os.path.join(src, f"{name}_image.bin"), "rb") as fp:
+        img = fp.read()
     imports = []
     ij = os.path.join(src, f"{name}_imports.json")
     if os.path.exists(ij):
-        for lib, fns in json.load(open(ij)).items():
+        with open(ij, encoding="utf-8") as fp:
+            imp_data = json.load(fp)
+        for lib, fns in imp_data.items():
             for n, slot in fns.items():
                 e = decode_stub_entry(img, base, int(str(slot), 16))
                 if e is not None:
@@ -136,7 +140,8 @@ def emit(mods, out):
     a(f"    g_extra_symtab_count = {mods[0]['name']}_function_table_count;")
     a("}")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    open(out, "w").write("\n".join(w) + "\n")
+    with open(out, "w", encoding="utf-8") as fp:
+        fp.write("\n".join(w) + "\n")
 
 
 def main(argv=None):

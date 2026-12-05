@@ -1,0 +1,80 @@
+name: Bug Report
+description: Report a crash, setup failure, graphics/audio glitch, or input issue in OveredV
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please note:
+        - OveredV only supports the **US PlayStation 3 release (`BLUS30516`) with Update `01.03`**.
+        - **Never upload** game files, `EBOOT.BIN`/`EBOOT.elf`, `overedv_game.so`/`overedv_game.dll`, firmware `.sprx`/`.prx`, or `.rap` files.
+
+  - type: input
+    id: version
+    attributes:
+      label: OveredV Version
+      description: Release tag or git commit (e.g. `v0.1.8-alpha`)
+      placeholder: "v0.1.8-alpha"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System / Distribution
+      options:
+        - "SteamOS (Steam Deck)"
+        - "Arch / CachyOS / Manjaro / EndeavourOS"
+        - "Fedora / Bazzite / Silverblue"
+        - "Ubuntu / Debian / Pop!_OS / Linux Mint"
+        - "openSUSE"
+        - "NixOS"
+        - "Other Linux"
+        - "Windows 11 (x64)"
+        - "Windows 10 (x64)"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware, GPU Driver & Display Server
+      description: CPU, GPU, driver version, RAM, and display session (X11 / Wayland / Gamescope / Windows D3D12)
+      placeholder: "e.g. Steam Deck OLED (SteamOS 3.6, Gamescope) or RX 7800 XT (Mesa 25.1, Wayland)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Where does the issue happen?
+      options:
+        - "Setup Wizard / Downloading Tools / Decrypting / Compiling"
+        - "Pre-Boot Launcher Menu"
+        - "Boot / Logo / Title Screen"
+        - "Workshop / Assembly / Paint / Emblem / Shop"
+        - "Mission Gameplay / Combat"
+        - "Audio / Music / Cutscenes (FMV)"
+        - "Controls / Mouse / Controller / Glyphs"
+        - "Online (psnr Experimental)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: What happened & steps to reproduce
+      description: Clear description of what went wrong and how to reproduce it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (`overedv.log` or `work/build.log`)
+      description: |
+        Paste or attach the relevant log (drag-and-drop works in GitHub issues):
+        - **Linux:** `~/.local/share/OveredV/overedv.log` or `~/.local/share/OveredV/work/build.log` (or terminal output)
+        - **Windows:** `%LOCALAPPDATA%\OveredV\overedv.log` or `%LOCALAPPDATA%\OveredV\work\build.log`
+      render: text

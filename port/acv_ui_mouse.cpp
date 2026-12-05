@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -36,14 +37,50 @@ namespace acv {
  * Pure geometry & button-pulse logic (unit-tested standalone)
  * =========================================================================*/
 
+namespace {
+/* Locale-independent ASCII decimal parser (immune to LC_NUMERIC comma locales). */
+bool parse_ascii_double(const char* s, double* out, const char** out_end)
+{
+    if (!s) return false;
+    while (*s == ' ' || *s == '\t') ++s;
+    const char* p = s;
+    double val = 0.0;
+    bool have_digits = false;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10.0 + static_cast<double>(*p - '0');
+        have_digits = true;
+        ++p;
+    }
+    if (*p == '.') {
+        ++p;
+        double frac = 0.1;
+        while (*p >= '0' && *p <= '9') {
+            val += static_cast<double>(*p - '0') * frac;
+            frac *= 0.1;
+            have_digits = true;
+            ++p;
+        }
+    }
+    if (!have_digits) return false;
+    if (out) *out = val;
+    if (out_end) *out_end = p;
+    return true;
+}
+} // namespace
+
 float parse_rsx_aspect(const char* spec)
 {
     if (!spec || !spec[0]) return 0.0f;
-    char* end = nullptr;
-    double a = std::strtod(spec, &end);
+    double a = 0.0;
+    const char* end = nullptr;
+    if (!parse_ascii_double(spec, &a, &end)) return 0.0f;
     if (end && (*end == ':' || *end == 'x' || *end == 'X' || *end == '/')) {
-        const double b = std::strtod(end + 1, nullptr);
-        a = (b > 0.0) ? (a / b) : 0.0;
+        double b = 0.0;
+        if (parse_ascii_double(end + 1, &b, nullptr) && b > 0.0) {
+            a = a / b;
+        } else {
+            a = 0.0;
+        }
     }
     return (a >= 0.5 && a <= 8.0) ? static_cast<float>(a) : 0.0f;
 }

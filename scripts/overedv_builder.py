@@ -11,6 +11,7 @@ import argparse
 import concurrent.futures
 import ctypes
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -18,6 +19,7 @@ import platform
 import re
 import shlex
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
@@ -51,9 +53,74 @@ def current_llvm_tool_key() -> str:
     return "llvm-win64" if os.name == "nt" else "llvm-linux-x64"
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+_WIN_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def _retry_replace(src: Path, dst: Path, retries: int = 12, hint: str = "") -> None:
+    """Atomic replace with brief backoff on Windows AV/Defender sharing locks."""
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    last_exc: OSError | None = None
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            last_exc = exc
+        time.sleep(min(0.5, 0.05 * (attempt + 1)))
+    assert last_exc is not None
+    if hint:
+        raise RuntimeError(f"Could not replace {dst}: {last_exc}\n{hint}") from last_exc
+    raise last_exc
+
+
+def _find_ca_bundle() -> str | None:
+    """Locate a valid system CA bundle (critical for python-build-standalone on Linux)."""
+    for env_k in ("SSL_CERT_FILE", "NIX_SSL_CERT_FILE", "CURL_CA_BUNDLE"):
+        v = os.environ.get(env_k, "").strip()
+        if v and Path(v).is_file():
+            return v
+    if os.name != "nt":
+        for p in (
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        ):
+            if Path(p).is_file():
+                return p
+    return None
+
+
+def _ssl_context() -> ssl.SSLContext | None:
+    if os.name == "nt":
+        return None
+    ca = _find_ca_bundle()
+    if ca:
+        return ssl.create_default_context(cafile=ca)
+    return None
+
+
 def clean_host_env(strip_appimage: bool = False) -> dict[str, str]:
     """Return process env with AppImage's LD_LIBRARY_PATH restored to host original."""
     env = os.environ.copy()
+    env["LC_NUMERIC"] = "C"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8:replace"
+    if os.name != "nt" and not env.get("SSL_CERT_FILE"):
+        ca = _find_ca_bundle()
+        if ca:
+            env["SSL_CERT_FILE"] = ca
     if os.name != "nt" and "OVEREDV_HAS_ORIG_LD_LIBRARY_PATH" in env:
         orig = env.get("OVEREDV_ORIG_LD_LIBRARY_PATH", "")
         if env.get("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH") == "1" and orig:
@@ -75,13 +142,40 @@ def clean_host_env(strip_appimage: bool = False) -> dict[str, str]:
     return env
 
 
-def compiler_subprocess_env(clang_bin: str) -> dict[str, str]:
+def compiler_subprocess_env(
+    clang_bin: str,
+    lld_bin: str | None = None,
+    tmp_dir: Path | None = None,
+) -> dict[str, str]:
     env = clean_host_env()
-    if os.name != "nt" and clang_bin:
-        llvm_lib = Path(clang_bin).resolve().parent.parent / "lib"
-        if llvm_lib.is_dir():
+    for poison in ("CL", "_CL_", "LINK", "_LINK_", "INCLUDE", "LIB", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"):
+        env.pop(poison, None)
+    if tmp_dir is not None:
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        env["TMPDIR"] = str(tmp_dir)
+        env["TEMP"] = str(tmp_dir)
+        env["TMP"] = str(tmp_dir)
+    if os.name != "nt":
+        sys_libs = {"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/local/lib64"}
+        extra_libs: list[str] = []
+        for tool in (clang_bin, lld_bin or ""):
+            if not tool:
+                continue
+            try:
+                cand_lib = Path(tool).resolve().parent.parent / "lib"
+            except OSError:
+                continue
+            cand_s = str(cand_lib)
+            if (
+                cand_s not in sys_libs
+                and cand_s not in extra_libs
+                and cand_lib.is_dir()
+                and any(cand_lib.glob("libxml2.so*"))
+            ):
+                extra_libs.append(cand_s)
+        if extra_libs:
             prev = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = f"{llvm_lib}:{prev}".rstrip(":")
+            env["LD_LIBRARY_PATH"] = ":".join(extra_libs + ([prev] if prev else []))
     return env
 
 
@@ -146,7 +240,7 @@ def _find_system_curl() -> str | None:
         if sys_curl.is_file():
             return str(sys_curl)
         return shutil.which("curl.exe") or shutil.which("curl")
-    return shutil.which("curl")
+    return shutil.which("curl") or shutil.which("wget")
 
 
 def _download_with_curl(
@@ -158,27 +252,45 @@ def _download_with_curl(
     progress_scale: float,
     timeout_s: float,
 ) -> tuple[int, str]:
-    """Download via system curl (Windows Schannel / OS CA store fallback when Python OpenSSL
-    hits CERTIFICATE_VERIFY_FAILED on fresh Windows before root CAs are cached)."""
+    """Download via system curl (or wget on Linux) when Python OpenSSL hits
+    CERTIFICATE_VERIFY_FAILED or transient TLS failures."""
     curl_bin = _find_system_curl()
     if not curl_bin:
-        raise OSError("System curl not available for fallback")
+        raise OSError("System curl/wget not available for fallback")
     dl_tmp.unlink(missing_ok=True)
-    cmd = [
-        curl_bin,
-        "-fSL",
-        "--silent",
-        "--show-error",
-        "--connect-timeout", "30",
-        "--max-time", str(max(60, int(timeout_s))),
-        "-A", "OveredV-Setup/0.1",
-        "-o", str(dl_tmp),
-        url,
-    ]
+    is_wget = Path(curl_bin).name.lower().startswith("wget")
+    if is_wget:
+        cmd = [
+            curl_bin,
+            "-q",
+            "--timeout=30",
+            "-U", "OveredV-Setup/0.1",
+            "-O", dl_tmp.name,
+            url,
+        ]
+    else:
+        cmd = [
+            curl_bin,
+            "-fSL",
+            "--silent",
+            "--show-error",
+            "--connect-timeout", "30",
+            "--max-time", str(max(60, int(timeout_s))),
+            "-A", "OveredV-Setup/0.1",
+            "-o", dl_tmp.name,
+            url,
+        ]
     env = clean_host_env(strip_appimage=True)
     t0 = time.monotonic()
     last_emit = 0.0
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(dl_tmp.parent),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=env,
+        creationflags=_WIN_NO_WINDOW,
+    )
     try:
         while proc.poll() is None:
             now = time.monotonic()
@@ -268,7 +380,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                     got = 0
                     t0 = time.monotonic()
                     last_emit = 0.0
-                    with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
+                    with urllib.request.urlopen(req, timeout=60, context=_ssl_context()) as resp, open(dl_tmp, "wb") as out:
                         while True:
                             if time.monotonic() - t0 > 600.0:
                                 raise RuntimeError(f"{label_prefix} download timed out after 600 seconds")
@@ -301,7 +413,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                     raise OSError(f"Incomplete download ({got} / {exp_size} bytes)")
                 last_dl_err = None
                 break
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
                 last_dl_err = exc
                 dl_tmp.unlink(missing_ok=True)
                 if attempt < 3:
@@ -341,8 +453,8 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
         if backup.exists():
             shutil.rmtree(backup)
         if dst_dir.exists():
-            os.replace(dst_dir, backup)
-        os.replace(unpack_tmp, dst_dir)
+            _retry_replace(dst_dir, backup)
+        _retry_replace(unpack_tmp, dst_dir)
         if backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
         em.emit("progress", fraction=1.0, done=exp_size, total=exp_size, label=f"{label_prefix} ready")
@@ -697,13 +809,13 @@ def extract_ps3_pkg_fast(
             if dst_dir.is_symlink():
                 dst_dir.unlink()
             elif dst_dir.exists():
-                os.replace(dst_dir, backup)
+                _retry_replace(dst_dir, backup)
                 moved_old = True
             try:
-                os.replace(stage_real, dst_dir)
+                _retry_replace(stage_real, dst_dir)
             except Exception:
                 if moved_old and backup.exists() and not dst_dir.exists():
-                    os.replace(backup, dst_dir)
+                    _retry_replace(backup, dst_dir)
                 raise
             if moved_old and backup.exists():
                 shutil.rmtree(backup, ignore_errors=True)
@@ -787,7 +899,7 @@ def ensure_update_0103_pkg(
                             got = 0
                             t0 = time.monotonic()
                             last_emit = 0.0
-                            with urllib.request.urlopen(req, timeout=60) as resp, open(dl_tmp, "wb") as out:
+                            with urllib.request.urlopen(req, timeout=60, context=_ssl_context()) as resp, open(dl_tmp, "wb") as out:
                                 while True:
                                     if time.monotonic() - t0 > 300.0:
                                         raise RuntimeError("Update 01.03 PKG download timed out after 300 seconds")
@@ -820,7 +932,7 @@ def ensure_update_0103_pkg(
                         if got < UPDATE_0103_PKG_SIZE and attempt < 3:
                             raise OSError(f"Incomplete PKG download ({got} / {UPDATE_0103_PKG_SIZE} bytes)")
                         break
-                    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
                         dl_tmp.unlink(missing_ok=True)
                         if attempt < 3:
                             if not use_curl_fallback and _find_system_curl():
@@ -843,7 +955,7 @@ def ensure_update_0103_pkg(
                         f"Expected SHA-256: {UPDATE_0103_PKG_SHA256} ({UPDATE_0103_PKG_SIZE} bytes)\n"
                         f"Got SHA-256:      {got_sha256} ({got} bytes)"
                     )
-                os.replace(dl_tmp, cached_pkg)
+                _retry_replace(dl_tmp, cached_pkg)
                 em.emit("log", line=f"Verified Update 01.03 PKG SHA-256 ({got_sha256[:16]}...).")
             finally:
                 dl_tmp.unlink(missing_ok=True)
@@ -1546,7 +1658,10 @@ def available_memory_mb() -> int:
             st = _MemoryStatusEx()
             st.dwLength = ctypes.sizeof(_MemoryStatusEx)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-                return max(512, int(st.ullAvailPhys // (1024 * 1024)))
+                avail = st.ullAvailPhys
+                if st.ullAvailPageFile > 0:
+                    avail = min(avail, st.ullAvailPageFile)
+                return max(512, int(avail // (1024 * 1024)))
         except Exception:
             pass
     meminfo = Path("/proc/meminfo")
@@ -1592,7 +1707,22 @@ def find_rpcs3_dirs(extra_dirs: list[Path]) -> list[Path]:
             base = os.environ.get(envk, "")
             if base:
                 cands.append(Path(base) / "rpcs3")
+        for base in (Path(r"C:\RPCS3"), Path(r"C:\Games\RPCS3"), home / "Desktop", home / "Downloads", home / "Games"):
+            if not base.is_dir():
+                continue
+            if (base / "rpcs3.exe").is_file() or (base / "dev_flash").is_dir():
+                cands.append(base)
+            else:
+                try:
+                    for sub in base.iterdir():
+                        if sub.is_dir() and "rpcs3" in sub.name.lower():
+                            cands.append(sub)
+                except OSError:
+                    pass
     else:
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg_cfg:
+            cands.append(Path(xdg_cfg) / "rpcs3")
         cands.extend([
             home / ".config" / "rpcs3",
             home / ".var" / "app" / "net.rpcs3.RPCS3" / "config" / "rpcs3",
@@ -1600,11 +1730,12 @@ def find_rpcs3_dirs(extra_dirs: list[Path]) -> list[Path]:
         ])
         for pat in (
             "Applications/rpcs3*.AppImage.home/.config/rpcs3",
+            "AppImages/rpcs3*.AppImage.home/.config/rpcs3",
             "Emulation/tools/rpcs3*.AppImage.home/.config/rpcs3",
         ):
             for m in home.glob(pat):
                 cands.append(m)
-        for root_m in (Path("/run/media"),):
+        for root_m in (Path("/run/media"), Path("/media")):
             if root_m.is_dir():
                 for pat in ("*/Emulation/storage/rpcs3", "*/*/Emulation/storage/rpcs3"):
                     try:
@@ -1635,10 +1766,11 @@ def find_rpcs3_binary(rpcs3_dirs: list[Path], explicit: str | None = None) -> st
     # Check beside portable .AppImage.home folders and Steam Deck / EmuDeck Applications dir
     home = Path.home()
     extra_parents: list[Path] = []
+    is_win = _is_windows()
     for rd in rpcs3_dirs:
-        extra_parents.extend([rd.parent, rd.parent.parent, rd.parent.parent.parent])
-    if os.name != "nt":
-        extra_parents.extend([home / "Applications", home / "Emulation" / "tools"])
+        extra_parents.extend([rd, rd.parent, rd.parent.parent, rd.parent.parent.parent])
+    if not is_win:
+        extra_parents.extend([home / "Applications", home / "AppImages", home / "Emulation" / "tools"])
     for parent in extra_parents:
         if not parent.is_dir():
             continue
@@ -1646,18 +1778,22 @@ def find_rpcs3_binary(rpcs3_dirs: list[Path], explicit: str | None = None) -> st
             entries = list(parent.iterdir())
         except OSError:
             continue
+        matched: list[Path] = []
         for name in entries:
             lname = name.name.lower()
             if name.is_file() and (
-                (os.name == "nt" and lname == "rpcs3.exe")
-                or (os.name != "nt" and lname.startswith("rpcs3") and lname.endswith(".appimage"))
+                (is_win and lname == "rpcs3.exe")
+                or (not is_win and lname.startswith("rpcs3") and lname.endswith(".appimage") and os.access(name, os.X_OK))
             ):
-                return str(name)
-    for exe in ("rpcs3.exe",) if os.name == "nt" else ("rpcs3",):
+                matched.append(name)
+        if matched:
+            matched.sort(key=lambda p: p.stat().st_mtime if p.is_file() else 0.0, reverse=True)
+            return str(matched[0])
+    for exe in ("rpcs3.exe",) if is_win else ("rpcs3",):
         hit = shutil.which(exe)
         if hit:
             return hit
-    if os.name != "nt" and shutil.which("flatpak"):
+    if not is_win and shutil.which("flatpak"):
         r = subprocess.run(
             ["flatpak", "info", "net.rpcs3.RPCS3"],
             env=clean_host_env(strip_appimage=True),
@@ -1668,10 +1804,38 @@ def find_rpcs3_binary(rpcs3_dirs: list[Path], explicit: str | None = None) -> st
     return None
 
 
+def _probe_compiler_tool(path: Path, *, is_clang: bool = False) -> bool:
+    if not path.is_file():
+        return False
+    if os.name != "nt" and not os.access(path, os.X_OK):
+        return False
+    try:
+        env = compiler_subprocess_env(str(path), str(path))
+        r = subprocess.run(
+            [str(path), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=10,
+            creationflags=_WIN_NO_WINDOW,
+        )
+        if r.returncode != 0:
+            return False
+        if is_clang and os.name != "nt":
+            # Reject NixOS cc-wrapper / wrappers that inject host glibc headers under -nostdlibinc.
+            if "/nix/store/" in str(path.resolve()) and "wrapper" in str(path.resolve()).lower():
+                return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def find_compiler(data_dir: Path, explicit_clang: str | None = None) -> dict[str, str | None]:
     is_win = os.name == "nt"
     clang_names = ("clang-cl.exe", "clang.exe") if is_win else ("clang",)
-    lld_names = ("lld-link.exe",) if is_win else ("ld.lld", "lld")
+    lld_names = ("lld-link.exe",) if is_win else ("ld.lld",)
     search_dirs: list[Path] = []
     if explicit_clang:
         ep = Path(explicit_clang)
@@ -1686,24 +1850,26 @@ def find_compiler(data_dir: Path, explicit_clang: str | None = None) -> dict[str
             continue
         if not clang_bin:
             for n in clang_names:
-                if (d / n).is_file():
-                    clang_bin = str(d / n)
+                cand = d / n
+                if _probe_compiler_tool(cand, is_clang=True):
+                    clang_bin = str(cand)
                     break
         if not lld_bin:
             for n in lld_names:
-                if (d / n).is_file():
-                    lld_bin = str(d / n)
+                cand = d / n
+                if _probe_compiler_tool(cand):
+                    lld_bin = str(cand)
                     break
     if not clang_bin:
         for n in clang_names:
             hit = shutil.which(n)
-            if hit:
+            if hit and _probe_compiler_tool(Path(hit), is_clang=True):
                 clang_bin = hit
                 break
     if not lld_bin:
         for n in lld_names:
             hit = shutil.which(n)
-            if hit:
+            if hit and _probe_compiler_tool(Path(hit)):
                 lld_bin = hit
                 break
     return {"clang": clang_bin, "lld": lld_bin}
@@ -1757,6 +1923,25 @@ def scan_environment(
             env_map.setdefault(k, v)
 
     rpcs3_dirs = find_rpcs3_dirs(search_roots)
+    # Feed user-browsed --rpcs3 / --firmware parents into rpcs3_dirs so portable Windows
+    # RPCS3 folders auto-detect dev_flash/, Update 01.03, saves, and rpcs3.exe right beside them.
+    extra_user_rd: list[Path] = []
+    if rpcs3_bin and not rpcs3_bin.startswith("flatpak:"):
+        rp_p = Path(rpcs3_bin)
+        if rp_p.is_file():
+            extra_user_rd.append(rp_p.parent)
+    if firmware_dir:
+        fw_p = Path(firmware_dir)
+        for anc in (fw_p, fw_p.parent, fw_p.parent.parent):
+            if anc.is_dir():
+                extra_user_rd.append(anc)
+    for anc in extra_user_rd:
+        try:
+            anc_r = anc.resolve()
+        except OSError:
+            continue
+        if all(d.resolve() != anc_r for d in rpcs3_dirs):
+            rpcs3_dirs.insert(0, anc)
     rpcs3_exe = find_rpcs3_binary(rpcs3_dirs, explicit=rpcs3_bin)
 
     # 1. Disc dump (PS3_VFS_ROOT)
@@ -2175,9 +2360,10 @@ def decrypt_with_rpcs3(
     cfg_dir = (unlock_dir / f"rpcs3_cfg_{os.getpid()}").resolve()
     cfg_dir.mkdir(parents=True, exist_ok=True)
 
+    is_win = _is_windows()
     is_flatpak = rpcs3_bin.startswith("flatpak:")
     is_appimage = (not is_flatpak) and rpcs3_bin.lower().endswith(".appimage")
-    if os.name != "nt" and not is_flatpak:
+    if not is_win and not is_flatpak:
         p_bin = Path(rpcs3_bin)
         if p_bin.is_file() and not os.access(p_bin, os.X_OK):
             raise RuntimeError(
@@ -2185,178 +2371,198 @@ def decrypt_with_rpcs3(
                 "Right-click the RPCS3 AppImage -> Properties -> Permissions -> Is Executable (or run chmod +x)."
             )
 
-    copies: list[tuple[Path, Path, Path]] = []
-    for src in files:
-        dst = in_dir / src.name
-        shutil.copy2(src, dst)
-        if src.name.upper() == "EBOOT.BIN":
-            expected_out = in_dir / "EBOOT.elf"
-        elif src.suffix.lower() == ".sprx":
-            expected_out = dst.with_suffix(".prx")
-        else:
-            expected_out = dst.with_suffix(".dec")
-        copies.append((src, dst, expected_out))
-
-    results: dict[Path, Path] = {}
-    last_rc = 0
-    last_out = ""
-    last_cmd_desc = rpcs3_bin
-
-    def _collect_outputs(subset: list[tuple[Path, Path, Path]]) -> list[tuple[Path, Path, Path]]:
-        still_missing: list[tuple[Path, Path, Path]] = []
-        for src, dst, exp in subset:
-            if src in results:
-                continue
-            hit = None
-            if exp.is_file() and is_elf_file(exp):
-                hit = exp
+    try:
+        copies: list[tuple[Path, Path, Path]] = []
+        for src in files:
+            dst = in_dir / src.name
+            shutil.copy2(src, dst)
+            if src.name.upper() == "EBOOT.BIN":
+                expected_out = in_dir / "EBOOT.elf"
+            elif src.suffix.lower() == ".sprx":
+                expected_out = dst.with_suffix(".prx")
             else:
-                for cand in in_dir.iterdir():
-                    if cand.name.lower() == exp.name.lower() and is_elf_file(cand):
-                        hit = cand
-                        break
-            if hit:
-                results[src] = hit
+                expected_out = dst.with_suffix(".dec")
+            copies.append((src, dst, expected_out))
+
+        results: dict[Path, Path] = {}
+        last_rc = 0
+        last_out = ""
+        last_cmd_desc = rpcs3_bin
+
+        def _collect_outputs(subset: list[tuple[Path, Path, Path]]) -> list[tuple[Path, Path, Path]]:
+            still_missing: list[tuple[Path, Path, Path]] = []
+            for src, dst, exp in subset:
+                if src in results:
+                    continue
+                hit = None
+                if exp.is_file() and is_elf_file(exp):
+                    hit = exp
+                else:
+                    for cand in in_dir.iterdir():
+                        if cand.name.lower() == exp.name.lower() and is_elf_file(cand):
+                            hit = cand
+                            break
+                if hit:
+                    final_out = unlock_dir / hit.name
+                    _retry_replace(hit, final_out)
+                    results[src] = final_out
+                else:
+                    still_missing.append((src, dst, exp))
+            return still_missing
+
+        def _invoke(
+            subset: list[tuple[Path, Path, Path]],
+            *,
+            use_offscreen: bool,
+            allow_any_loc: bool = False,
+            extract_and_run: bool = False,
+            tag: str = "",
+        ) -> list[tuple[Path, Path, Path]]:
+            nonlocal last_rc, last_out, last_cmd_desc
+            cmd_args: list[str] = []
+            if allow_any_loc:
+                cmd_args.append("--allow-any-location")
+            if not use_offscreen and not is_win:
+                cmd_args.append("--no-gui")
+            use_rel_decrypt = is_win and not is_flatpak
+            for _src, dst, _exp in subset:
+                cmd_args.extend(["--decrypt", dst.name if use_rel_decrypt else str(dst)])
+
+            env = clean_host_env(strip_appimage=True)
+            env["QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES"] = "1"
+            # On Windows, RPCS3 slices RPCS3_CONFIG_DIR at its last separator; trailing '\' is required.
+            env["RPCS3_CONFIG_DIR"] = str(cfg_dir) + ("\\" if is_win else "")
+            env["XDG_CONFIG_HOME"] = str(cfg_dir)
+            if use_offscreen and not is_win:
+                env["QT_QPA_PLATFORM"] = "offscreen"
             else:
-                still_missing.append((src, dst, exp))
-        return still_missing
+                if env.get("QT_QPA_PLATFORM") == "offscreen":
+                    env.pop("QT_QPA_PLATFORM", None)
+            if extract_and_run and is_appimage:
+                env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
 
-    def _invoke(
-        subset: list[tuple[Path, Path, Path]],
-        *,
-        use_offscreen: bool,
-        allow_any_loc: bool = False,
-        extract_and_run: bool = False,
-        tag: str = "",
-    ) -> list[tuple[Path, Path, Path]]:
-        nonlocal last_rc, last_out, last_cmd_desc
-        cmd_args: list[str] = []
-        if allow_any_loc:
-            cmd_args.append("--allow-any-location")
-        if not use_offscreen:
-            cmd_args.append("--no-gui")
-        for _src, dst, _exp in subset:
-            cmd_args.extend(["--decrypt", str(dst)])
+            if is_flatpak:
+                app_id = rpcs3_bin.split(":", 1)[1]
+                cmd = [
+                    "flatpak", "run",
+                    f"--filesystem={unlock_dir}",
+                    "--env=QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES=1",
+                    f"--env=RPCS3_CONFIG_DIR={cfg_dir}",
+                    f"--env=XDG_CONFIG_HOME={cfg_dir}",
+                ]
+                if use_offscreen:
+                    cmd.append("--env=QT_QPA_PLATFORM=offscreen")
+                cmd.extend([app_id, *cmd_args])
+            else:
+                cmd = [rpcs3_bin, *cmd_args]
 
-        env = clean_host_env(strip_appimage=True)
-        env["QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES"] = "1"
-        env["RPCS3_CONFIG_DIR"] = str(cfg_dir)
-        env["XDG_CONFIG_HOME"] = str(cfg_dir)
-        if use_offscreen:
-            env["QT_QPA_PLATFORM"] = "offscreen"
-        else:
-            if env.get("QT_QPA_PLATFORM") == "offscreen":
-                env.pop("QT_QPA_PLATFORM", None)
-        if extract_and_run and is_appimage:
-            env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+            last_cmd_desc = " ".join(cmd[:6]) + (" ..." if len(cmd) > 6 else "")
+            em.emit("log", line=f"Running RPCS3 decrypt ({tag or 'batch'}) on {len(subset)} file(s)...")
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(in_dir) if use_rel_decrypt else None,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                    creationflags=_WIN_NO_WINDOW,
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError(f"Could not launch RPCS3 ({cmd[0]}): {exc}") from exc
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 740:
+                    raise RuntimeError(
+                        f"RPCS3 ({cmd[0]}) is configured to require Administrator privileges (WinError 740).\n"
+                        "Right-click rpcs3.exe -> Properties -> Compatibility -> uncheck 'Run this program as an administrator', then retry."
+                    ) from exc
+                raise RuntimeError(f"Could not launch RPCS3 ({cmd[0]}): {exc}") from exc
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("RPCS3 decryption timed out after 120 seconds")
 
-        if is_flatpak:
-            app_id = rpcs3_bin.split(":", 1)[1]
-            cmd = [
-                "flatpak", "run",
-                f"--filesystem={unlock_dir}",
-                "--env=QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES=1",
-                f"--env=RPCS3_CONFIG_DIR={cfg_dir}",
-                f"--env=XDG_CONFIG_HOME={cfg_dir}",
-            ]
-            if use_offscreen:
-                cmd.append("--env=QT_QPA_PLATFORM=offscreen")
-            cmd.extend([app_id, *cmd_args])
-        else:
-            cmd = [rpcs3_bin, *cmd_args]
+            last_rc = proc.returncode
+            combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+            if combined:
+                last_out = combined
+            missing_now = _collect_outputs(subset)
+            if missing_now and combined:
+                em.emit("log", line=f"RPCS3 ({tag or 'batch'}) exit={proc.returncode}, tail: {combined[-300:].replace(chr(10), ' | ')}")
+            return missing_now
 
-        last_cmd_desc = " ".join(cmd[:6]) + (" ..." if len(cmd) > 6 else "")
-        em.emit("log", line=f"Running RPCS3 decrypt ({tag or 'batch'}) on {len(subset)} file(s)...")
-        try:
-            proc = subprocess.run(
-                cmd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-        except FileNotFoundError as exc:
-            raise RuntimeError(f"Could not launch RPCS3 ({cmd[0]}): {exc}") from exc
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("RPCS3 decryption timed out after 120 seconds")
+        # Strategy loop: adapt reactively to newly exposed RPCS3/FUSE/Qt/temp-path errors.
+        # Official Windows RPCS3 builds only ship qwindows.dll (no qoffscreen.dll).
+        allow_loc = False
+        extract_run = False
+        use_offscreen = not is_win
+        has_display = is_win or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
-        last_rc = proc.returncode
-        combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-        if combined:
-            last_out = combined
-        missing_now = _collect_outputs(subset)
-        if missing_now and combined:
-            em.emit("log", line=f"RPCS3 ({tag or 'batch'}) exit={proc.returncode}, tail: {combined[-300:].replace(chr(10), ' | ')}")
-        return missing_now
-
-    # Strategy loop: adapt reactively to newly exposed RPCS3/FUSE/Qt/temp-path errors
-    allow_loc = False
-    extract_run = False
-    use_offscreen = True
-    has_display = (os.name == "nt") or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-
-    rem = _invoke(copies, use_offscreen=use_offscreen, tag="headless")
-    for _ in range(4):
-        if not rem:
-            break
-        lo = last_out.lower()
-        changed = False
-        tag = "retry"
-        if not allow_loc and "temporary location" in lo:
-            allow_loc = True
-            changed = True
-            tag = "allow-any-location"
-        elif not extract_run and is_appimage and any(k in lo for k in ("fuse", "libfuse", "appimage", "mount")):
-            extract_run = True
-            changed = True
-            tag = "extract-and-run"
-        elif use_offscreen and (
-            has_display or any(k in lo for k in ("offscreen", "platform plugin", "qpa", "xcb", "wayland"))
-        ):
-            use_offscreen = False
-            changed = True
-            tag = "no-gui-display"
-        if not changed:
-            break
-        rem = _invoke(
-            rem,
-            use_offscreen=use_offscreen,
-            allow_any_loc=allow_loc,
-            extract_and_run=extract_run,
-            tag=tag,
-        )
-
-    # Single-file fallback: older RPCS3 builds only process one --decrypt argument per launch.
-    # Reuse the working strategy (allow_loc / extract_run / use_offscreen) discovered above.
-    if rem and len(copies) > 1:
-        for item in list(rem):
-            still = _invoke(
-                [item],
+        rem = _invoke(copies, use_offscreen=use_offscreen, tag="headless")
+        for _ in range(4):
+            if not rem:
+                break
+            lo = last_out.lower()
+            changed = False
+            tag = "retry"
+            if not allow_loc and "temporary location" in lo:
+                allow_loc = True
+                changed = True
+                tag = "allow-any-location"
+            elif not extract_run and is_appimage and any(k in lo for k in ("fuse", "libfuse", "appimage", "mount")):
+                extract_run = True
+                changed = True
+                tag = "extract-and-run"
+            elif use_offscreen and (
+                has_display or any(k in lo for k in ("offscreen", "platform plugin", "qpa", "xcb", "wayland"))
+            ):
+                use_offscreen = False
+                changed = True
+                tag = "no-gui-display"
+            if not changed:
+                break
+            rem = _invoke(
+                rem,
                 use_offscreen=use_offscreen,
                 allow_any_loc=allow_loc,
                 extract_and_run=extract_run,
-                tag=f"single:{item[0].name}",
+                tag=tag,
             )
-            if still and use_offscreen and has_display:
-                _invoke(
+
+        # Single-file fallback: older RPCS3 builds only process one --decrypt argument per launch.
+        # Reuse the working strategy (allow_loc / extract_run / use_offscreen) discovered above.
+        if rem and len(copies) > 1:
+            for item in list(rem):
+                still = _invoke(
                     [item],
-                    use_offscreen=False,
+                    use_offscreen=use_offscreen,
                     allow_any_loc=allow_loc,
                     extract_and_run=extract_run,
-                    tag=f"single-gui:{item[0].name}",
+                    tag=f"single:{item[0].name}",
                 )
-        rem = _collect_outputs(copies)
+                if still and use_offscreen and has_display:
+                    _invoke(
+                        [item],
+                        use_offscreen=False,
+                        allow_any_loc=allow_loc,
+                        extract_and_run=extract_run,
+                        tag=f"single-gui:{item[0].name}",
+                    )
+            rem = _collect_outputs(copies)
 
-    if rem:
-        missing_names = [src.name for src, _dst, _exp in rem]
-        tail = last_out[-900:].strip()
-        raise RuntimeError(
-            f"RPCS3 did not produce decrypted output for: {', '.join(missing_names)}\n"
-            f"Command: {last_cmd_desc} (exit {last_rc})"
-            + (f"\n{tail}" if tail else "")
-        )
-    return results
+        if rem:
+            missing_names = [src.name for src, _dst, _exp in rem]
+            tail = last_out[-900:].strip()
+            raise RuntimeError(
+                f"RPCS3 did not produce decrypted output for: {', '.join(missing_names)}\n"
+                f"Command: {last_cmd_desc} (exit {last_rc})"
+                + (f"\n{tail}" if tail else "")
+            )
+        return results
+    finally:
+        shutil.rmtree(in_dir, ignore_errors=True)
+        shutil.rmtree(cfg_dir, ignore_errors=True)
 
 
 def _run_logged(
@@ -2375,7 +2581,10 @@ def _run_logged(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
+        creationflags=_WIN_NO_WINDOW,
     )
     tail: list[str] = []
     assert proc.stdout is not None
@@ -2549,8 +2758,18 @@ def compile_freestanding_game_module(
         [*cpp_flags, "-DPS3_GAME_MODULE"],
     ))
 
-    # Sort largest sources first so tail workers finish together
+    # Interleave largest and smallest TUs so all giant TUs don't peak RAM simultaneously at T=0.
     tasks.sort(key=lambda t: t[1].stat().st_size if t[1].is_file() else 0, reverse=True)
+    if len(tasks) > 4:
+        interleaved: list[tuple[str, Path, list[str]]] = []
+        lo, hi = 0, len(tasks) - 1
+        while lo <= hi:
+            interleaved.append(tasks[lo])
+            lo += 1
+            if lo <= hi:
+                interleaved.append(tasks[hi])
+                hi -= 1
+        tasks = interleaved
 
     em.emit(
         "step",
@@ -2570,17 +2789,33 @@ def compile_freestanding_game_module(
     oom_retry_items: list[tuple[str, Path, list[str]]] = []
 
     toolkit_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, clang_bin)
-    comp_env = compiler_subprocess_env(clang_bin)
+    comp_env = compiler_subprocess_env(clang_bin, lld_bin, tmp_dir=work / "tmp")
+    is_clang_cl_name = Path(clang_bin).name.lower().startswith("clang-cl")
     win_cl_prefix = (
-        [clang_bin, "--driver-mode=cl", "/nologo"]
-        if (is_win and Path(clang_bin).name.lower() == "clang.exe")
-        else [clang_bin, "/nologo"]
+        [clang_bin, "--target=x86_64-pc-windows-msvc", "/nologo"]
+        if (is_win and is_clang_cl_name)
+        else [clang_bin, "--driver-mode=cl", "--target=x86_64-pc-windows-msvc", "/nologo"]
     )
 
     class _OomRetrySignal(Exception):
         def __init__(self, rc: int) -> None:
             super().__init__(f"Compiler killed (exit {rc})")
             self.rc = rc
+
+    def _looks_like_oom(rc: int, msg: str) -> bool:
+        lo = msg.lower()
+        if rc in (-9, 137, -1073741801, 0xC0000017, 0xE06D7363, -529697949):
+            return True
+        return any(
+            k in lo
+            for k in (
+                "unable to execute command: killed",
+                "out of memory",
+                "bad_alloc",
+                "allocation failed",
+                "paging file is too small",
+            )
+        )
 
     def compile_one(item: tuple[str, Path, list[str]], allow_oom_defer: bool = True) -> tuple[Path, int]:
         name, src, flags = item
@@ -2600,7 +2835,7 @@ def compile_freestanding_game_module(
         key_h.update("\0".join(norm_flags).encode())
         key_h.update(f"\0{src_size}\0{int(src.stat().st_mtime_ns)}".encode())
         key = key_h.hexdigest()
-        if out_o.is_file() and stamp.is_file() and stamp.read_text().strip() == key:
+        if out_o.is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8", errors="ignore").strip() == key:
             return out_o, src_size
 
         tmp_o = obj_dir / f"{name}.tmp.{os.getpid()}{ext}"
@@ -2608,25 +2843,32 @@ def compile_freestanding_game_module(
             cmd = [*win_cl_prefix, *flags, "/c", str(src), f"/Fo{tmp_o}"]
         else:
             cmd = [clang_bin, *flags, "-c", str(src), "-o", str(tmp_o)]
-        r = subprocess.run(cmd, capture_output=True, text=True, env=comp_env)
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=comp_env,
+            creationflags=_WIN_NO_WINDOW,
+        )
         if r.returncode != 0:
             try:
                 tmp_o.unlink(missing_ok=True)
             except OSError:
                 pass
             msg = (r.stderr or r.stdout or "")[-1500:].strip()
-            # On Linux (e.g. Steam Deck 16 GB unified RAM), OOM killer sends SIGKILL (-9 / 137)
-            if allow_oom_defer and jobs > 1 and not is_win and (r.returncode == -9 or r.returncode == 137):
+            if allow_oom_defer and jobs > 1 and _looks_like_oom(r.returncode, msg):
                 raise _OomRetrySignal(r.returncode)
             cancel_ev.set()
             if not msg and r.returncode < 0:
                 sig_num = -r.returncode
-                hint = " (likely out of memory — close other apps and retry)" if sig_num == 9 else ""
+                hint = " (likely out of memory -- close other apps and retry)" if sig_num == 9 else ""
                 msg = f"Killed by signal {sig_num}{hint}"
             elif not msg and r.returncode == 137:
-                msg = "Killed by SIGKILL / exit 137 (likely out of memory — close other apps and retry)"
+                msg = "Killed by SIGKILL / exit 137 (likely out of memory -- close other apps and retry)"
             raise RuntimeError(f"Failed compiling {src.name} (exit {r.returncode}):\n{msg}")
-        os.replace(tmp_o, out_o)
+        _retry_replace(tmp_o, out_o)
         stamp.write_text(key, encoding="utf-8")
         return out_o, src_size
 
@@ -2695,6 +2937,7 @@ def compile_freestanding_game_module(
     k32_lib: Path | None = None
     implib_tmp: Path | None = None
     try:
+        link_threads = max(1, min(jobs, 4))
         if is_win:
             k32_def = ps3recomp_dir / "runtime" / "ppu" / "game_libc_kernel32.def"
             if not k32_def.is_file():
@@ -2707,15 +2950,18 @@ def compile_freestanding_game_module(
             )
             link_cmd = [
                 lld_bin, "/dll", "/nodefaultlib", "/noentry", "/opt:ref",
+                f"/threads:{link_threads}",
                 f"/implib:{implib_tmp}",
                 f"/out:{tmp_mod}", f"@{rsp}", str(k32_lib),
             ]
+            link_cmd_1t = [a if not a.startswith("/threads:") else "/threads:1" for a in link_cmd]
         else:
             link_cmd = [
                 clang_bin,
                 "-fPIC",
                 "-nostdlib",
                 f"-fuse-ld={lld_bin}",
+                f"-Wl,--threads={link_threads}",
                 "-Wl,-z,defs",
                 "-Wl,-z,now",
                 "-shared",
@@ -2723,8 +2969,22 @@ def compile_freestanding_game_module(
                 "-o", str(tmp_mod),
                 f"@{rsp}",
             ]
-        _run_logged(link_cmd, data_dir, em, label=f"Linking {mod_name} ({len(obj_paths)} objects)...", env=comp_env)
-        os.replace(tmp_mod, out_mod)
+            link_cmd_1t = [a if not a.startswith("-Wl,--threads=") else "-Wl,--threads=1" for a in link_cmd]
+        try:
+            _run_logged(link_cmd, data_dir, em, label=f"Linking {mod_name} ({len(obj_paths)} objects)...", env=comp_env)
+        except RuntimeError as link_err:
+            err_s = str(link_err)
+            if link_threads > 1 and (_looks_like_oom(0, err_s) or "exit -9" in err_s or "exit 137" in err_s):
+                tmp_mod.unlink(missing_ok=True)
+                em.emit("log", line=f"Link hit memory limit ({err_s}); retrying single-threaded...")
+                _run_logged(link_cmd_1t, data_dir, em, label=f"Linking {mod_name} (1 thread)...", env=comp_env)
+            else:
+                raise
+        _retry_replace(
+            tmp_mod,
+            out_mod,
+            hint="Close OveredV if it is currently running and retry." if is_win else "",
+        )
     finally:
         rsp.unlink(missing_ok=True)
         tmp_mod.unlink(missing_ok=True)
@@ -2837,49 +3097,56 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         to_decrypt.append(Path(info["firmware"]["libspurs_jq_sprx"]))
 
     decrypted_map: dict[Path, Path] = {}
-    if to_decrypt:
-        decrypted_map = decrypt_with_rpcs3(
-            info["rpcs3"]["binary"],
-            to_decrypt,
-            data_dir / "setup" / "unlock",
-            em,
+    unlock_root = data_dir / "setup" / "unlock"
+    try:
+        if to_decrypt:
+            decrypted_map = decrypt_with_rpcs3(
+                info["rpcs3"]["binary"],
+                to_decrypt,
+                unlock_root,
+                em,
+            )
+
+        def stage_file(src: Path, dst: Path) -> None:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if src.resolve() == dst.resolve():
+                return
+            if dst.is_file() and dst.stat().st_size == src.stat().st_size and sha256_file(dst) == sha256_file(src):
+                return
+            shutil.copy2(src, dst)
+
+        eboot_elf_src = (
+            Path(info["eboot"]["elf_path"])
+            if info["eboot"]["elf_path"]
+            else decrypted_map[eboot_bin_resolved]
+        )
+        libsre_src = (
+            Path(info["firmware"]["libsre_prx"])
+            if info["firmware"]["libsre_prx"]
+            else decrypted_map[Path(info["firmware"]["libsre_sprx"])]
+        )
+        libspurs_jq_src = (
+            Path(info["firmware"]["libspurs_jq_prx"])
+            if info["firmware"]["libspurs_jq_prx"]
+            else decrypted_map[Path(info["firmware"]["libspurs_jq_sprx"])]
         )
 
-    def stage_file(src: Path, dst: Path) -> None:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if src.resolve() == dst.resolve():
-            return
-        if dst.is_file() and dst.stat().st_size == src.stat().st_size and sha256_file(dst) == sha256_file(src):
-            return
-        shutil.copy2(src, dst)
-
-    eboot_elf_src = (
-        Path(info["eboot"]["elf_path"])
-        if info["eboot"]["elf_path"]
-        else decrypted_map[eboot_bin_resolved]
-    )
-    libsre_src = (
-        Path(info["firmware"]["libsre_prx"])
-        if info["firmware"]["libsre_prx"]
-        else decrypted_map[Path(info["firmware"]["libsre_sprx"])]
-    )
-    libspurs_jq_src = (
-        Path(info["firmware"]["libspurs_jq_prx"])
-        if info["firmware"]["libspurs_jq_prx"]
-        else decrypted_map[Path(info["firmware"]["libspurs_jq_sprx"])]
-    )
-
-    eboot_elf = work / "game" / "EBOOT.elf"
-    libsre_prx = work / "firmware" / "libsre.prx"
-    libspurs_jq_prx = work / "firmware" / "libspurs_jq.prx"
-    flash_mp3_pic_dst = work / "firmware" / "flashMP3.pic"
-    stage_file(eboot_elf_src, eboot_elf)
-    stage_file(libsre_src, libsre_prx)
-    stage_file(libspurs_jq_src, libspurs_jq_prx)
-    if info["firmware"].get("flash_mp3_pic"):
-        stage_file(Path(info["firmware"]["flash_mp3_pic"]), flash_mp3_pic_dst)
-    else:
-        flash_mp3_pic_dst.unlink(missing_ok=True)
+        eboot_elf = work / "game" / "EBOOT.elf"
+        libsre_prx = work / "firmware" / "libsre.prx"
+        libspurs_jq_prx = work / "firmware" / "libspurs_jq.prx"
+        flash_mp3_pic_dst = work / "firmware" / "flashMP3.pic"
+        stage_file(eboot_elf_src, eboot_elf)
+        stage_file(libsre_src, libsre_prx)
+        stage_file(libspurs_jq_src, libspurs_jq_prx)
+        if info["firmware"].get("flash_mp3_pic"):
+            stage_file(Path(info["firmware"]["flash_mp3_pic"]), flash_mp3_pic_dst)
+        else:
+            flash_mp3_pic_dst.unlink(missing_ok=True)
+    finally:
+        if to_decrypt and unlock_root.is_dir():
+            for pat in (f"in_{os.getpid()}_*", f"rpcs3_cfg_{os.getpid()}"):
+                for p in unlock_root.glob(pat):
+                    shutil.rmtree(p, ignore_errors=True)
 
     # Verify exact SHA-256 of EBOOT.elf and firmware PRXs before lifting or offset extraction
     table = load_spu_table(src_root)
@@ -2931,7 +3198,11 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                 if patch_dst.is_symlink():
                     patch_dst.unlink()
                 if not patch_dst.exists():
-                    os.symlink(patch_src, patch_dst)
+                    try:
+                        os.symlink(patch_src, patch_dst)
+                    except OSError:
+                        # exFAT/FAT32/NTFS mounts disallow symlinks; copy ~13 MB patch cleanly.
+                        shutil.copytree(patch_src, patch_dst, dirs_exist_ok=True)
                 else:
                     # Incomplete pre-existing directory: populate cleanly in place
                     shutil.copytree(patch_src, patch_dst, dirs_exist_ok=True)
@@ -2967,7 +3238,11 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             detail="Analyzing ELF and lifting PowerPC functions to C++...")
     ppu_stamp = work / ".lift_ppu.stamp"
     ppu_key = f"{got_sha}:{lift_ppu_fp}"
-    if not (recomp_dir / "ppu_recomp.h").is_file() or not ppu_stamp.is_file() or ppu_stamp.read_text().strip() != ppu_key:
+    if not (recomp_dir / "ppu_recomp.h").is_file() or not ppu_stamp.is_file() or ppu_stamp.read_text(encoding="utf-8", errors="ignore").strip() != ppu_key:
+        for stale in recomp_dir.glob("*.cpp"):
+            stale.unlink(missing_ok=True)
+        for stale in recomp_dir.glob("*.h"):
+            stale.unlink(missing_ok=True)
         _run_logged(
             [sys.executable, "-B", str(tools / "ppu_loader.py"), str(eboot_elf), "-o", str(loader_dir)],
             data_dir, em, label="Running ppu_loader.py...",

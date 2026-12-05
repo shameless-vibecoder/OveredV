@@ -1,6 +1,6 @@
 # FMOD descriptor, null GET, and unlock fault (2026-11-08)
 
-Static inspection only; no build, execution, or commit. Read docs/16 and docs/07's 00:20 update first. L = [run-20261108-001416.log](../work/runs/run-20261108-001416.log).
+Static inspection only; no build, execution, or commit. Read docs/16 and docs/07's 00:20 update first. L = `work/runs/run-20261108-001416.log`.
 **The evidence does not establish a missing plugin-image import. The substituted 352-byte transfer is consumed as mutable DSP object data.** Exact PPU ownership of its zero source and the faulting mutex EA remain unproved by this log.
 
 ## 1. Three different structures must be distinguished

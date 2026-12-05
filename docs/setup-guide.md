@@ -4,7 +4,7 @@ This repository contains **zero game assets, keys, or Sony firmware bytes**. To 
 
 ## 0. Quickest Path — All-in-One Graphical Setup AppImage (Recommended)
 
-`OveredV-x86_64.AppImage` packages the clean-room `OveredV` split host (`OVEREDV_SPLIT=ON`), the native ACV-themed SDL2 graphical **Setup & Recompiler Wizard** (`overedv-setup`), bundled runtime libraries (`vkd3d`, `glslang`, `SPIRV-Tools`, `SDL2`/`SDL3`), and clean-room Python lifters + freestanding headers into a single ~10 MB executable with **zero game bytes inside**:
+`OveredV-x86_64.AppImage` packages the clean-room `OveredV` split host (`OVEREDV_SPLIT=ON`), the native ACV-themed SDL2 graphical **Setup & Recompiler Wizard** (`overedv-setup`), bundled runtime libraries (`vkd3d 2.1`, `glslang`, `SPIRV-Tools`, portable `SDL2`, LGPL MPEG-2 `FFmpeg`), and clean-room Python lifters + freestanding headers into a single executable with **zero game bytes inside**:
 
 ```bash
 # Build the clean-room all-in-one AppImage (requires clang, lld, cmake, ninja, SDL2, vkd3d)
@@ -25,15 +25,16 @@ On the player's machine, **no Python or C/C++ compiler install is required** —
 
 ## 1. Manual CLI Build Prerequisites (Developers)
 
-- **Linux (x86-64, Vulkan GPU with `vkd3d-proton` / D3D12 support)** or **Windows (x86-64, native D3D12 with `clang-cl` + Ninja)**
+- **Linux (x86-64, Vulkan GPU with `vkd3d 2.1` D3D12-on-Vulkan support)** or **Windows 10/11 (x86-64, native D3D12 with `clang-cl` + Ninja)**
 - **Host toolchain:** `python3` / `python`, `clang` + `clang++` (Linux) or `clang-cl` (Windows), `cmake`, `ninja`, `git`
 - **Pinned runtime:** `ps3recomp/` checked out at commit `9ff4bd239f6c22ec03efc3fc0de52993ded21fbc` (can be cloned automatically via `python3 scripts/acv_setup.py --clone-ps3recomp`)
 - **User-supplied game & firmware files:**
   1. **Base disc dump (`BLUS30516`):** `PS3_GAME/` (mounted read-only as `PS3_VFS_ROOT`)
   2. **Update `01.03`:** Installed under `gamedata/dev_hdd0/game/BLUS30516/USRDIR/` and decrypted `EBOOT.BIN` -> `work/game/EBOOT.elf`
-  3. **PS3 firmware PRXs (decrypted):**
+  3. **PS3 firmware PRXs (decrypted from official PS3 firmware `4.8x`–`4.92+`):**
      - `work/firmware/libsre.prx` (from `dev_flash/sys/external/libsre.sprx`)
      - `work/firmware/libspurs_jq.prx` (from `dev_flash/sys/external/libspurs_jq.sprx`)
+     - Optional: `dev_flash/sys/external/libmsmp3dec.sprx` (used for lifted FMOD SPU MP3 stream decoding)
   4. **Optional DLC license (`.rap`):** `UP0700-BLUS30516_00-ACVDLC0000010000.rap` (converted locally at launch by `scripts/rap2rifkey.py` into `PS3_RIF_KEY` so the 01.03 update's `.edat` parameter files open)
 
 Expected SHA-256 digests, SPU workload FNV-1a-64 fingerprints, and overlay offsets are listed in [`scripts/spu_table.json`](../scripts/spu_table.json).
@@ -60,7 +61,7 @@ python3 scripts/acv_setup.py --dry-run --apply-patches
 
 ## 3. Patch, Lift, and Build
 
-Run the complete pipeline (applies `patches/0001..0048` to `ps3recomp/`, lifts PPU + SPU + firmware PRXs + JobQueue/FMOD overlays + JobChain workers, configures CMake/Ninja, and compiles `build/OveredV`):
+Run the complete pipeline (applies `patches/0001..0053` to `ps3recomp/`, lifts PPU + SPU + firmware PRXs + JobQueue/FMOD overlays + JobChain workers, configures CMake/Ninja, and compiles `build/OveredV`):
 
 ```bash
 python3 scripts/acv_setup.py --run --apply-patches --jobs 8
@@ -80,7 +81,7 @@ Subsequent incremental builds only re-lift changed stages:
 
 ## 4. Launch & Configuration
 
-Launch with the built-in D3D12 pre-boot menu (`Save Profiles`, `Network & Pilot`, `Display & Audio`, `Controls (KB+M)`, `Aim & Reticle`):
+Launch with the built-in D3D12 pre-boot menu (`Save Profiles`, `Online (Exp.)`, `Display & Audio`, `Controls (KB+M)`, `Aim & Reticle`):
 
 ```bash
 # Linux AppImage (after ./scripts/build_appimage.sh)
@@ -96,12 +97,12 @@ set PS3_VFS_ROOT=C:\path\to\Armored Core V
 run.bat
 ```
 
-- Press **`F1`** in-game to toggle the 2-page ACV-themed live HUD overlay (`[ DISPLAY, FPS & CONTROLS ]` | `[ AIM & RETICLE CALIBRATION ]`, switchable by click or `Tab`). All video/filter/FPS/input knobs apply **live on the next frame with no restart**: Internal Resolution `720p` / `1080p` / `1440p` / `4K`, Anti-Aliasing `OFF` / `FXAA` / `SMAA`, Upscale / Output Filter `Bilinear` / `Sharp (Bicubic)` / `FSR 1.0` / `CAS Sharpen`, Anisotropic Filtering `Auto` / `4x` / `8x` / `16x`, **Frame Rate (Offline SP Test)** `30 FPS (Native)` / `60 FPS (SP Test)` (default OFF; hard-locked OFF whenever Online / Custom `psnr` Server mode is active), Borderless Fullscreen, Audio Lag Blocks, SPU Multi-Core Boost, live FPS readout, and full KB+M / Aim & Reticle calibration controls (click `◄` or `►` to step backward/forward).
+- Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck; **`F1`** fallback) in-game to toggle the 2-page ACV-themed live HUD overlay (`[ DISPLAY, FPS & CONTROLS ]` | `[ AIM & RETICLE CALIBRATION ]`, switchable by click, `Tab`, or controller D-pad/bumpers). All video/filter/FPS/input knobs apply **live on the next frame with no restart**: Internal Resolution `720p` / `1080p` / `1440p` / `4K`, Anti-Aliasing `OFF` / `FXAA` / `SMAA`, Upscale / Output Filter `Bilinear` / `Sharp (Bicubic)` / `FSR 1.0` / `CAS Sharpen`, Anisotropic Filtering `Auto` / `4x` / `8x` / `16x`, **Frame Rate (Offline SP Test)** `30 FPS (Native)` / `60 FPS (SP Test)` (default OFF; hard-locked OFF whenever Online / Custom `psnr` Server mode is active), Borderless Fullscreen, Audio Lag Blocks, SPU Multi-Core Boost, live FPS readout, and full KB+M / Aim & Reticle calibration controls (click `◄` or `►` to step backward/forward).
 - **Keyboard + Mouse Controls, Dedicated `Aim & Reticle` Page, Unified Tier-1.5 Mouse Menus, Continuous Workshop Orbit Drag, Hardware Orange Chevron Cursor, & 4-Family Dynamic Button Glyphs (Controller-Free Play):**
   - Enabled by default (`Controls (KB+M)` & `Aim & Reticle` tabs, persisted in `gamedata/acv_launcher.ini`; an explicit `PAD_KEYS` env var always overrides the built-in preset). Both launcher and in-game menus use a procedural ACV **orange chevron/caret hardware cursor** (Linux SDL2 & Windows Win32).
-  - **Dedicated `Aim & Reticle` Calibration Page (Live Optics Preview):** Available as the 5th pre-boot tab and 2nd `F1` live overlay page with a live FCS crosshair & elasticity-ring preview. Tune **`Mouse Aim Mode`** (**`Chase Reticle`** default coupled to ACV's live `CLockSightManager` targeting reticle + camera yaw/pitch, or **`Direct Stick`** fixed velocity integrator), **`Reticle Color`** (`Cyan` / `Blue` / `Green` / `Orange` / `White`), **`Reticle Opacity`** (`25%..100%`), **`Mouse Sensitivity`** (`50%..300%`), **`Mouse Vertical (Y) Scale`** (`50%..200%`), **`Chase Elasticity`** (`25%..200%`: lower = tighter/snappier pull band, higher = wider/looser elastic band), **`Stick Deadzone Comp.`** (`15%..45%` with convex monotonic soft-axial lift + `140 ms` slow 1-count micro-aim accumulation eliminating fine-aim stalls), **`Aim Response Curve`** (`0.45..1.00`), and **`Invert Mouse Y`**, plus one-click **`Reset Aim & Reticle Defaults`**. In **Scan Mode**, the crosshair + center pip remain visible at rest in both Chase and Direct modes.
+  - **Dedicated `Aim & Reticle` Calibration Page (Live Optics Preview):** Available as the 5th pre-boot tab and 2nd in-game overlay page with a live FCS crosshair & elasticity-ring preview. Tune **`Mouse Aim Mode`** (**`Chase Reticle`** default coupled to ACV's live `CLockSightManager` targeting reticle + camera yaw/pitch, or **`Direct Stick`** fixed velocity integrator), **`Reticle Color`** (`Cyan` / `Blue` / `Green` / `Orange` / `White`), **`Reticle Opacity`** (`25%..100%`), **`Mouse Sensitivity`** (`50%..300%`), **`Mouse Vertical (Y) Scale`** (`50%..200%`), **`Chase Elasticity`** (`25%..200%`: lower = tighter/snappier pull band, higher = wider/looser elastic band), **`Stick Deadzone Comp.`** (`15%..45%` with convex monotonic soft-axial lift + `140 ms` slow 1-count micro-aim accumulation eliminating fine-aim stalls), **`Aim Response Curve`** (`0.45..1.00`), and **`Invert Mouse Y`**, plus one-click **`Reset Aim & Reticle Defaults`**. In **Scan Mode**, the crosshair + center pip remain visible at rest in both Chase and Direct modes.
   - **In-Game Mouse Menus (`mouse_menus=1`) & Continuous Workshop Drag-to-Rotate:** Unified closed-loop `ListNav` navigation drives **all** `CMenuListCtrl` lists/grids (both Lua Assembly/Shop/Paint lists and C++ Workshop Cust./Emblem Settings/AC Data/Mission lists) via ACV's native D-Pad `OnInput` with `disp_cur`-aligned hitboxes, `circular_x`/`circular_y` shortest-path stepping, and sub-dialog focus tracking (`focus_dlg_va`). Fixed/non-scrolling grids (e.g. Emblem Settings, Paint swatches, and non-shifting rows) highlight smoothly on hover; center-anchored scrolling lists (`Workshop Cust.`, `Paint`, `Assembly`, `Shop`) stay steady on hover (preventing runaway auto-scroll), scroll cleanly via **Scroll Wheel**, and **LMB** on any visible row walks ACV's native highlight bar straight to that exact row before confirming `Cross`. Also supports Paint RGB/Material live-drag sliders, Options/Screen Settings `◄ ►` steppers, **RMB** back (`Circle`), and **continuous hold-and-drag 3D AC camera orbit** (hold LMB on empty space or MMB anywhere in Workshop/Assembly/Shop/Paint/View Mode). Mouse capture is strictly gated to active 3D AC piloting (never captures on FromSoft logo, Welcome Tips, loading screens, or garage menus) and automatically hands off when opening/closing the in-game Pause Menu. Set `ACV_UI_MOUSE_DEBUG=1` to draw a debug hitbox outline around the hovered widget/cell.
-  - **Dynamic In-Game Button Glyphs (`button_glyphs=auto|kbm|ps3|xbox360|steamdeck`):** In `Auto` mode, ACV's in-game button prompts hot-swap seamlessly between original procedural **KB+M**, **Xbox 360**, **Steam Deck**, and original **PlayStation** icons depending on whether you touch keyboard/mouse or a connected gamepad (auto-detecting Steam Deck / Xbox / PlayStation controllers by device name); any of the 4 icon families can also be forced live in `F1` or `Controls`.
+  - **Dynamic In-Game Button Glyphs (`button_glyphs=auto|kbm|ps3|xbox360|steamdeck`):** In `Auto` mode, ACV's in-game button prompts hot-swap seamlessly between original procedural **KB+M**, **Xbox 360**, **Steam Deck**, and original **PlayStation** icons depending on whether you touch keyboard/mouse or a connected gamepad (auto-detecting Steam Deck / Xbox / PlayStation controllers by device name); any of the 4 icon families can also be forced live in the In-Game Overlay or `Controls`.
   - Click inside the game window (during 3D AC piloting) or press **`F2`** to capture the mouse for right-stick camera look; press **`Esc`** (or **`F2`** / **`F1`**) to release the cursor.
   - Default Type-A layout: `W/A/S/D` move (`LAlt` walk), Mouse (`I/J/K/L` fallback) camera, `LMB`/`RMB` right/left arm weapons (`R2`/`L2`), `Q`/`E` (`Mouse4`/`Mouse3`/`Mouse5`) shoulders (`L1`/`R1`), `Space`/`Enter` Jump/Confirm (`Cross`), `LShift`/`F` High Boost (`Square`), `C`/`Backspace` Scan/Back (`Circle`), `R`/`1` Bay Switch (`Triangle`), `LCtrl`/`X` Glide Boost (`L3`), `V`/`G` Recon (`R3`), `Tab` Mission Pause Menu (`Select`), `P`/`F4` Freeze Pause / Button Guide (`Start`), Arrow keys (D-pad).
 - Save profiles are isolated under `gamedata/profiles/<name>/` (your `Default` save in `gamedata/savedata/` is never overwritten by custom profiles).

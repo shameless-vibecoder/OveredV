@@ -77,7 +77,7 @@ def load_manifest(table_path: Path = DEFAULT_TABLE) -> dict:
 
 def check_tools() -> list:
     if sys.platform == "win32":
-        required = [("python", [sys.executable]), ("clang-cl", ["clang-cl", "clang"]),
+        required = [("python", [sys.executable]), ("clang-cl", ["clang-cl"]),
                     ("cmake", ["cmake"]), ("ninja", ["ninja"]), ("git", ["git"])]
         results = []
         for label, cands in required:
@@ -308,7 +308,7 @@ def stage_inputs(root: Path, eboot_elf: str, libsre: str, libspurs_jq: str, dry_
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--root", default=str(ROOT), help="acv-ps3-recomp repository root")
+    ap.add_argument("--root", default=str(ROOT), help="OveredV repository root")
     ap.add_argument("--table", default="", help="path to spu_table.json (default <root>/scripts/spu_table.json)")
     ap.add_argument("--check", action="store_true", help="validate toolchain, ps3recomp, and game/firmware inputs")
     ap.add_argument("--verify-spu", action="store_true", help="also verify extracted SPU ELFs, raw jobs, and EBOOT overlays")
@@ -341,7 +341,8 @@ def main(argv=None) -> int:
 
     if args.clone_ps3recomp and not (root / "ps3recomp").is_dir():
         if not args.dry_run:
-            subprocess.run(["git", "clone", args.ps3recomp_url, str(root / "ps3recomp")], check=True)
+            subprocess.run(["git", "clone", "-c", "core.autocrlf=false", args.ps3recomp_url, str(root / "ps3recomp")], check=True)
+            subprocess.run(["git", "-C", str(root / "ps3recomp"), "config", "core.autocrlf", "false"], check=True)
             if expected_commit:
                 subprocess.run(["git", "-C", str(root / "ps3recomp"), "checkout", expected_commit], check=True)
 

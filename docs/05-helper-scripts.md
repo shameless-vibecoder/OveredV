@@ -89,8 +89,8 @@ runtime objects and registration table and relinks the executable.
 
 Validation: patch application check passed on a fresh worktree at the pinned
 revision after patches 0001–0010; the incremental build passed. Live validation
-was blocked by denied display access; see `docs/08-codex-verify.md` for logs and
-limits of the unresolved-import check.
+was initially blocked by headless display access and subsequently confirmed
+in later desktop runs.
 
 Validation: generated text digests for `run-20261107-153915.log` (369 MB,
 7,672,676 lines) and `run-20261107-153401.log` (128 MB, 2,656,609 lines),

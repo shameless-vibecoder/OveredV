@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <clocale>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 
 #ifndef _WIN32
 #  include <unistd.h>
+extern char** environ;
 #else
 #  ifndef NOMINMAX
 #    define NOMINMAX
@@ -254,43 +256,85 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
         for (auto& s : args) argv_ptrs.push_back(s.data());
         argv_ptrs.push_back(nullptr);
 
+        /* Build an explicit envp snapshot instead of mutating environ via setenv/unsetenv
+         * while worker threads may still be reading getenv(). */
+        std::vector<std::string> env_store;
+        auto should_drop = [&](const std::string& kv) -> bool {
+            const size_t eq = kv.find('=');
+            const std::string k = (eq == std::string::npos) ? kv : kv.substr(0, eq);
+            if (k == "ACV_SKIP_MENU" || k == "PAD_FILE" || k == "ACV_AUTOPAD") return true;
+            if (!default_savedata_dir.empty() &&
+                (k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT")) return true;
+            if (clear_launcher_pad_keys && (k == "PAD_KEYS" || k == "ACV_LAUNCHER_PAD_KEYS")) return true;
+            return false;
+        };
+        if (environ) {
+            for (char** ep = environ; *ep; ++ep) {
+                std::string kv(*ep);
+                if (!should_drop(kv)) env_store.push_back(std::move(kv));
+            }
+        }
         if (!default_savedata_dir.empty()) {
-            setenv("PS3_SAVEDATA_ROOT", default_savedata_dir.c_str(), 1);
-            setenv("ACV_DEFAULT_SAVEDATA_ROOT", default_savedata_dir.c_str(), 1);
+            env_store.push_back("PS3_SAVEDATA_ROOT=" + default_savedata_dir);
+            env_store.push_back("ACV_DEFAULT_SAVEDATA_ROOT=" + default_savedata_dir);
         }
-        setenv("ACV_SKIP_MENU", skip_menu ? "1" : "0", 1);
-        unsetenv("PAD_FILE");
-        unsetenv("ACV_AUTOPAD");
-        if (clear_launcher_pad_keys) {
-            unsetenv("PAD_KEYS");
-            unsetenv("ACV_LAUNCHER_PAD_KEYS");
-        }
+        env_store.push_back(std::string("ACV_SKIP_MENU=") + (skip_menu ? "1" : "0"));
+        std::vector<char*> envp_ptrs;
+        envp_ptrs.reserve(env_store.size() + 1);
+        for (auto& s : env_store) envp_ptrs.push_back(s.data());
+        envp_ptrs.push_back(nullptr);
+
         std::fflush(stdout);
         std::fflush(stderr);
-        execv("/proc/self/exe", argv_ptrs.data());
-        execvp(argv_ptrs[0], argv_ptrs.data());
+        execve("/proc/self/exe", argv_ptrs.data(), envp_ptrs.data());
+        std::fprintf(stderr, "[ACV-Menu] restart execve failed; exiting cleanly.\n");
+        std::fflush(stderr);
     }
 #else
+    auto u8_to_w = [](const std::string& s) -> std::wstring {
+        if (s.empty()) return {};
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0) return {};
+        std::wstring out(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+        return out;
+    };
     if (!default_savedata_dir.empty()) {
-        SetEnvironmentVariableA("PS3_SAVEDATA_ROOT", default_savedata_dir.c_str());
-        SetEnvironmentVariableA("ACV_DEFAULT_SAVEDATA_ROOT", default_savedata_dir.c_str());
+        std::wstring wsave = u8_to_w(default_savedata_dir);
+        SetEnvironmentVariableW(L"PS3_SAVEDATA_ROOT", wsave.c_str());
+        SetEnvironmentVariableW(L"ACV_DEFAULT_SAVEDATA_ROOT", wsave.c_str());
     }
-    SetEnvironmentVariableA("ACV_SKIP_MENU", skip_menu ? "1" : "0");
-    SetEnvironmentVariableA("PAD_FILE", NULL);
-    SetEnvironmentVariableA("ACV_AUTOPAD", NULL);
+    SetEnvironmentVariableW(L"ACV_SKIP_MENU", skip_menu ? L"1" : L"0");
+    SetEnvironmentVariableW(L"PAD_FILE", NULL);
+    SetEnvironmentVariableW(L"ACV_AUTOPAD", NULL);
     if (clear_launcher_pad_keys) {
-        SetEnvironmentVariableA("PAD_KEYS", NULL);
-        SetEnvironmentVariableA("ACV_LAUNCHER_PAD_KEYS", NULL);
+        SetEnvironmentVariableW(L"PAD_KEYS", NULL);
+        SetEnvironmentVariableW(L"ACV_LAUNCHER_PAD_KEYS", NULL);
     }
-    std::string cmd = GetCommandLineA();
-    STARTUPINFOA si{};
+    std::wstring exe_path(32768, L'\0');
+    DWORD exe_len = GetModuleFileNameW(NULL, exe_path.data(), static_cast<DWORD>(exe_path.size()));
+    if (exe_len > 0 && exe_len < exe_path.size()) exe_path.resize(exe_len);
+    else exe_path.clear();
+
+    const wchar_t* raw_cmd = GetCommandLineW();
+    std::wstring wcmd = raw_cmd ? raw_cmd : (L"\"" + exe_path + L"\"");
+    std::vector<wchar_t> mutable_cmd(wcmd.begin(), wcmd.end());
+    mutable_cmd.push_back(L'\0');
+
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
-    mutable_cmd.push_back('\0');
-    if (CreateProcessA(NULL, mutable_cmd.data(), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+    const DWORD cflags = (GetConsoleWindow() == NULL) ? CREATE_NO_WINDOW : 0u;
+    std::fflush(stdout);
+    std::fflush(stderr);
+    if (CreateProcessW(exe_path.empty() ? NULL : exe_path.c_str(),
+                       mutable_cmd.data(), NULL, NULL, TRUE, cflags, NULL, NULL, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+    } else {
+        std::fprintf(stderr, "[ACV-Menu] restart CreateProcessW failed (err=%lu)\n",
+                     static_cast<unsigned long>(GetLastError()));
+        std::fflush(stderr);
     }
 #endif
     std::_Exit(0);
@@ -753,12 +797,12 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             apply_live_settings_locked();
             save_config_locked();
             set_status_locked(g_menu.cfg.sp_60fps_test
-                ? "Frame Rate: 60 FPS (SP Test — Offline only, applied live)"
+                ? "Frame Rate: 60 FPS (SP Test -- Offline only, applied live)"
                 : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)");
         }
         break;
     case ACT_TOGGLE_BORDERLESS:
-        g_menu.cfg.borderless = !g_menu.cfg.borderless;
+        g_menu.cfg.borderless = (rsx_d3d12_borderless() == 0);
         apply_live_settings_locked();
         save_config_locked();
         set_status_locked(g_menu.cfg.borderless ? "Borderless Fullscreen: ON" : "Borderless Fullscreen: OFF");
@@ -2179,7 +2223,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.acv_setting_row(rx + 14, 308, rw - 28, 37, "Frame Rate (Offline SP Test)",
                           fps_mode_label(g_menu.cfg), ACT_TOGGLE_SP_60FPS);
         d.acv_setting_row(rx + 14, 349, rw - 28, 37, "Borderless Fullscreen (Alt+Enter)",
-                          g_menu.cfg.borderless ? "ON" : "OFF", ACT_TOGGLE_BORDERLESS);
+                          (rsx_d3d12_borderless() != 0) ? "ON" : "OFF", ACT_TOGGLE_BORDERLESS);
 
         /* Group 2: Audio & Runtime (3 rows) */
         d.acv_bracket_group(rx, 414, rw, 206);
@@ -2277,7 +2321,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     if (g_menu.modal != ModalKind::None) {
         d.suppress_focus = false;
         d.focus_zone = acv::kNavZoneDefault;
-        d.rect(0, 0, 1280, 720, kColBackdrop);
+        acv_ui_rect(d.ui, 0, 0, static_cast<float>(win_w), static_cast<float>(win_h), kColBackdrop);
         d.add_hit(0, 0, 1280, 720, ACT_NONE, 0);
 
         const float mx = 340.0f, my = 208.0f, mw = 600.0f, mh = 286.0f;
@@ -2409,7 +2453,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         d.acv_setting_row(lx + 12, r0 + rs * 4, col_w - 24, 36, "Frame Rate (SP Test)",
                           fps_mode_label(g_menu.cfg), ACT_TOGGLE_SP_60FPS);
         d.acv_setting_row(lx + 12, r0 + rs * 5, col_w - 24, 36, "Borderless Fullscreen",
-                          g_menu.cfg.borderless ? "ON" : "OFF", ACT_TOGGLE_BORDERLESS);
+                          (rsx_d3d12_borderless() != 0) ? "ON" : "OFF", ACT_TOGGLE_BORDERLESS);
         d.acv_setting_row(lx + 12, r0 + rs * 6, col_w - 24, 36, "Audio Buffer Lag",
                           (std::to_string(g_menu.cfg.audio_lag_blocks) + " blocks").c_str(),
                           ACT_CYCLE_AUDIO_LAG, static_cast<float>(g_menu.cfg.audio_lag_blocks) / 4.0f);
@@ -2735,6 +2779,8 @@ void overlay_release(void* /*user*/)
 
 extern "C" void acv_launcher_options_init(void)
 {
+    /* Force C numeric locale so comma-decimal locales never corrupt HLSL shaders or float parsing. */
+    std::setlocale(LC_NUMERIC, "C");
     std::lock_guard<std::mutex> lk(g_menu.mtx);
     if (g_menu.cfg_ready) return;
     acv::config_init(g_menu.cfg, std::getenv("PS3_SAVEDATA_ROOT"));
@@ -2759,12 +2805,35 @@ extern "C" void acv_launcher_prework(void)
 {
     acv_launcher_options_init();
 
-    /* Wait briefly for vblank_ticker to finish rsx_backend_init() (window + D3D12 device). */
-    for (int i = 0; i < 500; i++) {
-        if (rsx_d3d12_device() && rsx_d3d12_queue() && rsx_d3d12_hwnd()) break;
+    /* Wait for vblank_ticker to finish rsx_backend_init() (window + D3D12 device + swapchain).
+     * Requiring back_buffer_count() > 0 prevents entering PrebootMenu on a half-initialized device. */
+    for (int i = 0; i < 600; i++) {
+        if (rsx_d3d12_device() && rsx_d3d12_queue() && rsx_d3d12_hwnd() &&
+            rsx_d3d12_back_buffer_count() > 0) {
+            break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    if (!rsx_d3d12_device() || !rsx_d3d12_queue()) {
+    if (!rsx_d3d12_device() || !rsx_d3d12_queue() || rsx_d3d12_back_buffer_count() == 0) {
+        const char* rsx_be = std::getenv("RSX_BACKEND");
+        const char* rsx_null = std::getenv("RSX_NULL");
+        const bool intentional_non_d3d12 =
+            ps3_no_user_input() ||
+            (rsx_null && rsx_null[0] == '1') ||
+            (rsx_be && rsx_be[0] && std::strcmp(rsx_be, "d3d12") != 0 && std::strcmp(rsx_be, "legacy") != 0);
+        if (!intentional_non_d3d12) {
+            std::fprintf(stderr,
+                "[OveredV] FATAL: Failed to initialize GPU display backend (Vulkan/vkd3d on Linux, D3D12 on Windows).\n"
+                "[OveredV] Check your GPU drivers and overedv.log for details.\n");
+            std::fflush(stderr);
+#ifdef _WIN32
+            MessageBoxW(NULL,
+                L"OveredV failed to initialize DirectX 12 graphics.\n\n"
+                L"Make sure your GPU drivers are up to date and check overedv.log for details.",
+                L"OveredV - Graphics Initialization Failed", MB_OK | MB_ICONERROR);
+#endif
+            std::_Exit(1);
+        }
         /* Headless / non-D3D12 fallback: just apply persisted env and boot. */
         std::lock_guard<std::mutex> lk(g_menu.mtx);
         acv::config_apply_env(g_menu.cfg);

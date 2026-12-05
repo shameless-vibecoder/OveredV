@@ -24,6 +24,7 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #else
 #include <fcntl.h>
 #include <signal.h>
@@ -45,8 +46,14 @@
 #endif
 #if __has_include(<SDL2/SDL.h>)
 #  include <SDL2/SDL.h>
+#  ifdef _WIN32
+#    include <SDL2/SDL_syswm.h>
+#  endif
 #else
 #  include <SDL.h>
+#  ifdef _WIN32
+#    include <SDL_syswm.h>
+#  endif
 #endif
 
 #include "acv_font.h"
@@ -55,6 +62,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -363,6 +371,40 @@ private:
     SDL_Texture* tex_ = nullptr;
 };
 
+void append_utf8_cp(std::string& out, uint32_t cp)
+{
+    if (cp < 0x80u) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+bool parse_hex4(const char* s, uint32_t& out)
+{
+    uint32_t v = 0;
+    for (int k = 0; k < 4; ++k) {
+        char c = s[k];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
+        else return false;
+    }
+    out = v;
+    return true;
+}
+
 /* Minimal strict JSON value extractor for our own overedv_builder.py --json lines */
 std::string json_unescape(const std::string& raw)
 {
@@ -374,13 +416,26 @@ std::string json_unescape(const std::string& raw)
             if (n == 'n') out.push_back('\n');
             else if (n == 'r') out.push_back('\r');
             else if (n == 't') out.push_back('\t');
+            else if (n == 'b') out.push_back('\b');
+            else if (n == 'f') out.push_back('\f');
             else if (n == '"' || n == '\\' || n == '/') out.push_back(n);
             else if (n == 'u' && i + 4 < raw.size()) {
-                unsigned code = 0;
-                if (std::sscanf(raw.c_str() + i + 1, "%4x", &code) == 1 && code < 128) {
-                    out.push_back(static_cast<char>(code));
+                uint32_t code = 0;
+                if (parse_hex4(raw.c_str() + i + 1, code)) {
+                    i += 4;
+                    /* Combine UTF-16 surrogate pair (\uD800..\uDBFF + \uDC00..\uDFFF) */
+                    if (code >= 0xD800u && code <= 0xDBFFu &&
+                        i + 6 < raw.size() && raw[i + 1] == '\\' && raw[i + 2] == 'u') {
+                        uint32_t lo = 0;
+                        if (parse_hex4(raw.c_str() + i + 3, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            code = 0x10000u + (((code - 0xD800u) << 10) | (lo - 0xDC00u));
+                            i += 6;
+                        }
+                    }
+                    append_utf8_cp(out, code);
+                } else {
+                    i += 4;
                 }
-                i += 4;
             } else {
                 out.push_back(n);
             }
@@ -472,9 +527,42 @@ double json_get_number(const std::string& obj, const std::string& key, double de
     size_t p = 0;
     if (!json_find_key_value_span(obj, key, p) || p >= obj.size()) return def;
     if (obj.compare(p, 4, "null") == 0) return def;
-    char* endp = nullptr;
-    double v = std::strtod(obj.c_str() + p, &endp);
-    return (endp && endp != obj.c_str() + p) ? v : def;
+    /* Locale-independent ASCII JSON number parser (immune to comma-decimal LC_NUMERIC). */
+    const char* s = obj.c_str() + p;
+    bool neg = false;
+    if (*s == '-') { neg = true; ++s; }
+    else if (*s == '+') { ++s; }
+    double val = 0.0;
+    bool have_digits = false;
+    while (*s >= '0' && *s <= '9') {
+        val = val * 10.0 + static_cast<double>(*s - '0');
+        have_digits = true;
+        ++s;
+    }
+    if (*s == '.') {
+        ++s;
+        double frac = 0.1;
+        while (*s >= '0' && *s <= '9') {
+            val += static_cast<double>(*s - '0') * frac;
+            frac *= 0.1;
+            have_digits = true;
+            ++s;
+        }
+    }
+    if (!have_digits) return def;
+    if (*s == 'e' || *s == 'E') {
+        ++s;
+        bool eneg = false;
+        if (*s == '-') { eneg = true; ++s; }
+        else if (*s == '+') { ++s; }
+        int exp_v = 0;
+        while (*s >= '0' && *s <= '9') {
+            exp_v = std::min(308, exp_v * 10 + (*s - '0'));
+            ++s;
+        }
+        val *= std::pow(10.0, eneg ? -exp_v : exp_v);
+    }
+    return neg ? -val : val;
 }
 
 #ifdef _WIN32
@@ -569,6 +657,10 @@ struct BootstrapLock {
             h = CreateFileW(lock_path.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
                             0 /* exclusive */, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (h != INVALID_HANDLE_VALUE) return true;
+            const DWORD err = GetLastError();
+            if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) {
+                return false; /* Permanent error (e.g. read-only Program Files); do not stall 60s. */
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         return false;
@@ -618,19 +710,33 @@ static void restore_host_ld_library_path()
 #endif
 
 /* Native OS folder/file dialog (no shell interpolation!) */
-std::string pick_os_path(bool pick_file, const std::string& title,
-                         const std::string& filter_kdialog = "",
-                         const std::string& filter_zenity = "",
-                         const wchar_t* filter_win = nullptr)
+struct OsPickResult {
+    bool        backend_available = true;
+    std::string path;
+};
+
+OsPickResult pick_os_path(SDL_Window* owner_win, bool pick_file, const std::string& title,
+                          const std::string& filter_kdialog = "",
+                          const std::string& filter_zenity = "",
+                          const wchar_t* filter_win = nullptr)
 {
 #ifdef _WIN32
     (void)filter_kdialog;
     (void)filter_zenity;
+    HWND hwnd_owner = nullptr;
+    if (owner_win) {
+        SDL_SysWMinfo wm{};
+        SDL_VERSION(&wm.version);
+        if (SDL_GetWindowWMInfo(owner_win, &wm)) {
+            hwnd_owner = wm.info.win.window;
+        }
+    }
     std::wstring wtitle = utf8_to_wide(title);
     if (pick_file) {
         std::vector<wchar_t> buf(32768, L'\0');
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_owner;
         ofn.lpstrFile = buf.data();
         ofn.nMaxFile = static_cast<DWORD>(buf.size());
         ofn.lpstrTitle = wtitle.c_str();
@@ -639,30 +745,59 @@ std::string pick_os_path(bool pick_file, const std::string& title,
             ofn.nFilterIndex = 1;
         }
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (GetOpenFileNameW(&ofn)) return wide_to_utf8(buf.data());
-        return "";
+        if (GetOpenFileNameW(&ofn)) return {true, wide_to_utf8(buf.data())};
+        return {true, ""};
     } else {
-        HRESULT hr_co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        BROWSEINFOW bi{};
-        bi.lpszTitle = wtitle.c_str();
-        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-        PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+        HRESULT hr_co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         std::string out;
-        if (pidl) {
-            wchar_t buf[32768] = {};
-            if (SHGetPathFromIDListW(pidl, buf) != FALSE) out = wide_to_utf8(buf);
-            CoTaskMemFree(pidl);
+        IFileOpenDialog* dlg = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&dlg))) && dlg) {
+            DWORD opts = 0;
+            if (SUCCEEDED(dlg->GetOptions(&opts))) {
+                dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+            }
+            dlg->SetTitle(wtitle.c_str());
+            if (SUCCEEDED(dlg->Show(hwnd_owner))) {
+                IShellItem* item = nullptr;
+                if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                    PWSTR wpath = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &wpath)) && wpath) {
+                        out = wide_to_utf8(wpath);
+                        CoTaskMemFree(wpath);
+                    }
+                    item->Release();
+                }
+            }
+            dlg->Release();
+        } else {
+            BROWSEINFOW bi{};
+            bi.hwndOwner = hwnd_owner;
+            bi.lpszTitle = wtitle.c_str();
+            bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+            PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+            if (pidl) {
+                wchar_t buf[32768] = {};
+                if (SHGetPathFromIDListW(pidl, buf) != FALSE) out = wide_to_utf8(buf);
+                CoTaskMemFree(pidl);
+            }
         }
         if (SUCCEEDED(hr_co)) CoUninitialize();
-        return out;
+        return {true, out};
     }
 #else
+    (void)owner_win;
     (void)filter_win;
     struct DialogResult {
         bool launched = false;
         std::string path;
     };
     auto run_dialog = [](const std::vector<std::string>& argv) -> DialogResult {
+        std::vector<char*> cargv;
+        cargv.reserve(argv.size() + 1);
+        for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
+        cargv.push_back(nullptr);
+
         int pipefd[2];
         if (pipe(pipefd) != 0) return {false, ""};
         pid_t pid = fork();
@@ -676,10 +811,6 @@ std::string pick_os_path(bool pick_file, const std::string& title,
                 close(devnull);
             }
             close(pipefd[1]);
-            std::vector<char*> cargv;
-            cargv.reserve(argv.size() + 1);
-            for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
-            cargv.push_back(nullptr);
             execvp(cargv[0], cargv.data());
             _exit(127);
         }
@@ -697,31 +828,57 @@ std::string pick_os_path(bool pick_file, const std::string& title,
         close(pipefd[0]);
         int st = 0;
         waitpid(pid, &st, 0);
-        const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
-        /* Exit 127 means execvp could not find the dialog binary; allow fallback.
-         * Any other non-zero exit (e.g. 1 on Cancel) means the dialog ran and the user cancelled. */
-        if (code == 127) return {false, ""};
+        /* Signal crash (e.g. kdialog missing Qt plugin on GNOME) or 126/127 -> allow fallback. */
+        if (WIFSIGNALED(st)) return {false, ""};
+        const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 127;
+        if (code == 126 || code == 127) return {false, ""};
         if (code != 0) return {true, ""};
         while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
         return {true, out};
     };
 
-    if (pick_file) {
-        std::vector<std::string> kd = {"kdialog", "--title", title, "--getopenfilename", "."};
-        if (!filter_kdialog.empty()) kd.push_back(filter_kdialog);
-        auto r = run_dialog(kd);
-        if (r.launched) return r.path;
-        std::vector<std::string> zn = {"zenity", "--file-selection", "--title=" + title};
-        if (!filter_zenity.empty()) {
-            zn.push_back("--file-filter=" + filter_zenity);
-            zn.push_back("--file-filter=All files | *");
-        }
-        return run_dialog(zn).path;
-    } else {
-        auto r = run_dialog({"kdialog", "--title", title, "--getexistingdirectory", "."});
-        if (r.launched) return r.path;
-        return run_dialog({"zenity", "--file-selection", "--directory", "--title=" + title}).path;
+    const char* home_env = std::getenv("HOME");
+    const std::string start_dir = (home_env && *home_env) ? std::string(home_env) : ".";
+    const char* de_env = std::getenv("XDG_CURRENT_DESKTOP");
+    std::string de = de_env ? std::string(de_env) : "";
+    for (char& ch : de) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
     }
+    const bool prefer_kde = (de.find("kde") != std::string::npos || de.find("plasma") != std::string::npos);
+
+    auto try_kdialog = [&]() -> DialogResult {
+        if (pick_file) {
+            std::vector<std::string> kd = {"kdialog", "--title", title, "--getopenfilename", start_dir};
+            if (!filter_kdialog.empty()) kd.push_back(filter_kdialog);
+            return run_dialog(kd);
+        }
+        return run_dialog({"kdialog", "--title", title, "--getexistingdirectory", start_dir});
+    };
+    auto try_zenity_like = [&](const char* bin) -> DialogResult {
+        if (pick_file) {
+            std::vector<std::string> zn = {bin, "--file-selection", "--title=" + title,
+                                           "--filename=" + start_dir + "/"};
+            if (!filter_zenity.empty()) {
+                zn.push_back("--file-filter=" + filter_zenity);
+                zn.push_back("--file-filter=All files | *");
+            }
+            return run_dialog(zn);
+        }
+        return run_dialog({bin, "--file-selection", "--directory", "--title=" + title,
+                           "--filename=" + start_dir + "/"});
+    };
+
+    DialogResult r{};
+    if (prefer_kde) {
+        r = try_kdialog();
+        if (!r.launched) r = try_zenity_like("zenity");
+    } else {
+        r = try_zenity_like("zenity");
+        if (!r.launched) r = try_kdialog();
+    }
+    if (!r.launched) r = try_zenity_like("yad");
+    if (!r.launched) r = try_zenity_like("qarma");
+    return {r.launched, r.path};
 #endif
 }
 
@@ -893,7 +1050,7 @@ struct SetupApp {
     std::vector<std::string> base_builder_argv(const char* mode_flag)
     {
         std::vector<std::string> argv = {
-            python_bin, "-B", builder_script, mode_flag, "--json",
+            python_bin, "-E", "-B", "-X", "utf8", builder_script, mode_flag, "--json",
             "--data-dir", data_dir,
             "--src-root", src_root,
         };
@@ -901,21 +1058,29 @@ struct SetupApp {
             argv.push_back("--ps3recomp");
             argv.push_back(ps3recomp_dir);
         }
-        if (!override_disc.empty()) {
+        std::string ov_disc, ov_eboot, ov_fw, ov_rpcs3;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            ov_disc = override_disc;
+            ov_eboot = override_eboot;
+            ov_fw = override_fw;
+            ov_rpcs3 = override_rpcs3;
+        }
+        if (!ov_disc.empty()) {
             argv.push_back("--vfs-root");
-            argv.push_back(override_disc);
+            argv.push_back(ov_disc);
         }
-        if (!override_eboot.empty()) {
+        if (!ov_eboot.empty()) {
             argv.push_back("--eboot");
-            argv.push_back(override_eboot);
+            argv.push_back(ov_eboot);
         }
-        if (!override_fw.empty()) {
+        if (!ov_fw.empty()) {
             argv.push_back("--firmware");
-            argv.push_back(override_fw);
+            argv.push_back(ov_fw);
         }
-        if (!override_rpcs3.empty()) {
+        if (!ov_rpcs3.empty()) {
             argv.push_back("--rpcs3");
-            argv.push_back(override_rpcs3);
+            argv.push_back(ov_rpcs3);
         }
         if (std::strcmp(mode_flag, "--build") == 0 && import_save) {
             argv.push_back("--import-save");
@@ -1099,6 +1264,11 @@ struct SetupApp {
         CloseHandle(pi.hProcess);
         return static_cast<int>(ec);
 #else
+        std::vector<char*> cargv;
+        cargv.reserve(argv.size() + 1);
+        for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
+        cargv.push_back(nullptr);
+
         int pipefd[2];
         if (pipe(pipefd) != 0) return 1;
         pid_t pid = -1;
@@ -1111,20 +1281,17 @@ struct SetupApp {
             }
             pid = fork();
             if (pid == 0) {
-                setsid();
+                setpgid(0, 0);
                 restore_host_ld_library_path();
                 close(pipefd[0]);
                 dup2(pipefd[1], STDOUT_FILENO);
                 dup2(pipefd[1], STDERR_FILENO);
                 close(pipefd[1]);
-                std::vector<char*> cargv;
-                cargv.reserve(argv.size() + 1);
-                for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
-                cargv.push_back(nullptr);
                 execvp(cargv[0], cargv.data());
                 _exit(127);
             }
             if (pid > 0) {
+                setpgid(pid, pid);
                 child_pgid = pid;
             }
         }
@@ -1240,7 +1407,8 @@ struct SetupApp {
         return true;
     }
 
-    int run_tool_quiet(const std::vector<std::string>& argv, int timeout_ms = 60000)
+    int run_tool_quiet(const std::vector<std::string>& argv, int timeout_ms = 60000,
+                       const std::filesystem::path* work_dir = nullptr)
     {
         if (cancel_requested.load()) return 130;
 #ifdef _WIN32
@@ -1256,6 +1424,7 @@ struct SetupApp {
         PROCESS_INFORMATION pi{};
         std::vector<wchar_t> mcmd(cmdline.begin(), cmdline.end());
         mcmd.push_back(L'\0');
+        std::wstring wcwd = work_dir ? work_dir->wstring() : L"";
         HANDLE job = CreateJobObjectW(nullptr, nullptr);
         if (job) {
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
@@ -1263,7 +1432,8 @@ struct SetupApp {
             SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
         }
         BOOL ok = CreateProcessW(nullptr, mcmd.data(), nullptr, nullptr, FALSE,
-                                 CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+                                 CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
+                                 wcwd.empty() ? nullptr : wcwd.c_str(), &si, &pi);
         if (!ok) {
             if (job) CloseHandle(job);
             return 127;
@@ -1305,10 +1475,19 @@ struct SetupApp {
         if (job) CloseHandle(job);
         return timed_out ? 124 : static_cast<int>(ec);
 #else
+        std::vector<char*> cargv;
+        cargv.reserve(argv.size() + 1);
+        for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
+        cargv.push_back(nullptr);
+        std::string cwd_s = work_dir ? work_dir->string() : "";
+
         pid_t pid = fork();
         if (pid == 0) {
             setpgid(0, 0);
             restore_host_ld_library_path();
+            if (!cwd_s.empty()) {
+                if (chdir(cwd_s.c_str()) != 0) _exit(126);
+            }
             int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) {
                 dup2(dn, STDIN_FILENO);
@@ -1316,10 +1495,6 @@ struct SetupApp {
                 dup2(dn, STDERR_FILENO);
                 close(dn);
             }
-            std::vector<char*> cargv;
-            cargv.reserve(argv.size() + 1);
-            for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
-            cargv.push_back(nullptr);
             execvp(cargv[0], cargv.data());
             _exit(127);
         }
@@ -1364,7 +1539,7 @@ struct SetupApp {
     {
         if (cancel_requested.load()) return false;
         return run_tool_quiet(
-            {bin, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"},
+            {bin, "-E", "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"},
             15000) == 0;
     }
 
@@ -1467,21 +1642,31 @@ struct SetupApp {
         };
 
 #ifdef _WIN32
+        auto win_sys32_tool = [&](const char* exe_name) -> std::string {
+            std::string sr = get_env_str("SystemRoot");
+            if (sr.empty()) sr = "C:\\Windows";
+            fs::path p = fs::path(utf8_to_wide(sr)) / "System32" / exe_name;
+            std::error_code tec;
+            if (fs::is_regular_file(p, tec)) return path_u8(p);
+            return exe_name;
+        };
+        const std::string sys_curl = win_sys32_tool("curl.exe");
+        const std::string sys_tar  = win_sys32_tool("tar.exe");
         const fs::path dl_path = stage_dir / "python.zip";
         int rc = run_tool_quiet(
-            {"curl.exe", "-fSL", "--retry", "3", "--connect-timeout", "30", "--max-time", "240",
-             "-o", path_u8(dl_path), url},
-            260000);
+            {sys_curl, "-fSL", "--retry", "3", "--connect-timeout", "30", "--max-time", "240",
+             "-o", "python.zip", url},
+            260000, &stage_dir);
 #else
         const fs::path dl_path = stage_dir / "python.tar.gz";
         int rc = run_tool_quiet(
             {"curl", "-fSL", "--retry", "3", "--connect-timeout", "30", "--max-time", "240",
-             "-o", path_u8(dl_path), url},
-            260000);
+             "-o", "python.tar.gz", url},
+            260000, &stage_dir);
         if (rc == 127 && !cancel_requested.load()) {
             rc = run_tool_quiet(
-                {"wget", "-q", "--timeout=30", "--tries=3", "-O", path_u8(dl_path), url},
-                260000);
+                {"wget", "-q", "--timeout=30", "--tries=3", "-O", "python.tar.gz", url},
+                260000, &stage_dir);
         }
 #endif
         if (rc != 0 || cancel_requested.load()) {
@@ -1507,7 +1692,7 @@ struct SetupApp {
         const fs::path unpack_tmp = stage_dir / "unpacked";
         fs::create_directories(unpack_tmp, ec);
 #ifdef _WIN32
-        rc = run_tool_quiet({"tar.exe", "-xf", path_u8(dl_path), "-C", path_u8(unpack_tmp)}, 120000);
+        rc = run_tool_quiet({sys_tar, "-xf", "python.zip", "-C", "unpacked"}, 120000, &stage_dir);
         /* Remove embeddable ._pth so standard sys.path works for script subdirectories */
         if (rc == 0) {
             for (const auto& ent : fs::directory_iterator(unpack_tmp, ec)) {
@@ -1517,8 +1702,8 @@ struct SetupApp {
         const fs::path staged_py = unpack_tmp / "python.exe";
 #else
         rc = run_tool_quiet(
-            {"tar", "-xzf", path_u8(dl_path), "-C", path_u8(unpack_tmp), "--strip-components=1"},
-            120000);
+            {"tar", "-xzf", "python.tar.gz", "-C", "unpacked", "--strip-components=1"},
+            120000, &stage_dir);
         const fs::path staged_py = unpack_tmp / "bin" / "python3";
 #endif
         fs::remove(dl_path, ec);
@@ -1528,22 +1713,30 @@ struct SetupApp {
             return false;
         }
 
-        /* Protected swap with rollback so an existing installation is never lost */
+        /* Protected swap with rollback and Windows Defender retry backoff */
+        auto retry_rename = [](const fs::path& a, const fs::path& b, std::error_code& out_ec) {
+            out_ec.clear();
+            for (int r = 0; r < 12; ++r) {
+                fs::rename(a, b, out_ec);
+                if (!out_ec) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50 * (r + 1)));
+            }
+        };
         const fs::path backup_dir = stage_dir / "prev_python";
         bool moved_old = false;
         if (fs::exists(py_dir, ec)) {
-            fs::rename(py_dir, backup_dir, ec);
+            retry_rename(py_dir, backup_dir, ec);
             if (ec) {
                 cleanup_stage();
                 return false;
             }
             moved_old = true;
         }
-        fs::rename(unpack_tmp, py_dir, ec);
+        retry_rename(unpack_tmp, py_dir, ec);
         if (ec) {
             if (moved_old) {
                 std::error_code rbec;
-                fs::rename(backup_dir, py_dir, rbec);
+                retry_rename(backup_dir, py_dir, rbec);
             }
             cleanup_stage();
             return false;
@@ -1684,13 +1877,18 @@ enum ActionId {
 };
 
 void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
-                  int mx, int my, std::vector<HitBox>& hits)
+                  int mx, int my, std::vector<HitBox>& hits, int focused_idx = -1)
 {
     hits.clear();
     auto add_button = [&](int x, int y, int w, int h, const char* label, int act,
                           int style, bool enabled = true) {
-        const bool hov = enabled && (mx >= x && mx < x + w && my >= y && my < y + h);
-        if (enabled && act != ACT_NONE) hits.push_back({x, y, w, h, act});
+        int my_idx = -1;
+        if (enabled && act != ACT_NONE) {
+            my_idx = static_cast<int>(hits.size());
+            hits.push_back({x, y, w, h, act});
+        }
+        const bool pad_foc = (my_idx >= 0 && my_idx == focused_idx);
+        const bool hov = enabled && (pad_foc || (mx >= x && mx < x + w && my >= y && my < y + h));
         uint32_t bg = kColCard;
         uint32_t bd = kColBorder;
         uint32_t tc = kColText;
@@ -1715,6 +1913,9 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         }
         fill_rect(r, x, y, w, h, bg);
         draw_border(r, x, y, w, h, bd);
+        if (pad_foc) {
+            draw_border(r, x - 2, y - 2, w + 4, h + 4, 0x9CF8FFFFu);
+        }
         const float sc = (style == 1 && h >= 44) ? 1.15f : 0.92f;
         const float tw = font.measure(label, sc);
         const float tx = static_cast<float>(x) + (static_cast<float>(w) - std::min(tw, static_cast<float>(w - 16))) * 0.5f;
@@ -2128,9 +2329,13 @@ bool win_game_ready(const std::filesystem::path& data_dir,
 {
     namespace fs = std::filesystem;
     env_out = parse_acv_env_win(data_dir / "gamedata" / "acv_paths.env");
+    std::error_code ec;
     auto pick = [&](const char* key, const fs::path& fallback) -> std::string {
         auto it = env_out.find(key);
-        if (it != env_out.end() && !it->second.empty()) return it->second;
+        if (it != env_out.end() && !it->second.empty() &&
+            fs::is_regular_file(utf8_to_wide(it->second), ec)) {
+            return it->second;
+        }
         return wide_to_utf8(fallback.wstring());
     };
     std::string mod   = pick("PS3_GAME_MODULE", data_dir / "overedv_game.dll");
@@ -2138,8 +2343,8 @@ bool win_game_ready(const std::filesystem::path& data_dir,
     std::string sre   = pick("PS3_LIBSRE_IMAGE", data_dir / "work" / "libsre" / "libsre_image.bin");
     std::string jq    = pick("PS3_LIBSPURS_JQ_IMAGE", data_dir / "work" / "libspurs_jq" / "libspurs_jq_image.bin");
     std::string vfs   = env_out.count("PS3_VFS_ROOT") ? env_out["PS3_VFS_ROOT"] : "";
-    std::error_code ec;
-    if (vfs.empty() && fs::is_directory(data_dir / "gamedata" / "PS3_GAME", ec)) {
+    if ((vfs.empty() || !fs::is_directory(fs::path(utf8_to_wide(vfs)) / "PS3_GAME", ec)) &&
+        fs::is_directory(data_dir / "gamedata" / "PS3_GAME", ec)) {
         vfs = wide_to_utf8((data_dir / "gamedata").wstring());
     }
     if (!fs::is_regular_file(utf8_to_wide(mod), ec)) return false;
@@ -2220,12 +2425,12 @@ int win_launch_host(const std::filesystem::path& host_exe,
     const fs::path rap = gd / "exdata" / "UP0700-BLUS30516_00-ACVDLC0000010000.rap";
     const fs::path rap_py = src_root / "scripts" / "rap2rifkey.py";
     if (GetEnvironmentVariableW(L"PS3_RIF_KEY", nullptr, 0) == 0 &&
-        fs::is_regular_file(rap) && fs::is_regular_file(rap_py)) {
+        fs::is_regular_file(rap, ec) && fs::is_regular_file(rap_py, ec)) {
         SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
         HANDLE rd = nullptr, wr = nullptr;
         if (CreatePipe(&rd, &wr, &sa, 0)) {
             SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-            std::wstring cmd = quote_win_arg_w(utf8_to_wide(python_bin)) + L" -B " +
+            std::wstring cmd = quote_win_arg_w(utf8_to_wide(python_bin)) + L" -E -B -X utf8 " +
                                quote_win_arg_w(rap_py.wstring()) + L" " +
                                quote_win_arg_w(rap.wstring()) + L" --hex";
             STARTUPINFOW si{};
@@ -2264,9 +2469,9 @@ int win_launch_host(const std::filesystem::path& host_exe,
     HANDLE h_log = INVALID_HANDLE_VALUE;
     DWORD flags = 0;
     BOOL inherit = FALSE;
+    const fs::path log_path = data_dir / "overedv.log";
     if (GetConsoleWindow() == nullptr) {
         SECURITY_ATTRIBUTES sa_log{sizeof(sa_log), nullptr, TRUE};
-        const fs::path log_path = data_dir / "overedv.log";
         h_log = CreateFileW(log_path.wstring().c_str(), GENERIC_WRITE,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa_log,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -2286,12 +2491,40 @@ int win_launch_host(const std::filesystem::path& host_exe,
     BOOL launched = CreateProcessW(host_exe.wstring().c_str(), mcmd.data(), nullptr, nullptr, inherit,
                                    flags, nullptr, wcwd.c_str(), &si, &pi);
     if (h_log != INVALID_HANDLE_VALUE) CloseHandle(h_log);
-    if (!launched) return 1;
+    if (!launched) {
+        const DWORD le = GetLastError();
+        std::wstring msg = L"Failed to launch OveredV-Host.exe (Windows error " + std::to_wstring(le) +
+                           L").\n\nPath: " + host_exe.wstring() +
+                           L"\nMake sure the full zip was extracted and antivirus did not quarantine bin\\OveredV-Host.exe.";
+        MessageBoxW(nullptr, msg.c_str(), L"OveredV - Launch Failed", MB_OK | MB_ICONERROR);
+        return 1;
+    }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD ec_host = 0;
     GetExitCodeProcess(pi.hProcess, &ec_host);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (ec_host != 0 && GetConsoleWindow() == nullptr) {
+        std::string tail;
+        std::ifstream lf(log_path, std::ios::binary);
+        if (lf) {
+            lf.seekg(0, std::ios::end);
+            const std::streamoff sz = lf.tellg();
+            const std::streamoff take = std::min<std::streamoff>(sz, 1200);
+            if (take > 0) {
+                lf.seekg(sz - take, std::ios::beg);
+                tail.resize(static_cast<size_t>(take));
+                lf.read(tail.data(), take);
+            }
+        }
+        std::wstring msg = L"OveredV exited unexpectedly (code " + std::to_wstring(ec_host) +
+                           L").\n\nFull log: " + log_path.wstring() +
+                           L"\nTip: Run OveredV.exe --setup to verify or rebuild game files.";
+        if (!tail.empty()) {
+            msg += L"\n\nLast log output:\n" + utf8_to_wide(tail);
+        }
+        MessageBoxW(nullptr, msg.c_str(), L"OveredV - Runtime Error", MB_OK | MB_ICONERROR);
+    }
     return static_cast<int>(ec_host);
 }
 #endif
@@ -2300,6 +2533,15 @@ int win_launch_host(const std::filesystem::path& host_exe,
 
 int main(int argc, char** argv)
 {
+    std::setlocale(LC_NUMERIC, "C");
+#ifdef _WIN32
+    /* Enable PerMonitorV2 DPI awareness even if launched without embedded manifest. */
+    if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        using SetDpiFn = BOOL(WINAPI*)(HANDLE);
+        auto fn = reinterpret_cast<SetDpiFn>(GetProcAddress(u32, "SetProcessDpiAwarenessContext"));
+        if (fn) fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4))); /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+    }
+#endif
     SetupApp app;
     std::string screenshot_path;
     std::string mock_state;
@@ -2378,10 +2620,17 @@ int main(int argc, char** argv)
 
     SDL_SetMainReady();
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
-        std::fprintf(stderr, "overedv-setup: SDL_Init failed: %s\n", SDL_GetError());
-        return 1;
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+            std::fprintf(stderr, "overedv-setup: SDL_Init failed: %s\n", SDL_GetError());
+#ifdef _WIN32
+            MessageBoxW(nullptr, (L"SDL video initialization failed:\n" + utf8_to_wide(SDL_GetError())).c_str(),
+                        L"OveredV Setup - Startup Error", MB_OK | MB_ICONERROR);
+#endif
+            return 1;
+        }
     }
+    SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
 
     int init_w = kWinW;
     int init_h = kWinH;
@@ -2413,6 +2662,10 @@ int main(int argc, char** argv)
         init_w, init_h, win_flags);
     if (!win) {
         std::fprintf(stderr, "overedv-setup: SDL_CreateWindow failed: %s\n", SDL_GetError());
+#ifdef _WIN32
+        MessageBoxW(nullptr, (L"Could not create setup window:\n" + utf8_to_wide(SDL_GetError())).c_str(),
+                    L"OveredV Setup - Startup Error", MB_OK | MB_ICONERROR);
+#endif
         SDL_Quit();
         return 1;
     }
@@ -2427,6 +2680,10 @@ int main(int argc, char** argv)
     }
     if (!renderer) {
         std::fprintf(stderr, "overedv-setup: SDL_CreateRenderer failed: %s\n", SDL_GetError());
+#ifdef _WIN32
+        MessageBoxW(nullptr, (L"Could not create setup renderer:\n" + utf8_to_wide(SDL_GetError())).c_str(),
+                    L"OveredV Setup - Startup Error", MB_OK | MB_ICONERROR);
+#endif
         SDL_DestroyWindow(win);
         SDL_Quit();
         return 1;
@@ -2501,6 +2758,111 @@ int main(int argc, char** argv)
     bool running = true;
     int mx = -1, my = -1;
     std::vector<HitBox> hits;
+    int focus_idx = 0;
+    bool focus_active = false;
+    std::vector<SDL_GameController*> open_gcs;
+    if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER) {
+        for (int i = 0; i < SDL_NumJoysticks(); ++i) {
+            if (SDL_IsGameController(i)) {
+                if (SDL_GameController* gc = SDL_GameControllerOpen(i)) {
+                    open_gcs.push_back(gc);
+                }
+            }
+        }
+        if (!open_gcs.empty()) focus_active = true;
+    }
+
+    auto dispatch_action = [&](int act) {
+        auto apply_pick = [&](const OsPickResult& pr, std::string& target) {
+            if (!pr.backend_available) {
+                std::lock_guard<std::mutex> lk(app.mtx);
+                app.bootstrap_status =
+                    "No file picker (zenity/kdialog) installed - drag & drop your game folder/ISO onto this window.";
+            } else if (!pr.path.empty()) {
+                target = pr.path;
+                app.start_scan();
+            }
+        };
+        if (act == ACT_BROWSE_DISC) {
+            apply_pick(pick_os_path(win, false, "Select Armored Core V Folder (contains PS3_GAME/)"),
+                       app.override_disc);
+        } else if (act == ACT_BROWSE_DISC_ISO) {
+            apply_pick(pick_os_path(
+                win, true,
+                "Select Decrypted Armored Core V ISO (.iso / .dec.iso)",
+                "PS3 Disc Images (*.iso *.ISO);;All Files (*)",
+                "PS3 Disc Images (*.iso) | *.iso *.ISO",
+                L"PS3 Disc Images (*.iso)\0*.iso\0All Files (*.*)\0*.*\0"),
+                app.override_disc);
+        } else if (act == ACT_BROWSE_EBOOT) {
+            apply_pick(pick_os_path(
+                win, true,
+                "Select Update 01.03 .pkg, EBOOT.BIN, or decrypted EBOOT.elf",
+                "PS3 Update / EBOOT (*.pkg *.PKG *.BIN *.bin *.elf *.ELF);;All Files (*)",
+                "PS3 Update / EBOOT (*.pkg, EBOOT) | *.pkg *.PKG *.BIN *.bin *.elf *.ELF",
+                L"PS3 Update / EBOOT (*.pkg;*.BIN;*.elf)\0*.pkg;*.BIN;*.elf\0All Files (*.*)\0*.*\0"),
+                app.override_eboot);
+        } else if (act == ACT_BROWSE_FW) {
+            apply_pick(pick_os_path(win, false, "Select PS3 dev_flash Folder (contains libsre.sprx & libspurs_jq.sprx)"),
+                       app.override_fw);
+        } else if (act == ACT_BROWSE_RPCS3) {
+            apply_pick(pick_os_path(win, true, "Select RPCS3 Emulator (rpcs3.AppImage / rpcs3 / rpcs3.exe)"),
+                       app.override_rpcs3);
+        } else if (act == ACT_TOGGLE_IMPORT_SAVE) {
+            std::lock_guard<std::mutex> lk(app.mtx);
+            app.import_save = !app.import_save;
+        } else if (act == ACT_RESCAN) {
+            app.start_scan();
+        } else if (act == ACT_START_BUILD) {
+            app.start_build();
+        } else if (act == ACT_CANCEL_BUILD) {
+            app.kill_child();
+        } else if (act == ACT_BACK_TO_SETUP) {
+            {
+                std::lock_guard<std::mutex> lk(app.mtx);
+                app.mode = ViewMode::Configure;
+            }
+            app.start_scan();
+        } else if (act == ACT_COPY_ERROR) {
+            std::string clip = app.build_clipboard_error_text();
+            SDL_SetClipboardText(clip.c_str());
+            std::lock_guard<std::mutex> lk(app.mtx);
+            app.copied_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+        } else if (act == ACT_OPEN_LOG) {
+            std::string lp;
+            {
+                std::lock_guard<std::mutex> lk(app.mtx);
+                lp = app.error_log_path;
+            }
+            open_file_in_os(lp);
+        } else if (act == ACT_SCROLL_UP) {
+            std::lock_guard<std::mutex> lk(app.mtx);
+            app.error_scroll = std::clamp(app.error_scroll - 4, 0, app.error_max_scroll);
+        } else if (act == ACT_SCROLL_DOWN) {
+            std::lock_guard<std::mutex> lk(app.mtx);
+            app.error_scroll = std::clamp(app.error_scroll + 4, 0, app.error_max_scroll);
+        } else if (act == ACT_LAUNCH) {
+            exit_code = kExitLaunch;
+            running = false;
+        } else if (act == ACT_QUIT) {
+            app.kill_child();
+            running = false;
+        }
+    };
+
+    auto move_focus = [&](int delta) {
+        if (hits.empty()) { focus_idx = 0; return; }
+        if (!focus_active) {
+            focus_active = true;
+            focus_idx = std::clamp(focus_idx, 0, static_cast<int>(hits.size()) - 1);
+            return;
+        }
+        const int n = static_cast<int>(hits.size());
+        focus_idx = (focus_idx + delta + n) % n;
+    };
+
+    int stick_latch_y = 0;
+    int stick_latch_x = 0;
 
     while (running) {
         SDL_Event ev;
@@ -2508,7 +2870,74 @@ int main(int argc, char** argv)
             if (ev.type == SDL_QUIT) {
                 app.kill_child();
                 running = false;
+            } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
+                if (SDL_IsGameController(ev.cdevice.which)) {
+                    if (SDL_GameController* gc = SDL_GameControllerOpen(ev.cdevice.which)) {
+                        open_gcs.push_back(gc);
+                        focus_active = true;
+                    }
+                }
+            } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+                for (auto it = open_gcs.begin(); it != open_gcs.end(); ) {
+                    SDL_Joystick* js = SDL_GameControllerGetJoystick(*it);
+                    if (!js || SDL_JoystickInstanceID(js) == ev.cdevice.which) {
+                        SDL_GameControllerClose(*it);
+                        it = open_gcs.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            } else if (ev.type == SDL_DROPFILE && ev.drop.file) {
+                std::string dropped(ev.drop.file);
+                SDL_free(ev.drop.file);
+                ViewMode drop_mode;
+                {
+                    std::lock_guard<std::mutex> lk(app.mtx);
+                    drop_mode = app.mode;
+                }
+                if (drop_mode == ViewMode::Configure && !app.worker_running.load()) {
+                    namespace fs = std::filesystem;
+                    std::error_code dec;
+                    const fs::path dp = u8_path(dropped);
+                    std::string low = dropped;
+                    for (char& ch : low) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                    auto ends_with = [&](const char* suf) {
+                        const size_t sl = std::strlen(suf);
+                        return low.size() >= sl && low.compare(low.size() - sl, sl, suf) == 0;
+                    };
+                    bool accepted = false;
+                    if (fs::is_directory(dp, dec)) {
+                        std::lock_guard<std::mutex> lk(app.mtx);
+                        if (fs::is_regular_file(dp / "PS3_GAME" / "PARAM.SFO", dec) ||
+                            fs::is_regular_file(dp / "PARAM.SFO", dec)) {
+                            app.override_disc = dropped;
+                        } else if (fs::is_regular_file(dp / "sys" / "external" / "libsre.sprx", dec) ||
+                                   fs::is_regular_file(dp / "dev_flash" / "sys" / "external" / "libsre.sprx", dec) ||
+                                   fs::is_regular_file(dp / "libsre.sprx", dec)) {
+                            app.override_fw = dropped;
+                        } else {
+                            app.override_disc = dropped;
+                        }
+                        accepted = true;
+                    } else if (fs::is_regular_file(dp, dec)) {
+                        std::lock_guard<std::mutex> lk(app.mtx);
+                        if (ends_with(".iso")) {
+                            app.override_disc = dropped;
+                        } else if (ends_with(".pkg") || ends_with(".bin") || ends_with(".elf")) {
+                            app.override_eboot = dropped;
+                        } else if (low.find("rpcs3") != std::string::npos) {
+                            app.override_rpcs3 = dropped;
+                        } else {
+                            app.override_disc = dropped;
+                        }
+                        accepted = true;
+                    }
+                    if (accepted) app.start_scan();
+                }
             } else if (ev.type == SDL_MOUSEMOTION) {
+                if (std::abs(ev.motion.x - mx) >= 2 || std::abs(ev.motion.y - my) >= 2) {
+                    focus_active = false;
+                }
                 mx = ev.motion.x;
                 my = ev.motion.y;
             } else if (ev.type == SDL_MOUSEWHEEL) {
@@ -2516,17 +2945,31 @@ int main(int argc, char** argv)
                 if (app.mode == ViewMode::Error) {
                     app.error_scroll = std::clamp(app.error_scroll - ev.wheel.y * 3, 0, app.error_max_scroll);
                 }
-            } else if (ev.type == SDL_KEYDOWN &&
-                       (ev.key.keysym.sym == SDLK_UP || ev.key.keysym.sym == SDLK_DOWN ||
-                        ev.key.keysym.sym == SDLK_PAGEUP || ev.key.keysym.sym == SDLK_PAGEDOWN)) {
-                std::lock_guard<std::mutex> lk(app.mtx);
-                if (app.mode == ViewMode::Error) {
-                    int delta = 0;
-                    if (ev.key.keysym.sym == SDLK_UP) delta = -2;
-                    else if (ev.key.keysym.sym == SDLK_DOWN) delta = 2;
-                    else if (ev.key.keysym.sym == SDLK_PAGEUP) delta = -8;
-                    else if (ev.key.keysym.sym == SDLK_PAGEDOWN) delta = 8;
-                    app.error_scroll = std::clamp(app.error_scroll + delta, 0, app.error_max_scroll);
+            } else if (ev.type == SDL_CONTROLLERAXISMOTION) {
+                if (ev.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) {
+                    int dir = (ev.caxis.value < -16000) ? -1 : (ev.caxis.value > 16000 ? 1 : 0);
+                    if (dir != 0 && dir != stick_latch_y) move_focus(dir);
+                    stick_latch_y = dir;
+                } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) {
+                    int dir = (ev.caxis.value < -16000) ? -1 : (ev.caxis.value > 16000 ? 1 : 0);
+                    if (dir != 0 && dir != stick_latch_x) move_focus(dir);
+                    stick_latch_x = dir;
+                }
+            } else if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+                const Uint8 b = ev.cbutton.button;
+                if (b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_LEFT) {
+                    move_focus(-1);
+                } else if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) {
+                    move_focus(+1);
+                } else if (b == SDL_CONTROLLER_BUTTON_A || b == SDL_CONTROLLER_BUTTON_START) {
+                    if (!hits.empty()) {
+                        focus_active = true;
+                        focus_idx = std::clamp(focus_idx, 0, static_cast<int>(hits.size()) - 1);
+                        dispatch_action(hits[static_cast<size_t>(focus_idx)].action);
+                    }
+                } else if (b == SDL_CONTROLLER_BUTTON_B) {
+                    std::lock_guard<std::mutex> lk(app.mtx);
+                    if (app.mode != ViewMode::Building) running = false;
                 }
             } else if (ev.type == SDL_KEYDOWN &&
                        (ev.key.keysym.sym == SDLK_F11 ||
@@ -2539,7 +2982,38 @@ int main(int argc, char** argv)
                 if (app.mode != ViewMode::Building) {
                     running = false;
                 }
+            } else if (ev.type == SDL_KEYDOWN &&
+                       (ev.key.keysym.sym == SDLK_TAB ||
+                        ev.key.keysym.sym == SDLK_UP || ev.key.keysym.sym == SDLK_DOWN ||
+                        ev.key.keysym.sym == SDLK_LEFT || ev.key.keysym.sym == SDLK_RIGHT ||
+                        ev.key.keysym.sym == SDLK_PAGEUP || ev.key.keysym.sym == SDLK_PAGEDOWN ||
+                        ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_SPACE)) {
+                ViewMode cur_mode;
+                {
+                    std::lock_guard<std::mutex> lk(app.mtx);
+                    cur_mode = app.mode;
+                }
+                const SDL_Keycode sym = ev.key.keysym.sym;
+                if (cur_mode == ViewMode::Error &&
+                    (sym == SDLK_UP || sym == SDLK_DOWN || sym == SDLK_PAGEUP || sym == SDLK_PAGEDOWN)) {
+                    std::lock_guard<std::mutex> lk(app.mtx);
+                    int delta = (sym == SDLK_UP) ? -2 : (sym == SDLK_DOWN) ? 2 : (sym == SDLK_PAGEUP) ? -8 : 8;
+                    app.error_scroll = std::clamp(app.error_scroll + delta, 0, app.error_max_scroll);
+                } else if (sym == SDLK_TAB) {
+                    move_focus((ev.key.keysym.mod & KMOD_SHIFT) ? -1 : +1);
+                } else if (sym == SDLK_UP || sym == SDLK_LEFT) {
+                    move_focus(-1);
+                } else if (sym == SDLK_DOWN || sym == SDLK_RIGHT) {
+                    move_focus(+1);
+                } else if (sym == SDLK_RETURN || sym == SDLK_SPACE) {
+                    if (!hits.empty()) {
+                        focus_active = true;
+                        focus_idx = std::clamp(focus_idx, 0, static_cast<int>(hits.size()) - 1);
+                        dispatch_action(hits[static_cast<size_t>(focus_idx)].action);
+                    }
+                }
             } else if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                focus_active = false;
                 mx = ev.button.x;
                 my = ev.button.y;
                 int act = ACT_NONE;
@@ -2549,84 +3023,35 @@ int main(int argc, char** argv)
                         break;
                     }
                 }
-                if (act == ACT_BROWSE_DISC) {
-                    std::string p = pick_os_path(false, "Select Armored Core V Folder (contains PS3_GAME/)");
-                    if (!p.empty()) { app.override_disc = p; app.start_scan(); }
-                } else if (act == ACT_BROWSE_DISC_ISO) {
-                    std::string p = pick_os_path(
-                        true,
-                        "Select Decrypted Armored Core V ISO (.iso / .dec.iso)",
-                        "PS3 Disc Images (*.iso *.ISO);;All Files (*)",
-                        "PS3 Disc Images (*.iso) | *.iso *.ISO",
-                        L"PS3 Disc Images (*.iso)\0*.iso\0All Files (*.*)\0*.*\0");
-                    if (!p.empty()) { app.override_disc = p; app.start_scan(); }
-                } else if (act == ACT_BROWSE_EBOOT) {
-                    std::string p = pick_os_path(
-                        true,
-                        "Select Update 01.03 .pkg, EBOOT.BIN, or decrypted EBOOT.elf",
-                        "PS3 Update / EBOOT (*.pkg *.PKG *.BIN *.bin *.elf *.ELF);;All Files (*)",
-                        "PS3 Update / EBOOT (*.pkg, EBOOT) | *.pkg *.PKG *.BIN *.bin *.elf *.ELF",
-                        L"PS3 Update / EBOOT (*.pkg;*.BIN;*.elf)\0*.pkg;*.BIN;*.elf\0All Files (*.*)\0*.*\0");
-                    if (!p.empty()) { app.override_eboot = p; app.start_scan(); }
-                } else if (act == ACT_BROWSE_FW) {
-                    std::string p = pick_os_path(false, "Select PS3 dev_flash Folder (contains libsre.sprx & libspurs_jq.sprx)");
-                    if (!p.empty()) { app.override_fw = p; app.start_scan(); }
-                } else if (act == ACT_BROWSE_RPCS3) {
-                    std::string p = pick_os_path(true, "Select RPCS3 Emulator (rpcs3.AppImage / rpcs3 / rpcs3.exe)");
-                    if (!p.empty()) { app.override_rpcs3 = p; app.start_scan(); }
-                } else if (act == ACT_TOGGLE_IMPORT_SAVE) {
-                    std::lock_guard<std::mutex> lk(app.mtx);
-                    app.import_save = !app.import_save;
-                } else if (act == ACT_RESCAN) {
-                    app.start_scan();
-                } else if (act == ACT_START_BUILD) {
-                    app.start_build();
-                } else if (act == ACT_CANCEL_BUILD) {
-                    app.kill_child();
-                } else if (act == ACT_BACK_TO_SETUP) {
-                    {
-                        std::lock_guard<std::mutex> lk(app.mtx);
-                        app.mode = ViewMode::Configure;
-                    }
-                    app.start_scan();
-                } else if (act == ACT_COPY_ERROR) {
-                    std::string clip = app.build_clipboard_error_text();
-                    SDL_SetClipboardText(clip.c_str());
-                    std::lock_guard<std::mutex> lk(app.mtx);
-                    app.copied_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
-                } else if (act == ACT_OPEN_LOG) {
-                    std::string lp;
-                    {
-                        std::lock_guard<std::mutex> lk(app.mtx);
-                        lp = app.error_log_path;
-                    }
-                    open_file_in_os(lp);
-                } else if (act == ACT_SCROLL_UP) {
-                    std::lock_guard<std::mutex> lk(app.mtx);
-                    app.error_scroll = std::clamp(app.error_scroll - 4, 0, app.error_max_scroll);
-                } else if (act == ACT_SCROLL_DOWN) {
-                    std::lock_guard<std::mutex> lk(app.mtx);
-                    app.error_scroll = std::clamp(app.error_scroll + 4, 0, app.error_max_scroll);
-                } else if (act == ACT_LAUNCH) {
-                    exit_code = kExitLaunch;
-                    running = false;
-                } else if (act == ACT_QUIT) {
-                    app.kill_child();
-                    running = false;
-                }
+                if (act != ACT_NONE) dispatch_action(act);
             }
         }
 
-        render_frame(renderer, font, app, mx, my, hits);
+        if (!hits.empty() && focus_idx >= static_cast<int>(hits.size())) {
+            focus_idx = static_cast<int>(hits.size()) - 1;
+        }
+        render_frame(renderer, font, app, mx, my, hits, focus_active ? focus_idx : -1);
         SDL_Delay(16);
     }
+
+    for (SDL_GameController* gc : open_gcs) {
+        SDL_GameControllerClose(gc);
+    }
+    open_gcs.clear();
 
     app.shutdown();
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(win);
     SDL_Quit();
 #ifdef _WIN32
-    if (exit_code == kExitLaunch && has_win_host) {
+    if (exit_code == kExitLaunch) {
+        if (!has_win_host) {
+            MessageBoxW(nullptr,
+                (L"Could not find bin\\OveredV-Host.exe beside OveredV.exe.\n\n"
+                 L"Make sure you extracted the entire OveredV-win64.zip folder before launching."),
+                L"OveredV - Missing Host Binary", MB_OK | MB_ICONERROR);
+            return 1;
+        }
         std::map<std::string, std::string> env_map;
         const std::filesystem::path dd(utf8_to_wide(app.data_dir));
         if (win_game_ready(dd, env_map)) {
@@ -2636,6 +3061,11 @@ int main(int argc, char** argv)
             return win_launch_host(win_host_exe, dd, std::filesystem::path(utf8_to_wide(app.src_root)),
                                    py_use, env_map, game_args);
         }
+        MessageBoxW(nullptr,
+            L"Game build files could not be verified after setup.\n\n"
+            L"Run OveredV.exe --setup to inspect or rebuild your local game module.",
+            L"OveredV - Incomplete Setup", MB_OK | MB_ICONERROR);
+        return 1;
     }
 #endif
     return exit_code;

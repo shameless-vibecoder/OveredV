@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.1.0
+    VERSION 0.1.8
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -338,10 +338,15 @@ if(SPU_SOURCES)
     endif()
 endif()
 
-# app.rc carries the icon, the version block and the manifest, and needs a
-# resource compiler. Only include it when both app.rc and overedv.ico exist.
-if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.ico")
-    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
+# app.rc carries the icon and version block; overedv.manifest enables UTF-8 ACP,
+# PerMonitorV2 DPI awareness, and LongPath support on Windows 10/11 unconditionally.
+if(WIN32)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
+        target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.ico")
+        target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
+    endif()
 endif()
 
 # Propagate SDL2 include directories specifically to acv_input.cpp (ps3recomp_runtime
@@ -474,6 +479,9 @@ if(OVEREDV_SPLIT OR NOT WIN32)
     if(SDL2_FOUND)
         if(WIN32)
             add_executable(overedv-setup WIN32 overedv_setup_gui.cpp)
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
+                target_sources(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
+            endif()
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.ico")
                 target_sources(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
             endif()
@@ -489,7 +497,7 @@ if(OVEREDV_SPLIT OR NOT WIN32)
         endif()
         if(WIN32)
             target_compile_definitions(overedv-setup PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-            target_link_libraries(overedv-setup PRIVATE comdlg32 shell32 ole32 user32)
+            target_link_libraries(overedv-setup PRIVATE comdlg32 shell32 ole32 uuid user32)
             if(MSVC)
                 target_link_options(overedv-setup PRIVATE "/ENTRY:mainCRTStartup")
                 if(PS3RECOMP_STATIC_CRT)

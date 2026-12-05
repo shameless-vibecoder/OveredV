@@ -724,11 +724,14 @@ class TestOveredvBuilder(unittest.TestCase):
 
             clean_env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
             with mock.patch.dict(os.environ, clean_env, clear=True), \
+                 mock.patch.object(ob, "_is_windows", return_value=False), \
                  mock.patch.object(ob.subprocess, "run", side_effect=fake_run):
                 em = ob.Emitter(json_mode=False)
                 res = ob.decrypt_with_rpcs3("rpcs3.AppImage", [f1, f2], root / "unlock", em)
                 self.assertIn(f1, res)
                 self.assertIn(f2, res)
+                self.assertTrue(res[f1].is_file())
+                self.assertTrue(res[f2].is_file())
                 self.assertEqual(res[f1].name, "EBOOT.elf")
                 self.assertEqual(res[f2].name, "libsre.prx")
                 self.assertGreaterEqual(len(calls), 5)
@@ -910,6 +913,92 @@ class TestOveredvBuilder(unittest.TestCase):
             hdr.write_text("/* v2 */\n", encoding="utf-8")
             fp3 = ob.compute_toolkit_fingerprint(fake_src, fake_sdk, mode="compile")
             self.assertNotEqual(fp1, fp3)
+
+    def test_os_agnostic_compiler_env_and_windows_rpcs3_hardening(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. compiler_subprocess_env scrubs host compiler pollution, redirects TMP,
+            #    and only prepends non-system <prefix>/lib containing libxml2.so*
+            fake_tool = root / "llvm" / "bin" / "clang"
+            fake_tool.parent.mkdir(parents=True)
+            fake_tool.write_text("", encoding="utf-8")
+            fake_lib = root / "llvm" / "lib"
+            fake_lib.mkdir(parents=True)
+            (fake_lib / "libxml2.so.2").write_bytes(b"")
+            tmp_dir = root / "work" / "tmp"
+
+            polluted = {
+                "CL": "/DFOO",
+                "_CL_": "/DBAR",
+                "LINK": "/OPT:REF",
+                "_LINK_": "/DEBUG",
+                "INCLUDE": "/bad/inc",
+                "LIB": "/bad/lib",
+                "CPATH": "/bad/cpath",
+                "C_INCLUDE_PATH": "/bad/c",
+                "CPLUS_INCLUDE_PATH": "/bad/cxx",
+                "TMPDIR": "/small/tmp",
+            }
+            with mock.patch.dict(os.environ, polluted, clear=False):
+                env = ob.compiler_subprocess_env(str(fake_tool), tmp_dir=tmp_dir)
+                for bad_k in ("CL", "_CL_", "LINK", "_LINK_", "INCLUDE", "LIB",
+                              "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"):
+                    self.assertNotIn(bad_k, env)
+                self.assertEqual(env["LC_NUMERIC"], "C")
+                self.assertEqual(env["TMPDIR"], str(tmp_dir))
+                self.assertEqual(env["TEMP"], str(tmp_dir))
+                self.assertEqual(env["TMP"], str(tmp_dir))
+                if os.name != "nt":
+                    self.assertTrue(env.get("LD_LIBRARY_PATH", "").startswith(str(fake_lib)))
+
+            # System /usr/bin/clang must NOT prepend /usr/lib to LD_LIBRARY_PATH
+            if os.name != "nt":
+                sys_env = ob.compiler_subprocess_env("/usr/bin/clang", tmp_dir=tmp_dir)
+                self.assertFalse(sys_env.get("LD_LIBRARY_PATH", "").startswith("/usr/lib"))
+
+            # 2. find_rpcs3_binary finds portable Windows rpcs3.exe directly inside rd
+            portable_rd = root / "RPCS3_Portable"
+            portable_rd.mkdir()
+            (portable_rd / "rpcs3.exe").write_bytes(b"MZ")
+            with mock.patch.object(ob, "_is_windows", return_value=True), \
+                 mock.patch.object(ob.shutil, "which", return_value=None):
+                found = ob.find_rpcs3_binary([portable_rd])
+                self.assertEqual(found, str(portable_rd / "rpcs3.exe"))
+
+            # 3. Windows decrypt_with_rpcs3 avoids QT_QPA_PLATFORM=offscreen and --no-gui,
+            #    ensures trailing backslash on RPCS3_CONFIG_DIR, uses relative cwd args, and cleans up.
+            f1 = root / "EBOOT.BIN"
+            f1.write_bytes(b"SCE\x00" + b"\x00" * 32)
+            win_calls: list[tuple[list[str], dict[str, str], str | None]] = []
+
+            def fake_win_run(cmd, env=None, cwd=None, **_kw):
+                e = dict(env or {})
+                win_calls.append((list(cmd), e, str(cwd) if cwd else None))
+                # Write decrypted EBOOT.elf beside relative filename inside cwd
+                if cwd:
+                    (Path(cwd) / "EBOOT.elf").write_bytes(b"\x7fELF\x02\x02\x01\x00")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            work_unlock = root / "unlock"
+            with mock.patch.object(ob, "_is_windows", return_value=True), \
+                 mock.patch.object(ob.subprocess, "run", side_effect=fake_win_run):
+                em = ob.Emitter(json_mode=False)
+                res = ob.decrypt_with_rpcs3(str(portable_rd / "rpcs3.exe"), [f1], work_unlock, em)
+                self.assertIn(f1, res)
+                self.assertTrue(res[f1].is_file())
+                self.assertEqual(res[f1].name, "EBOOT.elf")
+                self.assertEqual(len(win_calls), 1)
+                cmd, env_used, cwd_used = win_calls[0]
+                self.assertNotIn("--no-gui", cmd)
+                self.assertNotIn("QT_QPA_PLATFORM", env_used)
+                self.assertTrue(env_used["RPCS3_CONFIG_DIR"].endswith("\\"))
+                self.assertIsNotNone(cwd_used)
+                self.assertIn("EBOOT.BIN", cmd)
+                # Ensure per-PID staging dirs were cleaned up in finally
+                leftovers = [p.name for p in work_unlock.iterdir() if p.name.startswith(("in_", "rpcs3_cfg_"))]
+                self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":
