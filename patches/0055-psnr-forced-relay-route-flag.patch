@@ -1,0 +1,77 @@
+diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
+index ee5a7f8f..909ba7af 100644
+--- a/libs/network/np_psnr.c
++++ b/libs/network/np_psnr.c
+@@ -403,6 +403,12 @@ int np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* f
+     return 1;
+ }
+ 
++static int is_synthetic_relay_ip(const uint8_t ip[4])
++{
++    /* RFC 6598 CGNAT range (100.64.0.0/10) used by -relay-only servers for virtual peer IPs. */
++    return ip[0] == 100 && (ip[1] & 0xC0u) == 0x40u;
++}
++
+ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port)
+ {
+     if (user == s_user_id || !port) return;
+@@ -413,13 +419,18 @@ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port)
+         int known = p->user == user && p->port == port && !memcmp(p->ip, ip, 4);
+         if (!known) {
+             int relay_stream = p->user == user ? p->relay_stream : 0;
++            int relay_udp    = p->user == user ? p->relay_udp    : 0;
+             memset(p, 0, sizeof(*p));
+             p->user = user;
+             memcpy(p->ip, ip, 4);
+             p->port = port;
+             p->relay_stream = relay_stream;
++            p->relay_udp    = relay_udp;
+         }
+-        if (!p->punches_left) {
++        if (p->relay_udp || is_synthetic_relay_ip(ip)) {
++            p->relay_udp = 1;
++            p->punches_left = 0;
++        } else if (!p->punches_left) {
+             p->punches_left = PUNCHES;
+             p->next_punch = 0;
+         }
+@@ -465,15 +476,25 @@ static int nat_push(const psnr_msg* m)
+     if (m->type == PSNR_ROUTE && m->len >= 13) {
+         uint32_t user = psnr_get32(m->data + 8);
+         int relay = (m->data[12] & PSNR_ROUTE_STREAM_RELAY) != 0;
++        int relay_udp = (m->data[12] & PSNR_ROUTE_UDP_RELAY) != 0;
+         LOCK();
+         struct peer* p = peer_by_user(user);
+         if (!p && (p = peer_by_user(0))) {
+             memset(p, 0, sizeof(*p));
+             p->user = user;
+         }
+-        if (p) p->relay_stream = relay;
++        if (p) {
++            p->relay_stream = relay;
++            if (relay_udp) {
++                p->relay_udp = 1;
++                p->punches_left = 0;
++            }
++        }
+         UNLOCK();
+-        if (relay) printf("[psnr] streams to user %u go through the relay\n", user);
++        if (relay || relay_udp) {
++            printf("[psnr] route to user %u via relay (stream=%d udp=%d)\n",
++                   user, relay, relay_udp);
++        }
+         return 1;
+     }
+     if (m->type == PSNR_STREAM_OFFER && m->len >= 10) {
+diff --git a/libs/network/psnr/psnr.h b/libs/network/psnr/psnr.h
+index efd10645..35a7759f 100644
+--- a/libs/network/psnr/psnr.h
++++ b/libs/network/psnr/psnr.h
+@@ -44,6 +44,7 @@ enum {
+     PSNR_STREAM_OFFER = 0xA6, PSNR_ROUTE = 0xA7
+ };
+ #define PSNR_ROUTE_STREAM_RELAY 1   /* ROUTE flags: streams to that player go through the relay */
++#define PSNR_ROUTE_UDP_RELAY    2   /* ROUTE flags: UDP datagrams to that player go through the relay immediately */
+ 
+ /* ERROR codes */
+ enum {

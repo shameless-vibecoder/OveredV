@@ -12,6 +12,8 @@
 
 #ifndef ACV_UI_MOUSE_UNIT_TEST
 #  include "ps3emu/ppu_lift.h"
+#  include "acv_updater.h"
+#  include "acv_welcome.h"
 extern "C" {
 extern uint8_t* vm_base;
 #ifndef PS3_GAME_SPLIT
@@ -2150,6 +2152,7 @@ bool ui_mouse_enabled()
 bool ui_mouse_is_active()
 {
     if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return false;
+    if (acv::welcome_is_active_now()) return true;
     if (!g_ui_mouse.menu_active.load(std::memory_order_acquire)) return false;
     const uint64_t last = g_ui_mouse.last_widget_us.load(std::memory_order_acquire);
     const uint64_t now  = now_us();
@@ -2183,26 +2186,60 @@ bool ui_mouse_on_lclick(float wx, float wy)
 {
     if (!ui_mouse_is_active()) return false;
     const float ar = parse_rsx_aspect(std::getenv("RSX_ASPECT"));
-    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
-    float vx = 0.0f, vy = 0.0f;
-    if (!map_window_to_virtual_1280x720(wx, wy, g_ui_mouse.win_w, g_ui_mouse.win_h, &vx, &vy, ar)) {
-        return false;
+    bool open_github_issues = false;
+    {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        float vx = 0.0f, vy = 0.0f;
+        if (!map_window_to_virtual_1280x720(wx, wy, g_ui_mouse.win_w, g_ui_mouse.win_h, &vx, &vy, ar)) {
+            return false;
+        }
+        g_ui_mouse.mouse_vx    = vx;
+        g_ui_mouse.mouse_vy    = vy;
+        g_ui_mouse.mouse_valid = true;
+
+        /* Welcome Screen special-case: hit-test the clickable GitHub pill first, then
+         * let any other click on the Welcome Screen enqueue a single Cross (0x4000) pulse. */
+        if (acv::welcome_is_active_now() &&
+            hit_test_ui_widgets(g_ui_mouse.cached_widgets.data(),
+                                static_cast<int>(g_ui_mouse.cached_widgets.size()), vx, vy) < 0) {
+            if (vx >= kWelcomeGithubBtnRect.left && vx <= kWelcomeGithubBtnRect.right &&
+                vy >= kWelcomeGithubBtnRect.top  && vy <= kWelcomeGithubBtnRect.bottom) {
+                open_github_issues = true;
+            } else {
+                const auto wsnap = acv::welcome_get_snapshot();
+                static uint64_t s_last_wgen = 0;
+                static uint32_t s_last_wpage = UINT32_MAX;
+                static uint64_t s_last_wclick_us = 0;
+                const uint64_t now = now_us();
+                const bool same_page = (wsnap.generation == s_last_wgen && wsnap.current_page == s_last_wpage);
+                if (!same_page || now < s_last_wclick_us || (now - s_last_wclick_us) >= 350000ull) {
+                    s_last_wgen      = wsnap.generation;
+                    s_last_wpage     = wsnap.current_page;
+                    s_last_wclick_us = now;
+                    g_ui_mouse.pulses.enqueue(0x4000u, 2, 2);
+                }
+                return true;
+            }
+        } else {
+            /* Only claim the click when it lands on an actual focusable widget; clicks on empty
+             * viewport areas (e.g. the 3D AC preview in Workshop/Shop) return false so drag-to-rotate
+             * camera control can take over cleanly. */
+            if (hit_test_ui_widgets(g_ui_mouse.cached_widgets.data(),
+                                    static_cast<int>(g_ui_mouse.cached_widgets.size()), vx, vy) < 0) {
+                return false;
+            }
+            g_ui_mouse.lbutton_held = true;
+            g_ui_mouse.lclick_vx    = vx;
+            g_ui_mouse.lclick_vy    = vy;
+            g_ui_mouse.lclick_seq++;
+            return true;
+        }
     }
-    g_ui_mouse.mouse_vx    = vx;
-    g_ui_mouse.mouse_vy    = vy;
-    g_ui_mouse.mouse_valid = true;
-    /* Only claim the click when it lands on an actual focusable widget; clicks on empty
-     * viewport areas (e.g. the 3D AC preview in Workshop/Shop) return false so drag-to-rotate
-     * camera control can take over cleanly. */
-    if (hit_test_ui_widgets(g_ui_mouse.cached_widgets.data(),
-                            static_cast<int>(g_ui_mouse.cached_widgets.size()), vx, vy) < 0) {
-        return false;
+    if (open_github_issues) {
+        acv::open_url_external(kOveredvIssuesUrl);
+        return true;
     }
-    g_ui_mouse.lbutton_held = true;
-    g_ui_mouse.lclick_vx    = vx;
-    g_ui_mouse.lclick_vy    = vy;
-    g_ui_mouse.lclick_seq++;
-    return true;
+    return false;
 }
 
 void ui_mouse_on_lbutton_up()
@@ -2265,6 +2302,15 @@ void ui_mouse_reset_pulses()
     clear_pulses_locked();
 }
 
+bool ui_mouse_get_virtual_pos(float* out_vx, float* out_vy)
+{
+    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+    if (!g_ui_mouse.mouse_valid) return false;
+    if (out_vx) *out_vx = g_ui_mouse.mouse_vx;
+    if (out_vy) *out_vy = g_ui_mouse.mouse_vy;
+    return true;
+}
+
 UiHoverOverlay ui_mouse_get_hover_overlay()
 {
     if (!ui_mouse_is_active()) return UiHoverOverlay{};
@@ -2297,6 +2343,7 @@ bool ui_mouse_on_rclick() { return false; }
 bool ui_mouse_on_wheel(int) { return false; }
 unsigned ui_mouse_poll_pad_bits() { return 0u; }
 void ui_mouse_reset_pulses() {}
+bool ui_mouse_get_virtual_pos(float*, float*) { return false; }
 UiHoverOverlay ui_mouse_get_hover_overlay() { return UiHoverOverlay{}; }
 LockSightState ui_get_lock_sight_state() { return LockSightState{}; }
 

@@ -1,0 +1,160 @@
+/*
+ * Standalone unit tests for port/acv_visual_clarity.cpp (Scan Mode blue-wash
+ * reduction and Boost radial distortion/streak neutralization).
+ */
+#include "acv_visual_clarity.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+bool approx(float a, float b, float eps = 1e-4f)
+{
+    return std::fabs(a - b) <= eps;
+}
+
+void fill_scan_grade_fpk(float fpk[13 * 4])
+{
+    std::memset(fpk, 0, sizeof(float) * 13 * 4);
+    fpk[0 * 4 + 0] = 2.0f;
+    fpk[1 * 4 + 1] = 1.0f;
+    static constexpr int slots[] = { 2, 4, 5, 6, 7, 12 };
+    for (int s : slots) {
+        fpk[s * 4 + 0] = 1.0f;
+        fpk[s * 4 + 1] = 0.0f;
+        fpk[s * 4 + 2] = 0.4f;
+        fpk[s * 4 + 3] = 0.70588f;
+    }
+    fpk[3 * 4 + 0] = -0.5f;
+    fpk[8 * 4 + 0] = 0.58656f; fpk[8 * 4 + 1] = 1.5874f; fpk[8 * 4 + 2] = 0.5857f;
+    fpk[9 * 4 + 0] = 1.299f;   fpk[9 * 4 + 1] = 0.29914f; fpk[9 * 4 + 2] = 0.29853f;
+    fpk[10 * 4 + 0] = 0.11444f; fpk[10 * 4 + 1] = 0.11383f; fpk[10 * 4 + 2] = 1.114f;
+    fpk[11 * 4 + 0] = -0.7804f; fpk[11 * 4 + 1] = -0.40777f; fpk[11 * 4 + 2] = -0.23952f; fpk[11 * 4 + 3] = 1.0f;
+}
+
+void test_scan_tint_rules()
+{
+    acv::ClarityDrawContext ctx;
+    ctx.fp_hash64 = 0x732df126817cf0f3ull;
+    ctx.rt_w = 1280;
+    ctx.rt_h = 720;
+    ctx.blend = 0;
+
+    /* Vanilla preserves constants bit-for-bit. */
+    float fpk[13 * 4], orig[13 * 4];
+    fill_scan_grade_fpk(fpk);
+    std::memcpy(orig, fpk, sizeof(orig));
+    acv::ClaritySettings cfg{ acv::ScanTintMode::Vanilla, acv::ScreenDistortionMode::Vanilla };
+    assert(!acv::visual_clarity_apply_draw(cfg, ctx, fpk, 13));
+    assert(std::memcmp(fpk, orig, sizeof(orig)) == 0);
+
+    /* Subtle (35%) scales blue bias and blend weight toward identity. */
+    cfg.scan_tint = acv::ScanTintMode::Subtle;
+    assert(acv::visual_clarity_apply_draw(cfg, ctx, fpk, 13));
+    assert(approx(fpk[2 * 4 + 2], 1.0f + 0.35f * (0.4f - 1.0f)));
+    assert(approx(fpk[2 * 4 + 3], 0.35f * 0.70588f));
+    assert(approx(fpk[11 * 4 + 0], 0.35f * -0.7804f));
+    assert(approx(fpk[11 * 4 + 3], 1.0f));
+
+    /* Clean (0%) matches the shader's observed 1280x720 identity pass. */
+    fill_scan_grade_fpk(fpk);
+    cfg.scan_tint = acv::ScanTintMode::Clean;
+    assert(acv::visual_clarity_apply_draw(cfg, ctx, fpk, 13));
+    assert(approx(fpk[2 * 4 + 2], 1.0f));
+    assert(approx(fpk[2 * 4 + 3], 0.0f));
+    assert(approx(fpk[12 * 4 + 2], 1.0f));
+    assert(approx(fpk[12 * 4 + 3], 0.0f));
+    assert(approx(fpk[8 * 4 + 1], 0.0f));
+    assert(approx(fpk[11 * 4 + 0], 0.0f));
+    assert(approx(fpk[11 * 4 + 1], 0.0f));
+    assert(approx(fpk[11 * 4 + 2], 0.0f));
+    assert(approx(fpk[11 * 4 + 3], 1.0f));
+
+    /* Normal 1024x720 combat color grading is NEVER touched. */
+    fill_scan_grade_fpk(fpk);
+    ctx.rt_w = 1024;
+    assert(!acv::visual_clarity_apply_draw(cfg, ctx, fpk, 13));
+
+    /* Non-blue / identity 1280x720 pass is NEVER touched. */
+    ctx.rt_w = 1280;
+    std::memset(fpk, 0, sizeof(fpk));
+    fpk[2 * 4 + 2] = 1.0f;
+    fpk[11 * 4 + 3] = 1.0f;
+    assert(!acv::visual_clarity_apply_draw(cfg, ctx, fpk, 13));
+
+    std::printf("  [PASS] test_scan_tint_rules\n");
+}
+
+void test_boost_distortion_rules()
+{
+    /* Radial distortion pass (0x4c83462429063a85). */
+    acv::ClarityDrawContext ctx;
+    ctx.fp_hash64 = 0x4c83462429063a85ull;
+    ctx.rt_w = 640;
+    ctx.rt_h = 360;
+    ctx.blend = 1;
+
+    float fpk[6 * 4] = {};
+    fpk[0 * 4 + 0] = 0.06f; fpk[0 * 4 + 1] = 0.96f; fpk[0 * 4 + 2] = 0.9f; fpk[0 * 4 + 3] = 0.01275f;
+    fpk[2 * 4 + 0] = 0.022671f; fpk[2 * 4 + 1] = -0.011672f;
+    fpk[4 * 4 + 3] = 0.01275f;
+    fpk[5 * 4 + 3] = 0.01275f;
+
+    acv::ClaritySettings cfg{ acv::ScanTintMode::Vanilla, acv::ScreenDistortionMode::Reduced };
+    assert(acv::visual_clarity_apply_draw(cfg, ctx, fpk, 6));
+    assert(approx(fpk[0 * 4 + 0], 0.06f)); /* untouched non-distortion lanes */
+    assert(approx(fpk[0 * 4 + 3], 0.35f * 0.01275f));
+    assert(approx(fpk[2 * 4 + 0], 0.35f * 0.022671f));
+    assert(approx(fpk[2 * 4 + 1], 0.35f * -0.011672f));
+
+    cfg.distortion = acv::ScreenDistortionMode::Off;
+    assert(acv::visual_clarity_apply_draw(cfg, ctx, fpk, 6));
+    assert(approx(fpk[0 * 4 + 3], 0.0f));
+    assert(approx(fpk[2 * 4 + 0], 0.0f));
+    assert(approx(fpk[5 * 4 + 3], 0.0f));
+
+    /* Boost streak overlay (0xb4a532c9274041f4). */
+    ctx.fp_hash64 = 0xb4a532c9274041f4ull;
+    float sfpk[4] = { 0.12988f, 0.12988f, 0.12988f, 0.12988f };
+    cfg.distortion = acv::ScreenDistortionMode::Reduced;
+    assert(acv::visual_clarity_apply_draw(cfg, ctx, sfpk, 1));
+    assert(approx(sfpk[0], 0.35f * 0.12988f));
+    cfg.distortion = acv::ScreenDistortionMode::Off;
+    assert(acv::visual_clarity_apply_draw(cfg, ctx, sfpk, 1));
+    assert(approx(sfpk[0], 0.0f) && approx(sfpk[3], 0.0f));
+
+    /* Unknown shader is never touched. */
+    ctx.fp_hash64 = 0xdeadbeefcafebabeull;
+    float ufpk[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+    assert(!acv::visual_clarity_apply_draw(cfg, ctx, ufpk, 1));
+    assert(approx(ufpk[0], 1.0f) && approx(ufpk[3], 4.0f));
+
+    std::printf("  [PASS] test_boost_distortion_rules\n");
+}
+
+void test_ini_roundtrip_helpers()
+{
+    assert(acv::scan_tint_mode_from_ini("vanilla") == acv::ScanTintMode::Vanilla);
+    assert(acv::scan_tint_mode_from_ini("Subtle") == acv::ScanTintMode::Subtle);
+    assert(acv::scan_tint_mode_from_ini("CLEAN") == acv::ScanTintMode::Clean);
+    assert(acv::distortion_mode_from_ini("reduced") == acv::ScreenDistortionMode::Reduced);
+    assert(acv::distortion_mode_from_ini("OFF") == acv::ScreenDistortionMode::Off);
+    assert(std::strcmp(acv::scan_tint_mode_to_ini(acv::ScanTintMode::Subtle), "subtle") == 0);
+    assert(std::strcmp(acv::distortion_mode_to_ini(acv::ScreenDistortionMode::Off), "off") == 0);
+    std::printf("  [PASS] test_ini_roundtrip_helpers\n");
+}
+
+} // namespace
+
+int main()
+{
+    std::printf("Running ACV visual clarity unit tests...\n");
+    test_scan_tint_rules();
+    test_boost_distortion_rules();
+    test_ini_roundtrip_helpers();
+    std::printf("ALL ACV VISUAL CLARITY TESTS PASSED!\n");
+    return 0;
+}

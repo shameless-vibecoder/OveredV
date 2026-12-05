@@ -1,0 +1,11 @@
+# HTTP map/API HTTPS only. Caddy's standard build does not proxy psnr TCP/UDP.
+# Access logging is intentionally disabled. No email or personal domain needed here.
+{
+    admin off
+    log {
+        output discard
+    }
+}
+{$OVEREDV_DOMAIN:play.overedv.example} {
+    reverse_proxy overedv-server:36101
+}

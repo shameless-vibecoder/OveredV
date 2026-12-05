@@ -1,6 +1,9 @@
 #include "acv_welcome.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +15,9 @@
 extern "C" {
 extern uint8_t* vm_base;
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+#ifndef g_trampoline_fn
+extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#endif
 }
 #endif
 
@@ -71,6 +77,48 @@ bool decode_utf8_bmp(const char* s, std::vector<uint16_t>& out)
 }
 
 }  // namespace
+
+BootNagGate::Action BootNagGate::next(uint32_t msg_id, uint32_t btn_mode, bool enabled)
+{
+    constexpr uint32_t ids[] = {30000, 30023, 30124};
+    constexpr uint32_t modes[] = {0, 2, 0};
+    if (!enabled || stage_ >= 3 || msg_id != ids[stage_] || btn_mode != modes[stage_]) {
+        close();
+        return Action::PassThrough;
+    }
+    return stage_++ == 1 ? Action::SkipCancel : Action::SkipOk;
+}
+
+namespace {
+std::atomic<bool> skip_boot_nags{true};
+std::mutex welcome_mutex;
+WelcomeSnapshot welcome_snapshot;
+
+uint64_t monotonic_us()
+{
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+} // namespace
+
+void welcome_set_skip_boot_nags(bool enabled)
+{
+    skip_boot_nags.store(enabled);
+}
+
+WelcomeSnapshot welcome_get_snapshot()
+{
+    std::lock_guard<std::mutex> lock(welcome_mutex);
+    return welcome_snapshot;
+}
+
+bool welcome_is_active_now()
+{
+    const auto snapshot = welcome_get_snapshot();
+    const auto now = monotonic_us();
+    return snapshot.active && now >= snapshot.last_seen_us &&
+           now - snapshot.last_seen_us <= 400000u;
+}
 
 bool patch_fmg_utf16be_inplace(uint8_t* fmg_buf, size_t max_buf_bytes,
                                uint32_t target_id, const char* replacement_utf8)
@@ -173,16 +221,133 @@ int patch_welcome_tips_fmg(uint8_t* fmg_buf, size_t max_buf_bytes)
 
 namespace {
 
+void DRAIN_TRAMPOLINE(ppu_context* ctx)
+{
+    while (g_trampoline_fn) {
+        auto fn = g_trampoline_fn;
+        g_trampoline_fn = nullptr;
+        fn(ctx);
+    }
+}
+
 constexpr uint32_t kAddrWelcomeTipsInit = 0x00825E48u;
-constexpr uint32_t kGuestAddrLimit      = 0xF0000000u;
+constexpr uint32_t kGuestAddrLimit      = 0xD0000000u;
 constexpr size_t   kMaxWelcomeFmgScan   = 1024u * 1024u;
+
+BootNagGate boot_nag_gate;
+std::mutex boot_nag_mutex;
+uint32_t snapshot_owner = 0; // protected by welcome_mutex
+
+bool guest_range(uint64_t addr, uint32_t bytes)
+{
+    return vm_base && addr >= 0x00010000u && (addr & 3u) == 0 &&
+           addr < kGuestAddrLimit && bytes <= kGuestAddrLimit - addr;
+}
+
+bool env_is_one(const char* name)
+{
+    const char* value = std::getenv(name);
+    return value && std::strcmp(value, "1") == 0;
+}
+
+bool strictly_offline()
+{
+    const char* mode = std::getenv("ACV_NET_MODE");
+    const char* server = std::getenv("PSNR_SERVER");
+    return (!mode || std::strcmp(mode, "offline") == 0) &&
+           (!server || !*server) && !env_is_one("PS3_NET_ONLINE") &&
+           !env_is_one("ACV_BOOT_NAGS_STOCK");
+}
+
+void close_boot_gate()
+{
+    std::lock_guard<std::mutex> lock(boot_nag_mutex);
+    boot_nag_gate.close();
+}
+
+void hook_boot_message_start(ppu_context* ctx)
+{
+    const uint64_t task = ctx->gpr[3];
+    auto action = BootNagGate::Action::PassThrough;
+    {
+        std::lock_guard<std::mutex> lock(boot_nag_mutex);
+        if (!skip_boot_nags.load() || !strictly_offline() ||
+            !guest_range(task, 0x20u) || vm_read32(task) != 0x01B4A240u) {
+            boot_nag_gate.close();
+        } else {
+            const uint32_t desc = vm_read32(task + 0x1Cu);
+            if (!guest_range(desc, 0x10u) || vm_read32(desc) != 0x01B4A380u) {
+                boot_nag_gate.close();
+            } else {
+                action = boot_nag_gate.next(vm_read32(desc + 4u), vm_read32(desc + 0x0Cu));
+            }
+        }
+    }
+    if (action != BootNagGate::Action::PassThrough) {
+        const uint32_t desc = vm_read32(task + 0x1Cu);
+        const uint32_t msg_id = vm_read32(desc + 4u);
+        vm_write32(task + 0x04u, 0);
+        vm_write32(task + 0x08u, 0);
+        vm_write32(task + 0x10u, 0);
+        vm_write32(task + 0x14u, 0);
+        vm_write32(task + 0x0Cu, action == BootNagGate::Action::SkipCancel ? 2 : 1);
+        std::fprintf(stderr, "[acv-welcome] skipped offline boot popup (msg_id=%u, result=%s)\n",
+                     msg_id, action == BootNagGate::Action::SkipCancel ? "Cancel" : "OK");
+        return;
+    }
+    ACV_LIFTED_FN(00986250)(ctx);
+    DRAIN_TRAMPOLINE(ctx);
+}
+
+void hook_welcome_tips_update(ppu_context* ctx)
+{
+    close_boot_gate();
+    const uint64_t owner = ctx->gpr[3];
+    ACV_LIFTED_FN(00827E50)(ctx);
+    DRAIN_TRAMPOLINE(ctx);
+
+    WelcomeSnapshot next;
+    if (guest_range(owner, 0xB4u) && vm_read32(owner) == 0x01B36AD8u) {
+        const uint32_t notice = vm_read32(owner + 0xB0u);
+        if (guest_range(notice, 0x3098u) && vm_read32(notice) == 0x01B36B60u) {
+            const uint32_t state = vm_read32(notice + 0x3088u);
+            next.page_count = vm_read32(notice + 0x2E70u);
+            next.current_page = vm_read32(notice + 0x3094u);
+            next.active = vm_read32(notice + 0x3090u) != 0 &&
+                          next.page_count > 0 && next.current_page < next.page_count &&
+                          state >= 1 && state <= 3;
+        }
+    }
+    std::lock_guard<std::mutex> lock(welcome_mutex);
+    next.generation = welcome_snapshot.generation;
+    if (next.active) {
+        const auto now = monotonic_us();
+        if (!welcome_snapshot.active || snapshot_owner != owner ||
+            now - welcome_snapshot.last_seen_us > 400000u) {
+            ++next.generation;
+        }
+        next.last_seen_us = now;
+        snapshot_owner = static_cast<uint32_t>(owner);
+    } else {
+        snapshot_owner = 0;
+    }
+    welcome_snapshot = next;
+}
 
 void hook_welcome_tips_init(ppu_context* ctx)
 {
-    const uint32_t self_va = static_cast<uint32_t>(ctx->gpr[3]);
-    func_00825E48(ctx);
+    close_boot_gate();
+    {
+        std::lock_guard<std::mutex> lock(welcome_mutex);
+        welcome_snapshot.active = false;
+        snapshot_owner = 0;
+    }
+    const uint64_t self_va = ctx->gpr[3];
+    ACV_LIFTED_FN(00825E48)(ctx);
+    DRAIN_TRAMPOLINE(ctx);
+    if (env_is_one("ACV_WELCOME_STOCK")) return;
 
-    if (!vm_base || self_va < 0x00010000u || self_va >= kGuestAddrLimit - 0x2E8u) {
+    if (!guest_range(self_va, 0x2E8u)) {
         return;
     }
 
@@ -208,10 +373,8 @@ void hook_welcome_tips_init(ppu_context* ctx)
 
 void welcome_install_hooks()
 {
-    if (const char* stock = std::getenv("ACV_WELCOME_STOCK");
-        stock && std::strcmp(stock, "1") == 0) {
-        return;
-    }
+    ppu_register_function(0x00986250u, hook_boot_message_start);
+    ppu_register_function(0x00827E50u, hook_welcome_tips_update);
     ppu_register_function(kAddrWelcomeTipsInit, hook_welcome_tips_init);
 }
 

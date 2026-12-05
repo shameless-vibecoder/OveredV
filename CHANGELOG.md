@@ -3,6 +3,28 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.1.9-alpha] - 2026-12-05
+
+### Faster Boot, Mouse-Navigable Welcome Screen & Update Alerts
+- **Skip Offline PSN Boot Pop-Ups (On by Default, Toggleable):** Automatically skips the 3 offline PSN sign-in/error prompts at boot straight to the FromSoftware logo and Welcome Screen (verified safe on both brand-new saves and existing saves; automatically disabled in Online mode).
+- **Interactive Welcome Screen:** Displays the active OveredV version, concise patch notes, and GitHub URL, with full left-click advance anywhere on the screen and a clickable bottom **Report Bug / GitHub** button below the copyright line.
+- **Non-Blocking GitHub Update Checker:** Checks `releases/latest` asynchronously on startup (WinHTTP on Windows, `curl` with AppImage library-path safety on Linux) and shows a clickable **`UPDATE: vX.Y.Z`** pill in the launcher footer when a newer version is available (toggleable in Display & Audio).
+
+### Live Visual Clarity Controls (Scan Mode Tint & Boost Distortion)
+- **Scan Mode Blue Tint (`Vanilla` / `Subtle 35%` / `Clean Neutral`):** Applies live host-side constant overrides to ACV's 1280×720 Scan Mode color-grading pass (`0x732df126817cf0f3`), dialing down or removing the heavy dark-blue wash while preserving Scan Mode HUD overlays, enemy outlines, Recon wave rings, and normal Combat grading.
+- **Boost Screen Distortion (`Vanilla` / `Reduced 35%` / `Off`):** Reduces or removes Hi-Boost radial distortion and motion-streak overlay passes (`0x4c83462429063a85`, `0xb4a532c9274041f4`) live via the Pre-Boot Display menu or in-game `ESC` / `L3+R3` overlay.
+
+### Relay-First IP-Private Multiplayer, Live Global Pilot Map & Optional Discord IPC
+- **Self-Hostable Forced-Relay Server Stack (`server/`):** Added a pure-Go stdlib, MIT-licensed `overedv-server` (`psnr` wire-compatible TCP + UDP + TCP stream relay, atomic JSON leaderboards, per-IP rate limiting, Docker/Caddy ops, and an optional Python stdlib Discord status publisher). Defaults to **`-relay-only=true`**, assigning synthetic `100.64.x.x` virtual peer endpoints and immediate relayed UDP (`ROUTE` flags `0x03`, `patches/0055-psnr-forced-relay-route-flag.patch`) so players' real IP addresses are never exposed to other peers and zero port-forwarding is required.
+- **Community Default + Self-Hosting Support:** Pre-configured **`v.overed.link:36100`** as the default Online server preset while keeping **Offline** local play and **Custom / Self-Hosted** server host/port editing one click away.
+- **Halo 3-Style Live Global Pilot Map:** Added a privacy-first coarse (~220 km 2° grid, RAM-only, zero IP logs) `/api/map` & `/api/stats` feed, a self-contained web radar UI at `https://v.overed.link/`, and a native D3D12 vector world radar widget inside the launcher's **Online** tab (`port/acv_tactical_map.{h,cpp}`).
+- **100% Optional Zero-SDK Discord Rich Presence (`port/acv_discord.{h,cpp}`):** Native local IPC client over Windows named pipes and Linux/Flatpak/Snap Unix sockets; silently no-ops with zero errors if Discord is absent or disabled.
+
+### 60 FPS Engine Audit Notes
+- Static and reverse-engineering audit confirmed ACV's main loop (`func_002281A0`), EN drain/recovery (`func_00B902A8`), `AcAction` timers, and enemy weapon timers are already variable-timestep (`dt` in seconds, no 30 Hz clamp), and that `func_00A984E4`/`func_00A944E8`'s `1/30` values are `2.0/60` movement tuning constants rather than timesteps. `Frame Rate (Offline SP Test)` remains live-toggleable in Offline mode while the remaining 3 edge candidates are profiled.
+
+---
+
 ## [v0.1.8-alpha] - 2026-12-05
 
 ### Cross-Distro Linux & AppImage Portability

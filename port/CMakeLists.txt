@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.1.8
+    VERSION 0.1.9
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -216,6 +216,10 @@ add_executable(${PROJECT_NAME}
     acv_ui_mouse.cpp
     acv_glyphs.cpp
     acv_welcome.cpp
+    acv_updater.cpp
+    acv_visual_clarity.cpp
+    acv_discord.cpp
+    acv_tactical_map.cpp
     acv_menu.cpp
     acv_overlay_d3d12.c
     ${ACV_SPLIT_HOST_SOURCES}
@@ -393,6 +397,10 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 # link language from the generated C would leave the C++ standard library out.
 set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)
 
+set_source_files_properties(acv_welcome.cpp acv_menu.cpp PROPERTIES
+    COMPILE_DEFINITIONS "OVEREDV_VERSION_STR=\"v${PROJECT_VERSION}-alpha\""
+)
+
 # Windows system import libraries. dbghelp symbolizes crash-handler addresses
 # against the PDB, user32 and gdi32 are what the backend's window and its GDI
 # present are made of, and winmm is timeBeginPeriod. None of the four names
@@ -409,6 +417,8 @@ if(WIN32)
         user32
         gdi32
         winmm
+        winhttp
+        shell32
     )
     if(PS3RECOMP_STATIC_CRT)
         # Hybrid CRT: static VC++ runtime (/MT) + system UCRT (ucrt.lib) so no VC++

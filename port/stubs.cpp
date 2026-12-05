@@ -19,6 +19,7 @@
 #include "acv_menu.h"
 #include "acv_mo_sync.h"
 #include "acv_ui_mouse.h"
+#include "acv_visual_clarity.h"
 #include "acv_welcome.h"
 
 /* ---------------------------------------------------------------------------
@@ -114,6 +115,7 @@ void ps3_title_options_init(void)
     acv::mo_sync_install_hooks();
     acv::ui_mouse_install_hooks();
     acv::welcome_install_hooks();
+    acv::visual_clarity_install_hooks();
 }
 
 void ps3_title_prework(void)

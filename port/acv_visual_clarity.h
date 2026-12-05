@@ -1,0 +1,59 @@
+#pragma once
+
+#include <cstdint>
+
+namespace acv {
+
+/* Live Visual Clarity presets (applied strictly to host draw constant buffers;
+ * never mutates guest RSX memory or rsx_state). */
+enum class ScanTintMode : uint8_t {
+    Vanilla = 0, /* 100% original Scan Mode color grading */
+    Subtle  = 1, /* Reduced Scan Mode blue color wash (~35% tint) */
+    Clean   = 2, /* Neutralized Scan Mode blue wash (preserves outlines/HUD) */
+};
+
+enum class ScreenDistortionMode : uint8_t {
+    Vanilla = 0, /* 100% original boost/radial/heat screen distortion */
+    Reduced = 1, /* Reduced screen distortion & radial blur (~35%) */
+    Off     = 2, /* Neutralized screen distortion & radial blur */
+};
+
+struct ClaritySettings {
+    ScanTintMode         scan_tint  = ScanTintMode::Vanilla;
+    ScreenDistortionMode distortion = ScreenDistortionMode::Vanilla;
+};
+
+struct ClarityDrawContext {
+    uint64_t fp_hash64    = 0;
+    uint64_t vp_hash64    = 0;
+    uint32_t fp_addr      = 0;
+    uint32_t rt_w         = 0;
+    uint32_t rt_h         = 0;
+    uint32_t vertex_count = 0;
+    uint32_t index_count  = 0;
+    uint32_t blend        = 0;
+    uint32_t depth        = 0;
+};
+
+/* Pure host constant transformation (unit-testable offline). Returns true if any
+ * fp_k lane was modified. Unknown shaders are never touched. */
+bool visual_clarity_apply_draw(const ClaritySettings& cfg,
+                               const ClarityDrawContext& ctx,
+                               float* fpk,
+                               int fpk_count);
+
+/* Runtime hooks (no-op in unit-test builds without RSX D3D12 backend). */
+void visual_clarity_install_hooks();
+void visual_clarity_set_modes(ScanTintMode scan_tint, ScreenDistortionMode distortion);
+ClaritySettings visual_clarity_get_modes();
+
+/* Config/UI helpers. */
+const char* scan_tint_mode_to_ini(ScanTintMode m);
+ScanTintMode scan_tint_mode_from_ini(const char* s);
+const char* scan_tint_mode_label(ScanTintMode m);
+
+const char* distortion_mode_to_ini(ScreenDistortionMode m);
+ScreenDistortionMode distortion_mode_from_ini(const char* s);
+const char* distortion_mode_label(ScreenDistortionMode m);
+
+} // namespace acv

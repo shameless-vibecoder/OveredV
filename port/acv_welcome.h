@@ -3,6 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifndef OVEREDV_VERSION_STR
+#define OVEREDV_VERSION_STR "v0.1.9-alpha"
+#endif
+
 namespace acv {
 
 /* Welcome Screen ("Notice of Online Service Termination") FMG IDs in
@@ -10,13 +14,35 @@ namespace acv {
 inline constexpr uint32_t kWelcomeNoticeHeaderId = 8u;
 inline constexpr uint32_t kWelcomeNoticeBodyId   = 1008u;
 
-inline constexpr const char* kWelcomeNoticeHeaderText =
-    "OveredV - ACV Recompilation v0.1";
-
+inline constexpr const char* kWelcomeNoticeHeaderText = "OveredV - Welcome";
 inline constexpr const char* kWelcomeNoticeBodyText =
-    "OveredV v0.1...\n"
-    "Vibe coded sorcery, I make no guarantees.\n"
-    "Mind the dust.";
+    "OveredV " OVEREDV_VERSION_STR "\n"
+    "Patch notes: mouse navigation; quieter offline boot.\n"
+    "GitHub / full changelog:\n"
+    "https://github.com/shameless-vibecoder/OveredV";
+
+/* Pure ordered gate. Disabling or any unexpected message fails closed.
+ * The runtime owns one instance for the lifetime of the process. */
+class BootNagGate {
+public:
+    enum class Action { PassThrough, SkipOk, SkipCancel };
+    Action next(uint32_t msg_id, uint32_t btn_mode, bool enabled = true);
+    void close() { stage_ = 3; }
+private:
+    unsigned stage_ = 0;
+};
+
+struct WelcomeSnapshot {
+    bool active = false;
+    uint64_t generation = 0;
+    uint32_t current_page = 0;
+    uint32_t page_count = 0;
+    uint64_t last_seen_us = 0; // steady-clock microseconds
+};
+
+void welcome_set_skip_boot_nags(bool enabled);
+WelcomeSnapshot welcome_get_snapshot();
+bool welcome_is_active_now();
 
 /* In-place patch of a big-endian UTF-16 FromSoftware FMG buffer.
  * Strictly bounds-checked against max_buf_bytes and the FMG's own file_size,
@@ -32,9 +58,8 @@ bool patch_fmg_utf16be_inplace(uint8_t* fmg_buf, size_t max_buf_bytes,
 int patch_welcome_tips_fmg(uint8_t* fmg_buf, size_t max_buf_bytes);
 
 #ifndef ACV_WELCOME_UNIT_TEST
-/* Install PPU hook on WelcomeTips loader (0x00825E48) to replace the v01.03
- * online service termination notice in guest RAM at runtime. Disabled if
- * ACV_WELCOME_STOCK=1 is set in the environment. */
+/* Install boot task, WelcomeTips loader and owner Update hooks.
+ * ACV_WELCOME_STOCK=1 disables only the FMG text replacement. */
 void welcome_install_hooks();
 #endif
 

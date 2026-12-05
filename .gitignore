@@ -32,3 +32,4 @@ build_manifest.json
 .overedv_build.lock
 dist/
 port/overedv.ico
+shader_cache/

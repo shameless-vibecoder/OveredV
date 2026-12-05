@@ -109,11 +109,69 @@ TestFmg build_sample_welcome_fmg(bool big_endian = true)
 
 int main()
 {
+    using Gate = acv::BootNagGate;
+    using Action = Gate::Action;
+    {
+        Gate gate;
+        assert(gate.next(30000, 0) == Action::SkipOk);
+        assert(gate.next(30023, 2) == Action::SkipCancel);
+        assert(gate.next(30124, 0) == Action::SkipOk);
+        assert(gate.next(30000, 0) == Action::PassThrough);
+        assert(gate.next(30124, 0) == Action::PassThrough);
+    }
+    /* Fail closed at every stage, for both wrong IDs and wrong modes. */
+    for (unsigned stage = 0; stage < 3; ++stage) {
+        for (bool wrong_mode : {false, true}) {
+            Gate gate;
+            if (stage > 0) assert(gate.next(30000, 0) == Action::SkipOk);
+            if (stage > 1) assert(gate.next(30023, 2) == Action::SkipCancel);
+            const uint32_t ids[] = {30000, 30023, 30124};
+            const auto id = wrong_mode ? ids[stage] : 12345;
+            const auto mode = wrong_mode ? 99 : (stage == 1 ? 2 : 0);
+            assert(gate.next(id, mode) == Action::PassThrough);
+            for (unsigned i = 0; i < 3; ++i) {
+                assert(gate.next(ids[i], i == 1 ? 2 : 0) == Action::PassThrough);
+            }
+        }
+        Gate closed;
+        closed.close();
+        closed.close();
+        assert(closed.next(30000, 0) == Action::PassThrough);
+        assert(closed.next(30023, 2) == Action::PassThrough);
+        assert(closed.next(30124, 0) == Action::PassThrough);
+
+        Gate disabled;
+        if (stage > 0) assert(disabled.next(30000, 0) == Action::SkipOk);
+        if (stage > 1) assert(disabled.next(30023, 2) == Action::SkipCancel);
+        const uint32_t ids[] = {30000, 30023, 30124};
+        assert(disabled.next(ids[stage], stage == 1 ? 2 : 0, false) == Action::PassThrough);
+        assert(disabled.next(ids[stage], stage == 1 ? 2 : 0) == Action::PassThrough);
+    }
+    /* Count actual UTF-16 units, rather than UTF-8 bytes. */
+    std::vector<uint16_t> header_units, body_units;
+    assert(acv::decode_utf8_bmp(acv::kWelcomeNoticeHeaderText, header_units));
+    assert(acv::decode_utf8_bmp(acv::kWelcomeNoticeBodyText, body_units));
+    assert(header_units.size() <= 36);
+    assert(body_units.size() <= 191);
+    assert(std::string(acv::kWelcomeNoticeBodyText).find(OVEREDV_VERSION_STR) != std::string::npos);
+    assert(std::string(acv::kWelcomeNoticeBodyText).find(
+        "https://github.com/shameless-vibecoder/OveredV") != std::string::npos);
+
     /* 1. Happy path: patches ID 8 and ID 1008, leaves neighbors untouched. */
     {
         TestFmg t = build_sample_welcome_fmg(true);
+        assert(read_utf16be_ascii(t.buf, t.off_8).size() == 36);
+        assert(read_utf16be_ascii(t.buf, t.off_1008).size() == 191);
+        const auto original = t.buf;
         const int n = acv::patch_welcome_tips_fmg(t.buf.data(), t.buf.size());
         assert(n == 2);
+        assert(t.buf.size() == original.size());
+        for (size_t i = 0; i < t.buf.size(); ++i) {
+            const bool patched_slot = (i >= t.off_8 && i < t.off_8 + 74) ||
+                                      (i >= t.off_1008 && i < t.off_1008 + 384);
+            if (!patched_slot) assert(t.buf[i] == original[i]);
+        }
+        assert(acv::patch_welcome_tips_fmg(t.buf.data(), t.buf.size()) == 2);
         assert(read_utf16be_ascii(t.buf, t.off_1) == "Armored Core V - Basic Guide");
         assert(read_utf16be_ascii(t.buf, t.off_8) == acv::kWelcomeNoticeHeaderText);
         assert(read_utf16be_ascii(t.buf, t.off_1001) == "Basic Guide 7");

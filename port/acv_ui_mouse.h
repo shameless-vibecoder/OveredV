@@ -196,6 +196,12 @@ struct LockSightState {
     uint64_t seq        = 0;      /* monotonic frame counter */
 };
 
+/* Virtual 1280x720 hit rectangle for the clickable Welcome Screen GitHub button.
+ * Placed below the 720p bottom copyright line (~y=648..665) so it never overlaps game text. */
+inline constexpr UiSubRect kWelcomeGithubBtnRect = { 890.0f, 678.0f, 1144.0f, 706.0f };
+inline constexpr const char* kOveredvIssuesUrl =
+    "https://github.com/shameless-vibecoder/OveredV/issues/new/choose";
+
 /* Runtime API (no-op stubs in unit-test builds). */
 void     ui_mouse_install_hooks();
 void     ui_mouse_set_enabled(bool enabled);
@@ -209,6 +215,7 @@ bool     ui_mouse_on_rclick();
 bool     ui_mouse_on_wheel(int notches);
 unsigned ui_mouse_poll_pad_bits();
 void     ui_mouse_reset_pulses();
+bool     ui_mouse_get_virtual_pos(float* out_vx, float* out_vy);
 UiHoverOverlay ui_mouse_get_hover_overlay();
 LockSightState ui_get_lock_sight_state();
 

@@ -204,11 +204,11 @@ void init_default_servers(LauncherConfig& cfg)
         true
     });
     cfg.servers.push_back({
-        "Custom Server (Experimental -- psnr)",
+        "OveredV Online (v.overed.link / Self-Hosted)",
         NetMode::Custom,
         cfg.custom_server_host,
         cfg.custom_server_port,
-        "Experimental: private psnr server only (default port 36100; no public matchmaking yet)",
+        "Forced-relay IP-private psnr server (default v.overed.link:36100; edit host below to self-host)",
         true
     });
 }
@@ -760,6 +760,24 @@ bool config_load(LauncherConfig& cfg)
             cfg.spurs_boost = (b > 0) ? 4 : 0;
         } else if (key == "skip_menu_on_boot") {
             cfg.skip_menu_on_boot = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "skip_boot_nags") {
+            cfg.skip_boot_nags = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "check_updates") {
+            cfg.check_updates = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "scan_tint") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "subtle" || lv == "1") cfg.scan_tint = 1;
+            else if (lv == "clean" || lv == "2") cfg.scan_tint = 2;
+            else cfg.scan_tint = 0;
+        } else if (key == "screen_distortion") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "reduced" || lv == "1") cfg.screen_distortion = 1;
+            else if (lv == "off" || lv == "2") cfg.screen_distortion = 2;
+            else cfg.screen_distortion = 0;
+        } else if (key == "discord_rpc") {
+            cfg.discord_rpc = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "share_map_region") {
+            cfg.share_map_region = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "kbm_enabled") {
             cfg.kbm_enabled = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "mouse_look") {
@@ -837,6 +855,14 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "audio_lag_blocks=" << cfg.audio_lag_blocks << "\n";
     oss << "spurs_boost=" << cfg.spurs_boost << "\n";
     oss << "skip_menu_on_boot=" << (cfg.skip_menu_on_boot ? 1 : 0) << "\n";
+    oss << "skip_boot_nags=" << (cfg.skip_boot_nags ? 1 : 0) << "\n";
+    oss << "check_updates=" << (cfg.check_updates ? 1 : 0) << "\n";
+    const char* st_str = cfg.scan_tint == 1 ? "subtle" : (cfg.scan_tint == 2 ? "clean" : "vanilla");
+    const char* sd_str = cfg.screen_distortion == 1 ? "reduced" : (cfg.screen_distortion == 2 ? "off" : "vanilla");
+    oss << "scan_tint=" << st_str << "\n";
+    oss << "screen_distortion=" << sd_str << "\n";
+    oss << "discord_rpc=" << (cfg.discord_rpc ? 1 : 0) << "\n";
+    oss << "share_map_region=" << (cfg.share_map_region ? 1 : 0) << "\n";
     oss << "kbm_enabled=" << (cfg.kbm_enabled ? 1 : 0) << "\n";
     oss << "mouse_look=" << (cfg.mouse_look ? 1 : 0) << "\n";
     oss << "mouse_aim_mode=" << (cfg.mouse_aim_mode == MouseAimMode::DirectStick ? "direct" : "chase") << "\n";

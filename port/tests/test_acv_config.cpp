@@ -132,7 +132,19 @@ static void test_profiles_and_ini_roundtrip(const fs::path& tmp)
     cfg.mouse_y_scale = 150;
     cfg.mouse_invert_y = true;
     cfg.mouse_aim_mode = acv::MouseAimMode::DirectStick;
+    assert(cfg.skip_boot_nags == true);
+    assert(cfg.check_updates == true);
+    assert(cfg.scan_tint == 0);
+    assert(cfg.screen_distortion == 0);
+    assert(cfg.discord_rpc == true);
+    assert(cfg.share_map_region == true);
     cfg.mouse_menus = false;
+    cfg.skip_boot_nags = false;
+    cfg.check_updates = false;
+    cfg.scan_tint = 2;
+    cfg.screen_distortion = 1;
+    cfg.discord_rpc = false;
+    cfg.share_map_region = false;
     cfg.button_glyphs = acv::ButtonGlyphMode::Xbox360;
     assert(acv::config_save(cfg, &err));
 
@@ -152,11 +164,23 @@ static void test_profiles_and_ini_roundtrip(const fs::path& tmp)
     assert(cfg2.mouse_invert_y == true);
     assert(cfg2.mouse_aim_mode == acv::MouseAimMode::DirectStick);
     assert(cfg2.mouse_menus == false);
+    assert(cfg2.skip_boot_nags == false);
+    assert(cfg2.check_updates == false);
+    assert(cfg2.scan_tint == 2);
+    assert(cfg2.screen_distortion == 1);
+    assert(cfg2.discord_rpc == false);
+    assert(cfg2.share_map_region == false);
     assert(cfg2.button_glyphs == acv::ButtonGlyphMode::Xbox360);
 
     /* Switch back to ChaseReticle + mouse_menus=true + SteamDeck + mouse_y_scale=75 and verify round-trip */
     cfg2.mouse_aim_mode = acv::MouseAimMode::ChaseReticle;
     cfg2.mouse_menus = true;
+    cfg2.skip_boot_nags = true;
+    cfg2.check_updates = true;
+    cfg2.scan_tint = 1;
+    cfg2.screen_distortion = 2;
+    cfg2.discord_rpc = true;
+    cfg2.share_map_region = true;
     cfg2.mouse_y_scale = 75;
     cfg2.button_glyphs = acv::ButtonGlyphMode::SteamDeck;
     assert(acv::config_save(cfg2, &err));
@@ -164,6 +188,12 @@ static void test_profiles_and_ini_roundtrip(const fs::path& tmp)
     acv::config_init(cfg3, save_dir.string().c_str());
     assert(cfg3.mouse_aim_mode == acv::MouseAimMode::ChaseReticle);
     assert(cfg3.mouse_menus == true);
+    assert(cfg3.skip_boot_nags == true);
+    assert(cfg3.check_updates == true);
+    assert(cfg3.scan_tint == 1);
+    assert(cfg3.screen_distortion == 2);
+    assert(cfg3.discord_rpc == true);
+    assert(cfg3.share_map_region == true);
     assert(cfg3.mouse_y_scale == 75);
     assert(cfg3.button_glyphs == acv::ButtonGlyphMode::SteamDeck);
 
@@ -255,7 +285,7 @@ static void test_network_env_preservation(const fs::path& tmp)
         cfg.online_without_psnr = false;
         acv::config_apply_env(cfg);
         assert(g_set_env["PS3_NET_ONLINE"] == "1");
-        assert(g_set_env["PSNR_SERVER"] == "127.0.0.1:36100");
+        assert(g_set_env["PSNR_SERVER"] == "v.overed.link:36100");
         cfg.active_server_idx = 0;
         cfg.online_without_psnr = false;
         acv::config_apply_env(cfg);

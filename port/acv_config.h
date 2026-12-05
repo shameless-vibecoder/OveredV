@@ -67,7 +67,7 @@ struct LauncherConfig {
     // Active selections (persisted in acv_launcher.ini)
     std::string active_profile = "default";
     int         active_server_idx = 0;
-    std::string custom_server_host = "127.0.0.1";
+    std::string custom_server_host = "v.overed.link";
     int         custom_server_port = 36100;
     int         p2p_port = 3658;
     std::string online_id = "PS3Player";
@@ -82,6 +82,12 @@ struct LauncherConfig {
     int         audio_lag_blocks = 2;    // 1..4
     int         spurs_boost = 4;         // 0 or 4
     bool        skip_menu_on_boot = false;
+    bool        skip_boot_nags = true;   // skip 3 offline PSN boot pop-ups straight to FromSoft logo
+    bool        check_updates = true;    // non-blocking GitHub releases/latest update notice
+    int         scan_tint = 0;           // 0=Vanilla, 1=Subtle (35%), 2=Clean (Neutral)
+    int         screen_distortion = 0;   // 0=Vanilla, 1=Reduced (35%), 2=Off
+    bool        discord_rpc = true;      // optional local Discord IPC Rich Presence (silent no-op if absent)
+    bool        share_map_region = true; // opt-in coarse regional dot on live server tactical map
     bool        online_without_psnr = false; // runtime-only: preserve PS3_NET_ONLINE=1 without PSNR_SERVER
 
     // Keyboard & mouse controls (persisted in acv_launcher.ini)

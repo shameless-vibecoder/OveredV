@@ -1,11 +1,16 @@
 #include "acv_menu.h"
 #include "acv_config.h"
+#include "acv_discord.h"
 #include "acv_fps.h"
 #include "acv_input.h"
 #include "acv_menu_nav.h"
 #include "acv_osk_logic.h"
 #include "acv_overlay_d3d12.h"
+#include "acv_tactical_map.h"
 #include "acv_ui_mouse.h"
+#include "acv_updater.h"
+#include "acv_visual_clarity.h"
+#include "acv_welcome.h"
 #include "cellOskDialog.h"
 #include "ps3emu/ps3_knob.h"
 #include "rsx_d3d12_backend.h"
@@ -142,6 +147,13 @@ enum ActionId {
     ACT_CYCLE_AUDIO_LAG,
     ACT_TOGGLE_SPURS,
     ACT_TOGGLE_SKIP_MENU,
+    ACT_TOGGLE_SKIP_BOOT_NAGS,
+    ACT_TOGGLE_CHECK_UPDATES,
+    ACT_CYCLE_SCAN_TINT,
+    ACT_CYCLE_DISTORTION,
+    ACT_TOGGLE_DISCORD_RPC,
+    ACT_OPEN_GITHUB_ISSUES,
+    ACT_OPEN_UPDATE_URL,
     ACT_TOGGLE_KBM,
     ACT_TOGGLE_MOUSE_LOOK,
     ACT_TOGGLE_MOUSE_AIM_MODE,
@@ -188,6 +200,7 @@ struct MenuState {
     bool                launch_requested = false;
     bool                quit_requested = false;
     bool                restart_requested = false;
+    std::string         pending_open_url;
 
     Tab                 tab = Tab::Profiles;
     int                 overlay_page = 0; /* 0 = Display/FPS/Controls, 1 = Aim & Reticle */
@@ -370,6 +383,11 @@ void apply_live_settings_locked()
     const bool online_locked = is_online_60fps_locked(g_menu.cfg);
     ps3_setenv("ACV_SP_60FPS", acv::effective_sp_60fps(g_menu.cfg) ? "1" : "0");
     acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, online_locked);
+    acv::welcome_set_skip_boot_nags(g_menu.cfg.skip_boot_nags);
+    acv::visual_clarity_set_modes(
+        static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2)),
+        static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2)));
+    acv::discord_set_enabled(g_menu.cfg.discord_rpc);
     g_menu.reticle_color_fast.store(static_cast<int>(g_menu.cfg.reticle_color),
                                     std::memory_order_release);
     g_menu.reticle_opacity_fast.store(std::clamp(g_menu.cfg.reticle_opacity, 25, 100),
@@ -828,6 +846,62 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             ? "Boot menu will be skipped (ESC / L3+R3 opens overlay in-game)"
             : "Boot menu enabled on startup");
         break;
+    case ACT_TOGGLE_SKIP_BOOT_NAGS:
+        g_menu.cfg.skip_boot_nags = !g_menu.cfg.skip_boot_nags;
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(g_menu.cfg.skip_boot_nags
+            ? "Offline PSN boot pop-ups will be skipped straight to FromSoft logo"
+            : "Vanilla PS3 offline sign-in boot pop-ups restored");
+        break;
+    case ACT_TOGGLE_CHECK_UPDATES:
+        g_menu.cfg.check_updates = !g_menu.cfg.check_updates;
+        save_config_locked();
+        if (g_menu.cfg.check_updates) {
+            acv::updater_start_check(OVEREDV_VERSION_STR, true);
+        }
+        set_status_locked(g_menu.cfg.check_updates
+            ? "Startup update check enabled (GitHub releases/latest)"
+            : "Startup update check disabled");
+        break;
+    case ACT_CYCLE_SCAN_TINT: {
+        const int dir = (param < 0) ? -1 : 1;
+        g_menu.cfg.scan_tint = (g_menu.cfg.scan_tint + 3 + dir) % 3;
+        apply_live_settings_locked();
+        save_config_locked();
+        const auto m = static_cast<acv::ScanTintMode>(g_menu.cfg.scan_tint);
+        set_status_locked(std::string("Scan Mode Blue Tint -> ") + acv::scan_tint_mode_label(m) + " (live)");
+        break;
+    }
+    case ACT_CYCLE_DISTORTION: {
+        const int dir = (param < 0) ? -1 : 1;
+        g_menu.cfg.screen_distortion = (g_menu.cfg.screen_distortion + 3 + dir) % 3;
+        apply_live_settings_locked();
+        save_config_locked();
+        const auto m = static_cast<acv::ScreenDistortionMode>(g_menu.cfg.screen_distortion);
+        set_status_locked(std::string("Boost Screen Distortion -> ") + acv::distortion_mode_label(m) + " (live)");
+        break;
+    }
+    case ACT_TOGGLE_DISCORD_RPC:
+        g_menu.cfg.discord_rpc = !g_menu.cfg.discord_rpc;
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(g_menu.cfg.discord_rpc
+            ? "Discord Rich Presence enabled (optional; silently inactive if Discord is not running)"
+            : "Discord Rich Presence disabled");
+        break;
+    case ACT_OPEN_GITHUB_ISSUES:
+        g_menu.pending_open_url = acv::kOveredvIssuesUrl;
+        set_status_locked("Opened GitHub bug report page in your browser");
+        break;
+    case ACT_OPEN_UPDATE_URL: {
+        const auto st = acv::updater_get_status();
+        g_menu.pending_open_url = !st.release_url.empty()
+            ? st.release_url
+            : "https://github.com/shameless-vibecoder/OveredV/releases/latest";
+        set_status_locked("Opened OveredV release page in your browser");
+        break;
+    }
     case ACT_TOGGLE_KBM:
         g_menu.cfg.kbm_enabled = !g_menu.cfg.kbm_enabled;
         apply_live_settings_locked();
@@ -1251,6 +1325,7 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
     bool restart_clear_pad_keys = false;
     bool resume_overlay_req = false;
     std::string restart_savedata_dir;
+    std::string open_url_req;
     int osk_finish_req = 0; /* +1 = confirm, -1 = cancel */
     uint64_t osk_finish_gen = 0;
     int consumed = 1;
@@ -1459,8 +1534,15 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
         } else {
             consumed = 0;
         }
+        if (!g_menu.pending_open_url.empty()) {
+            open_url_req = std::move(g_menu.pending_open_url);
+            g_menu.pending_open_url.clear();
+        }
     }
 
+    if (!open_url_req.empty()) {
+        acv::open_url_external(open_url_req.c_str());
+    }
     if (osk_finish_req != 0) {
         finish_osk_from_ui_unlocked(osk_finish_req > 0, osk_finish_gen, hwnd);
     }
@@ -1782,7 +1864,7 @@ struct DrawCtx {
         border(44, 22, 1192, 42, 1.0f, 0x323C48FFu);
         rect(45, 23, 1190, 1, 0x000000CCu);
         text(62, 31, 1.35f, kColTitleOrange, title);
-        text(308, 36, 0.92f, 0x62B8CCFFu, "// OVEREDV v0.1  |  BLUS30516 v01.03");
+        text(308, 36, 0.92f, 0x62B8CCFFu, "// OVEREDV " OVEREDV_VERSION_STR "  |  BLUS30516");
         float kx = 620.0f;
         kx += acv_keycap(kx, 33, "D-PAD", "Move");
         kx += acv_keycap(kx, 33, "A / X", "Select/Step");
@@ -1804,11 +1886,11 @@ struct DrawCtx {
         border(44, 74, 1192, 570, 2.0f, 0x26303BFFu);
         border(46, 76, 1188, 566, 1.0f, 0x586A7C55u);
 
-        /* Recessed Bottom Help / Status Strip */
+        /* Recessed Bottom Help / Status Strip (leaves right side clear for GitHub / Update pills) */
         rect(44, 654, 1192, 40, kColInsetBg);
         border(44, 654, 1192, 40, 1.0f, 0x323C48FFu);
         const uint32_t fcol = footer_err ? kColDangerHover : (footer_ok ? kColCyan : kColTitleOrange);
-        text(62, 666, 1.0f, fcol, footer_msg, 1156.0f);
+        text(62, 666, 1.0f, fcol, footer_msg, 760.0f);
     }
 };
 
@@ -2159,25 +2241,97 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     } else if (g_menu.tab == Tab::Server) {
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
         d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
-        d.text(rx + 14, 101, 1.05f, kColTitleOrange, "NETWORK & ONLINE (EXPERIMENTAL)");
-        d.text(rx + 372, 102, 0.88f, kColTextDim, "Experimental: requires a private psnr server (no public server yet)");
+        d.text(rx + 14, 101, 1.05f, kColTitleOrange, "NETWORK & ONLINE (RELAY-FIRST)");
+        d.text(rx + 362, 102, 0.88f, kColTextDim, "Self-hostable psnr relay (IP-private)  |  Live Global Pilot Map");
 
-        d.acv_bracket_group(rx, 134, rw, 174);
+        /* Left half: Server presets */
+        const float left_w = 448.0f;
+        d.acv_bracket_group(rx, 134, left_w, 174);
         for (size_t i = 0; i < g_menu.cfg.servers.size() && i < 2; i++) {
             const auto& srv = g_menu.cfg.servers[i];
             const float ry = 148.0f + static_cast<float>(i) * 76.0f;
             const bool sel = (g_menu.cfg.active_server_idx == static_cast<int>(i));
             bool pad_foc = false;
-            const bool hov = d.add_focus_hit(rx + 14, ry, rw - 28, 66, ACT_SELECT_SERVER, static_cast<int>(i), 0, false, &pad_foc);
-            d.acv_gloss_bar(rx + 14, ry, rw - 28, 66, sel, hov, false);
-            if (pad_foc) d.draw_focus_frame(rx + 14, ry, rw - 28, 66);
-            d.text(rx + 32, ry + 13.0f, 1.05f, (sel || hov) ? 0xF8FDFFFFu : kColText, srv.name.c_str());
-            d.text(rx + 32, ry + 39.0f, 0.92f, (sel || hov) ? 0xD8F2FFFFu : kColTextDim, srv.note.c_str());
+            const bool hov = d.add_focus_hit(rx + 12, ry, left_w - 24, 66, ACT_SELECT_SERVER, static_cast<int>(i), 0, false, &pad_foc);
+            d.acv_gloss_bar(rx + 12, ry, left_w - 24, 66, sel, hov, false);
+            if (pad_foc) d.draw_focus_frame(rx + 12, ry, left_w - 24, 66);
+            d.text(rx + 26, ry + 12.0f, 1.02f, (sel || hov) ? 0xF8FDFFFFu : kColText, srv.name.c_str(), left_w - 134.0f);
+            d.text(rx + 26, ry + 38.0f, 0.86f, (sel || hov) ? 0xD8F2FFFFu : kColTextDim, srv.note.c_str(), left_w - 44.0f);
             if (sel) {
-                d.rect(rx + rw - 134, ry + 20.0f, 104, 26, 0x091A22EEu);
-                d.border(rx + rw - 134, ry + 20.0f, 104, 26, 1.0f, kColCyan);
-                d.text(rx + rw - 118, ry + 25.0f, 0.92f, kColCyan, "SELECTED");
+                d.rect(rx + left_w - 104, ry + 11.0f, 84, 22, 0x091A22EEu);
+                d.border(rx + left_w - 104, ry + 11.0f, 84, 22, 1.0f, kColCyan);
+                d.text(rx + left_w - 94, ry + 15.0f, 0.82f, kColCyan, "SELECTED");
             }
+        }
+
+        /* Right half: Halo 3 / ACV-styled Live Global Tactical Pilot Map */
+        const float mx = rx + left_w + 12.0f;
+        const float mw = rw - left_w - 12.0f;
+        const float my = 134.0f;
+        const float mh = 174.0f;
+        d.rect(mx, my, mw, mh, 0x060C14EEu);
+        d.acv_bracket_group(mx, my, mw, mh, 0x4CA8CCBBu);
+        const float map_x = mx + 8.0f;
+        const float map_y = my + 22.0f;
+        const float map_w = mw - 16.0f;
+        const float map_h = mh - 46.0f;
+        /* Subtle topographic lat/lon grid */
+        for (int gx = 1; gx < 6; ++gx) {
+            const float lx = map_x + map_w * (static_cast<float>(gx) / 6.0f);
+            d.line(lx, map_y, lx, map_y + map_h, 0.8f, 0x1A344666u);
+        }
+        for (int gy = 1; gy < 4; ++gy) {
+            const float ly = map_y + map_h * (static_cast<float>(gy) / 4.0f);
+            d.line(map_x, ly, map_x + map_w, ly, 0.8f, 0x1A344666u);
+        }
+        /* Simplified vector continent coastlines */
+        size_t poly_count = 0;
+        const acv::MapPolyline* polys = acv::tactical_map_world_outlines(poly_count);
+        for (size_t pi = 0; pi < poly_count; ++pi) {
+            const auto& pl = polys[pi];
+            for (size_t k = 1; k < pl.count; ++k) {
+                float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                acv::tactical_map_project(pl.pts[k - 1].lon, pl.pts[k - 1].lat, map_x, map_y, map_w, map_h, x0, y0);
+                acv::tactical_map_project(pl.pts[k].lon, pl.pts[k].lat, map_x, map_y, map_w, map_h, x1, y1);
+                d.line(x0, y0, x1, y1, 1.0f, 0x3D82A4CCu);
+            }
+        }
+        const std::string& map_host = g_menu.cfg.custom_server_host.empty()
+                                          ? std::string("v.overed.link")
+                                          : g_menu.cfg.custom_server_host;
+        const bool is_ip_or_local = (map_host == "localhost") ||
+                                    (!map_host.empty() && std::isdigit(static_cast<unsigned char>(map_host[0])) != 0);
+        const bool use_https = !is_ip_or_local;
+        if (!ps3_no_user_input()) {
+            acv::tactical_map_start_fetch(map_host, use_https ? 443 : 36101, use_https);
+        } else {
+            acv::tactical_map_clear();
+        }
+        const acv::TacticalMapSnapshot msnap = acv::tactical_map_snapshot();
+        d.text(mx + 10.0f, my + 5.0f, 0.80f, kColCyanSoft, "GLOBAL PILOT RADAR (COARSE ~220KM, ZERO IP LOGS)", mw - 20.0f);
+        if (msnap.valid) {
+            for (const auto& rg : msnap.regions) {
+                float px_r = 0.0f, py_r = 0.0f;
+                acv::tactical_map_project(rg.lon, rg.lat, map_x, map_y, map_w, map_h, px_r, py_r);
+                if (rg.open_rooms > 0) {
+                    d.border(px_r - 7.0f, py_r - 7.0f, 14.0f, 14.0f, 1.2f, 0x4CE8FFFFu);
+                }
+                if (rg.in_match > 0) {
+                    d.line(px_r - 6.0f, py_r, px_r + 6.0f, py_r, 1.3f, 0xFF4238FFu);
+                    d.line(px_r, py_r - 6.0f, px_r, py_r + 6.0f, 1.3f, 0xFF4238FFu);
+                }
+                if (rg.pilots > 0) {
+                    d.rect(px_r - 4.0f, py_r - 4.0f, 8.0f, 8.0f, 0xFFA82E55u);
+                    d.rect(px_r - 2.0f, py_r - 2.0f, 4.0f, 4.0f, 0xFFC04AFFu);
+                }
+            }
+            char mbuf[128];
+            std::snprintf(mbuf, sizeof(mbuf), "PILOTS: %d   LOBBIES: %d   IN MATCH: %d   [RELAY PRIVACY]",
+                          msnap.total_pilots, msnap.open_rooms, msnap.in_match);
+            d.text(mx + 10.0f, my + mh - 18.0f, 0.80f, kColAccent, mbuf, mw - 20.0f);
+        } else {
+            d.text(mx + 10.0f, my + mh - 18.0f, 0.80f, kColTextDim,
+                   msnap.loading ? "SCANNING SERVER /api/map ..." : "MAP FEED STANDBY (OVERED.LINK / SELF-HOSTED)", mw - 20.0f);
         }
 
         d.acv_bracket_group(rx, 324, rw, 294);
@@ -2208,31 +2362,43 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.text(rx + 14, 101, 1.05f, kColTitleOrange, "DISPLAY, FILTERS & AUDIO");
         d.text(rx + 290, 102, 0.90f, kColTextDim, "All rendering & audio knobs apply live in-game via ESC / L3+R3 (no restart)");
 
-        /* Group 1: Display, Post-Processing & SP Frame Rate Test (6 rows) */
-        d.acv_bracket_group(rx, 134, rw, 266);
-        d.acv_setting_row(rx + 14, 144, rw - 28, 37, "Internal Resolution",
+        /* Group 1: Display, Post-Processing, Visual Clarity & SP Frame Rate (8 compact rows) */
+        d.acv_bracket_group(rx, 134, rw, 272);
+        d.acv_setting_row(rx + 14, 141, rw - 28, 31, "Internal Resolution",
                           acv::rsx_scale_label(g_menu.cfg.rsx_scale), ACT_CYCLE_SCALE,
                           scale_gauge_frac(g_menu.cfg.rsx_scale));
-        d.acv_setting_row(rx + 14, 185, rw - 28, 37, "Anti-Aliasing (3D Scene)",
+        d.acv_setting_row(rx + 14, 174, rw - 28, 31, "Anti-Aliasing (3D Scene)",
                           acv::rsx_aa_label(g_menu.cfg.rsx_aa), ACT_CYCLE_AA);
-        d.acv_setting_row(rx + 14, 226, rw - 28, 37, "Output Filter / Upscaler",
+        d.acv_setting_row(rx + 14, 207, rw - 28, 31, "Output Filter / Upscaler",
                           acv::rsx_outfilter_label(g_menu.cfg.rsx_outfilter), ACT_CYCLE_OUTFILTER);
-        d.acv_setting_row(rx + 14, 267, rw - 28, 37, "Anisotropic Filtering",
+        d.acv_setting_row(rx + 14, 240, rw - 28, 31, "Anisotropic Filtering",
                           acv::rsx_aniso_label(g_menu.cfg.rsx_aniso), ACT_CYCLE_ANISO,
                           aniso_gauge_frac(g_menu.cfg.rsx_aniso));
-        d.acv_setting_row(rx + 14, 308, rw - 28, 37, "Frame Rate (Offline SP Test)",
+        d.acv_setting_row(rx + 14, 273, rw - 28, 31, "Scan Mode Blue Tint",
+                          acv::scan_tint_mode_label(static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2))),
+                          ACT_CYCLE_SCAN_TINT);
+        d.acv_setting_row(rx + 14, 306, rw - 28, 31, "Boost Screen Distortion",
+                          acv::distortion_mode_label(static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2))),
+                          ACT_CYCLE_DISTORTION);
+        d.acv_setting_row(rx + 14, 339, rw - 28, 31, "Frame Rate (Offline SP Test)",
                           fps_mode_label(g_menu.cfg), ACT_TOGGLE_SP_60FPS);
-        d.acv_setting_row(rx + 14, 349, rw - 28, 37, "Borderless Fullscreen (Alt+Enter)",
+        d.acv_setting_row(rx + 14, 372, rw - 28, 31, "Borderless Fullscreen (Alt+Enter)",
                           (rsx_d3d12_borderless() != 0) ? "ON" : "OFF", ACT_TOGGLE_BORDERLESS);
 
-        /* Group 2: Audio & Runtime (3 rows) */
-        d.acv_bracket_group(rx, 414, rw, 206);
-        d.acv_setting_row(rx + 14, 430, rw - 28, 44, "Audio Buffer Lag (2 = zero-gap)",
+        /* Group 2: Audio & Runtime (6 compact rows) */
+        d.acv_bracket_group(rx, 412, rw, 212);
+        d.acv_setting_row(rx + 14, 419, rw - 28, 31, "Audio Buffer Lag (2 = zero-gap)",
                           (std::to_string(g_menu.cfg.audio_lag_blocks) + " blocks").c_str(),
                           ACT_CYCLE_AUDIO_LAG, static_cast<float>(g_menu.cfg.audio_lag_blocks) / 4.0f);
-        d.acv_setting_row(rx + 14, 488, rw - 28, 44, "SPU Multi-Core Boost (EdgeGeometry)",
+        d.acv_setting_row(rx + 14, 452, rw - 28, 31, "SPU Multi-Core Boost (EdgeGeometry)",
                           g_menu.cfg.spurs_boost > 0 ? "4 SPUs (ON)" : "1 SPU (OFF)", ACT_TOGGLE_SPURS);
-        d.acv_setting_row(rx + 14, 546, rw - 28, 44, "Skip Launcher Menu on Startup",
+        d.acv_setting_row(rx + 14, 485, rw - 28, 31, "Skip Offline PSN Boot Pop-Ups",
+                          g_menu.cfg.skip_boot_nags ? "ON (Fast Boot)" : "OFF (Vanilla)", ACT_TOGGLE_SKIP_BOOT_NAGS);
+        d.acv_setting_row(rx + 14, 518, rw - 28, 31, "Check for Updates on Startup",
+                          g_menu.cfg.check_updates ? "ON (GitHub)" : "OFF", ACT_TOGGLE_CHECK_UPDATES);
+        d.acv_setting_row(rx + 14, 551, rw - 28, 31, "Discord Rich Presence (Optional)",
+                          g_menu.cfg.discord_rpc ? "ON (Auto)" : "OFF", ACT_TOGGLE_DISCORD_RPC);
+        d.acv_setting_row(rx + 14, 584, rw - 28, 31, "Skip Launcher Menu on Startup",
                           g_menu.cfg.skip_menu_on_boot ? "YES (ESC / L3+R3 in-game)" : "NO", ACT_TOGGLE_SKIP_MENU);
     } else if (g_menu.tab == Tab::Controls) {
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
@@ -2316,6 +2482,17 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     d.focus_zone = acv::kNavZoneLeftRail;
     d.acv_button(60, 508, 244, 58, "LAUNCH GAME", ACT_LAUNCH, 0, 1, 1.45f);
     d.acv_button(60, 578, 244, 44, "QUIT", ACT_QUIT, 0, 0, 1.0f);
+
+    /* Footer utility pills: Update Available notice + clickable GitHub Bug Report link */
+    d.focus_zone = acv::kNavZoneContent;
+    {
+        const auto upd = acv::updater_get_status();
+        if (upd.state == acv::UpdateStatus::UpdateAvailable && !upd.latest_version.empty()) {
+            std::string ulabel = "UPDATE: " + upd.latest_version;
+            d.acv_button(836, 660, 198, 28, ulabel.c_str(), ACT_OPEN_UPDATE_URL, 0, 1, 0.86f, 30);
+        }
+        d.acv_button(1042, 660, 184, 28, "REPORT BUG / GITHUB", ACT_OPEN_GITHUB_ISSUES, 0, 0, 0.84f, 30);
+    }
 
     /* Modal dialog (ACV Basic Guide chamfered cyan HUD dialog) */
     if (g_menu.modal != ModalKind::None) {
@@ -2476,22 +2653,16 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         d.acv_setting_row(rx + 12, r0 + rs * 4, col_w - 24, 36, "Reticle Color",
                           acv::reticle_color_label(g_menu.cfg.reticle_color), ACT_CYCLE_RETICLE_COLOR,
                           -1.0f, reticle_base_rgb(g_menu.cfg.reticle_color) | 0xFFu);
+        d.acv_setting_row(rx + 12, r0 + rs * 5, col_w - 24, 36, "Scan Mode Blue Tint",
+                          acv::scan_tint_mode_label(static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2))),
+                          ACT_CYCLE_SCAN_TINT);
+        d.acv_setting_row(rx + 12, r0 + rs * 6, col_w - 24, 36, "Boost Screen Distortion",
+                          acv::distortion_mode_label(static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2))),
+                          ACT_CYCLE_DISTORTION);
 
-        /* Compact summary card + direct jump to Aim & Reticle Calibration page */
-        const float sy = r0 + rs * 5 + 4.0f;
-        d.rect(rx + 12, sy, col_w - 24, 68.0f, 0x080D13DDu);
-        d.border(rx + 12, sy, col_w - 24, 68.0f, 1.0f, 0x344658FFu);
-        char sum1[96], sum2[96];
-        std::snprintf(sum1, sizeof(sum1), "Sens %d%%  |  Y-Scale %d%%  |  Elasticity %d%% (%s)",
-                      g_menu.cfg.mouse_sensitivity, g_menu.cfg.mouse_y_scale,
-                      g_menu.cfg.chase_elasticity, acv::chase_elasticity_desc(g_menu.cfg.chase_elasticity));
-        std::snprintf(sum2, sizeof(sum2), "Deadzone %d%%  |  Curve %.2f  |  Opacity %d%%  |  Invert Y: %s",
-                      g_menu.cfg.mouse_deadzone, static_cast<double>(g_menu.cfg.mouse_gamma) / 100.0,
-                      g_menu.cfg.reticle_opacity, g_menu.cfg.mouse_invert_y ? "ON" : "OFF");
-        d.text(rx + 24, sy + 12.0f, 0.88f, kColCyanSoft, sum1, col_w - 48.0f);
-        d.text(rx + 24, sy + 38.0f, 0.88f, kColText,     sum2, col_w - 48.0f);
-        d.acv_button(rx + 12, sy + 78.0f, col_w - 24, 42.0f, "OPEN AIM & RETICLE CALIBRATION ->",
-                     ACT_OVERLAY_PAGE, 1, 0, 0.96f);
+        /* Direct jump to Aim & Reticle Calibration page */
+        d.acv_button(rx + 12, r0 + rs * 7, col_w - 24, 36.0f, "OPEN AIM & RETICLE CALIBRATION ->",
+                     ACT_OVERLAY_PAGE, 1, 0, 0.94f);
     } else {
         /* Page 1: DEDICATED AIM & RETICLE CALIBRATION (LIVE) */
         const float lw = 640.0f;
@@ -2667,13 +2838,45 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         const acv::AimReticleState ret = acv::input_get_aim_reticle();
         const acv::UiHoverOverlay  hov = ui_mouse_debug_on()
             ? acv::ui_mouse_get_hover_overlay() : acv::UiHoverOverlay{};
-        if (!ret.visible && !(hov.active && hov.has_hit)) return;
+        const bool show_welcome_bar = acv::welcome_is_active_now();
+        if (!ret.visible && !(hov.active && hov.has_hit) && !show_welcome_bar) return;
         if (!g_menu.ui) {
             g_menu.ui = acv_ui_create(rsx_d3d12_device(), rsx_d3d12_queue(), rsx_d3d12_back_buffer_count());
             if (!g_menu.ui) return;
         }
         acv_ui_begin(g_menu.ui, width, height);
-        draw_hud_cursors(g_menu.ui, width, height, ret, hov);
+        if (ret.visible || (hov.active && hov.has_hit)) {
+            draw_hud_cursors(g_menu.ui, width, height, ret, hov);
+        }
+        if (show_welcome_bar) {
+            /* Interactive Welcome Screen footer bar: matches acv::kWelcomeGithubBtnRect in virtual 1280x720. */
+            const float sx = static_cast<float>(width) / 1280.0f;
+            const float sy = static_cast<float>(height) / 720.0f;
+            const float s  = std::min(sx, sy);
+            const float ox = (static_cast<float>(width)  - 1280.0f * s) * 0.5f;
+            const float oy = (static_cast<float>(height) -  720.0f * s) * 0.5f;
+            auto px = [&](float x) { return ox + x * s; };
+            auto py = [&](float y) { return oy + y * s; };
+            float mvx = -1.0f, mvy = -1.0f;
+            const bool has_m = acv::ui_mouse_get_virtual_pos(&mvx, &mvy);
+            const auto& br = acv::kWelcomeGithubBtnRect;
+            const bool gh_hov = has_m && mvx >= br.left && mvx <= br.right && mvy >= br.top && mvy <= br.bottom;
+            acv_ui_rect(g_menu.ui, px(136.0f), py(674.0f), 1020.0f * s, 36.0f * s, 0x090D14E6u);
+            acv_ui_border(g_menu.ui, px(136.0f), py(674.0f), 1020.0f * s, 36.0f * s, std::max(1.0f, 1.2f * s), 0x4698B8CCu);
+            acv_ui_text_clipped(g_menu.ui, px(156.0f), py(685.0f), 0.92f * s, 715.0f * s,
+                                0xD2E4F2FFu, "CLICK ANYWHERE OR PRESS A / ENTER TO CONTINUE");
+            const float bw = br.right - br.left;
+            const float bh = br.bottom - br.top;
+            acv_ui_rect_grad_v(g_menu.ui, px(br.left), py(br.top), bw * s, bh * s,
+                               gh_hov ? 0x38B8E2FFu : 0x1D445EFFu,
+                               gh_hov ? 0x104A6BFFu : 0x0C2233FFu);
+            acv_ui_border(g_menu.ui, px(br.left), py(br.top), bw * s, bh * s, std::max(1.0f, 1.2f * s),
+                          gh_hov ? 0x9CF8FFFFu : 0x56B8D8FFu);
+            const char* glbl = "REPORT BUG / GITHUB ->";
+            const float gw = acv_ui_text_width(glbl, 0.88f);
+            acv_ui_text_clipped(g_menu.ui, px(br.left + (bw - gw) * 0.5f), py(br.top + 7.0f),
+                                0.88f * s, (bw - 12.0f) * s, gh_hov ? 0xFFFFFFFFu : 0x9CF0FFFFu, glbl);
+        }
         acv_ui_end_and_submit(g_menu.ui, back_buffer, index, width, height);
         return;
     }
@@ -2698,6 +2901,7 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
     bool restart_clear_pad_keys = false;
     bool resume_overlay_req = false;
     std::string restart_savedata_dir;
+    std::string open_url_req;
     int osk_finish_req = 0;
     uint64_t osk_finish_gen = 0;
 
@@ -2713,6 +2917,10 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
             if (need_restart) {
                 restart_savedata_dir = g_menu.cfg.default_savedata_dir;
                 restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
+            }
+            if (!g_menu.pending_open_url.empty()) {
+                open_url_req = std::move(g_menu.pending_open_url);
+                g_menu.pending_open_url.clear();
             }
         }
 
@@ -2752,6 +2960,9 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         acv_ui_end_and_submit(g_menu.ui, back_buffer, index, width, height);
     }
 
+    if (!open_url_req.empty()) {
+        acv::open_url_external(open_url_req.c_str());
+    }
     if (osk_finish_req != 0) {
         finish_osk_from_ui_unlocked(osk_finish_req > 0, osk_finish_gen, rsx_d3d12_hwnd(), true);
     }
@@ -2787,6 +2998,18 @@ extern "C" void acv_launcher_options_init(void)
     /* Apply persisted env BEFORE ppu_sysprx_register() selects host/offline socket handlers. */
     acv::config_apply_env(g_menu.cfg);
     acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, is_online_60fps_locked(g_menu.cfg));
+    acv::welcome_set_skip_boot_nags(g_menu.cfg.skip_boot_nags);
+    acv::visual_clarity_set_modes(
+        static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2)),
+        static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2)));
+    if (const char* app_id = std::getenv("ACV_DISCORD_APP_ID"); app_id && app_id[0] && !ps3_no_user_input()) {
+        acv::discord_init(app_id, g_menu.cfg.discord_rpc);
+        acv::DiscordActivity act;
+        act.details = "Armored Core V";
+        act.state   = is_online_60fps_locked(g_menu.cfg) ? "Online — OveredV" : "Offline — Workshop / Sortie";
+        acv::discord_set_activity(act);
+    }
+    acv::updater_start_check(OVEREDV_VERSION_STR, g_menu.cfg.check_updates && !ps3_no_user_input());
     g_menu.reticle_color_fast.store(static_cast<int>(g_menu.cfg.reticle_color),
                                     std::memory_order_release);
     g_menu.reticle_opacity_fast.store(std::clamp(g_menu.cfg.reticle_opacity, 25, 100),

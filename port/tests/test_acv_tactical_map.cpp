@@ -1,0 +1,262 @@
+#include "acv_tactical_map.h"
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <string>
+#include <thread>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+using namespace acv;
+namespace {
+const std::string dot = R"({"region":"Japan","lat":36,"lon":138,"pilots":3,"open_rooms":1,"in_match":2})";
+std::string document(const std::string& regions) {
+    return R"({"updated_unix":1796460000,"total_pilots":7,"open_rooms":2,"in_match":4,"regions":[)" + regions + "]}";
+}
+std::string replaced(std::string text, const std::string& from, const std::string& to) {
+    const auto at = text.find(from);
+    assert(at != std::string::npos);
+    text.replace(at, from.size(), to);
+    return text;
+}
+void reject(const std::string& input) {
+    TacticalMapSnapshot out;
+    out.valid = true; out.loading = true; out.total_pilots = 999;
+    out.error = "stale"; out.server_name = "stale"; out.regions.push_back({});
+    assert(!tactical_map_parse_json(input, out));
+    assert(!out.valid && !out.loading && out.total_pilots == 0 && out.regions.empty());
+    assert(out.error.empty() && out.server_name.empty() && out.relay_only);
+}
+void parser_tests() {
+    TacticalMapSnapshot out;
+    const auto second = R"({"in_match":2,"open_rooms":1,"pilots":4,"lon":-74.5,"lat":4.1e1,"region":"N\u006f rth \uD83C\uDF0D"})";
+    assert(tactical_map_parse_json(" \r\n" + document(dot + "," + second) + "\t", out));
+    assert(out.valid && !out.loading && out.error.empty() && out.relay_only && out.server_name.empty());
+    assert(out.updated_unix == 1796460000 && out.total_pilots == 7 && out.open_rooms == 2 && out.in_match == 4);
+    assert(out.regions.size() == 2 && out.regions[0].region == "Japan");
+    assert(out.regions[0].lat == 36 && out.regions[0].lon == 138 && out.regions[0].pilots == 3);
+    assert(out.regions[0].open_rooms == 1 && out.regions[0].in_match == 2);
+    assert(out.regions[1].lat == 41 && out.regions[1].lon == -74.5f);
+    assert(out.regions[1].region == "No rth \xF0\x9F\x8C\x8D");
+    assert(tactical_map_parse_json(document(""), out) && out.regions.empty());
+    assert(tactical_map_parse_json(replaced(document(dot), "Japan", "日本"), out));
+    assert(tactical_map_parse_json(replaced(document(dot), "Japan", R"(\"\\\/\b\f\n\r\t)"), out));
+    for (const auto& lat : {"-90", "90", "-0", "0.0", "9e1"})
+        assert(tactical_map_parse_json(replaced(document(dot), "\"lat\":36", std::string("\"lat\":") + lat), out));
+    for (const auto& lon : {"-180", "180", "1.8e2"})
+        assert(tactical_map_parse_json(replaced(document(dot), "\"lon\":138", std::string("\"lon\":") + lon), out));
+    std::string many;
+    for (int i = 0; i < 128; ++i) { if (i) many += ','; many += dot; }
+    assert(tactical_map_parse_json(document(many), out) && out.regions.size() == 128);
+    reject(document(many + "," + dot));
+    for (const std::string& input : std::vector<std::string>{"", "{}", "[]", "null", "{", document(dot) + "garbage",
+             document(dot) + "{}", replaced(document(dot), "]}", ",]}"),
+             replaced(document(dot), "\"lat\":36", "\"lat\":null"),
+             replaced(document(dot), "\"pilots\":3", "\"pilots\":true"),
+             replaced(document(dot), "\"regions\":[", "\"regions\":null,\"extra\":["),
+             replaced(document(dot), "\"lat\":36", "\"lat\":36,\"lat\":0"),
+             replaced(document(dot), "\"region\":", "\"secret\":"),
+             replaced(document(dot), "\"in_match\":4,", ""),
+             replaced(document(dot), "\"lon\":138,", ""),
+             replaced(document(dot), "\"total_pilots\":7", "\"total_pilots\":7,\"total_pilots\":8"),
+             replaced(document(dot), "\"regions\":", "\"nested\":{\"regions\":"),
+             replaced(document(dot), "Japan", std::string(65, 'a')),
+             replaced(document(dot), "Japan", std::string(1, '\x01')),
+             replaced(document(dot), "Japan", std::string("\xc0\xaf")),
+             replaced(document(dot), "Japan", std::string("\xed\xa0\x80")),
+             replaced(document(dot), "Japan", std::string("\xf4\x90\x80\x80")),
+             replaced(document(dot), "Japan", R"(\uD800)"),
+             replaced(document(dot), "Japan", R"(\uDC00)"),
+             replaced(document(dot), "Japan", R"(\uD800\u1234)"),
+             replaced(document(dot), "Japan", R"(\uZZZZ)"),
+             replaced(document(dot), "Japan", R"(\x00)"),
+             replaced(document(dot), "Japan", R"(\u000)"),
+             replaced(document(dot), "Japan", std::string("\xe2\x82"))}) reject(input);
+    for (const auto& number : {"90.000001", "-90.000001", "NaN", "Infinity", "1e9999", "1e-9999", "01", "+1", ".1", "1.", "1e", "1e+", "--1", "-"})
+        reject(replaced(document(dot), "\"lat\":36", std::string("\"lat\":") + number));
+    for (const auto& number : {"180.000001", "-180.000001", "1e999"})
+        reject(replaced(document(dot), "\"lon\":138", std::string("\"lon\":") + number));
+    for (const auto& key : {"total_pilots", "open_rooms", "in_match", "updated_unix"}) {
+        const auto original = std::string("\"") + key + "\":";
+        const auto input = document(dot);
+        const auto start = input.find(original) + original.size();
+        const auto end = input.find(',', start);
+        for (const auto& number : {"-1", "1.0", "1e2", "01", "9223372036854775808", "\"3\""}) {
+            auto changed = input;
+            changed.replace(start, end - start, number);
+            reject(changed);
+        }
+    }
+    reject(replaced(document(dot), "\"pilots\":3", "\"pilots\":2147483648"));
+    reject(replaced(document(dot), "\"open_rooms\":1", "\"open_rooms\":-1"));
+    assert(tactical_map_parse_json(replaced(document(""), "1796460000", "9223372036854775807"), out));
+    assert(tactical_map_parse_json(replaced(document(""), "\"total_pilots\":7", "\"total_pilots\":2147483647"), out));
+    reject(std::string(128 * 1024 + 1, ' '));
+    const auto valid = document(dot);
+    for (size_t n = 0; n < valid.size(); ++n) reject(valid.substr(0, n));
+    // Exercise malformed byte values at every position, including delimiters.
+    for (size_t n = 0; n < valid.size(); ++n) {
+        auto changed = valid; changed[n] = '\0'; reject(changed);
+    }
+}
+void url_tests() {
+    std::string url;
+    assert(tactical_map_build_url("relay.example", 36101, false, url) && url == "http://relay.example:36101/api/map");
+    assert(tactical_map_build_url("relay.example", 0, true, url) && url == "https://relay.example/api/map");
+    for (const auto& host : {"localhost", "127.0.0.1", "relay-2.example.", "[::1]", "[2001:db8::1]", "[::]", "[1:2:3:4:5:6:7:8]"})
+        assert(tactical_map_build_url(host, 65535, false, url));
+    for (const std::string& host : std::vector<std::string>{"", " ", "a b", "a\tb", "a\nb", "a\rb", "https://a", "a/b", "a\\b", "a:80", "a@b", "a?x", "a#x", "a%20b", "a;b", "a&b", "a|b", "a`id`", "a$(id)", "a'b", "a\"b", "a<b", "a>b", "a!b", "a*b", "a(b)", "a{b}", "-host", ".host", "host..x", "host-", "[]", "[1]", "[:::]", "[1:2:3:4:5:6:7:8::]", "[1::2::3]", "[::1%lo]", "[12345::]", "[::x]", "[1::2:]", "[:1::2]", "[1:2:3:4:5:6:7]", "日本", std::string(64, 'a'), std::string(254, 'x'), std::string("a\0b", 3), std::string("a\x7f")}) {
+        url = "stale";
+        assert(!tactical_map_build_url(host, 36101, false, url) && url.empty());
+    }
+    for (const int port : {-1, 0, 65536, std::numeric_limits<int>::max()})
+        assert(!tactical_map_build_url("localhost", port, false, url) && url.empty());
+    url = "localhost";
+    assert(tactical_map_build_url(url, 1, false, url) && url == "http://localhost:1/api/map");
+}
+void geometry_tests() {
+    float x = 0, y = 0;
+    tactical_map_project(0, 0, 10, 20, 360, 180, x, y);
+    assert(x == 190 && y == 110);
+    tactical_map_project(-180, 90, 10, 20, 360, 180, x, y);
+    assert(x == 10 && y == 20);
+    tactical_map_project(180, -90, 10, 20, 360, 180, x, y);
+    assert(x == 370 && y == 200);
+    for (int lon = -1000; lon <= 1000; lon += 7) for (int lat = -500; lat <= 500; lat += 13) {
+        tactical_map_project(static_cast<float>(lon), static_cast<float>(lat), -17, -31, 799, 351, x, y);
+        assert(x >= -17 && x <= 782 && y >= -31 && y <= 320);
+    }
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    tactical_map_project(nan, inf, 10, 20, 360, 180, x, y);
+    assert(x == 190 && y == 110);
+    tactical_map_project(0, 0, 10, 20, -10, 0, x, y);
+    assert(x == 10 && y == 20);
+    tactical_map_project(inf, nan, nan, inf, inf, nan, x, y);
+    assert(x == 0 && y == 0);
+    tactical_map_project(180, -90, 3e38f, 3e38f, 3e38f, 3e38f, x, y);
+    assert(std::isfinite(x) && std::isfinite(y));
+    size_t count = 0, vertices = 0;
+    const auto* lines = tactical_map_world_outlines(count);
+    size_t again = 0;
+    assert(lines && count == 9 && lines == tactical_map_world_outlines(again) && count == again);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& line = lines[i];
+        assert(line.pts && line.count >= 4);
+        vertices += line.count;
+        assert(line.pts[0].lon == line.pts[line.count - 1].lon && line.pts[0].lat == line.pts[line.count - 1].lat);
+        for (size_t j = 0; j < line.count; ++j) {
+            const auto p = line.pts[j];
+            assert(std::isfinite(p.lon) && std::isfinite(p.lat) && std::abs(p.lon) <= 180 && std::abs(p.lat) <= 90);
+            tactical_map_project(p.lon, p.lat, 0, 0, 360, 180, x, y);
+            assert(x >= 0 && x <= 360 && y >= 0 && y <= 180);
+            if (j) assert(std::abs(p.lon - line.pts[j-1].lon) < 180);
+        }
+    }
+    assert(vertices >= 120 && vertices <= 180);
+}
+#ifndef _WIN32
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream file(path);
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+struct Environment {
+    std::string key, old;
+    bool present;
+    Environment(const char* name, const std::string& value) : key(name), present(std::getenv(name) != nullptr) {
+        if (present) old = std::getenv(name);
+        assert(setenv(key.c_str(), value.c_str(), 1) == 0);
+    }
+    ~Environment() {
+        if (present) setenv(key.c_str(), old.c_str(), 1);
+        else unsetenv(key.c_str());
+    }
+};
+void runtime_tests() {
+    char dir_template[] = "/tmp/acv-map-test-XXXXXX";
+    const char* directory = mkdtemp(dir_template);
+    assert(directory);
+    const std::filesystem::path dir(directory);
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+    const auto script = dir / "curl";
+    {
+        std::ofstream file(script);
+        // This is a local fake executable, never a request to any external service.
+        file << "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$MAP_TEST_DIR/args\"\n"
+                "printf '%s' \"${LD_LIBRARY_PATH-unset}\" > \"$MAP_TEST_DIR/ld\"\n"
+                "case \"$*\" in *timeout.example*) exec /bin/sleep 10;; "
+                "*large.example*) exec /usr/bin/head -c 140000 /dev/zero;; esac\n"
+                "/bin/sleep 0.1\n"
+                "case \"$*\" in *bad.example*) printf 'invalid';; *) printf '%s' '" << document(dot) << "';; esac\n";
+    }
+    assert(chmod(script.c_str(), 0700) == 0);
+    Environment path("PATH", dir.string());
+    Environment directory_env("MAP_TEST_DIR", dir.string());
+    Environment marker("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH", "1");
+    Environment original("OVEREDV_ORIG_LD_LIBRARY_PATH", "/tmp/acv-original-library-path");
+    Environment library_path("LD_LIBRARY_PATH", "/tmp/acv-appimage-library-path");
+    const auto wait_result = [] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(7);
+        while (tactical_map_snapshot().loading && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(!tactical_map_snapshot().loading);
+    };
+    tactical_map_clear();
+    assert(!tactical_map_snapshot().valid);
+    const auto begin = std::chrono::steady_clock::now();
+    tactical_map_start_fetch("relay.example");
+    for (int i = 0; i < 100; ++i) tactical_map_start_fetch("relay.example");
+    assert(std::chrono::steady_clock::now() - begin < std::chrono::milliseconds(200));
+    assert(tactical_map_snapshot().loading);
+    wait_result();
+    assert(tactical_map_snapshot().valid && tactical_map_snapshot().regions.size() == 1);
+    assert(read_file(dir / "ld") == "/tmp/acv-original-library-path");
+    const auto args = read_file(dir / "args");
+    assert(args.starts_with("-q\n-fsS\n") && args.find("--max-time\n5\n") != std::string::npos);
+    assert(args.find("http://relay.example:36101/api/map\n") != std::string::npos);
+    for (int i = 0; i < 100; ++i) tactical_map_start_fetch("relay.example");
+    assert(read_file(dir / "args") == args);
+    tactical_map_clear();
+    tactical_map_start_fetch("relay.example");
+    assert(!tactical_map_snapshot().valid && !tactical_map_snapshot().loading);
+    tactical_map_start_fetch("bad.example");
+    wait_result();
+    assert(!tactical_map_snapshot().valid && tactical_map_snapshot().error == "Invalid map response");
+    tactical_map_start_fetch("large.example");
+    wait_result();
+    assert(!tactical_map_snapshot().valid && tactical_map_snapshot().error == "Map request failed");
+    const auto timeout_begin = std::chrono::steady_clock::now();
+    tactical_map_start_fetch("timeout.example");
+    wait_result();
+    const auto elapsed = std::chrono::steady_clock::now() - timeout_begin;
+    assert(elapsed >= std::chrono::milliseconds(4500) && elapsed < std::chrono::seconds(7));
+    assert(!tactical_map_snapshot().valid && tactical_map_snapshot().error == "Map request failed");
+    tactical_map_start_fetch("old.example");
+    tactical_map_start_fetch("new.example");
+    wait_result();
+    assert(tactical_map_snapshot().valid);
+    tactical_map_start_fetch("clear.example");
+    tactical_map_clear();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    assert(!tactical_map_snapshot().valid && !tactical_map_snapshot().loading && tactical_map_snapshot().error.empty());
+    tactical_map_start_fetch("a;injection");
+    assert(!tactical_map_snapshot().valid && tactical_map_snapshot().error == "Invalid map host or port");
+    tactical_map_clear();
+}
+#endif
+} // namespace
+int main() {
+    parser_tests(); url_tests(); geometry_tests();
+#ifndef _WIN32
+    runtime_tests();
+#endif
+    std::cout << "tactical map tests passed\n";
+}
