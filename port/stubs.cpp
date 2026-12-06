@@ -117,11 +117,11 @@ void ps3_title_options_init(void)
     acv::ui_mouse_install_hooks();
     acv::welcome_install_hooks();
     acv::visual_clarity_install_hooks();
-    acv::world_install_hooks();
 }
 
 void ps3_title_prework(void)
 {
     acv_launcher_prework();
+    acv::world_install_hooks();
 }
 }

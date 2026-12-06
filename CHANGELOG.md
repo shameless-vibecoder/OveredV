@@ -3,6 +3,29 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.2.3-beta] - 2026-12-07
+
+### World Mode Team Session Fix & Offline-to-Online Save Parity
+- **Team Creation & Team Session (`QuickJoin`) Fixed (`patches/0062-matching2-team-session-and-rpcn-fixes.patch`):**
+  - Fixed `sceNpMatching2LeaveRoom` returning `SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND` (`0x80022335`) synchronously when not yet in a room (instead of sending a bogus `LeaveRoom(0)` that caused an async `0x80022B13` abort right before `CreateJoinRoom`).
+  - Implemented `binFilter` matching in `SearchRoom`, forwarded `roomPassword` + `passwordSlotMask` via `np_rpcn_set_room_password`, clamped `SearchRoomRequest.max` from `100` to `20`, raised room/member capacity from `16` to `32`, and handled `NO_SUCH_ROOM` leave-race responses cleanly.
+- **Full World Mode <-> Independent Save Parity (`OveredLink` + `port/acv_world.cpp`, `port/stubs.cpp`):**
+  - Fixed `RPC 1001` (`GetUserInfo`) on `OveredLink` to stay read-only and return ACV's authentic `0x1C` (`USER_NOT_FOUND`) detail code for unregistered pilots so ACV enters its retail offline-to-online registration flow (`1073 -> 1145 -> 1144 -> 1109`) instead of triggering `"Found save data on server"` and wiping `GPROG.DAT`.
+  - Preserved local `GPROG.DAT` Au (`RPC 1145` field `F3`), local/preset player & team emblems (`RPC 1061` & `RPC 1062`), and existing user metadata (`RPC 1004`), and moved `world_install_hooks()` after the pre-boot launcher so non-World profiles are never backed up or marked `[WORLD]` before clicking Launch.
+- **Pilot-Named Save Profiles & World Mode Save Check (`port/acv_config.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Save profiles now read and display their actual in-game Pilot Name, Au balance, and playtime directly from `GPROG.DAT`, tagged with `[INDEP]` or `[WORLD]` badges.
+  - Launching a non-World profile with World Mode enabled now prompts **`WORLD MODE SAVE CHECK`** with one-click **`CLONE FOR WORLD`** (skipping `world_backups/` and `world_synced.marker` so clones stay cleanly isolated for two-way Independent/World switching), **`USE THIS SAVE`**, or **`CANCEL`**.
+
+### Pre-Boot Launcher Fixes & Decluttered UI
+- **Bugs Fixed & Visually Verified (`port/CMakeLists.txt`, `port/acv_config.cpp`, `port/acv_menu.cpp`, `port/acv_tactical_map.{h,cpp}`, `run.sh`):**
+  - Single-sourced version `v0.2.3-beta` across the launcher, Setup Wizard, Welcome notice, and Windows resource metadata (fixing the stale `v0.2.1-beta` display).
+  - Fixed Steam Deck input detection (`SteamDeck=1` / `SteamGamepadUI=1` / Valve `Jupiter` & `Galileo` DMI) so Steam Deck shows `Input: Steam Deck` and defaults fresh configs to gamepad controls + Steam Deck glyphs instead of `KB+M`.
+  - Replaced all non-ASCII separator glyphs (`·`, `—`) across launcher UI strings and `run.sh` window title with pure printable ASCII (fixing `??` artifacts in Online Modes and the X11 title bar) and added an ASCII regression unit test.
+  - Preserved true `860:360` aspect ratio on the Pilot Map (`lat -56..+84`, matching `overed.link`) to eliminate map squishing.
+  - Decluttered the pre-boot `ACTIVE CONFIG` card and calm Signed-In OVERED card (hiding Sign In / Create / Recover behind `SWITCH ACCOUNT`).
+
+---
+
 ## [v0.2.2-beta] - 2026-12-06
 
 ### Non-Intrusive 1-Click Invite Join (OveredV ↔ RPCS3)

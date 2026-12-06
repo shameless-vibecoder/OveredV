@@ -176,6 +176,17 @@ void geometry_tests() {
         }
     }
     assert(vertices >= 800 && vertices <= 2000);
+
+    /* Aspect-preserving viewport projection (matches overed.link 860:360 ratio, zero squish). */
+    float vx = 0, vy = 0, vw = 0, vh = 0;
+    tactical_map_fit_viewport(10, 20, 444, 162, vx, vy, vw, vh);
+    assert(vx >= 10.0f && vy >= 20.0f && vx + vw <= 454.01f && vy + vh <= 182.01f);
+    assert(std::abs((vw / vh) - (860.0f / 360.0f)) < 0.01f);
+    float px0 = 0, py0 = 0, px1 = 0, py1 = 0;
+    tactical_map_project_viewport(-180, 84, 10, 20, 444, 162, px0, py0);
+    tactical_map_project_viewport(180, -56, 10, 20, 444, 162, px1, py1);
+    assert(std::abs(px0 - vx) < 0.01f && std::abs(py0 - vy) < 0.01f);
+    assert(std::abs(px1 - (vx + vw)) < 0.01f && std::abs(py1 - (vy + vh)) < 0.01f);
 }
 #ifndef _WIN32
 std::string read_file(const std::filesystem::path& path) {

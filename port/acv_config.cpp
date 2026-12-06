@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -144,6 +145,10 @@ std::time_t file_time_to_time_t(fs::file_time_type ft)
 void inspect_profile_dir(SaveProfileInfo& info)
 {
     info.has_save = false;
+    info.world_synced = false;
+    info.pilot_name.clear();
+    info.money_au = 0;
+    info.playtime_sec = 0.0f;
     info.file_count = 0;
     info.total_bytes = 0;
     info.mtime = 0;
@@ -151,7 +156,40 @@ void inspect_profile_dir(SaveProfileInfo& info)
 
     std::error_code ec;
     const fs::path info_path = u8_to_path(info.path);
-    if (!fs::exists(info_path, ec) || !fs::is_directory(info_path, ec)) return;
+    const auto root_st = fs::symlink_status(info_path, ec);
+    if (ec || !fs::exists(root_st) || fs::is_symlink(root_st) || !fs::is_directory(root_st)) {
+        info.display_name = info.is_default ? "Default" : info.id;
+        return;
+    }
+
+    // Check explicit World Mode marker file (written on World Mode entry/backup).
+    {
+        std::error_code mk_ec;
+        const auto mk_st = fs::symlink_status(info_path / "world_synced.marker", mk_ec);
+        if (!mk_ec && fs::exists(mk_st) && !fs::is_symlink(mk_st) && fs::is_regular_file(mk_st)) {
+            info.world_synced = true;
+        }
+    }
+    // Also detect prior World Mode sessions via non-empty world_backups/ directory.
+    if (!info.world_synced) {
+        std::error_code bd_ec;
+        const fs::path bdir = info_path / "world_backups";
+        const auto bd_st = fs::symlink_status(bdir, bd_ec);
+        if (!bd_ec && fs::exists(bd_st) && !fs::is_symlink(bd_st) && fs::is_directory(bd_st)) {
+            for (const auto& be : fs::directory_iterator(bdir, bd_ec)) {
+                if (bd_ec) break;
+                std::error_code bst_ec;
+                const auto bst = be.symlink_status(bst_ec);
+                if (!bst_ec && !fs::is_symlink(bst) && fs::is_regular_file(bst)) {
+                    const std::string bfn = to_lower_ascii(path_to_u8(be.path().filename()));
+                    if (bfn.size() >= 4 && bfn.compare(bfn.size() - 4, 4, ".dat") == 0) {
+                        info.world_synced = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     fs::recursive_directory_iterator it(
         info_path, fs::directory_options::skip_permission_denied, ec);
@@ -160,23 +198,37 @@ void inspect_profile_dir(SaveProfileInfo& info)
         std::error_code st_ec;
         auto st = it->symlink_status(st_ec);
         if (!st_ec && fs::is_regular_file(st)) {
-            info.file_count++;
-            auto sz = it->file_size(st_ec);
-            if (!st_ec) info.total_bytes += sz;
-            auto wt = it->last_write_time(st_ec);
-            if (!st_ec) {
-                std::time_t mt = file_time_to_time_t(wt);
-                if (mt > info.mtime) info.mtime = mt;
-            }
             std::string fn = to_lower_ascii(path_to_u8(it->path().filename()));
-            if (fn == "gprog.dat" || fn == "param.sfo" || fn.find(".dat") != std::string::npos || (!st_ec && sz > 0)) {
-                info.has_save = true;
+            // Ignore launcher bookkeeping marker & world_backups snapshots when counting save files.
+            const std::string parent_name = to_lower_ascii(path_to_u8(it->path().parent_path().filename()));
+            if (fn != "world_synced.marker" && parent_name != "world_backups") {
+                info.file_count++;
+                auto sz = it->file_size(st_ec);
+                if (!st_ec) info.total_bytes += sz;
+                auto wt = it->last_write_time(st_ec);
+                if (!st_ec) {
+                    std::time_t mt = file_time_to_time_t(wt);
+                    if (mt > info.mtime) info.mtime = mt;
+                }
+                if (fn == "gprog.dat" || fn == "param.sfo" || fn.find(".dat") != std::string::npos || (!st_ec && sz > 0)) {
+                    info.has_save = true;
+                }
             }
         }
         it.increment(ec);
     }
     if (info.has_save) {
         info.mtime_str = format_time(info.mtime);
+        read_gprog_pilot_info(info.path, info.pilot_name, info.money_au, info.playtime_sec);
+    }
+    if (!info.pilot_name.empty()) {
+        if (info.is_default || to_lower_ascii(info.id) == to_lower_ascii(info.pilot_name)) {
+            info.display_name = info.pilot_name;
+        } else {
+            info.display_name = info.pilot_name + " (" + info.id + ")";
+        }
+    } else {
+        info.display_name = info.is_default ? "Default" : info.id;
     }
 }
 
@@ -200,35 +252,35 @@ void init_default_servers(LauncherConfig& cfg)
 {
     cfg.servers.clear();
     cfg.servers.push_back({
-        "OFFLINE (Solo)",
+        "OFFLINE",
         NetMode::Offline,
         "",
         0,
-        "Solo campaign & garage · No network",
+        "Solo campaign & garage - no network",
         true
     });
     cfg.servers.push_back({
-        "OVERED (Accounts · World · RPCS3)",
+        "OVERED",
         NetMode::Overed,
         "v.overed.link",
         31313,
-        "Dedicated RPCN · Friends · World Beta",
+        "Accounts, Friends, World Beta & RPCS3",
         true
     });
     cfg.servers.push_back({
-        "INDEPENDENT (No Account · Relay)",
+        "INDEPENDENT",
         NetMode::Independent,
         "v.overed.link",
         36100,
-        "No login · Play now · IP hidden",
+        "No login - instant Free Battle relay",
         true
     });
     cfg.servers.push_back({
-        "CUSTOM / LAN (Self-Hosted)",
+        "CUSTOM / LAN",
         NetMode::Custom,
         cfg.custom_server_host,
         cfg.custom_server_port,
-        "LAN or self-hosted OveredLink",
+        "Self-hosted or LAN OveredLink server",
         true
     });
 }
@@ -422,7 +474,180 @@ bool save_rpcn_account_file(const LauncherConfig& cfg, std::string* err)
     return write_file_atomic(cfg.rpcn_ini_path, oss.str(), err, /*private_file=*/true);
 }
 
+bool is_steam_deck_hardware()
+{
+#if defined(__linux__)
+    static const bool s_is_deck_hw = []() {
+        auto read_small = [](const char* path) -> std::string {
+            std::ifstream f(path);
+            if (!f.is_open()) return {};
+            std::string s;
+            std::getline(f, s);
+            return to_lower_ascii(trim_ascii(s));
+        };
+        const std::string vendor = read_small("/sys/devices/virtual/dmi/id/sys_vendor");
+        const std::string prod   = read_small("/sys/devices/virtual/dmi/id/product_name");
+        return vendor == "valve" && (prod == "jupiter" || prod == "galileo");
+    }();
+    return s_is_deck_hw;
+#else
+    return false;
+#endif
+}
+
+bool is_explicit_steam_deck_env()
+{
+    auto env_one = [](const char* k) {
+        const char* v = std::getenv(k);
+        return v && std::strcmp(v, "1") == 0;
+    };
+    return env_one("SteamDeck") || env_one("STEAM_DECK") || env_one("SteamGamepadUI") ||
+           is_steam_deck_hardware();
+}
+
 } // namespace
+
+bool is_steam_deck_env()
+{
+    if (is_explicit_steam_deck_env()) return true;
+    const char* gs = std::getenv("GAMESCOPE_WAYLAND_DISPLAY");
+    return gs && gs[0] != '\0';
+}
+
+bool read_gprog_pilot_info(const std::string& profile_dir, std::string& pilot_name,
+                           uint32_t& money_au, float& playtime_sec)
+{
+    pilot_name.clear();
+    money_au = 0;
+    playtime_sec = 0.0f;
+    if (profile_dir.empty()) return false;
+
+    std::error_code ec;
+    const fs::path root = u8_to_path(profile_dir);
+    const auto root_st = fs::symlink_status(root, ec);
+    if (ec || !fs::exists(root_st) || fs::is_symlink(root_st) || !fs::is_directory(root_st)) {
+        return false;
+    }
+
+    fs::path gprog = root / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+    auto check_save_file = [&](const fs::path& dir, const fs::path& file) -> bool {
+        std::error_code sec;
+        const auto dst = fs::symlink_status(dir, sec);
+        if (sec || !fs::exists(dst) || fs::is_symlink(dst) || !fs::is_directory(dst)) return false;
+        const auto fst = fs::symlink_status(file, sec);
+        if (sec || !fs::exists(fst) || fs::is_symlink(fst) || !fs::is_regular_file(fst)) return false;
+        const auto sz = fs::file_size(file, sec);
+        return !sec && sz >= 0x38510u && sz <= 16u * 1024u * 1024u;
+    };
+
+    if (!check_save_file(root / "BLUS30516GAMEDAT0C8", gprog)) {
+        gprog.clear();
+        for (const auto& entry : fs::directory_iterator(root, ec)) {
+            if (ec) break;
+            std::error_code sec;
+            const auto st = entry.symlink_status(sec);
+            if (sec || fs::is_symlink(st) || !fs::is_directory(st)) continue;
+            const std::string dname = to_lower_ascii(path_to_u8(entry.path().filename()));
+            if (dname == "world_backups") continue;
+            fs::path cand = entry.path() / "GPROG.DAT";
+            if (check_save_file(entry.path(), cand)) {
+                gprog = cand;
+                break;
+            }
+        }
+        if (gprog.empty()) return false;
+    }
+
+    // Read offsets 0x27728..0x27774 (76 bytes):
+    //   +0x00 (64 B): Pilot Name (UTF-16BE, max 31 BMP chars + NUL)
+    //   +0x40 (4 B):  Money / Au (big-endian uint32)
+    //   +0x48 (4 B):  Playtime seconds (big-endian float32)
+    constexpr std::streamoff kBaseOff = 0x27728;
+    constexpr size_t kChunkLen = 0x4C;
+    unsigned char buf[kChunkLen] = {};
+    std::ifstream in(gprog, std::ios::in | std::ios::binary);
+    if (!in.is_open()) return false;
+    in.seekg(kBaseOff, std::ios::beg);
+    if (!in.read(reinterpret_cast<char*>(buf), static_cast<std::streamsize>(kChunkLen)) ||
+        in.gcount() != static_cast<std::streamsize>(kChunkLen)) {
+        return false;
+    }
+
+    std::string name;
+    for (size_t i = 0; i < 64u; i += 2u) {
+        const uint16_t ch = static_cast<uint16_t>((static_cast<uint16_t>(buf[i]) << 8) | buf[i + 1u]);
+        if (ch == 0u) break;
+        if (ch >= 0x20u && ch <= 0x7Eu) {
+            name.push_back(static_cast<char>(ch));
+        } else if (ch >= 0xFF01u && ch <= 0xFF5Eu) {
+            name.push_back(static_cast<char>(ch - 0xFEE0u));
+        } else if (ch == 0x3000u) {
+            name.push_back(' ');
+        }
+    }
+    pilot_name = trim_ascii(name);
+
+    money_au = (static_cast<uint32_t>(buf[0x40]) << 24) |
+               (static_cast<uint32_t>(buf[0x41]) << 16) |
+               (static_cast<uint32_t>(buf[0x42]) << 8)  |
+                static_cast<uint32_t>(buf[0x43]);
+
+    const uint32_t pt_bits = (static_cast<uint32_t>(buf[0x48]) << 24) |
+                             (static_cast<uint32_t>(buf[0x49]) << 16) |
+                             (static_cast<uint32_t>(buf[0x4A]) << 8)  |
+                              static_cast<uint32_t>(buf[0x4B]);
+    float pt = 0.0f;
+    std::memcpy(&pt, &pt_bits, sizeof(pt));
+    if (std::isfinite(pt) && pt > 0.0f && pt < 1.0e9f) {
+        playtime_sec = pt;
+    }
+    return true;
+}
+
+std::string make_unique_profile_name(const LauncherConfig& cfg, const std::string& base_name,
+                                     const std::string& suffix)
+{
+    std::string clean;
+    for (char c : base_name) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (is_ascii_alnum(uc) || c == '_' || c == '-') {
+            if (clean.empty() && !is_ascii_alnum(uc)) continue;
+            clean.push_back(c);
+        } else if (c == ' ' && !clean.empty() && clean.back() != '_') {
+            clean.push_back('_');
+        }
+    }
+    while (!clean.empty() && (clean.back() == '_' || clean.back() == '-')) clean.pop_back();
+    if (clean.empty() || is_reserved_name(to_lower_ascii(clean))) {
+        clean = "Pilot";
+    }
+
+    auto exists_ci = [&](const std::string& cand) {
+        const std::string lc = to_lower_ascii(cand);
+        for (const auto& p : cfg.profiles) {
+            if (to_lower_ascii(p.id) == lc) return true;
+        }
+        return false;
+    };
+
+    const size_t max_base = (suffix.size() < 28u) ? (28u - suffix.size()) : 4u;
+    if (clean.size() > max_base) clean.resize(max_base);
+    std::string cand = clean + suffix;
+    if (validate_profile_name(cand) && !exists_ci(cand)) {
+        return cand;
+    }
+    for (int n = 2; n <= 999; ++n) {
+        const std::string num = std::to_string(n);
+        const size_t lim = (suffix.size() + num.size() < 32u) ? (32u - suffix.size() - num.size()) : 1u;
+        std::string pref = clean;
+        if (pref.size() > lim) pref.resize(lim);
+        cand = pref + suffix + num;
+        if (validate_profile_name(cand) && !exists_ci(cand)) {
+            return cand;
+        }
+    }
+    return "Pilot_world";
+}
 
 bool validate_profile_name(const std::string& name, std::string* err)
 {
@@ -825,6 +1050,12 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     }
 
     init_default_servers(cfg);
+    // On Steam Deck hardware / SteamOS Gaming Mode, default fresh configs to native controller
+    // controls & Steam Deck glyphs (persisted acv_launcher.ini overrides this if the user prefers KB+M).
+    if (is_explicit_steam_deck_env()) {
+        cfg.kbm_enabled = false;
+        cfg.button_glyphs = ButtonGlyphMode::SteamDeck;
+    }
     config_load(cfg);
 
     // Explicit CLI overrides not defaulted by run.sh win over saved INI values.
@@ -1099,6 +1330,15 @@ bool profile_clone(LauncherConfig& cfg, const std::string& src_id, const std::st
                 fs::path rel = fs::relative(it->path(), src_root, st_ec);
                 if (st_ec || rel.empty()) {
                     return rollback("Failed resolving relative save path");
+                }
+                const std::string top = to_lower_ascii(path_to_u8(*rel.begin()));
+                if (top == "world_backups" || top == "world_synced.marker") {
+                    if (fs::is_directory(st)) it.disable_recursion_pending();
+                    it.increment(ec);
+                    if (ec) {
+                        return rollback("Failed traversing source profile directory");
+                    }
+                    continue;
                 }
                 fs::path out_p = dst / rel;
                 if (!is_path_strictly_inside(out_p, dst)) {

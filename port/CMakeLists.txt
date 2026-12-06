@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.2.1
+    VERSION 0.2.3
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -504,6 +504,7 @@ if(OVEREDV_SPLIT OR NOT WIN32)
             add_executable(overedv-setup overedv_setup_gui.cpp)
         endif()
         target_include_directories(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_definitions(overedv-setup PRIVATE "OVEREDV_VERSION_STR=\"v${PROJECT_VERSION}-beta\"")
         if(TARGET SDL2::SDL2)
             target_link_libraries(overedv-setup PRIVATE SDL2::SDL2)
         else()

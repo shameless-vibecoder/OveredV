@@ -60,10 +60,14 @@ enum class ReticleColor : int {
 
 struct SaveProfileInfo {
     std::string id;            // "default" or sanitized directory name under <gamedata>/profiles/
-    std::string display_name;  // "Default" or id
+    std::string display_name;  // Pilot Name (from GPROG.DAT) or "Default" / id
+    std::string pilot_name;    // In-game Pilot Name decoded from GPROG.DAT (0x27728), empty if none
     std::string path;          // Full path passed to PS3_SAVEDATA_ROOT
     bool        is_default = false;
     bool        has_save = false;
+    bool        world_synced = false; // True if profile has joined World Mode (marker or world_backups/)
+    uint32_t    money_au = 0;         // In-game Au from GPROG.DAT (0x27768)
+    float       playtime_sec = 0.0f;  // In-game playtime seconds from GPROG.DAT (0x27770)
     uint32_t    file_count = 0;
     uint64_t    total_bytes = 0;
     std::time_t mtime = 0;
@@ -208,6 +212,18 @@ bool effective_60fps(const LauncherConfig& cfg);
 // Initialize config paths from base_savedata_dir (e.g. getenv("PS3_SAVEDATA_ROOT")).
 // Loads acv_launcher.ini if present and scans save profiles.
 void config_init(LauncherConfig& cfg, const char* base_savedata_dir);
+
+// Decode ACV pilot name (0x27728, UTF-16BE), Au (0x27768, BE u32), and playtime (0x27770, BE f32)
+// from <profile_dir>/BLUS30516GAMEDAT0C8/GPROG.DAT without following symlinks.
+bool read_gprog_pilot_info(const std::string& profile_dir, std::string& pilot_name,
+                           uint32_t& money_au, float& playtime_sec);
+
+// True when running on Steam Deck hardware or inside SteamOS Gaming Mode.
+bool is_steam_deck_env();
+
+// Build a valid, unique profile directory name derived from a pilot/profile base name and suffix.
+std::string make_unique_profile_name(const LauncherConfig& cfg, const std::string& base_name,
+                                     const std::string& suffix);
 
 // Re-scan default + custom profiles and ensure active_profile points to a valid entry.
 void profiles_refresh(LauncherConfig& cfg);

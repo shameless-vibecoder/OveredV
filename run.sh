@@ -80,7 +80,7 @@ export PS3_SHADER_CACHE="${PS3_SHADER_CACHE:-$DIR/work/shader_cache}"
 if [ -n "${PS3_DEV_FLASH:-}" ]; then
     export PS3_DEV_FLASH
 fi
-export PS3_TITLE="${PS3_TITLE:-OveredV — Armored Core V}"
+export PS3_TITLE="${PS3_TITLE:-OveredV - Armored Core V}"
 
 # Required ACV BLUS30516 v01.03 runtime settings:
 export SPU_INTERP_UNLIFTED=1   # FMOD's SPU master DMAs codec/DSP plugins into local store and calls them

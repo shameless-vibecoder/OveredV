@@ -42,6 +42,12 @@ bool tactical_map_build_url(const std::string& host, int http_port, bool use_htt
 // Nonfinite coordinates map to the center; negative/nonfinite extents collapse.
 void tactical_map_project(float lon, float lat, float x, float y, float w, float h,
                           float& out_x, float& out_y);
+// Aspect-preserving cropped world viewport (lat [-56, +84], aspect 2.38:1 matching overed.link)
+// centered inside (x, y, w, h) so coastlines never stretch or squish vertically.
+void tactical_map_fit_viewport(float x, float y, float w, float h,
+                               float& out_x, float& out_y, float& out_w, float& out_h);
+void tactical_map_project_viewport(float lon, float lat, float x, float y, float w, float h,
+                                   float& out_x, float& out_y);
 const MapPolyline* tactical_map_world_outlines(size_t& out_count);
 // One background worker, latest requested URL wins. Never joins on UI calls.
 // Same-URL attempts (including failures) are limited to once per 15 seconds.

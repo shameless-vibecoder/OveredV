@@ -419,6 +419,23 @@ bool write_backup_atomic_nofollow(const std::filesystem::path& dst,
 #endif
 }
 
+void write_world_synced_marker(const std::filesystem::path& root)
+{
+    std::error_code ec;
+    const auto rst = std::filesystem::symlink_status(root, ec);
+    if (ec || !std::filesystem::exists(rst) || std::filesystem::is_symlink(rst) ||
+        !std::filesystem::is_directory(rst)) {
+        return;
+    }
+    const std::filesystem::path marker = root / "world_synced.marker";
+    const auto mst = std::filesystem::symlink_status(marker, ec);
+    if (!ec && std::filesystem::exists(mst) &&
+        (std::filesystem::is_symlink(mst) || !std::filesystem::is_regular_file(mst))) {
+        return;
+    }
+    (void)write_backup_atomic_nofollow(marker, root, "world_synced=1\n");
+}
+
 } // namespace
 
 bool backup_world_savedata(const std::string& savedata_root,
@@ -506,6 +523,7 @@ bool backup_world_savedata(const std::string& savedata_root,
                 prev.read(prev_bytes.data(), static_cast<std::streamsize>(prev_bytes.size()));
                 if (prev && static_cast<size_t>(prev.gcount()) == prev_bytes.size() &&
                     prev_bytes == payload) {
+                    write_world_synced_marker(root);
                     if (backup_path_out) *backup_path_out = path_to_u8_world(latest);
                     return true;
                 }
@@ -576,6 +594,7 @@ bool backup_world_savedata(const std::string& savedata_root,
         }
     }
 
+    write_world_synced_marker(root);
     if (backup_path_out) *backup_path_out = path_to_u8_world(dst);
     return true;
 }
@@ -889,6 +908,9 @@ void world_install_hooks()
         if (backup_world_savedata(root_str, &backup_path)) {
             std::fprintf(stderr, "[acv-world] GPROG.DAT pre-session backup ready: %s\n",
                          backup_path.c_str());
+        } else {
+            /* Fresh/empty profile entering World Mode: still mark it World-synced. */
+            write_world_synced_marker(u8_to_path_world(root_str));
         }
     } catch (...) {
         std::fprintf(stderr, "[acv-world] warning: pre-session GPROG.DAT backup skipped\n");

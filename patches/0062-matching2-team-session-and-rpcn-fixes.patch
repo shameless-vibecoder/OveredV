@@ -1,0 +1,330 @@
+diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
+--- a/libs/network/np_psnr.c
++++ b/libs/network/np_psnr.c
+@@ -384,6 +384,11 @@
+     if (np_rpcn_enabled()) np_rpcn_set_world_id(world_id);
+ }
+ 
++void np_psnr_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_mask)
++{
++    if (np_rpcn_enabled()) np_rpcn_set_room_password(pwd, has_pwd, slot_mask);
++}
++
+ int np_psnr_local_ip(uint8_t ip[4])
+ {
+     if (np_rpcn_enabled()) return np_rpcn_local_ip(ip);
+diff --git a/libs/network/np_psnr.h b/libs/network/np_psnr.h
+--- a/libs/network/np_psnr.h
++++ b/libs/network/np_psnr.h
+@@ -44,6 +44,7 @@
+ /* Active world IDs advertised by RPCN (returns 0 in PSNR mode). */
+ int np_psnr_world_list(uint32_t* out, int max_count);
+ void np_psnr_set_world_id(uint32_t world_id);
++void np_psnr_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_mask);
+ 
+ /* What the NP manager reports as signed in: online with psnr, or online with
+  * a name of the player's own (--username or PS3_NP_ONLINE_ID) and no psnr --
+diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+--- a/libs/network/rpcn/np_rpcn.c
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -54,7 +54,7 @@
+ #include <string.h>
+ 
+ #define RPCN_PENDING_MAX  64
+-#define RPCN_MAX_PEERS    16
++#define RPCN_MAX_PEERS    32
+ #define RPCN_ATTR_MAX     16
+ #define RPCN_BIN_MAX      256
+ 
+@@ -106,6 +106,9 @@
+ static uint32_t          s_worlds[8] = { 65537 };
+ static int               s_world_count = 1;
+ static uint32_t          s_world_id = 65537;
++static int               s_room_has_pwd = 0;
++static uint8_t           s_room_pwd[8] = {0};
++static uint64_t          s_room_pwd_mask = 0;
+ static uint32_t          s_next_req = 1;
+ 
+ static uint16_t          s_owner_member_id = 0;
+@@ -967,6 +970,17 @@
+     char cid[13];
+     memcpy(cid, s_comm_id, 13);
+     uint32_t world_id = s_world_id;
++    int room_has_pwd = 0;
++    uint8_t room_pwd[8] = {0};
++    uint64_t room_pwd_mask = 0;
++    if (psnr_type == PSNR_CREATE_ROOM || psnr_type == PSNR_JOIN_ROOM) {
++        room_has_pwd = s_room_has_pwd;
++        memcpy(room_pwd, s_room_pwd, 8);
++        room_pwd_mask = s_room_pwd_mask;
++        s_room_has_pwd = 0;
++        memset(s_room_pwd, 0, sizeof(s_room_pwd));
++        s_room_pwd_mask = 0;
++    }
+     RUNLOCK();
+ 
+     uint16_t rpcn_cmd = 0;
+@@ -982,7 +996,7 @@
+         pb_w_u32(&pb, 1, 3);    /* option = NPID(1) | onlineName(2) so owner is populated */
+         pb_w_u32(&pb, 2, world_id);
+         pb_w_u32(&pb, 4, 1);    /* startIndex = 1 */
+-        pb_w_u32(&pb, 5, 100);  /* max = 100 */
++        pb_w_u32(&pb, 5, 20);   /* max = 20 (SCE_NP_MATCHING2_RANGE_FILTER_MAX) */
+         for (uint16_t id = 0x4C; id <= 0x56; id++) pb_w_uint16_msg(&pb, 10, id);
+         wire = pack_com_and_pb(cid, &pb, &wire_len);
+         pb_w_free(&pb);
+@@ -1024,6 +1038,10 @@
+                 pb_write_bin_attr(&pb, 8, ext.a[i].id, ext.a[i].bin, ext.a[i].len);
+             }
+         }
++        if (room_has_pwd) {
++            pb_w_bytes(&pb, 9, room_pwd, 8);
++            if (room_pwd_mask) pb_w_u64(&pb, 11, room_pwd_mask);
++        }
+         int wrote_mine = 0;
+         for (int i = 0; i < mine.n && !wrote_mine; i++) {
+             if (mine.a[i].kind == 1 && mine.a[i].id == 0x59) {
+@@ -1054,6 +1072,7 @@
+ 
+         pb_w pb; pb_w_init(&pb);
+         pb_w_u64(&pb, 1, room_id);
++        if (room_has_pwd) pb_w_bytes(&pb, 2, room_pwd, 8);
+         int wrote_mine = 0;
+         for (int i = 0; i < mine.n && !wrote_mine; i++) {
+             if (mine.a[i].kind == 1 && mine.a[i].id == 0x59) {
+@@ -1070,6 +1089,7 @@
+         uint64_t room_id = psnr_get64(p);
+         pb_w pb; pb_w_init(&pb);
+         pb_w_u64(&pb, 1, room_id);
++        if (room_has_pwd) pb_w_bytes(&pb, 2, room_pwd, 8);
+         wire = pack_com_and_pb(cid, &pb, &wire_len);
+         pb_w_free(&pb);
+     } else if (psnr_type == PSNR_SET_ROOM_DATA && p && len >= 11) {
+@@ -1080,6 +1100,7 @@
+         const uint8_t* dp = p + 11;
+         pb_w pb; pb_w_init(&pb);
+         pb_w_u64(&pb, 1, room_id);
++        if (room_has_pwd) pb_w_bytes(&pb, 2, room_pwd, 8);
+         if (which == 0) {
+             rpcn_cmd = RPCN_CMD_SET_ROOM_DATA_EXTERNAL;
+             r_attrs ext;
+@@ -1114,6 +1135,7 @@
+         if (12u + ml > len) return 0;
+         pb_w pb; pb_w_init(&pb);
+         pb_w_u64(&pb, 1, room_id);
++        if (room_has_pwd) pb_w_bytes(&pb, 2, room_pwd, 8);
+         pb_w_uint8_msg(&pb, 2, to == 0 ? 1 : 2); /* 1=BROADCAST, 2=UNICAST */
+         if (to != 0) pb_w_uint16_msg(&pb, 3, to);
+         pb_w_bytes(&pb, 4, p + 12, ml);
+@@ -2024,6 +2046,21 @@
+     }
+     RUNLOCK();
+ }
++
++void np_rpcn_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_mask)
++{
++    RLOCK();
++    if (has_pwd && pwd) {
++        s_room_has_pwd = 1;
++        memcpy(s_room_pwd, pwd, 8);
++        s_room_pwd_mask = slot_mask;
++    } else {
++        s_room_has_pwd = 0;
++        memset(s_room_pwd, 0, sizeof(s_room_pwd));
++        s_room_pwd_mask = 0;
++    }
++    RUNLOCK();
++}
+ 
+ /* ---- Server-backed Friend commands ---- */
+ 
+diff --git a/libs/network/rpcn/np_rpcn.h b/libs/network/rpcn/np_rpcn.h
+--- a/libs/network/rpcn/np_rpcn.h
++++ b/libs/network/rpcn/np_rpcn.h
+@@ -44,6 +44,7 @@
+ int  np_rpcn_local_ip(uint8_t ip[4]);
+ int  np_rpcn_world_list(uint32_t* out, int max_count);
+ void np_rpcn_set_world_id(uint32_t world_id);
++void np_rpcn_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_mask);
+ 
+ /* Live server-backed RPCN friends & friend requests (for Page 2 Mini-XMB + sceNpBasic) */
+ int  np_rpcn_add_friend(const char* npid);
+diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
+--- a/libs/network/sceNpMatching2.c
++++ b/libs/network/sceNpMatching2.c
+@@ -130,7 +130,7 @@
+ 
+ #define ATTR_MAX    16
+ #define BIN_MAX     256
+-#define MEMBER_MAX  16
++#define MEMBER_MAX  32
+ 
+ typedef struct { u16 id; u8 kind; u32 num; u16 len; u8 bin[BIN_MAX]; } m2_attr;
+ typedef struct { m2_attr a[ATTR_MAX]; int n; } m2_attrs;
+@@ -221,6 +221,8 @@
+     u32 start, max, flag_filter, flag_attr;
+     struct { u8 op; u16 id; u32 num; } ifl[8];
+     int nifl;
++    struct { u8 op; u16 id; u16 len; u8 bin[BIN_MAX]; } bfl[4];
++    int nbfl;
+     u16 attr_ids[16];
+     int nattr;
+     /* SetRoomDataInternal: what changed, for the owner's own update event */
+@@ -522,7 +524,7 @@
+  * "established" in the same breath, it had no channel for the peer yet, never
+  * registered its address, and never answered it ("HOMER IS NOT RESPONDING").
+  * PS3_NP_SIGNALING_DELAY_MS sets the delay; default 1000. */
+-#define SIG_PENDING_MAX 16
++#define SIG_PENDING_MAX 32
+ static struct { int used; u16 ctx; u64 room; u16 member; u64 due; } s_sig[SIG_PENDING_MAX];
+ 
+ static u64 now_ms(void)
+@@ -997,6 +999,22 @@
+     }
+ }
+ 
++static int bin_match(u8 op, const u8* have, u16 hlen, const u8* want, u16 wlen)
++{
++    u16 n = hlen < wlen ? hlen : wlen;
++    int cmp = n ? memcmp(have, want, n) : 0;
++    if (cmp == 0 && hlen != wlen) cmp = (hlen < wlen) ? -1 : 1;
++    switch (op) {
++        case 1: return cmp == 0;       /* EQ */
++        case 2: return cmp != 0;       /* NE */
++        case 3: return cmp <  0;       /* LT */
++        case 4: return cmp <= 0;       /* LE */
++        case 5: return cmp >  0;       /* GT */
++        case 6: return cmp >= 0;       /* GE */
++        default: return 1;
++    }
++}
++
+ /* ROOM_LIST: total u16 | count u16 | (room u64 | owner [16] | cur u8 | max u8 | flags u32 | ext blob)... */
+ static void on_search(void* user, const psnr_msg* m)
+ {
+@@ -1032,6 +1050,10 @@
+             const m2_attr* a = attr_find(&ext, op->ifl[f].id);
+             ok = a && a->kind == 0 && int_match(op->ifl[f].op, a->num, op->ifl[f].num);
+         }
++        for (int f = 0; f < op->nbfl && ok; f++) {
++            const m2_attr* a = attr_find(&ext, op->bfl[f].id);
++            ok = a && a->kind == 1 && bin_match(op->bfl[f].op, a->bin, a->len, op->bfl[f].bin, op->bfl[f].len);
++        }
+         if (!ok) continue;
+         if (++matched < op->start || listed >= op->max) continue;
+ 
+@@ -1108,8 +1130,20 @@
+         op->ifl[i].num = vm_read32(ifl + i * 12 + 8);
+         op->nifl++;
+     }
+-    /* ponytail: bin filters are ignored (every room passes them); Simpsons
+-     * sends none. Match on attr bytes when a title does. */
++    /* SceNpMatching2BinSearchFilter { u8 op; u8 pad[3]; BinAttr { u16 id; u8 pad[2]; u32 ptr; u32 size } } 16 bytes */
++    u32 bfl = vm_read32(req + 40), nbfl = vm_read32(req + 44);
++    for (u32 i = 0; i < nbfl && i < 4 && bfl; i++) {
++        u8 bop = vm_read8(bfl + i * 16);
++        u16 bid = vm_read16(bfl + i * 16 + 4);
++        u32 bp = vm_read32(bfl + i * 16 + 8);
++        u32 bsz = vm_read32(bfl + i * 16 + 12);
++        if (bsz > BIN_MAX) bsz = BIN_MAX;
++        op->bfl[op->nbfl].op = bop;
++        op->bfl[op->nbfl].id = bid;
++        op->bfl[op->nbfl].len = (u16)bsz;
++        if (bp && bsz) memcpy(op->bfl[op->nbfl].bin, vm_ptr8(bp), bsz);
++        op->nbfl++;
++    }
+     u32 ids = vm_read32(req + 48), nids = vm_read32(req + 52);
+     for (u32 i = 0; i < nids && i < 16 && ids; i++) op->attr_ids[op->nattr++] = vm_read16(ids + i * 2);
+ 
+@@ -1178,6 +1212,16 @@
+     m2_op* op = op_new(c, ctxId, EV_CreateJoinRoom, opt, reqId);
+     op->world_id = vm_read32(req + 0);
+     if (op->world_id) np_psnr_set_world_id(op->world_id);
++    u32 pwd_ea = vm_read32(req + 56);
++    u32 pmask_ea = vm_read32(req + 68);
++    if (pwd_ea) {
++        u8 pwd[8] = {0};
++        memcpy(pwd, vm_ptr8(pwd_ea), 8);
++        u64 pmask = pmask_ea ? vm_read64(pmask_ea) : 0;
++        np_psnr_set_room_password(pwd, 1, pmask);
++    } else {
++        np_psnr_set_room_password(NULL, 0, 0);
++    }
+     u32 sent = np_psnr_request(PSNR_CREATE_ROOM, body, (u32)(p - body), on_joined, op);
+     free(body);
+     if (!sent) { free(op); return (s32)SCE_NP_MATCHING2_ERROR_NOT_CONNECTED; }
+@@ -1196,6 +1240,14 @@
+     u8* p = psnr_put64(body, vm_read64(req));
+     u32 l = attrs_pack(&mine, p + 2); psnr_put16(p, (u16)l); p += 2 + l;
+     m2_op* op = op_new(c, ctxId, EV_JoinRoom, opt, reqId);
++    u32 pwd_ea = vm_read32(req + 8);
++    if (pwd_ea) {
++        u8 pwd[8] = {0};
++        memcpy(pwd, vm_ptr8(pwd_ea), 8);
++        np_psnr_set_room_password(pwd, 1, 0);
++    } else {
++        np_psnr_set_room_password(NULL, 0, 0);
++    }
+     u32 sent = np_psnr_request(PSNR_JOIN_ROOM, body, (u32)(p - body), on_joined, op);
+     free(body);
+     if (!sent) { free(op); return (s32)SCE_NP_MATCHING2_ERROR_NOT_CONNECTED; }
+@@ -1210,6 +1262,8 @@
+     s32 err = m->type == PSNR_OK ? 0 : psnr_error_to_m2(m);
+     rb_t img = {0};
+     if (op->event == EV_LeaveRoom && c) {
++        /* If the room already disappeared on the server while leaving, finish cleanly. */
++        if (err == (s32)SCE_NP_MATCHING2_SERVER_ERROR_NO_SUCH_ROOM) err = 0;
+         /* SceNpMatching2LeaveRoomResponse { u64 roomId } */
+         u32 o = rb_alloc(&img, 8, 8);
+         rb_64(&img, o, c->room.id);
+@@ -1238,8 +1292,17 @@
+ {
+     REQUIRE_STARTED(c, ctxId);
+     if (!req) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
++    u64 rid = vm_read64(req);
++    /* Match PS3 SDK local validation: leaving when not in the requested room
++     * fails synchronously with SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND (0x80022335).
++     * Titles (including ACV Ps3NpSessionLight QuickJoin -> CreateRoom fallback)
++     * check explicitly for 0x80022335 to proceed without a server round-trip. */
++    if (!c->room.in || (rid != 0 && c->room.id != rid)) {
++        return (s32)SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND;
++    }
++    if (rid == 0) rid = c->room.id;
+     u8 body[8];
+-    psnr_put64(body, vm_read64(req));
++    psnr_put64(body, rid);
+     return send_simple(c, ctxId, EV_LeaveRoom, opt, reqId, PSNR_LEAVE_ROOM, body, 8);
+ }
+ 
+@@ -1462,7 +1525,7 @@
+         out->max_members = c->room.max;
+         out->flags = c->room.flags;
+         int n = c->room.n;
+-        if (n > 16) n = 16;
++        if (n > 32) n = 32;
+         out->member_count = n;
+         for (int k = 0; k < n; k++) {
+             memcpy(out->member_names[k], c->room.m[k].online_id, 17);
+diff --git a/libs/network/sceNpMatching2.h b/libs/network/sceNpMatching2.h
+--- a/libs/network/sceNpMatching2.h
++++ b/libs/network/sceNpMatching2.h
+@@ -25,6 +25,8 @@
+ #define SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT      0x8002230A
+ #define SCE_NP_MATCHING2_ERROR_NOT_CONNECTED         0x80022322
+ #define SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE  0x8002232D
++#define SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND        0x80022335
++#define SCE_NP_MATCHING2_ERROR_LOBBY_NOT_FOUND       0x80022337
+ #define SCE_NP_MATCHING2_ERROR_EVENT_DATA_NOT_FOUND  0x80022339
+ 
+ /* Server-side errors delivered in callbacks. */
+@@ -100,8 +102,8 @@
+     u8   max_members;
+     u32  flags;
+     int  member_count;
+-    char member_names[16][17];
+-    u16  member_ids[16];
++    char member_names[32][17];
++    u16  member_ids[32];
+ } NpMatching2RoomSnapshot;
+ 
+ int np_matching2_get_room_snapshot(NpMatching2RoomSnapshot* out);

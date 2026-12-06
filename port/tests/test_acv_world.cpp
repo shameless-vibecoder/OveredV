@@ -226,6 +226,7 @@ static void test_save_backup()
     std::string bak1;
     assert(acv::backup_world_savedata(base.string(), &bak1, 3));
     assert(!bak1.empty() && fs::is_regular_file(bak1));
+    assert(fs::is_regular_file(base / "world_synced.marker"));
 
     /* Identical save -> deduplicates (returns same backup path without creating a second file) */
     std::string bak_dup;

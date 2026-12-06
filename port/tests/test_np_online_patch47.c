@@ -176,6 +176,10 @@ int np_psnr_world_list(uint32_t* out, int max_count)
     return n;
 }
 void np_psnr_set_world_id(uint32_t world_id) { (void)world_id; }
+void np_psnr_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_mask)
+{
+    (void)pwd; (void)has_pwd; (void)slot_mask;
+}
 void np_psnr_pump(void) {}
 void np_psnr_on_push(void (*fn)(const psnr_msg*)) { (void)fn; }
 void np_psnr_on_tick(void (*fn)(void)) { (void)fn; }
@@ -486,6 +490,14 @@ static void test_np_matching2_and_np(void)
     assert(sceNpMatching2ClearEventData(ctx, ev_key) == CELL_OK);
     assert((u32)sceNpMatching2GetEventData(ctx, ev_key, buf_ea, 4096) == 0x80022339u);
     assert(sceNpMatching2ClearEventData(ctx, ev_key) == CELL_OK);
+
+    /* LeaveRoom when not in a room MUST return SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND (0x80022335)
+     * synchronously (required by ACV Team Session QuickJoin before falling back to CreateJoinRoom). */
+    {
+        u32 lr_req = 0x35000u, lr_tid = 0x35040u;
+        memset(vm_base + lr_req, 0, 16);
+        assert((u32)sceNpMatching2LeaveRoom(ctx, lr_req, 0u, lr_tid) == 0x80022335u);
+    }
 
     /* Post-termination MUST return NOT_INITIALIZED even without DestroyContext (Finding #8) */
     assert(sceNpMatching2Term2() == CELL_OK);

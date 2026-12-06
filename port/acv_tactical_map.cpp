@@ -584,6 +584,40 @@ void tactical_map_project(float lon, float lat, float x, float y, float w, float
     out_y = axis(y, h, (90.0 - std::clamp(double(lat), -90.0, 90.0)) / 180.0);
 }
 
+void tactical_map_fit_viewport(float x, float y, float w, float h,
+                               float& out_x, float& out_y, float& out_w, float& out_h) {
+    if (!std::isfinite(x)) x = 0;
+    if (!std::isfinite(y)) y = 0;
+    if (!std::isfinite(w) || w < 0) w = 0;
+    if (!std::isfinite(h) || h < 0) h = 0;
+    constexpr double kAspect = 860.0 / 360.0; /* ~2.389:1, matches overed.link canvas */
+    double fw = double(w);
+    double fh = double(h);
+    if (fw > fh * kAspect) {
+        fw = fh * kAspect;
+    } else {
+        fh = fw / kAspect;
+    }
+    out_w = static_cast<float>(fw);
+    out_h = static_cast<float>(fh);
+    out_x = static_cast<float>(double(x) + (double(w) - fw) * 0.5);
+    out_y = static_cast<float>(double(y) + (double(h) - fh) * 0.5);
+}
+
+void tactical_map_project_viewport(float lon, float lat, float x, float y, float w, float h,
+                                   float& out_x, float& out_y) {
+    float vx = 0, vy = 0, vw = 0, vh = 0;
+    tactical_map_fit_viewport(x, y, w, h, vx, vy, vw, vh);
+    constexpr double kLatMin = -56.0;
+    constexpr double kLatMax =  84.0;
+    if (!std::isfinite(lon)) lon = 0;
+    if (!std::isfinite(lat)) lat = 0;
+    const double tx = (std::clamp(double(lon), -180.0, 180.0) + 180.0) / 360.0;
+    const double ty = (kLatMax - std::clamp(double(lat), kLatMin, kLatMax)) / (kLatMax - kLatMin);
+    out_x = static_cast<float>(double(vx) + double(vw) * tx);
+    out_y = static_cast<float>(double(vy) + double(vh) * ty);
+}
+
 void tactical_map_start_fetch(const std::string& host, int port, bool https, bool use_v2) {
     std::string url;
     const bool valid = tactical_map_build_url(host, port, https, url);

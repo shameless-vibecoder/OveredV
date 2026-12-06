@@ -986,6 +986,93 @@ static void test_world_mode_config(const fs::path& tmp)
     std::printf("  [PASS] test_world_mode_config\n");
 }
 
+static void write_synthetic_gprog(const fs::path& profile_dir, const std::string& pilot_ascii,
+                                  uint32_t money_au, float playtime_sec)
+{
+    const fs::path sdir = profile_dir / "BLUS30516GAMEDAT0C8";
+    fs::create_directories(sdir);
+    std::vector<unsigned char> buf(0x38510u, 0u);
+    for (size_t i = 0; i < pilot_ascii.size() && i < 31u; ++i) {
+        buf[0x27728u + i * 2u]     = 0u;
+        buf[0x27728u + i * 2u + 1] = static_cast<unsigned char>(pilot_ascii[i]);
+    }
+    buf[0x27768u] = static_cast<unsigned char>((money_au >> 24) & 0xFFu);
+    buf[0x27769u] = static_cast<unsigned char>((money_au >> 16) & 0xFFu);
+    buf[0x2776Au] = static_cast<unsigned char>((money_au >> 8)  & 0xFFu);
+    buf[0x2776Bu] = static_cast<unsigned char>( money_au         & 0xFFu);
+    uint32_t pt_bits = 0;
+    std::memcpy(&pt_bits, &playtime_sec, sizeof(pt_bits));
+    buf[0x27770u] = static_cast<unsigned char>((pt_bits >> 24) & 0xFFu);
+    buf[0x27771u] = static_cast<unsigned char>((pt_bits >> 16) & 0xFFu);
+    buf[0x27772u] = static_cast<unsigned char>((pt_bits >> 8)  & 0xFFu);
+    buf[0x27773u] = static_cast<unsigned char>( pt_bits         & 0xFFu);
+    std::ofstream out(sdir / "GPROG.DAT", std::ios::binary);
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+}
+
+static void test_pilot_names_world_sync_and_ascii_ui(const fs::path& base)
+{
+    clear_net_env();
+    fs::path gd = base / "pilot_ui_test";
+    fs::path save_dir = gd / "savedata";
+    fs::create_directories(save_dir);
+    write_synthetic_gprog(save_dir, "Gilgamesh", 275890u, 2981.3f);
+
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, save_dir.string().c_str());
+
+    /* Every built-in server preset string MUST be pure printable ASCII (0x20..0x7E) so bitmap font never renders '??'. */
+    for (const auto& srv : cfg.servers) {
+        for (unsigned char c : srv.name) assert(c >= 0x20u && c <= 0x7Eu);
+        for (unsigned char c : srv.note) assert(c >= 0x20u && c <= 0x7Eu);
+    }
+
+    /* Default profile is named by its in-game Pilot Name and initially NOT World-synced. */
+    assert(!cfg.profiles.empty());
+    assert(cfg.profiles[0].is_default);
+    assert(cfg.profiles[0].has_save);
+    assert(cfg.profiles[0].pilot_name == "Gilgamesh");
+    assert(cfg.profiles[0].display_name == "Gilgamesh");
+    assert(cfg.profiles[0].money_au == 275890u);
+    assert(cfg.profiles[0].playtime_sec > 2980.0f && cfg.profiles[0].playtime_sec < 2982.0f);
+    assert(!cfg.profiles[0].world_synced);
+
+    /* Adding world_synced.marker marks the profile [WORLD]. */
+    {
+        std::ofstream mk(save_dir / "world_synced.marker");
+        mk << "world_synced=1\n";
+    }
+    acv::profiles_refresh(cfg);
+    assert(cfg.profiles[0].world_synced);
+
+    /* Cloning a [WORLD] profile skips world_synced.marker & world_backups/ and creates a distinct pilot-named slot. */
+    const std::string clone_id = acv::make_unique_profile_name(cfg, cfg.profiles[0].pilot_name, "_world");
+    assert(clone_id == "Gilgamesh_world");
+    std::string err;
+    assert(acv::profile_clone(cfg, "default", clone_id, &err));
+    assert(cfg.profiles.size() == 2);
+    assert(cfg.profiles[1].id == "Gilgamesh_world");
+    assert(cfg.profiles[1].pilot_name == "Gilgamesh");
+    assert(cfg.profiles[1].display_name == "Gilgamesh (Gilgamesh_world)");
+    assert(!cfg.profiles[1].world_synced);
+    assert(acv::make_unique_profile_name(cfg, "Gilgamesh", "_world") == "Gilgamesh_world2");
+
+    /* Explicit SteamDeck=1 defaults fresh config to gamepad + Steam Deck glyphs. */
+    fs::path deck_save = base / "deck_explicit" / "savedata";
+    fs::create_directories(deck_save);
+    setenv("SteamDeck", "1", 1);
+    assert(acv::is_steam_deck_env());
+    {
+        acv::LauncherConfig dcfg;
+        acv::config_init(dcfg, deck_save.string().c_str());
+        assert(!dcfg.kbm_enabled);
+        assert(dcfg.button_glyphs == acv::ButtonGlyphMode::SteamDeck);
+    }
+    unsetenv("SteamDeck");
+
+    std::printf("  [PASS] test_pilot_names_world_sync_and_ascii_ui\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
@@ -1000,6 +1087,7 @@ int main()
     test_4k_filters_and_reticle_config(tmp);
     test_virtual_keyboard_setting(tmp);
     test_world_mode_config(tmp);
+    test_pilot_names_world_sync_and_ascii_ui(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

@@ -1939,7 +1939,10 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(224, 43, 0.95f, kColOrange, "// SETUP & RECOMPILER");
     font.draw(100, 68, 0.85f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
-    font.draw(kWinW - 156, 46, 0.95f, kColCyan, "v0.2.2-beta");
+#ifndef OVEREDV_VERSION_STR
+#  define OVEREDV_VERSION_STR "v0.2.3-beta"
+#endif
+    font.draw(kWinW - 156, 46, 0.95f, kColCyan, OVEREDV_VERSION_STR);
 
     std::lock_guard<std::mutex> lk(app.mtx);
     const bool busy = app.worker_running.load();
