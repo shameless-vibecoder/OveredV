@@ -204,7 +204,7 @@ void init_default_servers(LauncherConfig& cfg)
         NetMode::Offline,
         "",
         0,
-        "Zero network traffic · Local saves (60 FPS SP OK)",
+        "Zero network traffic · Local saves",
         true
     });
     cfg.servers.push_back({
@@ -747,12 +747,9 @@ int step_preset_int(int cur, const int* steps, int count, int dir)
     return steps[0];
 }
 
-bool effective_sp_60fps(const LauncherConfig& cfg)
+bool effective_60fps(const LauncherConfig& cfg)
 {
-    if (!cfg.sp_60fps_test || cfg.online_without_psnr) return false;
-    int sidx = cfg.active_server_idx;
-    if (sidx < 0 || sidx >= static_cast<int>(cfg.servers.size())) return false;
-    return cfg.servers[static_cast<size_t>(sidx)].mode == NetMode::Offline;
+    return cfg.fps_60;
 }
 
 void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
@@ -815,8 +812,10 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
         int an = std::atoi(e);
         if (an == 0 || an == 4 || an == 8 || an == 16) cfg.rsx_aniso = an;
     }
-    if (const char* e = std::getenv("ACV_SP_60FPS"); e && *e) {
-        cfg.sp_60fps_test = (std::strcmp(e, "1") == 0 || to_lower_ascii(e) == "true");
+    if (const char* e = std::getenv("ACV_60FPS"); e && *e) {
+        cfg.fps_60 = (std::strcmp(e, "1") == 0 || to_lower_ascii(e) == "true");
+    } else if (const char* e2 = std::getenv("ACV_SP_60FPS"); e2 && *e2) {
+        cfg.fps_60 = (std::strcmp(e2, "1") == 0 || to_lower_ascii(e2) == "true");
     }
     if (const char* e = std::getenv("PS3_NP_ONLINE_ID"); e && *e) {
         if (validate_online_id(e)) cfg.online_id = e;
@@ -1195,8 +1194,8 @@ bool config_load(LauncherConfig& cfg)
             if (an == 0 || an == 4 || an == 8 || an == 16) cfg.rsx_aniso = an;
         } else if (key == "borderless") {
             cfg.borderless = (val == "1" || to_lower_ascii(val) == "true");
-        } else if (key == "sp_60fps_test") {
-            cfg.sp_60fps_test = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "fps_60" || key == "sp_60fps_test") {
+            cfg.fps_60 = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "audio_lag_blocks") {
             int a = std::atoi(val.c_str());
             if (a >= 1 && a <= 4) cfg.audio_lag_blocks = a;
@@ -1327,7 +1326,7 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "rsx_outfilter=" << cfg.rsx_outfilter << "\n";
     oss << "rsx_aniso=" << cfg.rsx_aniso << "\n";
     oss << "borderless=" << (cfg.borderless ? 1 : 0) << "\n";
-    oss << "sp_60fps_test=" << (cfg.sp_60fps_test ? 1 : 0) << "\n";
+    oss << "fps_60=" << (cfg.fps_60 ? 1 : 0) << "\n";
     oss << "audio_lag_blocks=" << cfg.audio_lag_blocks << "\n";
     oss << "spurs_boost=" << cfg.spurs_boost << "\n";
     oss << "skip_menu_on_boot=" << (cfg.skip_menu_on_boot ? 1 : 0) << "\n";
@@ -1470,7 +1469,9 @@ void config_apply_env(const LauncherConfig& cfg)
     std::snprintf(num, sizeof(num), "%d", cfg.rsx_aniso);
     ps3_setenv("RSX_ANISO", num);
 
-    ps3_setenv("ACV_SP_60FPS", effective_sp_60fps(cfg) ? "1" : "0");
+    const char* fps_val = effective_60fps(cfg) ? "1" : "0";
+    ps3_setenv("ACV_60FPS", fps_val);
+    ps3_setenv("ACV_SP_60FPS", fps_val);
 
     std::snprintf(num, sizeof(num), "%d", cfg.audio_lag_blocks);
     ps3_setenv("AUDIO_LAG_BLOCKS", num);

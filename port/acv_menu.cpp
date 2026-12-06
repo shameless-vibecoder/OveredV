@@ -164,7 +164,7 @@ enum ActionId {
     ACT_CYCLE_AA,
     ACT_CYCLE_OUTFILTER,
     ACT_CYCLE_ANISO,
-    ACT_TOGGLE_SP_60FPS,
+    ACT_TOGGLE_60FPS,
     ACT_TOGGLE_BORDERLESS,
     ACT_CYCLE_AUDIO_LAG,
     ACT_TOGGLE_SPURS,
@@ -432,11 +432,11 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
     std::_Exit(0);
 }
 
-bool is_online_60fps_locked(const acv::LauncherConfig& cfg)
+bool is_online_mode(const acv::LauncherConfig& cfg)
 {
     if (cfg.online_without_psnr) return true;
     int sidx = cfg.active_server_idx;
-    if (sidx < 0 || sidx >= static_cast<int>(cfg.servers.size())) return true;
+    if (sidx < 0 || sidx >= static_cast<int>(cfg.servers.size())) return false;
     return cfg.servers[static_cast<size_t>(sidx)].mode != acv::NetMode::Offline;
 }
 
@@ -459,9 +459,10 @@ void apply_live_settings_locked()
         ps3_setenv("PAD_KEYS", g_menu.cfg.kbm_enabled ? acv::kDefaultPadKeys : "");
         ps3_setenv("ACV_LAUNCHER_PAD_KEYS", "1");
     }
-    const bool online_locked = is_online_60fps_locked(g_menu.cfg);
-    ps3_setenv("ACV_SP_60FPS", acv::effective_sp_60fps(g_menu.cfg) ? "1" : "0");
-    acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, online_locked);
+    const bool en60 = acv::effective_60fps(g_menu.cfg);
+    ps3_setenv("ACV_60FPS", en60 ? "1" : "0");
+    ps3_setenv("ACV_SP_60FPS", en60 ? "1" : "0");
+    acv::fps_set_60fps(en60);
     acv::welcome_set_skip_boot_nags(g_menu.cfg.skip_boot_nags);
     acv::visual_clarity_set_modes(
         static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2)),
@@ -1500,19 +1501,13 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                           " (applied live)");
         break;
     }
-    case ACT_TOGGLE_SP_60FPS:
-        if (is_online_60fps_locked(g_menu.cfg)) {
-            g_menu.cfg.sp_60fps_test = false;
-            apply_live_settings_locked();
-            set_status_locked("60 FPS Test Mode is locked OFF in Online / Custom Server mode", true);
-        } else {
-            g_menu.cfg.sp_60fps_test = !g_menu.cfg.sp_60fps_test;
-            apply_live_settings_locked();
-            save_config_locked();
-            set_status_locked(g_menu.cfg.sp_60fps_test
-                ? "Frame Rate: 60 FPS (SP Test -- Offline only, applied live)"
-                : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)");
-        }
+    case ACT_TOGGLE_60FPS:
+        g_menu.cfg.fps_60 = !g_menu.cfg.fps_60;
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(g_menu.cfg.fps_60
+            ? "Frame Rate: 60 FPS (applied live)"
+            : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)");
         break;
     case ACT_TOGGLE_BORDERLESS:
         g_menu.cfg.borderless = (rsx_d3d12_borderless() == 0);
@@ -2944,8 +2939,7 @@ float aniso_gauge_frac(int aniso)
 
 const char* fps_mode_label(const acv::LauncherConfig& cfg)
 {
-    if (is_online_60fps_locked(cfg)) return "30 FPS (Locked Online)";
-    return cfg.sp_60fps_test ? "60 FPS (SP Test)" : "30 FPS (Native)";
+    return cfg.fps_60 ? "60 FPS" : "30 FPS (Native)";
 }
 
 void draw_aim_reticle_preview(const DrawCtx& d, float x, float y, float w, float h,
@@ -3100,7 +3094,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     const char* default_help =
         (g_menu.tab == Tab::Profiles)   ? "Manage isolated save profiles. Default keeps gamedata/savedata untouched."
       : (g_menu.tab == Tab::Server)     ? "Select OFFLINE, OVERED (Account + RPCS3), UNRANKED (Relay), LOCAL, or CUSTOM."
-      : (g_menu.tab == Tab::Settings)   ? "Display, AA, upscaler, 60 FPS SP test, and audio (live via ESC / L3+R3)."
+      : (g_menu.tab == Tab::Settings)   ? "Display, AA, upscaler, 60 FPS, and audio (live via ESC / L3+R3)."
       : (g_menu.tab == Tab::Controls)   ? "Configure Keyboard & Mouse preset, menu mouse, and controller glyphs."
       : "Tune Chase Reticle, optics, deadzone & curve (live via ESC / L3+R3).";
     const char* footer_txt = g_menu.status_msg.empty() ? default_help : g_menu.status_msg.c_str();
@@ -3133,7 +3127,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     std::string sstr = format_server_summary(g_menu.cfg);
     std::string dstr = std::string(acv::rsx_scale_label(g_menu.cfg.rsx_scale));
     if (g_menu.cfg.rsx_aa > 0) dstr += std::string(" ") + acv::rsx_aa_label(g_menu.cfg.rsx_aa);
-    if (acv::effective_sp_60fps(g_menu.cfg)) dstr += " 60FPS*";
+    if (acv::effective_60fps(g_menu.cfg)) dstr += " 60FPS";
     std::string istr = g_menu.cfg.kbm_enabled
         ? (g_menu.cfg.mouse_look ? ("KB+M " + std::to_string(g_menu.cfg.mouse_sensitivity) + "%") : "KB Only")
         : "Gamepad";
@@ -3519,7 +3513,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             d.text(rx + 28, 494, 0.84f, kColText,
                    "- Completely offline -- no matchmaking connections, no account needed, local saves untouched.", rw - 56);
             d.text(rx + 28, 518, 0.84f, kColText,
-                   "- Experimental 60 FPS Single-Player Test can be toggled in Display & Audio (auto-locked to 30 FPS online).", rw - 56);
+                   "- 60 FPS mode can be toggled live in Display & Audio (works in both Offline and Online modes).", rw - 56);
             d.text(rx + 28, 546, 0.84f, kColCyanSoft,
                    "- Select OVERED (Ranked + RPCS3 Crossplay) or UNRANKED (No-Account Relay) above to go online.", rw - 56);
         } else {
@@ -3599,7 +3593,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.text(rx + 14, 101, 1.05f, kColTitleOrange, "DISPLAY, FILTERS & AUDIO");
         d.text(rx + 290, 102, 0.90f, kColTextDim, "All rendering & audio knobs apply live in-game via ESC / L3+R3 (no restart)");
 
-        /* Group 1: Display, Post-Processing, Visual Clarity & SP Frame Rate (8 compact rows) */
+        /* Group 1: Display, Post-Processing, Visual Clarity & Frame Rate (8 compact rows) */
         d.acv_bracket_group(rx, 134, rw, 272);
         d.acv_setting_row(rx + 14, 141, rw - 28, 31, "Internal Resolution",
                           acv::rsx_scale_label(g_menu.cfg.rsx_scale), ACT_CYCLE_SCALE,
@@ -3617,8 +3611,8 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.acv_setting_row(rx + 14, 306, rw - 28, 31, "Boost Screen Distortion",
                           acv::distortion_mode_label(static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2))),
                           ACT_CYCLE_DISTORTION);
-        d.acv_setting_row(rx + 14, 339, rw - 28, 31, "Frame Rate (Offline SP Test)",
-                          fps_mode_label(g_menu.cfg), ACT_TOGGLE_SP_60FPS);
+        d.acv_setting_row(rx + 14, 339, rw - 28, 31, "Frame Rate",
+                          fps_mode_label(g_menu.cfg), ACT_TOGGLE_60FPS);
         d.acv_setting_row(rx + 14, 372, rw - 28, 31, "Borderless Fullscreen (Alt+Enter)",
                           (rsx_d3d12_borderless() != 0) ? "ON" : "OFF", ACT_TOGGLE_BORDERLESS);
 
@@ -4234,7 +4228,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     const float live_fps = acv::fps_get_measured_fps();
     char fps_chip[32];
     if (live_fps >= 1.0f) std::snprintf(fps_chip, sizeof(fps_chip), "%.1f FPS", live_fps);
-    else std::snprintf(fps_chip, sizeof(fps_chip), "%s", acv::effective_sp_60fps(g_menu.cfg) ? "60* FPS" : "30 FPS");
+    else std::snprintf(fps_chip, sizeof(fps_chip), "%s", acv::effective_60fps(g_menu.cfg) ? "60 FPS" : "30 FPS");
     const float tx_bar = px + 654.0f;
     const float tw_bar = (px + pw - 22.0f) - tx_bar;
     d.rect(tx_bar, py + 58.0f, tw_bar, 32.0f, 0x090D13D8u);
@@ -4242,7 +4236,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     d.text(tx_bar + 10.0f, py + 66.0f, 0.84f, kColCyan, pname.c_str(), 104.0f);
     d.text(tx_bar + 120.0f, py + 66.0f, 0.84f, ov_ep.mode == acv::NetMode::Offline ? kColCyanSoft : kColAccent, sstr.c_str(), 240.0f);
     d.text(tx_bar + tw_bar - 82.0f, py + 66.0f, 0.86f,
-           acv::effective_sp_60fps(g_menu.cfg) ? kColAccent : kColCyanSoft, fps_chip, 76.0f);
+           acv::effective_60fps(g_menu.cfg) ? kColAccent : kColCyanSoft, fps_chip, 76.0f);
 
     d.focus_zone = acv::kNavZoneContent;
     const float top_y = py + 100.0f;
@@ -4269,8 +4263,8 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         d.acv_setting_row(lx + 12, r0 + rs * 3, col_w - 24, 36, "Anisotropic Filtering",
                           acv::rsx_aniso_label(g_menu.cfg.rsx_aniso), ACT_CYCLE_ANISO,
                           aniso_gauge_frac(g_menu.cfg.rsx_aniso));
-        d.acv_setting_row(lx + 12, r0 + rs * 4, col_w - 24, 36, "Frame Rate (SP Test)",
-                          fps_mode_label(g_menu.cfg), ACT_TOGGLE_SP_60FPS);
+        d.acv_setting_row(lx + 12, r0 + rs * 4, col_w - 24, 36, "Frame Rate",
+                          fps_mode_label(g_menu.cfg), ACT_TOGGLE_60FPS);
         d.acv_setting_row(lx + 12, r0 + rs * 5, col_w - 24, 36, "Borderless Fullscreen",
                           (rsx_d3d12_borderless() != 0) ? "ON" : "OFF", ACT_TOGGLE_BORDERLESS);
         d.acv_setting_row(lx + 12, r0 + rs * 6, col_w - 24, 36, "Audio Buffer Lag",
@@ -4750,7 +4744,7 @@ extern "C" void acv_launcher_options_init(void)
     }
     /* Apply persisted env BEFORE ppu_sysprx_register() selects host/offline socket handlers. */
     apply_runtime_env_and_creds_locked(g_menu.cfg);
-    acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, is_online_60fps_locked(g_menu.cfg));
+    acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
     acv::welcome_set_skip_boot_nags(g_menu.cfg.skip_boot_nags);
     acv::visual_clarity_set_modes(
         static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2)),
@@ -4759,7 +4753,7 @@ extern "C" void acv_launcher_options_init(void)
         acv::discord_init(app_id, g_menu.cfg.discord_rpc);
         acv::DiscordActivity act;
         act.details = "Armored Core V";
-        act.state   = is_online_60fps_locked(g_menu.cfg) ? "Online — OveredV" : "Offline — Workshop / Sortie";
+        act.state   = is_online_mode(g_menu.cfg) ? "Online — OveredV" : "Offline — Workshop / Sortie";
         acv::discord_set_activity(act);
     }
     acv::updater_start_check(OVEREDV_VERSION_STR, g_menu.cfg.check_updates && !ps3_no_user_input());
@@ -4835,7 +4829,7 @@ extern "C" void acv_launcher_prework(void)
             g_menu.mode = Mode::InGameHidden;
             g_menu.visible_fast.store(0, std::memory_order_release);
             apply_runtime_env_and_creds_locked(g_menu.cfg);
-            acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, is_online_60fps_locked(g_menu.cfg));
+            acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
             acv::input_apply_config(g_menu.cfg);
             acv::input_set_overlay_visible(false, nullptr);
             if (g_menu.cfg.borderless) rsx_d3d12_set_borderless(1);
@@ -4884,7 +4878,7 @@ extern "C" void acv_launcher_prework(void)
             restart_savedata_dir = g_menu.cfg.default_savedata_dir;
             restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
             apply_runtime_env_and_creds_locked(g_menu.cfg);
-            acv::fps_set_sp_60fps(g_menu.cfg.sp_60fps_test, is_online_60fps_locked(g_menu.cfg));
+            acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
             acv::input_apply_config(g_menu.cfg);
             g_menu.mode = Mode::InGameHidden;
             g_menu.hits.clear();

@@ -57,6 +57,8 @@ static void clear_net_env()
     unsetenv("PS3_NET_P2P_PORT");
     unsetenv("ACV_DEFAULT_SAVEDATA_ROOT");
     unsetenv("RSX_SCALE");
+    unsetenv("ACV_60FPS");
+    unsetenv("ACV_SP_60FPS");
     unsetenv("AUDIO_LAG_BLOCKS");
     unsetenv("SPURS_BOOST_MULTI_SPUS");
     unsetenv("SPURS_ROUND_NOTIFY_SKIP");
@@ -444,6 +446,7 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
     unsetenv("RSX_AA");
     unsetenv("RSX_OUTFILTER");
     unsetenv("RSX_ANISO");
+    unsetenv("ACV_60FPS");
     unsetenv("ACV_SP_60FPS");
 
     /* Labels */
@@ -481,12 +484,12 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         assert(acv::step_preset_int(50, kGm, 6, +1) == 52);
     }
 
-    /* Save 4K + SMAA + FSR 1.0 + 16x AF + Aim/Reticle knobs + SP 60 FPS -> reload + export env */
+    /* Save 4K + SMAA + FSR 1.0 + 16x AF + Aim/Reticle knobs + 60 FPS -> reload + export env */
     {
         acv::LauncherConfig cfg;
         acv::config_init(cfg, save_dir.string().c_str());
-        assert(!cfg.sp_60fps_test);
-        assert(!acv::effective_sp_60fps(cfg));
+        assert(!cfg.fps_60);
+        assert(!acv::effective_60fps(cfg));
         cfg.rsx_scale        = 300;
         cfg.rsx_aa           = 2;
         cfg.rsx_outfilter    = 2;
@@ -496,8 +499,8 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         cfg.chase_elasticity = 60;
         cfg.mouse_deadzone   = 34;
         cfg.mouse_gamma      = 50;
-        cfg.sp_60fps_test    = true;
-        assert(acv::effective_sp_60fps(cfg));
+        cfg.fps_60           = true;
+        assert(acv::effective_60fps(cfg));
         assert(acv::config_save(cfg));
     }
     {
@@ -513,28 +516,62 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         assert(cfg.chase_elasticity == 60);
         assert(cfg.mouse_deadzone == 34);
         assert(cfg.mouse_gamma == 50);
-        assert(cfg.sp_60fps_test);
-        assert(acv::effective_sp_60fps(cfg));
+        assert(cfg.fps_60);
+        assert(acv::effective_60fps(cfg));
         acv::config_apply_env(cfg);
         assert(g_set_env["RSX_SCALE"] == "300");
         assert(g_set_env["RSX_AA"] == "2");
         assert(g_set_env["RSX_OUTFILTER"] == "2");
         assert(g_set_env["RSX_ANISO"] == "16");
+        assert(g_set_env["ACV_60FPS"] == "1");
         assert(g_set_env["ACV_SP_60FPS"] == "1");
 
-        /* Hard multiplayer safety lock: switching to Custom Server OR online_without_psnr
-         * MUST force effective_sp_60fps == false and export ACV_SP_60FPS=0! */
+        /* Online 60 FPS verified & unlocked: switching to Online / Custom Server or
+         * online_without_psnr keeps effective_60fps == true and exports ACV_60FPS=1. */
         cfg.active_server_idx = 1;
-        assert(!acv::effective_sp_60fps(cfg));
+        assert(acv::effective_60fps(cfg));
         acv::config_apply_env(cfg);
-        assert(g_set_env["ACV_SP_60FPS"] == "0");
+        assert(g_set_env["ACV_60FPS"] == "1");
+        assert(g_set_env["ACV_SP_60FPS"] == "1");
 
         cfg.active_server_idx = 0;
         cfg.online_without_psnr = true;
-        assert(!acv::effective_sp_60fps(cfg));
+        assert(acv::effective_60fps(cfg));
         acv::config_apply_env(cfg);
-        assert(g_set_env["ACV_SP_60FPS"] == "0");
+        assert(g_set_env["ACV_60FPS"] == "1");
+        assert(g_set_env["ACV_SP_60FPS"] == "1");
     }
+    /* Legacy sp_60fps_test INI key and ACV_SP_60FPS env alias remain backward-compatible;
+     * explicit ACV_60FPS takes precedence over legacy ACV_SP_60FPS. */
+    clear_net_env();
+    {
+        fs::path leg_dir = tmp / "legacy_fps" / "savedata";
+        fs::create_directories(leg_dir);
+        std::ofstream f(tmp / "legacy_fps" / "acv_launcher.ini");
+        f << "sp_60fps_test=1\n";
+        f.close();
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, leg_dir.string().c_str());
+        assert(cfg.fps_60);
+        assert(acv::effective_60fps(cfg));
+    }
+    clear_net_env();
+    setenv("ACV_SP_60FPS", "1", 1);
+    {
+        fs::path env_dir = tmp / "legacy_fps_env" / "savedata";
+        fs::create_directories(env_dir);
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, env_dir.string().c_str());
+        assert(cfg.fps_60);
+    }
+    setenv("ACV_60FPS", "0", 1);
+    {
+        fs::path env_dir = tmp / "legacy_fps_env" / "savedata";
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, env_dir.string().c_str());
+        assert(!cfg.fps_60);
+    }
+    clear_net_env();
     /* Explicit CLI env overrides win over saved INI */
     setenv("RSX_SCALE", "150", 1);
     setenv("RSX_AA", "1", 1);
@@ -621,8 +658,8 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         cfg.rpcn_password = "My Secret Pass! 99";
         cfg.rpcn_email = "enkidu@example.com";
         cfg.rpcn_token = "tok_abc123";
-        cfg.sp_60fps_test = true;
-        assert(!acv::effective_sp_60fps(cfg));
+        cfg.fps_60 = true;
+        assert(acv::effective_60fps(cfg));
         assert(acv::config_save(cfg));
 
         /* CRITICAL PRIVACY CHECK: acv_launcher.ini MUST NEVER contain RPCN password, email, or token! */
@@ -668,7 +705,8 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         assert(g_set_env["RPCN_INSECURE_TLS"] == "0");
         assert(g_set_env["PSNR_SERVER"] == "");
         assert(g_set_env["PS3_NP_ONLINE_ID"] == "EnkiduV");
-        assert(g_set_env["ACV_SP_60FPS"] == "0");
+        assert(g_set_env["ACV_60FPS"] == "1");
+        assert(g_set_env["ACV_SP_60FPS"] == "1");
 
         /* Switching to UNRANKED clears all RPCN_* secrets and sets PSNR_SERVER */
         cfg.active_server_idx = static_cast<int>(acv::NetMode::Unranked);
@@ -677,7 +715,8 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         assert(g_set_env["PSNR_SERVER"] == "v.overed.link:36100");
         assert(g_set_env["RPCN_SERVER"] == "");
         assert(g_set_env["RPCN_PASSWORD"] == "");
-        assert(g_set_env["ACV_SP_60FPS"] == "0");
+        assert(g_set_env["ACV_60FPS"] == "1");
+        assert(g_set_env["ACV_SP_60FPS"] == "1");
 
         /* LOCAL with RPCN enables insecure_tls=1 ONLY for loopback/RFC1918 hosts */
         cfg.active_server_idx = static_cast<int>(acv::NetMode::Local);

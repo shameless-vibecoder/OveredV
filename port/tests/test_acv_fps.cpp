@@ -11,14 +11,14 @@ int main()
 {
     std::printf("=== acv_fps unit tests ===\n");
 
-    /* With SP 60 FPS test OFF, every flip mode passes through untouched. */
+    /* With 60 FPS OFF, every flip mode passes through untouched. */
     assert(acv::fps_remap_flip_mode(1, false) == 1);
     assert(acv::fps_remap_flip_mode(2, false) == 2);
     assert(acv::fps_remap_flip_mode(3, false) == 3);
     assert(acv::fps_remap_flip_mode(4, false) == 4);
     assert(acv::fps_remap_flip_mode(5, false) == 5);
 
-    /* With SP 60 FPS test ON, ONLY native 30 FPS (mode 2) remaps to 60 FPS (mode 1). */
+    /* With 60 FPS ON, ONLY native 30 FPS (mode 2) remaps to 60 FPS (mode 1). */
     assert(acv::fps_remap_flip_mode(1, true) == 1);
     assert(acv::fps_remap_flip_mode(2, true) == 1);
     assert(acv::fps_remap_flip_mode(3, true) == 3);
@@ -43,7 +43,7 @@ int main()
         assert(tr.on_set_flip_mode(ctrlA, 2, true) == 1);
         /* Override B from 2 -> 1 */
         assert(tr.on_set_flip_mode(ctrlB, 2, true) == 1);
-        /* Now disable 60 FPS (or lock online) and flip A while A's guest memory still reads 1:
+        /* Now disable 60 FPS live and flip A while A's guest memory still reads 1:
          * tracker MUST still remember A's native mode was 2 and return 2 to restore it! */
         int32_t natA = 0;
         assert(tr.on_flip(ctrlA, 1u, false, &natA) == 2u);

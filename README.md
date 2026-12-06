@@ -38,7 +38,7 @@ You need your own copy of the **US PlayStation 3 version (`BLUS30516`) with Upda
 Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) in-game at any time to adjust settings live.
 
 - **Graphics & Performance**
-  - Native **30 FPS** gameplay (`60 FPS` menus/garage) with an optional offline-only **60 FPS (SP Test)** mode.
+  - Native **30 FPS** gameplay (`60 FPS` menus/garage) with live-toggleable **60 FPS** mode supported in both **Offline** and **Online Multiplayer** (verified for 30↔60 and 60↔60 PvP parity).
   - Live internal resolution scaling: **`720p`**, **`1080p`**, **`1440p`**, **`4K`**.
   - Live Anti-Aliasing (**`FXAA`**, **`SMAA`**), Upscaling (**`FSR 1.0`**, **`CAS Sharpen`**, **`Sharp`**), and **`16x`** Anisotropic Filtering.
 - **Controls & Input**

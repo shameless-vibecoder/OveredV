@@ -16,20 +16,20 @@ void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 
 namespace acv {
 
-int32_t fps_remap_flip_mode(int32_t requested_mode, bool sp_60fps_active)
+int32_t fps_remap_flip_mode(int32_t requested_mode, bool fps60_active)
 {
-    if (sp_60fps_active && requested_mode == 2) {
+    if (fps60_active && requested_mode == 2) {
         return 1;
     }
     return requested_mode;
 }
 
-uint32_t fps_effective_vblank_interval(int32_t native_mode, bool sp_60fps_active)
+uint32_t fps_effective_vblank_interval(int32_t native_mode, bool fps60_active)
 {
     if (native_mode != 2) {
         return 0u;
     }
-    return sp_60fps_active ? 1u : 2u;
+    return fps60_active ? 1u : 2u;
 }
 
 FpsControllerTracker::Entry* FpsControllerTracker::find_or_alloc(uint32_t obj_va)
@@ -61,9 +61,9 @@ FpsControllerTracker::Entry* FpsControllerTracker::find_or_alloc(uint32_t obj_va
 }
 
 int32_t FpsControllerTracker::on_set_flip_mode(uint32_t obj_va, int32_t requested_mode,
-                                               bool sp_60fps_active)
+                                               bool fps60_active)
 {
-    const int32_t eff = fps_remap_flip_mode(requested_mode, sp_60fps_active);
+    const int32_t eff = fps_remap_flip_mode(requested_mode, fps60_active);
     if (Entry* e = find_or_alloc(obj_va)) {
         e->native_mode = requested_mode;
         e->overridden  = (eff != requested_mode);
@@ -72,7 +72,7 @@ int32_t FpsControllerTracker::on_set_flip_mode(uint32_t obj_va, int32_t requeste
 }
 
 uint32_t FpsControllerTracker::on_flip(uint32_t obj_va, uint32_t current_interval,
-                                       bool sp_60fps_active, int32_t* out_native_mode)
+                                       bool fps60_active, int32_t* out_native_mode)
 {
     Entry* e = find_or_alloc(obj_va);
     if (!e) {
@@ -83,7 +83,7 @@ uint32_t FpsControllerTracker::on_flip(uint32_t obj_va, uint32_t current_interva
         e->native_mode = static_cast<int32_t>(current_interval);
     }
     if (out_native_mode) *out_native_mode = e->native_mode;
-    const uint32_t want = fps_effective_vblank_interval(e->native_mode, sp_60fps_active);
+    const uint32_t want = fps_effective_vblank_interval(e->native_mode, fps60_active);
     if (want != 0u) {
         e->overridden = (want != static_cast<uint32_t>(e->native_mode));
     }
@@ -99,8 +99,7 @@ constexpr uint32_t kAddrDefaultSetFlipMode = 0x0117AE68u;
 constexpr uint32_t kAddrSkipFlip           = 0x011ABD60u;
 constexpr uint32_t kAddrSkipSetFlipMode    = 0x011AC518u;
 
-std::atomic<bool>    g_sp_60fps_active{false};
-std::atomic<bool>    g_online_locked{false};
+std::atomic<bool>    g_60fps_active{false};
 std::atomic<float>   g_measured_fps{0.0f};
 std::atomic<int32_t> g_last_native_mode{0};
 
@@ -147,9 +146,9 @@ void record_flip_sample(const char* kind, int32_t native_mode, uint32_t eff_inte
                           static_cast<float>(elapsed);
         g_measured_fps.store(fps, std::memory_order_release);
         if (fps_trace_enabled()) {
-            std::printf("[ACV-FPS] %s measured=%.1f fps (native_mode=%d eff_vblanks=%u sp_60fps=%d)\n",
+            std::printf("[ACV-FPS] %s measured=%.1f fps (native_mode=%d eff_vblanks=%u fps60=%d)\n",
                         kind, fps, native_mode, eff_interval,
-                        g_sp_60fps_active.load(std::memory_order_acquire) ? 1 : 0);
+                        g_60fps_active.load(std::memory_order_acquire) ? 1 : 0);
             std::fflush(stdout);
         }
         g_fps_window_start_us = t;
@@ -162,15 +161,14 @@ void handle_set_flip_mode(ppu_context* ctx, FpsControllerTracker& tracker, const
 {
     const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[3]);
     const int32_t  req    = static_cast<int32_t>(ctx->gpr[4]);
-    const bool     en60   = g_sp_60fps_active.load(std::memory_order_acquire);
+    const bool     en60   = g_60fps_active.load(std::memory_order_acquire);
     const int32_t  eff    = tracker.on_set_flip_mode(obj_va, req, en60);
 
     g_last_native_mode.store(req, std::memory_order_release);
 
     if (fps_trace_enabled()) {
-        std::printf("[ACV-FPS] %s::SetFlipMode(obj=0x%08X) req=%d -> eff=%d (sp_60fps=%d online_lock=%d)\n",
-                    kind, obj_va, req, eff, en60 ? 1 : 0,
-                    g_online_locked.load(std::memory_order_acquire) ? 1 : 0);
+        std::printf("[ACV-FPS] %s::SetFlipMode(obj=0x%08X) req=%d -> eff=%d (fps60=%d)\n",
+                    kind, obj_va, req, eff, en60 ? 1 : 0);
         std::fflush(stdout);
     }
     ctx->gpr[4] = static_cast<int64_t>(eff);
@@ -185,14 +183,14 @@ void handle_flip(ppu_context* ctx, FpsControllerTracker& tracker, uint32_t inter
     int32_t  native_mode = 0;
     if (valid_guest_ptr(obj_va)) {
         cur_iv = vm_read32(obj_va + interval_off);
-        const bool en60 = g_sp_60fps_active.load(std::memory_order_acquire);
+        const bool en60 = g_60fps_active.load(std::memory_order_acquire);
         const uint32_t want_iv = tracker.on_flip(obj_va, cur_iv, en60, &native_mode);
         g_last_native_mode.store(native_mode, std::memory_order_release);
         if (want_iv != 0u && cur_iv != want_iv) {
             vm_write32(obj_va + interval_off, want_iv);
             cur_iv = want_iv;
             if (fps_trace_enabled()) {
-                std::printf("[ACV-FPS] %s::Flip live-switched vblanks -> %u (obj=0x%08X native_mode=%d sp_60fps=%d)\n",
+                std::printf("[ACV-FPS] %s::Flip live-switched vblanks -> %u (obj=0x%08X native_mode=%d fps60=%d)\n",
                             kind, want_iv, obj_va, native_mode, en60 ? 1 : 0);
                 std::fflush(stdout);
             }
@@ -232,20 +230,14 @@ void fps_install_hooks()
     ppu_register_function(kAddrSkipSetFlipMode,    hook_skip_set_flip_mode);
 }
 
-void fps_set_sp_60fps(bool enabled, bool online_locked)
+void fps_set_60fps(bool enabled)
 {
-    g_online_locked.store(online_locked, std::memory_order_release);
-    g_sp_60fps_active.store(enabled && !online_locked, std::memory_order_release);
+    g_60fps_active.store(enabled, std::memory_order_release);
 }
 
-bool fps_is_sp_60fps_active()
+bool fps_is_60fps_active()
 {
-    return g_sp_60fps_active.load(std::memory_order_acquire);
-}
-
-bool fps_is_online_locked()
-{
-    return g_online_locked.load(std::memory_order_acquire);
+    return g_60fps_active.load(std::memory_order_acquire);
 }
 
 float fps_get_measured_fps()
@@ -261,9 +253,8 @@ int32_t fps_get_native_mode()
 #else /* ACV_FPS_UNIT_TEST */
 
 void fps_install_hooks() {}
-void fps_set_sp_60fps(bool, bool) {}
-bool fps_is_sp_60fps_active() { return false; }
-bool fps_is_online_locked() { return false; }
+void fps_set_60fps(bool) {}
+bool fps_is_60fps_active() { return false; }
 float fps_get_measured_fps() { return 0.0f; }
 int32_t fps_get_native_mode() { return 0; }
 

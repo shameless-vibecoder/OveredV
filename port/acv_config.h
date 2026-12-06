@@ -116,7 +116,7 @@ struct LauncherConfig {
     int         rsx_outfilter = 0;       // 0=Bilinear, 1=Sharp (Bicubic), 2=FSR 1.0, 3=CAS
     int         rsx_aniso = 0;           // 0=Auto, 4=4x, 8=8x, 16=16x
     bool        borderless = false;
-    bool        sp_60fps_test = false;   // Experimental 60 FPS mode (hard-locked OFF in Online/Custom Server)
+    bool        fps_60 = false;          // 60 FPS gameplay mode (Offline & Online; default native 30 FPS)
     int         audio_lag_blocks = 2;    // 1..4
     int         spurs_boost = 4;         // 0 or 4
     bool        skip_menu_on_boot = false;
@@ -195,8 +195,8 @@ const char* mouse_gamma_desc(int gamma_100);
 // Step cleanly to the next sorted preset strictly above (dir > 0) or below (dir < 0) `cur`,
 // wrapping only at the endpoints (handles arbitrary persisted non-preset INI values safely).
 int step_preset_int(int cur, const int* steps, int count, int dir);
-// True ONLY when sp_60fps_test is enabled AND networking is strictly Offline (never Online/psnr).
-bool effective_sp_60fps(const LauncherConfig& cfg);
+// True when 60 FPS gameplay mode is enabled (supported in both Offline and Online modes).
+bool effective_60fps(const LauncherConfig& cfg);
 
 // Initialize config paths from base_savedata_dir (e.g. getenv("PS3_SAVEDATA_ROOT")).
 // Loads acv_launcher.ini if present and scans save profiles.

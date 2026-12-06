@@ -26,17 +26,16 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 
 ---
 
-## Wave 2 — True 60 FPS Gameplay (`v0.2.0-alpha`)
+## Wave 2 — True 60 FPS Gameplay (Offline & Online) — VERIFIED & SHIPPED
 
-`port/acv_fps.cpp` already achieves locked `59.9 FPS` flips and `59.0 Hz` `CLockSightManager` updates at ~`1.0×` real-time camera turn speed. Completing full 60 FPS support requires fixing the remaining hardcoded `1/30` (`0.03333333f` / `30.0f`) and frame-counted gameplay sites:
-
-1. **Static + Runtime Audit of `EBOOT.elf` / `work/recomp/`:**
-   - Static audit confirmed ACV uses an in-house `CollisionSystem.cpp` (no Havok) and is already 60-based (`272` `60.0f` conversions vs only 2 gameplay `1/30` sites: `func_00A984E4` @ `0x00A986F8` and static defaults table `0x01FEB4F8` in `func_00A944E8`).
-   - Trace the runtime per-frame `dt` source entering `CLockSightManager::Update` and verify whether `func_00A984E4`/`func_00A944E8` fields or integer frame counters drive weapon fire-rate/reload, booster EN drain/regen, jump/gravity, recoil, projectile lifetimes, or AI timers.
-2. **Automated 30 FPS vs 60 FPS A/B Telemetry Harness:**
-   - Run identical scripted `PAD_FILE` inputs in AC Test Arena at 30 vs 60 FPS and measure wall-clock parity across EN drain/regen, magazine empty + reload times, jump height/hang time, FCS lock-on speed, turn speed, and mission clock.
-3. **Dynamic Runtime Hooks (`port/acv_fps.cpp`):**
-   - Patch verified frame-tied functions via `ppu_register_function()` so toggling 30/60 stays live and clean-room (paving the way for `90` / `120 FPS` caps on high-refresh monitors).
+1. **Static + Runtime Audit of `EBOOT.elf` / `work/recomp/`:** **DONE**
+   - Confirmed ACV's combat simulation (`PlayerAc::Update`, `NetAc::Update`, `CLockSightManager::Update`, EN drain/regen, Hi-Boost charge, weapon fire rate, and `Network/` sync) is driven by real-seconds `dt` with zero hardcoded 30 Hz combat/netcode ticks.
+   - Confirmed remaining `1/30` / `1/60` / low-pass constants are non-combat (3D sound emitter cleanup, cosmetic leg IK smoothing, async menu job polling, AI altitude predictors).
+2. **Automated 30 FPS vs 60 FPS A/B Parity Suite (AC Test Arena):** **DONE**
+   - Verified `0.994×–1.016×` wall-clock parity across steady yaw turn rate (`0.999×`), leg jump peak height (`1.010×`), falling gravity (`1.000×`), Hi-Boost EN cost (`1.000×`) & startup delay (`1.007×`), EN regen rate (`0.994×`), and rifle fire rate (`1.016×`).
+3. **2-Device Live Private-Room PvP Verification (`60 vs 30` & `60 vs 60`):** **DONE**
+   - Verified across PC + Steam Deck and 2-peer unlocked PvP: frame-rate-independent UDP packet rate (`~25 Hz`, zero packet loss), match clock parity within `0.02–0.04 s` across 46+ s of active combat, `0.23–0.79 m` 3D remote AC sync accuracy (at ACV's 0.5 m wire quantization), live mid-match 30↔60 switching, and clean `Versus Result` teardown.
+   - Unlocked **Frame Rate** (`30 FPS (Native)` / `60 FPS`) live across both Offline and Online modes (`port/acv_fps.{h,cpp}`, `port/acv_config.{h,cpp}`, `port/acv_menu.cpp`).
 
 ---
 

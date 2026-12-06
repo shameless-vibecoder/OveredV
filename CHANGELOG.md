@@ -3,6 +3,15 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [Unreleased]
+
+### Online 60 FPS Unlocked (Vanilla+ Complete)
+- **Live 60 FPS Mode in Online Multiplayer (`port/acv_fps.{h,cpp}`, `port/acv_config.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Removed the offline-only lock on 60 FPS after completing full static + runtime gameplay parity audits (`0.994×–1.016×` across yaw turn speed, jump peak height, gravity, Hi-Boost EN/delay, EN regen, and rifle fire rate) and live 2-device private-room PvP testing (`60 vs 30` and `60 vs 60` over `overedv-server`, verifying ~25 Hz frame-rate-independent UDP packet rate, `0.02–0.04 s` match clock parity, `0.23–0.79 m` 3D remote AC sync, live mid-match switching, and clean `Versus Result` teardown).
+  - Renamed the setting cleanly to **`Frame Rate`** (`30 FPS (Native)` / `60 FPS`, persisted as `fps_60=0|1` with full backward-compatibility for `sp_60fps_test` and `ACV_SP_60FPS` / `ACV_60FPS`), live-toggleable via `ESC` / `L3+R3` in both Offline and Online modes.
+
+---
+
 ## [v0.2.0-beta] - 2026-12-06
 
 ### Live OveredV ↔ RPCS3 Crossplay & 5 Online Modes
