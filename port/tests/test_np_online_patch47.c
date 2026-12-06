@@ -146,10 +146,21 @@ static np_psnr_reply_fn s_reply_fn = NULL;
 static void* s_reply_user = NULL;
 
 int np_psnr_enabled(void) { return 1; }
+int np_psnr_is_rpcn(void) { return 0; }
 int np_psnr_signed_in(void) { return 1; }
 int np_psnr_connect(const char* comm_id) { (void)comm_id; return 0; }
 int np_psnr_connected(void) { return 1; }
 const char* np_psnr_online_id(void) { return "TestRaven"; }
+int np_psnr_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port)
+{ (void)member_id; (void)ip; (void)port; return 0; }
+static uint32_t s_worlds[2] = { 65537u, 65538u };
+int np_psnr_world_list(uint32_t* out, int max_count)
+{
+    int n = max_count < 2 ? max_count : 2;
+    for (int i = 0; i < n; i++) out[i] = s_worlds[i];
+    return n;
+}
+void np_psnr_set_world_id(uint32_t world_id) { (void)world_id; }
 void np_psnr_pump(void) {}
 void np_psnr_on_push(void (*fn)(const psnr_msg*)) { (void)fn; }
 void np_psnr_on_tick(void (*fn)(void)) { (void)fn; }
@@ -451,8 +462,12 @@ static void test_np_matching2_and_np(void)
     assert(s_cb_opd == 0xCAFEu);
     u32 ev_key = (u32)s_cb_args[3];
     u32 ev_sz  = (u32)s_cb_args[5];
-    assert(ev_key != 0 && ev_sz > 0);
+    assert(ev_key != 0 && ev_sz == 8u + 2u * 60u);
     assert(sceNpMatching2GetEventData(ctx, ev_key, buf_ea, 4096) == (s32)ev_sz);
+    u32 world_ptr = vm_read32(buf_ea + 0);
+    assert(vm_read32(buf_ea + 4) == 2u);
+    assert(vm_read32(world_ptr + 0) == 65537u);
+    assert(vm_read32(world_ptr + 60) == 65538u);
     assert(sceNpMatching2ClearEventData(ctx, ev_key) == CELL_OK);
     assert((u32)sceNpMatching2GetEventData(ctx, ev_key, buf_ea, 4096) == 0x80022339u);
     assert(sceNpMatching2ClearEventData(ctx, ev_key) == CELL_OK);

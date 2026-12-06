@@ -311,7 +311,7 @@ function renderAccount(acct, enabled) {
   if (!friends.length) {
     const e = document.createElement('div');
     e.className = 'quiet';
-    e.textContent = 'No friends yet. Add pilots from the in-game Online & Friends overlay (Start/Esc → Page 2).';
+    e.textContent = 'No friends yet. Add a pilot callsign above, or from the in-game Online & Friends overlay.';
     fl.append(e);
   } else {
     friends.sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.username.localeCompare(b.username));
@@ -321,18 +321,72 @@ function renderAccount(acct, enabled) {
       const d = document.createElement('span'); d.className = 'dot' + (f.online ? ' on' : '');
       const u = document.createElement('span'); u.textContent = f.username;
       l.append(d, u);
+      const r = document.createElement('span'); r.className = 'friend-r';
       const st = document.createElement('span'); st.className = 'friend-st';
       st.textContent = f.online ? (f.title || f.status || 'ONLINE') : 'OFFLINE';
-      row.append(l, st);
+      const rm = document.createElement('button');
+      rm.type = 'button'; rm.className = 'btn-xs rm'; rm.textContent = '×';
+      rm.title = `Remove ${f.username}`;
+      rm.setAttribute('aria-label', `Remove ${f.username}`);
+      rm.addEventListener('click', () => {
+        if (!rm.classList.contains('armed')) {
+          rm.classList.add('armed');
+          rm.textContent = 'REMOVE?';
+          setTimeout(() => { if (rm.isConnected && !rm.disabled) { rm.classList.remove('armed'); rm.textContent = '×'; } }, 3500);
+          return;
+        }
+        runFriendAction('/api/rpcn/friends/remove', f.username, rm);
+      });
+      r.append(st, rm);
+      row.append(l, r);
       fl.append(row);
     }
   }
-  const bits = [];
-  if (acct.requests_received && acct.requests_received.length) {
-    bits.push('Incoming: ' + acct.requests_received.join(', ') + ' (accept by adding their callsign in OveredV or RPCS3)');
+  const rq = $('pf-reqs');
+  rq.replaceChildren();
+  const incoming = Array.isArray(acct.requests_received) ? acct.requests_received : [];
+  const outgoing = Array.isArray(acct.requests_sent) ? acct.requests_sent : [];
+  for (const name of incoming) {
+    const row = document.createElement('div'); row.className = 'req-row in';
+    const left = document.createElement('span');
+    const tag = document.createElement('span'); tag.className = 'req-tag'; tag.textContent = 'INCOMING';
+    left.append(tag, document.createTextNode(name));
+    const btns = document.createElement('span'); btns.className = 'friend-r';
+    const acc = document.createElement('button');
+    acc.type = 'button'; acc.className = 'btn-xs ok'; acc.textContent = 'ACCEPT';
+    acc.addEventListener('click', () => runFriendAction('/api/rpcn/friends/add', name, acc));
+    const dec = document.createElement('button');
+    dec.type = 'button'; dec.className = 'btn-xs rm'; dec.textContent = 'DECLINE';
+    dec.addEventListener('click', () => runFriendAction('/api/rpcn/friends/remove', name, dec));
+    btns.append(acc, dec);
+    row.append(left, btns);
+    rq.append(row);
   }
-  if (acct.requests_sent && acct.requests_sent.length) bits.push('Sent: ' + acct.requests_sent.join(', '));
-  $('pf-reqs').textContent = bits.join('  ·  ');
+  for (const name of outgoing) {
+    const row = document.createElement('div'); row.className = 'req-row';
+    const left = document.createElement('span');
+    const tag = document.createElement('span'); tag.className = 'req-tag'; tag.textContent = 'SENT';
+    left.append(tag, document.createTextNode(name));
+    const can = document.createElement('button');
+    can.type = 'button'; can.className = 'btn-xs rm'; can.textContent = 'CANCEL';
+    can.addEventListener('click', () => runFriendAction('/api/rpcn/friends/remove', name, can));
+    row.append(left, can);
+    rq.append(row);
+  }
+}
+
+async function runFriendAction(endpoint, username, btn) {
+  if (!username) return;
+  if (btn) btn.disabled = true;
+  showMsg('pf-msg', '', false);
+  try {
+    const j = await apiPost(endpoint, { username });
+    if (j.account) renderAccount(j.account, true);
+    showMsg('pf-msg', j.message || 'Friends updated.', true);
+  } catch (err) {
+    showMsg('pf-msg', friendlyErr(err), false);
+    if (btn && btn.isConnected) btn.disabled = false;
+  }
 }
 
 async function apiPost(url, payload) {
@@ -463,6 +517,25 @@ $('form-apply-reset').addEventListener('submit', async e => {
     showMsg('auth-msg', j.message || 'Password updated.', true);
   } catch (err) {
     showMsg('auth-msg', friendlyErr(err), false);
+  } finally {
+    setBusy(btn, false);
+  }
+});
+
+$('form-add-friend').addEventListener('submit', async e => {
+  e.preventDefault();
+  const inp = $('fr-add');
+  const u = inp.value.trim();
+  if (!u) return;
+  const btn = e.target.querySelector('button[type="submit"]');
+  setBusy(btn, true); showMsg('pf-msg', '', false);
+  try {
+    const j = await apiPost('/api/rpcn/friends/add', { username: u });
+    inp.value = '';
+    if (j.account) renderAccount(j.account, true);
+    showMsg('pf-msg', j.message || `Friend request sent to ${u}.`, true);
+  } catch (err) {
+    showMsg('pf-msg', friendlyErr(err), false);
   } finally {
     setBusy(btn, false);
   }

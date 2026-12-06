@@ -3,6 +3,35 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.2.0-beta] - 2026-12-06
+
+### Live OveredV ↔ RPCS3 Crossplay & 5 Online Modes
+- **Live RPCN v34 Crossplay with RPCS3 (`patches/0057-np-rpcn-client-and-crossplay.patch`, `patches/0058-rpcn-crossplay-signaling-and-worlds.patch`):**
+  - Built a clean-room RPCN v34 TLS + UDP 3657 signaling client (`ps3recomp/libs/network/rpcn/`) implementing RPCS3's exact 75-byte VPort-0 Subset-1 `SIGN v3` P2P handshake (`CONNECT` → `CONNECT_ACK` → `CONFIRM` with RTT timestamp echo), 6-byte VPort P2P framing, multi-world `GetWorldInfoList` (`[65537, 65538]`), and official PS3 `CASTTYPE` constants.
+  - Verified live end-to-end **OveredV ↔ RPCS3 (`v0.0.43`)** Free Battle matchmaking, room join, `SIGN v3` P2P establishment, synchronized Briefing, and live 3D PvP combat on **`v.overed.link:31313`**.
+- **5 Online Modes (`OFFLINE` / `OVERED` / `UNRANKED` / `LOCAL` / `CUSTOM`):**
+  - **`OVERED` (`v.overed.link:31313`):** Community RPCN v34 server with full OveredV + RPCS3 crossplay, persistent accounts with email verification & password recovery, friends list, and leaderboards.
+  - **`UNRANKED` (`v.overed.link:36100`):** Zero-account forced-relay IP-private PvP server (no port forwarding, no account required).
+  - **`LOCAL`** & **`CUSTOM`**: One-click LAN/localhost or custom self-hosted RPCN/PSNR servers with per-host credential scoping and strict TLS verification.
+  - Private RPCN credentials are stored separately in a `chmod 0600` file (`gamedata/rpcn_account.ini`) and passed in-memory only (never exported to process environment variables or written to `acv_launcher.ini`).
+
+### Account Portal, Friend Management & Unified Pilot Map (`https://overed.link/`)
+- **Web Account Portal & Friend Management (`server/`):**
+  - Minimalist ACV-themed web portal at **`https://overed.link/`** supporting account creation (with one-time email verification), sign-in (verification code only needed on first login), password recovery, account deletion, and live **Friend Management** (`+ ADD` by callsign, inline `ACCEPT` / `DECLINE` for incoming requests, `CANCEL` sent requests, and two-tap `REMOVE`).
+  - Split-secret `HttpOnly; Secure; SameSite=Strict` session cookies (AES-256-GCM in-memory credential sealing, zero disk persistence, strict CSRF `Origin`/`Sec-Fetch-Site` enforcement, and per-IP/per-user rate limits).
+- **Unified OVERED + UNRANKED Global Pilot Map:**
+  - Merged live coarse (~220 km) regional telemetry from both **OVERED** (RPCN) and **UNRANKED** (relay) onto a single map with orange (`OVERED`), cyan (`UNRANKED`), and split two-tone markers while preserving `/api/map` v1 backward compatibility for older launchers.
+
+### Controls, Clipboard & UI/UX Polish
+- **Toggleable On-Screen Keyboard (`Controls` & In-Game Overlay Page 0):**
+  - Added an **`On-Screen Keyboard`** setting (`Auto (Gamepad)` / `Always ON` / `OFF`, persisted in `acv_launcher.ini`) so PC keyboard+mouse players get sleek compact text modals & in-game OSK dialogs without an unwanted virtual key grid popping up, while gamepad / Steam Deck users still get full virtual key input automatically — plus an on-demand **`KEYS` / `HIDE KEYS`** button inside every text dialog.
+- **Full Clipboard Access (`Ctrl+V` / `PASTE` + Invite Copy):**
+  - Wired OS clipboard paste (SDL2 on Linux, Win32 Unicode clipboard on Windows) into all launcher modals, in-game `cellOskDialog` prompts, and one-click room/server invite copying.
+- **Menu & Navigation Polish:**
+  - Added two-tap confirmation guards on in-game **Restart to Launcher** and **Quit Game**, safe default focus on **CANCEL** in profile delete confirmations, password **SHOW / HIDE** toggles, and clean pre-boot Online Mode & Account sub-panels (`Sign In`, `Create`, `Recover`).
+
+---
+
 ## [v0.1.11-alpha] - 2026-12-06
 
 ### Integrated OveredV Mini-XMB (`ONLINE & FRIENDS` Overlay Page)

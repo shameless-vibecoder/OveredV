@@ -167,6 +167,17 @@ static void test_rpcs3_sign_v3_packet(void)
     assert(!rpcn_parse_sign_packet(bad, sizeof(bad), &cmd, &ts_s, &ts_r, out_ip, &out_port, out_npid));
     memcpy(bad, pkt, sizeof(bad)); bad[7] = 2; /* old v2 rejected */
     assert(!rpcn_parse_sign_packet(bad, sizeof(bad), &cmd, &ts_s, &ts_r, out_ip, &out_port, out_npid));
+    /* Verify exact RPCS3 signaling_handler 3-way RTT timestamp echo wire layout:
+     *   CONNECT(ts_s, 0) -> CONNECT_ACK(ts_s, ts_r) -> CONFIRM(ts_s, ts_r)
+     * Swapping ts_s/ts_r in CONNECT_ACK or CONFIRM breaks RPCS3 RTT validation. */
+    uint8_t ack[RPCN_SIGN_PKT_LEN], cfm[RPCN_SIGN_PKT_LEN];
+    const uint64_t ts_s0 = 1000001ull, ts_r0 = 2000002ull;
+    rpcn_build_sign_packet(ack, RPCN_SIG_CONNECT_ACK, ts_s0, ts_r0, ip, 3659u, "HostRaven");
+    assert(rpcn_parse_sign_packet(ack, sizeof(ack), &cmd, &ts_s, &ts_r, out_ip, &out_port, out_npid));
+    assert(cmd == RPCN_SIG_CONNECT_ACK && ts_s == ts_s0 && ts_r == ts_r0 && out_port == 3659u);
+    rpcn_build_sign_packet(cfm, RPCN_SIG_CONFIRM, ts_s, ts_r, ip, 3658u, "GuestRaven");
+    assert(rpcn_parse_sign_packet(cfm, sizeof(cfm), &cmd, &ts_s, &ts_r, out_ip, &out_port, out_npid));
+    assert(cmd == RPCN_SIG_CONFIRM && ts_s == ts_s0 && ts_r == ts_r0 && strcmp(out_npid, "GuestRaven") == 0);
     printf("  [PASS] test_rpcs3_sign_v3_packet\n");
 }
 

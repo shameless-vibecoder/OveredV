@@ -15,7 +15,7 @@ You need your own copy of the **US PlayStation 3 version (`BLUS30516`) with Upda
 
 ## Status
 
-**v0.1 (Alpha)** — Campaign, Order Missions, Bosses, Workshop, Assembly, Paint, Emblem Editor, Shop, Overed Weapons, and FMV cinematics are playable. Expect rough edges.
+**v0.2.0-beta** — Campaign, Order Missions, Bosses, Workshop, Assembly, Paint, Emblem Editor, Shop, Overed Weapons, FMV cinematics, and **live Online Multiplayer (including OveredV ↔ RPCS3 crossplay)** are playable. Expect beta rough edges.
 
 - **Supported release:** US **`BLUS30516` v01.03** only (`BLES01440` Europe and `BLJM60378` Japan are not supported).
 
@@ -41,13 +41,17 @@ Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) 
   - Native **30 FPS** gameplay (`60 FPS` menus/garage) with an optional offline-only **60 FPS (SP Test)** mode.
   - Live internal resolution scaling: **`720p`**, **`1080p`**, **`1440p`**, **`4K`**.
   - Live Anti-Aliasing (**`FXAA`**, **`SMAA`**), Upscaling (**`FSR 1.0`**, **`CAS Sharpen`**, **`Sharp`**), and **`16x`** Anisotropic Filtering.
-- **Controls**
+- **Controls & Input**
   - Full **Keyboard + Mouse** support (targeting-coupled **Chase Reticle** + **Direct Stick**, customizable reticle color/opacity/sensitivity/curve, Scan Mode reticle, mouse menus, and drag-to-orbit Workshop camera).
-  - Controller support with live-switching in-game button prompts (**KB+M**, **PlayStation**, **Xbox 360**, **Steam Deck**).
-- **Launcher & Saves**
-  - Isolated **Save Profiles** (create/clone/delete slots without touching your main save) and native in-window keyboard text input.
-- **Online Multiplayer *(Experimental)***
-  - Experimental support for private **`psnr`** servers (1v1 Ranked / Custom Match PvP & Leaderboards). There is no public matchmaking server yet; offline solo play is the default.
+  - Controller support with live-switching in-game button prompts (**KB+M**, **PlayStation**, **Xbox 360**, **Steam Deck**) and a toggleable **On-Screen Keyboard** (`Auto (Gamepad)` / `Always ON` / `OFF`, plus an on-demand `KEYS` button and `Ctrl+V` / `PASTE` clipboard support).
+- **Launcher, Overlay & Saves**
+  - Isolated **Save Profiles** (create/clone/delete slots without touching your main save), 3-page `ESC` / `L3+R3` in-game overlay (**Display & Controls**, **Aim & Reticle**, **Online & Friends**), and native in-window `cellOskDialog` text input.
+- **Online Multiplayer & RPCS3 Crossplay ([`overed.link`](https://overed.link/))**
+  - **5 Online Modes:**
+    - **`OVERED` (`v.overed.link:31313`):** Community RPCN v34 server with **live OveredV ↔ RPCS3 crossplay**, Ranked & Player Match Free Battles, Friends, Leaderboards, and email-verified account recovery via **[`https://overed.link/`](https://overed.link/)** (also supports adding, accepting, and removing friends from the web portal).
+    - **`UNRANKED` (`v.overed.link:36100`):** Zero-account forced-relay IP-private PvP server (no port forwarding, no account required).
+    - **`OFFLINE`**, **`LOCAL`** (LAN/localhost), and **`CUSTOM`** (self-hosted RPCN or PSNR).
+  - Live unified **OVERED + UNRANKED Global Pilot Map** in both the launcher and **[`https://overed.link/`](https://overed.link/)** (coarse ~220 km region telemetry, RAM-only, zero IP logs).
 
 ## What You Need
 

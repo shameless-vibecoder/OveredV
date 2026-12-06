@@ -23,10 +23,14 @@ import (
 )
 
 type fakeRPCNServer struct {
-	ln         net.Listener
-	mu         sync.Mutex
-	seenCmds   []uint16
-	terminated bool
+	ln           net.Listener
+	mu           sync.Mutex
+	seenCmds     []uint16
+	terminated   bool
+	friends      []string
+	reqSent      []string
+	reqRecv      []string
+	forceBusy    bool
 }
 
 func startFakeRPCN(t *testing.T) *fakeRPCNServer {
@@ -55,7 +59,12 @@ func startFakeRPCN(t *testing.T) *fakeRPCNServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &fakeRPCNServer{ln: ln}
+	srv := &fakeRPCNServer{
+		ln:      ln,
+		friends: []string{"ChiefACV", "Rosary"},
+		reqSent: []string{"Fran"},
+		reqRecv: []string{"RD_Pilot"},
+	}
 	go srv.serve()
 	t.Cleanup(func() { _ = ln.Close() })
 	return srv
@@ -73,7 +82,7 @@ func writeFakePacket(conn net.Conn, pktType byte, cmd uint16, pktID uint64, payl
 	return err
 }
 
-func buildFakeLoginPayload() []byte {
+func (f *fakeRPCNServer) buildLoginPayloadLocked() []byte {
 	var b bytes.Buffer
 	writeCStr := func(s string) {
 		b.WriteString(s)
@@ -95,28 +104,35 @@ func buildFakeLoginPayload() []byte {
 	writeCStr("https://overed.link/avatar.png")
 	writeI64(42)
 
-	writeU32(2)
-	writeCStr("ChiefACV")
-	b.WriteByte(1)
-	b.Write([]byte("NPWR02551_00")) // fixed 12 bytes
-	writeCStr("ARMORED CORE V")
-	writeCStr("Free Battle")
-	writeCStr("Ready")
-	writeU32(4)
-	b.Write([]byte{1, 2, 3, 4})
+	writeU32(uint32(len(f.friends)))
+	for _, fn := range f.friends {
+		writeCStr(fn)
+		if fn == "ChiefACV" {
+			b.WriteByte(1)
+			b.Write([]byte("NPWR02551_00")) // fixed 12 bytes
+			writeCStr("ARMORED CORE V")
+			writeCStr("Free Battle")
+			writeCStr("Ready")
+			writeU32(4)
+			b.Write([]byte{1, 2, 3, 4})
+		} else {
+			b.WriteByte(0)
+			b.Write(make([]byte, 12))
+			writeCStr("")
+			writeCStr("")
+			writeCStr("")
+			writeU32(0)
+		}
+	}
 
-	writeCStr("Rosary")
-	b.WriteByte(0)
-	b.Write(make([]byte, 12))
-	writeCStr("")
-	writeCStr("")
-	writeCStr("")
-	writeU32(0)
-
-	writeU32(1)
-	writeCStr("Fran")
-	writeU32(1)
-	writeCStr("RD_Pilot")
+	writeU32(uint32(len(f.reqSent)))
+	for _, s := range f.reqSent {
+		writeCStr(s)
+	}
+	writeU32(uint32(len(f.reqRecv)))
+	for _, r := range f.reqRecv {
+		writeCStr(r)
+	}
 	writeU32(1)
 	writeCStr("Spammer")
 
@@ -159,13 +175,71 @@ func (f *fakeRPCNServer) serve() {
 						_ = writeFakePacket(c, rpcnPktReply, cmd, id, []byte{0})
 					}
 				case rpcnCmdLogin:
-					if bytes.Contains(payload, []byte("wrongpass")) {
+					f.mu.Lock()
+					busy := f.forceBusy
+					var lp []byte
+					if !busy {
+						lp = f.buildLoginPayloadLocked()
+					}
+					f.mu.Unlock()
+					if busy {
+						_ = writeFakePacket(c, rpcnPktReply, cmd, id, []byte{6})
+					} else if bytes.Contains(payload, []byte("wrongpass")) {
 						_ = writeFakePacket(c, rpcnPktReply, cmd, id, []byte{8})
 					} else if bytes.Contains(payload, []byte("needcode")) {
 						_ = writeFakePacket(c, rpcnPktReply, cmd, id, []byte{9})
 					} else {
-						_ = writeFakePacket(c, rpcnPktReply, cmd, id, buildFakeLoginPayload())
+						_ = writeFakePacket(c, rpcnPktReply, cmd, id, lp)
 					}
+				case rpcnCmdAddFriend:
+					target := string(bytes.TrimRight(payload, "\x00"))
+					f.mu.Lock()
+					code := byte(0)
+					if target == "GhostPilot" {
+						code = 26
+					} else {
+						already := false
+						for _, x := range f.friends {
+							if x == target {
+								already = true
+							}
+						}
+						if already {
+							code = 28
+						} else {
+							accepted := false
+							for i, r := range f.reqRecv {
+								if r == target {
+									f.reqRecv = append(f.reqRecv[:i], f.reqRecv[i+1:]...)
+									f.friends = append(f.friends, target)
+									accepted = true
+									break
+								}
+							}
+							if !accepted {
+								f.reqSent = append(f.reqSent, target)
+							}
+						}
+					}
+					f.mu.Unlock()
+					_ = writeFakePacket(c, rpcnPktReply, cmd, id, []byte{code})
+				case rpcnCmdRemoveFriend:
+					target := string(bytes.TrimRight(payload, "\x00"))
+					f.mu.Lock()
+					rmFrom := func(sl []string) []string {
+						out := sl[:0]
+						for _, x := range sl {
+							if x != target {
+								out = append(out, x)
+							}
+						}
+						return out
+					}
+					f.friends = rmFrom(f.friends)
+					f.reqSent = rmFrom(f.reqSent)
+					f.reqRecv = rmFrom(f.reqRecv)
+					f.mu.Unlock()
+					_ = writeFakePacket(c, rpcnPktReply, cmd, id, []byte{0})
 				default:
 					_ = writeFakePacket(c, rpcnPktReply, cmd, id, []byte{2})
 				}
@@ -303,6 +377,57 @@ func TestRPCNWebPortalFlowAndSecurity(t *testing.T) {
 	fake.mu.Unlock()
 	if !term {
 		t.Fatal("expected web login to send RPCN_CMD_TERMINATE immediately after login")
+	}
+
+	// 4b. Friend management via split-secret cookie (accept incoming, add new, remove, error cases)
+	if len(sessCookie.Value) != 129 || sessCookie.Value[64] != '.' {
+		t.Fatalf("expected split-secret cookie <64hex>.<64hex>, got len=%d", len(sessCookie.Value))
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte("secret-password")) {
+		t.Fatal("password leaked into /api/rpcn/me JSON!")
+	}
+	// Self-add rejected
+	rec = doReq("POST", "/api/rpcn/friends/add", map[string]string{"username": "RavenOne"}, sessCookie, "203.0.113.10")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on self-add, got %d", rec.Code)
+	}
+	// Corrupted wrap key fails closed with 401
+	badCookie := *sessCookie
+	badCookie.Value = sessCookie.Value[:65] + "0000000000000000000000000000000000000000000000000000000000000000"
+	rec = doReq("POST", "/api/rpcn/friends/add", map[string]string{"username": "RD_Pilot"}, &badCookie, "203.0.113.10")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on corrupted wrap key, got %d", rec.Code)
+	}
+	// Accept incoming request RD_Pilot -> moves into Friends!
+	rec = doReq("POST", "/api/rpcn/friends/add", map[string]string{"username": "RD_Pilot"}, sessCookie, "203.0.113.10")
+	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("now friends with RD_Pilot")) {
+		t.Fatalf("accept friend failed: %d %s", rec.Code, rec.Body.String())
+	}
+	// Send new outgoing request to ZodiacNo1
+	rec = doReq("POST", "/api/rpcn/friends/add", map[string]string{"username": "ZodiacNo1"}, sessCookie, "203.0.113.10")
+	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("Friend request sent to ZodiacNo1")) {
+		t.Fatalf("add friend failed: %d %s", rec.Code, rec.Body.String())
+	}
+	// Unknown pilot returns 400 with clean message
+	rec = doReq("POST", "/api/rpcn/friends/add", map[string]string{"username": "GhostPilot"}, sessCookie, "203.0.113.10")
+	if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte("not found")) {
+		t.Fatalf("ghost pilot expected 400 not found: %d %s", rec.Code, rec.Body.String())
+	}
+	// Remove friend Rosary -> removed cleanly
+	rec = doReq("POST", "/api/rpcn/friends/remove", map[string]string{"username": "Rosary"}, sessCookie, "203.0.113.10")
+	if rec.Code != http.StatusOK || bytes.Contains(rec.Body.Bytes(), []byte(`"Rosary"`)) {
+		t.Fatalf("remove friend failed: %d %s", rec.Code, rec.Body.String())
+	}
+	// Active in-game login (LoginAlreadyLoggedIn = 6) -> 409 Conflict with friendly guidance
+	fake.mu.Lock()
+	fake.forceBusy = true
+	fake.mu.Unlock()
+	rec = doReq("POST", "/api/rpcn/friends/add", map[string]string{"username": "AnotherPilot"}, sessCookie, "203.0.113.10")
+	fake.mu.Lock()
+	fake.forceBusy = false
+	fake.mu.Unlock()
+	if rec.Code != http.StatusConflict || !bytes.Contains(rec.Body.Bytes(), []byte("Close ACV")) {
+		t.Fatalf("expected 409 when signed in elsewhere, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 5. Password reset must invalidate existing web sessions for that user

@@ -229,14 +229,38 @@ details.guide[open] summary::after{content:"−"}
 .profile-top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .callsign{font-size:var(--t-lg);font-weight:700;letter-spacing:.12em;color:#fff}
 .pilot-meta{font-size:var(--t-xs);color:var(--dim);letter-spacing:.08em;margin-top:2px}
-.friend-list{display:grid;gap:6px;margin-top:8px;max-height:190px;overflow:auto}
+.friend-list{display:grid;gap:6px;margin-top:8px;max-height:210px;overflow:auto}
 .friend-row{
   display:flex;align-items:center;justify-content:space-between;gap:8px;
   padding:7px 10px;background:var(--inset);border:1px solid var(--line);font-size:var(--t-sm);
 }
-.friend-l{display:flex;align-items:center;gap:8px}
+.friend-l{display:flex;align-items:center;gap:8px;min-width:0}
+.friend-r{display:flex;align-items:center;gap:8px;flex-shrink:0}
 .friend-st{font-size:var(--t-xs);color:var(--dim)}
-.req-line{margin-top:10px;font-size:var(--t-xs);color:var(--muted)}
+.friend-add{display:flex;gap:6px;margin-top:8px}
+.friend-add input{
+  flex:1;min-width:0;padding:7px 10px;background:var(--inset);border:1px solid var(--line-hi);
+  color:var(--text);font:var(--t-sm) inherit;
+}
+.friend-add input:focus{border-color:var(--cyan);outline:2px solid rgba(84,212,247,.35);outline-offset:0}
+.friend-add input::placeholder{color:var(--ph)}
+.btn-xs{
+  background:transparent;border:1px solid var(--line-hi);color:var(--muted);
+  padding:3px 8px;font:var(--t-xs) inherit;letter-spacing:.08em;text-transform:uppercase;cursor:pointer;
+}
+.btn-xs:hover{border-color:var(--cyan);color:#fff}
+.btn-xs.ok{border-color:rgba(66,227,136,.6);color:var(--green)}
+.btn-xs.ok:hover{background:rgba(66,227,136,.12);color:#9bf5c0}
+.btn-xs.rm:hover,.btn-xs.rm.armed{border-color:rgba(255,85,77,.75);color:var(--red);background:rgba(255,85,77,.12)}
+.btn-xs:disabled{opacity:.5;cursor:wait}
+.req-wrap{display:grid;gap:6px;margin-top:10px}
+.req-row{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:6px 10px;background:rgba(84,212,247,.04);border:1px solid var(--line);font-size:var(--t-xs);
+}
+.req-row.in{border-color:rgba(255,138,42,.45);background:rgba(255,138,42,.06)}
+.req-tag{color:var(--dim);letter-spacing:.1em;margin-right:6px}
+.req-row.in .req-tag{color:var(--orange)}
 details.danger-box{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
 details.danger-box summary{
   list-style:none;cursor:pointer;font-size:var(--t-xs);letter-spacing:.14em;
@@ -487,8 +511,12 @@ footer{
           <span>FRIENDS</span>
           <span id="pf-friend-count">0</span>
         </div>
+        <form id="form-add-friend" class="friend-add" autocomplete="off">
+          <input id="fr-add" minlength="3" maxlength="16" pattern="[A-Za-z][A-Za-z0-9_-]{2,15}" placeholder="Add pilot by callsign" aria-label="Friend callsign" required>
+          <button class="btn-ghost" type="submit" data-label="+ ADD" data-busy="..."> + ADD</button>
+        </form>
         <div id="pf-friends" class="friend-list"></div>
-        <div id="pf-reqs" class="req-line"></div>
+        <div id="pf-reqs" class="req-wrap"></div>
 
         <div class="note">Use this same callsign in OveredV (<code>Online Modes → OVERED</code>) or RPCS3 (<code>v.overed.link:31313</code>).</div>
 

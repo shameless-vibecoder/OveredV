@@ -4,6 +4,8 @@ package psnr
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
@@ -32,6 +34,8 @@ const (
 	rpcnCmdSendToken     = 4
 	rpcnCmdSendReset     = 5
 	rpcnCmdResetPass     = 6
+	rpcnCmdAddFriend     = 8
+	rpcnCmdRemoveFriend  = 9
 	rpcnMaxPacketBytes   = 512 * 1024
 	rpcnSessionCookie    = "overedv_session"
 	rpcnSessionTTL       = 24 * time.Hour
@@ -56,8 +60,95 @@ type rpcnWebSession struct {
 	ReqSent      []string         `json:"requests_sent"`
 	ReqReceived  []string         `json:"requests_received"`
 	BlockedCount int              `json:"blocked_count"`
+	SealedPass   []byte           `json:"-"`
 	CreatedAt    time.Time        `json:"-"`
 	ExpiresAt    time.Time        `json:"-"`
+}
+
+func wipeBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func splitSessionCookie(raw string) (sid string, keyHex string, ok bool) {
+	if len(raw) == 64 && isLowerHex64(raw) {
+		return raw, "", true
+	}
+	if len(raw) == 129 && raw[64] == '.' && isLowerHex64(raw[:64]) && isLowerHex64(raw[65:]) {
+		return raw[:64], raw[65:], true
+	}
+	return "", "", false
+}
+
+func sealSessionPass(username, password string) ([]byte, string, error) {
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return nil, "", err
+	}
+	blk, err := aes.NewCipher(key[:])
+	if err != nil {
+		wipeBytes(key[:])
+		return nil, "", err
+	}
+	gcm, err := cipher.NewGCM(blk)
+	if err != nil {
+		wipeBytes(key[:])
+		return nil, "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		wipeBytes(key[:])
+		return nil, "", err
+	}
+	aad := []byte("rpcn-pass:" + strings.ToLower(username))
+	ct := gcm.Seal(nonce, nonce, []byte(password), aad)
+	keyHex := hex.EncodeToString(key[:])
+	wipeBytes(key[:])
+	return ct, keyHex, nil
+}
+
+func unsealSessionPass(username string, sealed []byte, keyHex string) (string, bool) {
+	if len(sealed) == 0 || !isLowerHex64(keyHex) {
+		return "", false
+	}
+	key, err := hex.DecodeString(keyHex)
+	if err != nil || len(key) != 32 {
+		return "", false
+	}
+	defer wipeBytes(key)
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return "", false
+	}
+	gcm, err := cipher.NewGCM(blk)
+	if err != nil {
+		return "", false
+	}
+	ns := gcm.NonceSize()
+	if len(sealed) < ns+gcm.Overhead() {
+		return "", false
+	}
+	aad := []byte("rpcn-pass:" + strings.ToLower(username))
+	pt, err := gcm.Open(nil, sealed[:ns], sealed[ns:], aad)
+	if err != nil {
+		return "", false
+	}
+	defer wipeBytes(pt)
+	return string(pt), true
 }
 
 type rpcnAuthBucket struct {
@@ -156,24 +247,33 @@ func (st *rpcnWebStore) allowUser(username string) bool {
 	return true
 }
 
-func (st *rpcnWebStore) putSession(sess rpcnWebSession, replaceTok string) (string, error) {
+func (st *rpcnWebStore) putSession(sess rpcnWebSession, password string, replaceCookie string) (string, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
 	}
-	tok := hex.EncodeToString(raw[:])
+	sid := hex.EncodeToString(raw[:])
+	sealed, keyHex, err := sealSessionPass(sess.Username, password)
+	if err != nil {
+		return "", err
+	}
+	sess.SealedPass = sealed
 	now := time.Now()
 	sess.CreatedAt = now
 	sess.ExpiresAt = now.Add(rpcnSessionTTL)
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if replaceTok != "" {
-		delete(st.sessions, replaceTok)
+	if oldSID, _, ok := splitSessionCookie(replaceCookie); ok {
+		if prev, exists := st.sessions[oldSID]; exists {
+			wipeBytes(prev.SealedPass)
+			delete(st.sessions, oldSID)
+		}
 	}
 	// Sweep expired sessions first
 	for k, v := range st.sessions {
 		if now.After(v.ExpiresAt) {
+			wipeBytes(v.SealedPass)
 			delete(st.sessions, k)
 		}
 	}
@@ -191,6 +291,7 @@ func (st *rpcnWebStore) putSession(sess rpcnWebSession, replaceTok string) (stri
 				oldestIdx = i
 			}
 		}
+		wipeBytes(st.sessions[userKeys[oldestIdx]].SealedPass)
 		delete(st.sessions, userKeys[oldestIdx])
 		userKeys = append(userKeys[:oldestIdx], userKeys[oldestIdx+1:]...)
 	}
@@ -207,34 +308,79 @@ func (st *rpcnWebStore) putSession(sess rpcnWebSession, replaceTok string) (stri
 		if oldestKey == "" {
 			break
 		}
+		wipeBytes(st.sessions[oldestKey].SealedPass)
 		delete(st.sessions, oldestKey)
 	}
-	st.sessions[tok] = sess
-	return tok, nil
+	st.sessions[sid] = sess
+	return sid + "." + keyHex, nil
 }
 
-func (st *rpcnWebStore) getSession(tok string) (rpcnWebSession, bool) {
-	if len(tok) != 64 {
+func (st *rpcnWebStore) getSession(cookieVal string) (rpcnWebSession, bool) {
+	sid, _, ok := splitSessionCookie(cookieVal)
+	if !ok {
 		return rpcnWebSession{}, false
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	s, ok := st.sessions[tok]
-	if !ok || time.Now().After(s.ExpiresAt) {
-		if ok {
-			delete(st.sessions, tok)
+	s, exists := st.sessions[sid]
+	if !exists || time.Now().After(s.ExpiresAt) {
+		if exists {
+			wipeBytes(s.SealedPass)
+			delete(st.sessions, sid)
 		}
 		return rpcnWebSession{}, false
 	}
 	return s, true
 }
 
-func (st *rpcnWebStore) deleteSession(tok string) {
-	if tok == "" {
+func (st *rpcnWebStore) getSessionWithPass(cookieVal string) (sid string, sess rpcnWebSession, pass string, ok bool) {
+	sid, keyHex, valid := splitSessionCookie(cookieVal)
+	if !valid {
+		return "", rpcnWebSession{}, "", false
+	}
+	st.mu.Lock()
+	s, exists := st.sessions[sid]
+	if !exists || time.Now().After(s.ExpiresAt) {
+		if exists {
+			wipeBytes(s.SealedPass)
+			delete(st.sessions, sid)
+		}
+		st.mu.Unlock()
+		return "", rpcnWebSession{}, "", false
+	}
+	sealedCopy := append([]byte(nil), s.SealedPass...)
+	st.mu.Unlock()
+	defer wipeBytes(sealedCopy)
+	p, okPass := unsealSessionPass(s.Username, sealedCopy, keyHex)
+	if !okPass {
+		return "", rpcnWebSession{}, "", false
+	}
+	return sid, s, p, true
+}
+
+func (st *rpcnWebStore) updateSessionProfile(sid string, updated rpcnWebSession) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	cur, ok := st.sessions[sid]
+	if !ok || time.Now().After(cur.ExpiresAt) {
+		return
+	}
+	updated.SealedPass = cur.SealedPass
+	updated.CreatedAt = cur.CreatedAt
+	updated.ExpiresAt = cur.ExpiresAt
+	st.sessions[sid] = updated
+}
+
+func (st *rpcnWebStore) deleteSession(cookieVal string) {
+	sid, _, ok := splitSessionCookie(cookieVal)
+	if !ok {
 		return
 	}
 	st.mu.Lock()
-	delete(st.sessions, tok)
+	if prev, exists := st.sessions[sid]; exists {
+		wipeBytes(prev.SealedPass)
+		delete(st.sessions, sid)
+	}
 	st.mu.Unlock()
 }
 
@@ -245,6 +391,7 @@ func (st *rpcnWebStore) deleteUserSessions(username string) {
 	st.mu.Lock()
 	for k, v := range st.sessions {
 		if strings.EqualFold(v.Username, username) {
+			wipeBytes(v.SealedPass)
 			delete(st.sessions, k)
 		}
 	}
@@ -319,6 +466,12 @@ func rpcnErrorText(code byte) string {
 		return "Server database error"
 	case 25:
 		return "Could not send verification email — try again shortly"
+	case 26:
+		return "Pilot callsign not found"
+	case 27:
+		return "Cannot add this pilot (blocked)"
+	case 28:
+		return "Already friends with this pilot"
 	default:
 		return "RPCN server rejected the request"
 	}
@@ -442,6 +595,123 @@ func (s *Server) rpcnCall(ctx context.Context, cmd uint16, body []byte) (byte, [
 		}
 	}
 	return 0, nil, errors.New("timed out waiting for RPCN reply")
+}
+
+// rpcnFriendOp logs into RPCN on a short-lived TLS session, executes AddFriend (8)
+// or RemoveFriend (9) for target, cleanly sends Terminate, and refreshes the
+// authoritative profile snapshot via a second Login+Terminate.
+func (s *Server) rpcnFriendOp(ctx context.Context, username, password string, cmd uint16, target string) (byte, rpcnWebSession, error) {
+	addr := s.cfg.RPCNAddr
+	if addr == "" {
+		return 0, rpcnWebSession{}, errors.New("rpcn portal disabled")
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, rpcnWebSession{}, errors.New("RPCN server misconfigured")
+	}
+	loginBody, err := rpcnEncodeCStrings(username, password, "")
+	if err != nil {
+		return 0, rpcnWebSession{}, errors.New("invalid credentials")
+	}
+	targetBody, err := rpcnEncodeCStrings(target)
+	if err != nil {
+		return 0, rpcnWebSession{}, errors.New("invalid pilot callsign")
+	}
+
+	opCode, err := func() (byte, error) {
+		select {
+		case s.rpcnWeb.dialSem <- struct{}{}:
+			defer func() { <-s.rpcnWeb.dialSem }()
+		default:
+			return 0, errors.New("server busy — retry in a moment")
+		}
+		serverName := s.cfg.RPCNTLSName
+		if serverName == "" {
+			serverName = host
+		}
+		callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+
+		tlsDialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+			Config: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				ServerName:         serverName,
+				InsecureSkipVerify: s.cfg.RPCNInsecureTLS,
+			},
+		}
+		conn, err := tlsDialer.DialContext(callCtx, "tcp", addr)
+		if err != nil {
+			return 0, errors.New("could not reach RPCN server")
+		}
+		defer conn.Close()
+		if dl, ok := callCtx.Deadline(); ok {
+			_ = conn.SetDeadline(dl)
+		}
+		stopWatch := context.AfterFunc(callCtx, func() { _ = conn.SetDeadline(time.Now()) })
+		defer stopWatch()
+
+		pt, _, _, info, err := rpcnReadPacket(conn)
+		if err != nil || pt != rpcnPktServerInfo || len(info) < 4 || binary.LittleEndian.Uint32(info[:4]) != rpcnProtoVersion {
+			return 0, errors.New("invalid RPCN ServerInfo")
+		}
+
+		waitReply := func(wantID uint64) (byte, []byte, error) {
+			for range 32 {
+				rt, _, rid, rep, rerr := rpcnReadPacket(conn)
+				if rerr != nil {
+					return 0, nil, errors.New("no reply from RPCN server")
+				}
+				if rt == rpcnPktReply && rid == wantID {
+					if len(rep) < 1 {
+						return 0, nil, errors.New("empty RPCN reply")
+					}
+					return rep[0], rep[1:], nil
+				}
+			}
+			return 0, nil, errors.New("timed out waiting for RPCN reply")
+		}
+
+		if err := rpcnWriteRequest(conn, rpcnCmdLogin, 1, loginBody); err != nil {
+			return 0, errors.New("failed sending RPCN login")
+		}
+		code, _, err := waitReply(1)
+		if err != nil {
+			return 0, err
+		}
+		if code != 0 {
+			return code, nil
+		}
+		defer func() {
+			_ = rpcnWriteRequest(conn, rpcnCmdTerminate, 3, nil)
+		}()
+
+		if err := rpcnWriteRequest(conn, cmd, 2, targetBody); err != nil {
+			return 0, errors.New("failed sending friend request")
+		}
+		code, _, err = waitReply(2)
+		if err != nil {
+			return 0, err
+		}
+		return code, nil
+	}()
+	if err != nil || opCode != 0 {
+		return opCode, rpcnWebSession{}, err
+	}
+
+	// Refresh authoritative friend & request lists from RPCN (Login + immediate Terminate).
+	code2, rep2, err := s.rpcnCall(ctx, rpcnCmdLogin, loginBody)
+	if err != nil {
+		return 0, rpcnWebSession{}, err
+	}
+	if code2 != 0 {
+		return code2, rpcnWebSession{}, nil
+	}
+	refreshed, err := parseRPCNLoginProfile(username, rep2)
+	if err != nil {
+		return 0, rpcnWebSession{}, errors.New("failed reading updated account profile")
+	}
+	return 0, refreshed, nil
 }
 
 type rpcnReader struct {
@@ -830,7 +1100,7 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 		if c, cerr := r.Cookie(rpcnSessionCookie); cerr == nil {
 			oldTok = c.Value
 		}
-		tok, err := s.rpcnWeb.putSession(sess, oldTok)
+		tok, err := s.rpcnWeb.putSession(sess, req.Password, oldTok)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "Session error"})
 			return
@@ -1034,5 +1304,88 @@ func (s *Server) registerRPCNWebRoutes(mux *http.ServeMux) {
 			MaxAge:   -1,
 		})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Account permanently deleted."})
+	})
+
+	handleFriendMutation := func(w http.ResponseWriter, r *http.Request, cmd uint16) {
+		var req struct {
+			Username string `json:"username"`
+		}
+		if !decodeBody(w, r, &req) {
+			return
+		}
+		c, err := r.Cookie(rpcnSessionCookie)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "Sign in first to manage friends"})
+			return
+		}
+		sid, sess, pass, ok := s.rpcnWeb.getSessionWithPass(c.Value)
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "Session expired — sign in again to manage friends"})
+			return
+		}
+		target := strings.TrimSpace(req.Username)
+		if !validRPCNUsername(target) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Enter a valid callsign (3–16 chars [A-Za-z0-9_-])"})
+			return
+		}
+		if strings.EqualFold(target, sess.Username) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "You cannot add or remove yourself"})
+			return
+		}
+		if !s.rpcnWeb.allowUser(sess.Username) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "Too many requests — wait a minute"})
+			return
+		}
+		code, updated, err := s.rpcnFriendOp(r.Context(), sess.Username, pass, cmd, target)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if code != 0 {
+			if code == 6 {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"ok":    false,
+					"error": "Close ACV / RPCS3 before editing friends on the web portal, or manage friends in-game.",
+				})
+				return
+			}
+			if code == 5 || code == 7 || code == 8 {
+				s.rpcnWeb.deleteSession(c.Value)
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"ok":    false,
+					"error": "Credentials changed — please sign in again.",
+				})
+				return
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": rpcnErrorText(code)})
+			return
+		}
+		s.rpcnWeb.updateSessionProfile(sid, updated)
+		msg := "Updated friends list."
+		if cmd == rpcnCmdAddFriend {
+			becameFriend := false
+			for _, f := range updated.Friends {
+				if strings.EqualFold(f.Username, target) {
+					becameFriend = true
+					break
+				}
+			}
+			if becameFriend {
+				msg = "You are now friends with " + target + "."
+			} else {
+				msg = "Friend request sent to " + target + "."
+			}
+		} else {
+			msg = "Removed " + target + "."
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "account": updated})
+	}
+
+	mux.HandleFunc("/api/rpcn/friends/add", func(w http.ResponseWriter, r *http.Request) {
+		handleFriendMutation(w, r, rpcnCmdAddFriend)
+	})
+
+	mux.HandleFunc("/api/rpcn/friends/remove", func(w http.ResponseWriter, r *http.Request) {
+		handleFriendMutation(w, r, rpcnCmdRemoveFriend)
 	})
 }

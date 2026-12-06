@@ -45,6 +45,12 @@ enum class ButtonGlyphMode : int {
     SteamDeck   = 4, // Force Steam Deck button prompts
 };
 
+enum class VirtualKeyboardMode : int {
+    Auto     = 0, // Open virtual key grid only when navigating with gamepad (or KB+M disabled)
+    AlwaysOn = 1, // Always open virtual key grid in modals and in-game OSK
+    Off      = 2, // Never auto-open virtual key grid (manual KEYS toggle still available)
+};
+
 enum class ReticleColor : int {
     Cyan   = 0,
     Blue   = 1,
@@ -135,8 +141,9 @@ struct LauncherConfig {
     int          mouse_sensitivity = 100; // 25..300 percent
     int          mouse_y_scale = 100;     // 50..200 percent vertical sensitivity scale
     bool         mouse_invert_y = false;
-    ButtonGlyphMode button_glyphs = ButtonGlyphMode::Auto;
-    bool         user_pad_keys_override = false; // runtime-only: preserve explicit PAD_KEYS env var
+    ButtonGlyphMode     button_glyphs = ButtonGlyphMode::Auto;
+    VirtualKeyboardMode virtual_keyboard = VirtualKeyboardMode::Auto;
+    bool                user_pad_keys_override = false; // runtime-only: preserve explicit PAD_KEYS env var
 
     // Runtime-scanned profiles and presets
     std::vector<SaveProfileInfo> profiles;
@@ -182,6 +189,7 @@ const char* rsx_aa_label(int aa);
 const char* rsx_outfilter_label(int filter);
 const char* rsx_aniso_label(int aniso);
 const char* reticle_color_label(ReticleColor c);
+const char* virtual_keyboard_mode_label(VirtualKeyboardMode mode);
 const char* chase_elasticity_desc(int pct);
 const char* mouse_gamma_desc(int gamma_100);
 // Step cleanly to the next sorted preset strictly above (dir > 0) or below (dir < 0) `cur`,

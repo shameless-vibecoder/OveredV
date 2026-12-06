@@ -1,0 +1,583 @@
+diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
+index 8e71e921..c3ce3367 100644
+--- a/libs/network/np_psnr.c
++++ b/libs/network/np_psnr.c
+@@ -37,6 +37,9 @@ static int          s_tried;
+ static struct { uint32_t req; np_psnr_reply_fn fn; void* user; } s_pending[PENDING_MAX];
+ static void (*s_push_fn)(const psnr_msg*);
+ static void (*s_invite_fn)(const psnr_msg*);
++static np_psnr_p2p_send_fn s_p2p_send;
++static void (*s_p2p_opener)(void);
++static void rpcn_p2p_send_bridge(const void* data, size_t len, const uint8_t ip[4], uint16_t port);
+ 
+ static void set_env(const char* k, const char* v)
+ {
+@@ -161,7 +164,14 @@ int np_psnr_connected(void)
+ 
+ int np_psnr_connect(const char* comm_id)
+ {
+-    if (np_rpcn_enabled()) return np_rpcn_connect(comm_id);
++    if (np_rpcn_enabled()) {
++        int r = np_rpcn_connect(comm_id);
++        if (r == 0) {
++            if (s_p2p_opener) s_p2p_opener();
++            if (s_p2p_send) np_rpcn_send_probe_now(rpcn_p2p_send_bridge);
++        }
++        return r;
++    }
+     char host[256];
+     uint16_t port = 36100;
+     uint32_t user_id = 0;
+@@ -265,7 +275,6 @@ void np_psnr_on_tick(void (*fn)(void))
+ #define MAX_PEERS    8      /* ponytail: a room has at most 4 */
+ #define STREAM_TIMEOUT_MS 12000
+ 
+-static np_psnr_p2p_send_fn s_p2p_send;
+ static np_psnr_stream_sink_fn s_stream_sink;
+ static int      s_probed;
+ static uint64_t s_next_probe;
+@@ -308,11 +317,24 @@ static struct peer* peer_at(const uint8_t ip[4], uint16_t port)
+     return NULL;
+ }
+ 
++static void rpcn_p2p_send_bridge(const void* data, size_t len, const uint8_t ip[4], uint16_t port)
++{
++    if (s_p2p_send) s_p2p_send(data, (uint32_t)len, ip, port);
++}
++
+ void np_psnr_set_p2p_sender(np_psnr_p2p_send_fn fn)
+ {
+     s_p2p_send = fn;
+     s_probed = 0;
+     s_next_probe = 0;
++    if (fn && np_rpcn_enabled() && np_rpcn_connected()) {
++        np_rpcn_send_probe_now(rpcn_p2p_send_bridge);
++    }
++}
++
++void np_psnr_set_p2p_opener(void (*fn)(void))
++{
++    s_p2p_opener = fn;
+ }
+ 
+ void np_psnr_set_stream_sink(np_psnr_stream_sink_fn fn)
+@@ -329,11 +351,6 @@ static int peer_ip_known(const uint8_t ip[4])
+     return 0;
+ }
+ 
+-static void rpcn_p2p_send_bridge(const void* data, size_t len, const uint8_t ip[4], uint16_t port)
+-{
+-    if (s_p2p_send) s_p2p_send(data, (uint32_t)len, ip, port);
+-}
+-
+ int np_psnr_peer_known_addr(const uint8_t ip[4])
+ {
+     if (np_rpcn_enabled()) return np_rpcn_peer_known(ip);
+@@ -343,6 +360,23 @@ int np_psnr_peer_known_addr(const uint8_t ip[4])
+     return k;
+ }
+ 
++int np_psnr_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port)
++{
++    if (np_rpcn_enabled()) return np_rpcn_peer_endpoint(member_id, ip, port);
++    return 0;
++}
++
++int np_psnr_world_list(uint32_t* out, int max_count)
++{
++    if (np_rpcn_enabled()) return np_rpcn_world_list(out, max_count);
++    return 0;
++}
++
++void np_psnr_set_world_id(uint32_t world_id)
++{
++    if (np_rpcn_enabled()) np_rpcn_set_world_id(world_id);
++}
++
+ int np_psnr_local_ip(uint8_t ip[4])
+ {
+     if (np_rpcn_enabled()) return np_rpcn_local_ip(ip);
+diff --git a/libs/network/np_psnr.h b/libs/network/np_psnr.h
+index 913acfc3..80cdf271 100644
+--- a/libs/network/np_psnr.h
++++ b/libs/network/np_psnr.h
+@@ -32,6 +32,11 @@ int np_psnr_is_rpcn(void);
+ 
+ /* Non-zero if ip matches an active room peer (allows LAN/direct P2P in RPCN mode). */
+ int np_psnr_peer_known_addr(const uint8_t ip[4]);
++/* Live signaled peer endpoint (RPCN mode). Returns 1 if known, 0 otherwise. */
++int np_psnr_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port);
++/* Active world IDs advertised by RPCN (returns 0 in PSNR mode). */
++int np_psnr_world_list(uint32_t* out, int max_count);
++void np_psnr_set_world_id(uint32_t world_id);
+ 
+ /* What the NP manager reports as signed in: online with psnr, or online with
+  * a name of the player's own (--username or PS3_NP_ONLINE_ID) and no psnr --
+@@ -94,6 +99,9 @@ void np_psnr_pump(void);
+ typedef int (*np_psnr_p2p_send_fn)(const void* buf, uint32_t len,
+                                    const uint8_t ip[4], uint16_t port);
+ void np_psnr_set_p2p_sender(np_psnr_p2p_send_fn fn);
++/* Optional callback registered by sysNet so RPCN can open the P2P UDP socket on login
++ * and complete UDP 3657 probing before the title creates or joins a room. */
++void np_psnr_set_p2p_opener(void (*fn)(void));
+ 
+ /* A datagram that arrived on the P2P socket from from_ip:from_port. 1: it was
+  * psnr's own (a probe reply, a peer's punch) -- drop it. 0: it's the title's.
+diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+index aead8b5b..3dce8837 100644
+--- a/libs/network/rpcn/np_rpcn.c
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -95,6 +95,8 @@ static char              s_cred_pass[96] = "";
+ static char              s_cred_token[96] = "";
+ static int               s_cred_set = 0;
+ static char              s_last_err[256] = "";
++static uint32_t          s_worlds[8] = { 65537 };
++static int               s_world_count = 1;
+ static uint32_t          s_world_id = 65537;
+ static uint32_t          s_next_req = 1;
+ 
+@@ -743,7 +745,8 @@ int np_rpcn_connect(const char* comm_id)
+ 
+     /* Fetch server & world IDs for comm_id (ACV: server 1, worlds 65537/65538) */
+     uint16_t sid = 1;
+-    uint32_t wid = 65537;
++    uint32_t worlds[8] = { 65537 };
++    int nworlds = 1;
+     uint64_t r1 = rpcn_send(cli, RPCN_CMD_GET_SERVER_LIST, cid, 12);
+     rpcn_msg m1;
+     if (r1 && rpcn_wait_reply(cli, r1, &m1, 4000) == 0) {
+@@ -758,11 +761,19 @@ int np_rpcn_connect(const char* comm_id)
+     uint64_t r2 = rpcn_send(cli, RPCN_CMD_GET_WORLD_LIST, wl, sizeof(wl));
+     rpcn_msg m2;
+     if (r2 && rpcn_wait_reply(cli, r2, &m2, 4000) == 0) {
+-        if (m2.err == 0 && m2.len >= 8 && rpcn_get32(m2.data) > 0) {
+-            wid = rpcn_get32(m2.data + 4);
++        if (m2.err == 0 && m2.len >= 8) {
++            uint32_t nw = rpcn_get32(m2.data);
++            if (nw > 0) {
++                nworlds = 0;
++                for (uint32_t i = 0; i < nw && nworlds < 8 && 4u + (i + 1u) * 4u <= m2.len; i++) {
++                    worlds[nworlds++] = rpcn_get32(m2.data + 4u + i * 4u);
++                }
++                if (nworlds == 0) { worlds[0] = 65537; nworlds = 1; }
++            }
+         }
+         rpcn_msg_free(&m2);
+     }
++    uint32_t wid = worlds[0];
+ 
+     /* Set RPCN presence to Armored Core V */
+     {
+@@ -784,6 +795,8 @@ int np_rpcn_connect(const char* comm_id)
+     s_cli = cli;
+     memcpy(s_comm_id, cid, 13);
+     snprintf(s_self_npid, sizeof(s_self_npid), "%s", info.npid);
++    s_world_count = nworlds;
++    for (int i = 0; i < nworlds; i++) s_worlds[i] = worlds[i];
+     s_world_id  = wid;
+     s_friend_count = info.friend_count;
+     if (s_friend_count > RPCN_MAX_FRIENDS) s_friend_count = RPCN_MAX_FRIENDS;
+@@ -882,6 +895,7 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+     if (psnr_type == PSNR_SEARCH_ROOMS) {
+         rpcn_cmd = RPCN_CMD_SEARCH_ROOM;
+         pb_w pb; pb_w_init(&pb);
++        pb_w_u32(&pb, 1, 3);    /* option = NPID(1) | onlineName(2) so owner is populated */
+         pb_w_u32(&pb, 2, world_id);
+         pb_w_u32(&pb, 4, 1);    /* startIndex = 1 */
+         pb_w_u32(&pb, 5, 100);  /* max = 100 */
+@@ -926,14 +940,20 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+                 pb_write_bin_attr(&pb, 8, ext.a[i].id, ext.a[i].bin, ext.a[i].len);
+             }
+         }
+-        for (int i = 0; i < mine.n; i++) {
+-            if (mine.a[i].kind == 1) pb_write_bin_attr(&pb, 15, mine.a[i].id, mine.a[i].bin, mine.a[i].len);
++        int wrote_mine = 0;
++        for (int i = 0; i < mine.n && !wrote_mine; i++) {
++            if (mine.a[i].kind == 1 && mine.a[i].id == 0x59) {
++                uint16_t ml = mine.a[i].len > 128 ? 128 : mine.a[i].len;
++                pb_write_bin_attr(&pb, 15, mine.a[i].id, mine.a[i].bin, ml);
++                wrote_mine = 1;
++            }
+         }
+-        /* teamId (required Uint8) + sigOptParam = MESH (type=1, flag=1, hub=0) */
++        /* teamId (required Uint8) + sigOptParam = MESH (type=1, flag=0 -> active signaling, hub=0).
++         * NOTE: flag bit 0 is SCE_NP_MATCHING2_SIGNALING_OPT_FLAG_STOP_SIGNALING; must be 0! */
+         pb_w_uint8_msg(&pb, 16, 0);
+         pb_w opt; pb_w_init(&opt);
+         pb_w_uint8_msg(&opt, 1, 1);  /* SignalingMesh */
+-        pb_w_uint8_msg(&opt, 2, 1);  /* flag */
++        pb_w_uint8_msg(&opt, 2, 0);  /* flag = 0 (signaling enabled) */
+         pb_w_uint16_msg(&opt, 3, 0); /* hubMemberId */
+         pb_w_sub(&pb, 17, &opt);
+         pb_w_free(&opt);
+@@ -950,8 +970,13 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+ 
+         pb_w pb; pb_w_init(&pb);
+         pb_w_u64(&pb, 1, room_id);
+-        for (int i = 0; i < mine.n; i++) {
+-            if (mine.a[i].kind == 1) pb_write_bin_attr(&pb, 4, mine.a[i].id, mine.a[i].bin, mine.a[i].len);
++        int wrote_mine = 0;
++        for (int i = 0; i < mine.n && !wrote_mine; i++) {
++            if (mine.a[i].kind == 1 && mine.a[i].id == 0x59) {
++                uint16_t ml = mine.a[i].len > 128 ? 128 : mine.a[i].len;
++                pb_write_bin_attr(&pb, 4, mine.a[i].id, mine.a[i].bin, ml);
++                wrote_mine = 1;
++            }
+         }
+         pb_w_uint8_msg(&pb, 6, 0); /* teamId (required Uint8) */
+         wire = pack_com_and_pb(cid, &pb, &wire_len);
+@@ -1758,21 +1783,27 @@ int np_rpcn_p2p_filter(const void* buf, uint32_t len, const uint8_t from_ip[4],
+     char peer_npid[17] = {0};
+     if (rpcn_parse_sign_packet(p, len, &cmd, &ts_s, &ts_r, sent_ip, &sent_port, peer_npid)) {
+         /* Only accept/reply to SIGN packets from already-authorized room peers matching IP+callsign
+-         * (prevents unauthenticated peer-table IP poisoning, SSRF, and callsign oracle/reflection). */
++         * (prevents unauthenticated peer-table IP poisoning, SSRF, and callsign oracle/reflection).
++         * Compute peer_ip_allowed BEFORE taking RLOCK to avoid recursive lock deadlock. */
++        int ip_ok = peer_ip_allowed(from_ip, "rpcn sign reply");
+         int matched = 0;
+         int rl_ok = 0;
+         char self_npid[17] = {0};
+         uint64_t now = r_now_ms();
+         RLOCK();
+         memcpy(self_npid, s_self_npid, sizeof(self_npid));
+-        for (int i = 0; i < s_peer_count; i++) {
+-            if (memcmp(s_peers[i].ip, from_ip, 4) == 0 &&
+-                (peer_npid[0] == '\0' || eq_ci(s_peers[i].npid, peer_npid))) {
++        int is_self = (peer_npid[0] != '\0' && self_npid[0] != '\0' && eq_ci(peer_npid, self_npid));
++        for (int i = 0; !is_self && i < s_peer_count; i++) {
++            if (self_npid[0] != '\0' && eq_ci(s_peers[i].npid, self_npid)) continue;
++            int ip_zero = (s_peers[i].ip[0] == 0 && s_peers[i].ip[1] == 0 &&
++                           s_peers[i].ip[2] == 0 && s_peers[i].ip[3] == 0);
++            int npid_ok = (peer_npid[0] != '\0' && eq_ci(s_peers[i].npid, peer_npid));
++            if ((memcmp(s_peers[i].ip, from_ip, 4) == 0 && (peer_npid[0] == '\0' || npid_ok)) ||
++                (ip_zero && npid_ok && ip_ok)) {
+                 matched = 1;
+-                if (cmd == RPCN_SIG_CONNECT) {
+-                    s_peers[i].port = from_port;
+-                    s_peers[i].connected = 1;
+-                } else if (cmd == RPCN_SIG_CONNECT_ACK) {
++                if (ip_zero) memcpy(s_peers[i].ip, from_ip, 4);
++                s_peers[i].port = from_port;
++                if (cmd == RPCN_SIG_CONNECT || cmd == RPCN_SIG_CONNECT_ACK || cmd == RPCN_SIG_CONFIRM) {
+                     s_peers[i].connected = 1;
+                 }
+                 break;
+@@ -1790,14 +1821,16 @@ int np_rpcn_p2p_filter(const void* buf, uint32_t len, const uint8_t from_ip[4],
+         }
+         RUNLOCK();
+ 
+-        if (matched && rl_ok && p2p_send && peer_ip_allowed(from_ip, "rpcn sign reply")) {
++        if (matched && rl_ok && ip_ok && p2p_send) {
+             uint8_t rep[RPCN_SIGN_PKT_LEN];
+             if (cmd == RPCN_SIG_CONNECT) {
+-                rpcn_build_sign_packet(rep, RPCN_SIG_CONNECT_ACK, r_now_us(), ts_s,
++                /* RPCS3 signaling_handler: CONNECT_ACK echoes peer's ts_sender and sets own ts_receiver */
++                rpcn_build_sign_packet(rep, RPCN_SIG_CONNECT_ACK, ts_s, r_now_us(),
+                                        from_ip, from_port, self_npid);
+                 p2p_send(rep, sizeof(rep), from_ip, from_port);
+             } else if (cmd == RPCN_SIG_CONNECT_ACK) {
+-                rpcn_build_sign_packet(rep, RPCN_SIG_CONFIRM, r_now_us(), ts_s,
++                /* RPCS3 signaling_handler: CONFIRM echoes peer's ts_receiver so peer can validate RTT */
++                rpcn_build_sign_packet(rep, RPCN_SIG_CONFIRM, ts_s, ts_r,
+                                        from_ip, from_port, self_npid);
+                 p2p_send(rep, sizeof(rep), from_ip, from_port);
+             } else if (cmd == RPCN_SIG_PING) {
+@@ -1818,6 +1851,22 @@ int np_rpcn_p2p_filter(const void* buf, uint32_t len, const uint8_t from_ip[4],
+     return 0;
+ }
+ 
++void np_rpcn_send_probe_now(np_rpcn_p2p_send_fn p2p_send)
++{
++    if (!p2p_send) return;
++    uint8_t probe[RPCN_UDP_PROBE_LEN], sip[4] = {0};
++    int ok = 0;
++    RLOCK();
++    if (s_cli) {
++        rpcn_probe_packet(s_cli, probe);
++        rpcn_server_ipv4(s_cli, sip);
++        s_next_probe_ms = r_now_ms() + 1000ull;
++        ok = 1;
++    }
++    RUNLOCK();
++    if (ok) p2p_send(probe, sizeof(probe), sip, RPCN_SIGNALING_PORT);
++}
++
+ int np_rpcn_peer_known(const uint8_t ip[4])
+ {
+     int ok = 0;
+@@ -1829,6 +1878,22 @@ int np_rpcn_peer_known(const uint8_t ip[4])
+     return ok;
+ }
+ 
++int np_rpcn_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port)
++{
++    int found = 0;
++    RLOCK();
++    for (int i = 0; i < s_peer_count; i++) {
++        if (s_peers[i].member_id == member_id && s_peers[i].port != 0) {
++            if (ip) memcpy(ip, s_peers[i].ip, 4);
++            if (port) *port = s_peers[i].port;
++            found = 1;
++            break;
++        }
++    }
++    RUNLOCK();
++    return found;
++}
++
+ int np_rpcn_local_ip(uint8_t ip[4])
+ {
+     RLOCK();
+@@ -1838,6 +1903,28 @@ int np_rpcn_local_ip(uint8_t ip[4])
+     return have;
+ }
+ 
++int np_rpcn_world_list(uint32_t* out, int max_count)
++{
++    RLOCK();
++    int n = s_world_count < max_count ? s_world_count : max_count;
++    if (out && n > 0) memcpy(out, s_worlds, (size_t)n * sizeof(uint32_t));
++    RUNLOCK();
++    return n;
++}
++
++void np_rpcn_set_world_id(uint32_t world_id)
++{
++    if (!world_id) return;
++    RLOCK();
++    for (int i = 0; i < s_world_count; i++) {
++        if (s_worlds[i] == world_id) {
++            s_world_id = world_id;
++            break;
++        }
++    }
++    RUNLOCK();
++}
++
+ /* ---- Server-backed Friend commands ---- */
+ 
+ int np_rpcn_add_friend(const char* npid)
+diff --git a/libs/network/rpcn/np_rpcn.h b/libs/network/rpcn/np_rpcn.h
+index ec544080..8431ca20 100644
+--- a/libs/network/rpcn/np_rpcn.h
++++ b/libs/network/rpcn/np_rpcn.h
+@@ -38,8 +38,12 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
+ /* P2P signaling (UDP 3657 keepalive + RPCS3 VPort-0 Subset-1 SIGN v3 handshake) */
+ int  np_rpcn_p2p_filter(const void* buf, uint32_t len, const uint8_t from_ip[4], uint16_t from_port,
+                         np_rpcn_p2p_send_fn p2p_send);
++void np_rpcn_send_probe_now(np_rpcn_p2p_send_fn p2p_send);
+ int  np_rpcn_peer_known(const uint8_t ip[4]);
++int  np_rpcn_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port);
+ int  np_rpcn_local_ip(uint8_t ip[4]);
++int  np_rpcn_world_list(uint32_t* out, int max_count);
++void np_rpcn_set_world_id(uint32_t world_id);
+ 
+ /* Live server-backed RPCN friends & friend requests (for Page 2 Mini-XMB + sceNpBasic) */
+ int  np_rpcn_add_friend(const char* npid);
+diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
+index e829a50a..f8df0fec 100644
+--- a/libs/network/sceNpMatching2.c
++++ b/libs/network/sceNpMatching2.c
+@@ -77,7 +77,7 @@ enum {
+     CAUSE_LEAVE_ACTION = 1, CAUSE_KICKOUT_ACTION = 2, CAUSE_MEMBER_DISAPPEARED = 5,
+     CAUSE_CONTEXT_ERROR = 10, CAUSE_CONTEXT_ACTION = 11,
+ 
+-    CAST_UNICAST = 1, CAST_MULTICAST = 2, CAST_BROADCAST = 4,
++    CAST_BROADCAST = 1, CAST_UNICAST = 2, CAST_MULTICAST = 3, CAST_MULTICAST_TEAM = 4,
+     SIG_CONN_INACTIVE = 0, SIG_CONN_ACTIVE = 2,
+     SERVER_STATUS_AVAILABLE = 1,
+ };
+@@ -147,6 +147,7 @@ typedef struct {
+ 
+ typedef struct {
+     int in;
++    u32 world_id;
+     u64 id;
+     u16 me, owner;
+     u8  max;
+@@ -215,7 +216,8 @@ typedef struct {
+     u32 req;
+     u16 event;
+     u32 cb, arg;
+-    /* SearchRoom */
++    /* SearchRoom / CreateJoinRoom */
++    u32 world_id;
+     u32 start, max, flag_filter, flag_attr;
+     struct { u8 op; u16 id; u32 num; } ifl[8];
+     int nifl;
+@@ -474,7 +476,7 @@ static u32 rb_room_internal(rb_t* r, const m2_room* room)
+ {
+     u32 o = rb_alloc(r, 72, 8);
+     rb_16(r, o, SERVER_ID);
+-    rb_32(r, o + 4, WORLD_ID);
++    rb_32(r, o + 4, room->world_id ? room->world_id : WORLD_ID);
+     rb_64(r, o + 16, room->id);
+     rb_32(r, o + 32, room->max);
+     u32 prev = 0, first = 0;
+@@ -951,12 +953,17 @@ s32 sceNpMatching2GetWorldInfoList(u16 ctxId, u32 req, u32 opt, u32 reqId)
+ {
+     REQUIRE_STARTED(c, ctxId);
+     (void)req;
++    uint32_t worlds[8] = { WORLD_ID };
++    int nworlds = np_psnr_world_list(worlds, 8);
++    if (nworlds <= 0) { worlds[0] = WORLD_ID; nworlds = 1; }
+     rb_t img = {0};
+     u32 o = rb_alloc(&img, 8, 4);
+-    u32 w = rb_alloc(&img, 60, 4);
+-    rb_32(&img, w, WORLD_ID);
++    u32 w = rb_alloc(&img, (u32)nworlds * 60u, 4);
++    for (int i = 0; i < nworlds; i++) {
++        rb_32(&img, w + (u32)i * 60u, worlds[i]);
++    }
+     rb_ptr(&img, o, w);
+-    rb_32(&img, o + 4, 1);
++    rb_32(&img, o + 4, (u32)nworlds);
+     return answer_now(op_new(c, ctxId, EV_GetWorldInfoList, opt, reqId), 0, &img);
+ }
+ 
+@@ -1037,7 +1044,7 @@ static void on_search(void* user, const psnr_msg* m)
+          *   76 num | 80 binAttrExternal | 84 num */
+         u32 rd = rb_alloc(&img, 88, 8);
+         rb_16(&img, rd + 4, SERVER_ID);
+-        rb_32(&img, rd + 8, WORLD_ID);
++        rb_32(&img, rd + 8, op->world_id ? op->world_id : WORLD_ID);
+         rb_16(&img, rd + 12, max);
+         rb_64(&img, rd + 24, room_id);
+         rb_16(&img, rd + 32, (u16)(max > cur ? max - cur : 0));
+@@ -1087,6 +1094,8 @@ s32 sceNpMatching2SearchRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
+     REQUIRE_STARTED(c, ctxId);
+     if (!req) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+     m2_op* op = op_new(c, ctxId, EV_SearchRoom, opt, reqId);
++    op->world_id = vm_read32(req + 4);
++    if (op->world_id) np_psnr_set_world_id(op->world_id);
+     op->start = vm_read32(req + 16);
+     op->max = vm_read32(req + 20);
+     if (op->start == 0) op->start = 1;
+@@ -1125,6 +1134,7 @@ static void on_joined(void* user, const psnr_msg* m)
+         return;
+     }
+     m2_room* r = &c->room;
++    r->world_id = op->world_id ? op->world_id : WORLD_ID;
+     printf("[sceNpMatching2] %s room %llu as member %u (%d/%u, flags 0x%08X)\n",
+            op->event == EV_CreateJoinRoom ? "created" : "joined",
+            (unsigned long long)r->id, r->me, r->n, r->max, r->flags);
+@@ -1166,6 +1176,8 @@ s32 sceNpMatching2CreateJoinRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
+     l = attrs_pack(&in, p + 2);      psnr_put16(p, (u16)l); p += 2 + l;
+     l = attrs_pack(&mine, p + 2);    psnr_put16(p, (u16)l); p += 2 + l;
+     m2_op* op = op_new(c, ctxId, EV_CreateJoinRoom, opt, reqId);
++    op->world_id = vm_read32(req + 0);
++    if (op->world_id) np_psnr_set_world_id(op->world_id);
+     u32 sent = np_psnr_request(PSNR_CREATE_ROOM, body, (u32)(p - body), on_joined, op);
+     free(body);
+     if (!sent) { free(op); return (s32)SCE_NP_MATCHING2_ERROR_NOT_CONNECTED; }
+@@ -1405,6 +1417,14 @@ s32 sceNpMatching2SignalingGetConnectionStatus(u16 ctxId, u64 roomId, u16 member
+     m2_ctx* c = ctx_get(ctxId);
+     if (!c) return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
+     m2_member* m = (c->room.in && c->room.id == roomId) ? room_member(&c->room, memberId) : NULL;
++    if (m) {
++        uint8_t ep_ip[4] = {0};
++        uint16_t ep_port = 0;
++        if (np_psnr_peer_endpoint(m->id, ep_ip, &ep_port)) {
++            memcpy(m->ip, ep_ip, 4);
++            m->port = ep_port;
++        }
++    }
+     if (connStatus) vm_write32(connStatus, m ? SIG_CONN_ACTIVE : SIG_CONN_INACTIVE);
+     if (peerAddr) memcpy(vm_ptr8(peerAddr), m ? m->ip : (const u8*)"\0\0\0\0", 4);
+     if (peerPort) vm_write16(peerPort, m ? m->port : 0);
+@@ -1421,7 +1441,7 @@ s32 sceNpMatching2SignalingGetPingInfo(u16 ctxId, u32 req, u32 opt, u32 reqId)
+     rb_t img = {0};
+     u32 o = rb_alloc(&img, 24, 8);
+     rb_16(&img, o, SERVER_ID);
+-    rb_32(&img, o + 4, WORLD_ID);
++    rb_32(&img, o + 4, c->room.world_id ? c->room.world_id : WORLD_ID);
+     rb_64(&img, o + 8, req ? vm_read64(req) : c->room.id);
+     rb_32(&img, o + 16, 30000);   /* ponytail: a nominal 30 ms; measure over the P2P socket if a title shows it */
+     return answer_now(op_new(c, ctxId, EV_SignalingGetPingInfo, opt, reqId), 0, &img);
+diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
+index e3063a13..b9215ad9 100644
+--- a/libs/network/sysNet.c
++++ b/libs/network/sysNet.c
+@@ -266,10 +266,14 @@ static int set_nonblocking(host_socket_t fd, int on)
+  * Init / shutdown
+  * -----------------------------------------------------------------------*/
+ 
++static void p2p_ensure_open(void);
++static void p2p_close_port(void);
++
+ int32_t sys_net_initialize_network_ex(void* param)
+ {
+     (void)param;
+     net_startup();
++    np_psnr_set_p2p_opener(p2p_ensure_open);
+     return CELL_OK;
+ }
+ 
+@@ -277,6 +281,7 @@ int32_t sys_net_finalize_network(void)
+ {
+     for (int i = 1; i < SYS_NET_MAX_SOCKETS; i++)
+         if (s_sockets[i].in_use) sys_net_bnet_close(i);   /* (a bound DGRAM_P2P one also lets go of the P2P port) */
++    p2p_close_port();
+     return CELL_OK;
+ }
+ 
+@@ -560,6 +565,28 @@ static int32_t p2p_open_port(void)
+     return 0;
+ }
+ 
++/* Eagerly opens the P2P UDP socket on RPCN login so UDP 3657 probing finishes
++ * before the title sends CreateJoinRoom / JoinRoom. */
++static void p2p_ensure_open(void)
++{
++    net_startup();
++    P2P_LOCK();
++    (void)p2p_open_port();
++    P2P_UNLOCK();
++}
++
++static void p2p_close_port(void)
++{
++    P2P_LOCK();
++    if (s_p2p_fd != HOST_INVALID_SOCKET) {
++        s_p2p_gen++;
++        host_closesocket(s_p2p_fd);
++        s_p2p_fd = HOST_INVALID_SOCKET;
++        np_psnr_set_p2p_sender(NULL);
++    }
++    P2P_UNLOCK();
++}
++
+ /* A DGRAM_P2P bind: the socket takes `vport` on the P2P port. */
+ static int32_t p2p_bind_dgram(int32_t s, uint16_t vport)
+ {
+@@ -689,7 +716,7 @@ int32_t sys_net_bnet_close(int32_t s)
+             for (int i = 1; i < SYS_NET_MAX_SOCKETS && s_p2p_dgram < 0; i++)
+                 if (p2p_dgram_bound(i)) s_p2p_dgram = i;
+         }
+-        if (s_p2p_dgram < 0) {   /* the last one: let go of the P2P port */
++        if (s_p2p_dgram < 0 && !np_psnr_is_rpcn()) {   /* the last one: let go of the P2P port (kept open for RPCN UDP 3657 keepalive) */
+             s_p2p_gen++;
+             host_closesocket(s_p2p_fd);
+             s_p2p_fd = HOST_INVALID_SOCKET;
+@@ -1397,6 +1424,7 @@ void ps3_net_host_register(unsigned int (*guest_alloc)(unsigned int size, unsign
+     };
+     s_alloc = guest_alloc;
+     net_startup();
++    np_psnr_set_p2p_opener(p2p_ensure_open);
+     for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
+         ps3_hle_register_ctx(ps3_compute_nid(tab[i].name), tab[i].name, tab[i].fn);
+     printf("[sys_net] PS3_NET_ONLINE: host sockets registered (%u exports)\n",
+diff --git a/libs/network/tests/test_sys_net.c b/libs/network/tests/test_sys_net.c
+index 6d9d3959..95cb5d0c 100644
+--- a/libs/network/tests/test_sys_net.c
++++ b/libs/network/tests/test_sys_net.c
+@@ -36,7 +36,9 @@ uint16_t np_psnr_p2p_port(void) { return s_p2p_port; }
+ static np_psnr_p2p_send_fn s_sender;
+ static np_psnr_stream_sink_fn s_sink;
+ void np_psnr_set_p2p_sender(np_psnr_p2p_send_fn fn) { s_sender = fn; }
++void np_psnr_set_p2p_opener(void (*fn)(void)) { (void)fn; }
+ void np_psnr_set_stream_sink(np_psnr_stream_sink_fn fn) { s_sink = fn; }
++int  np_psnr_is_rpcn(void) { return 0; }
+ int  np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t ip[4], uint16_t* port)
+ {
+     (void)ip; (void)port;

@@ -743,6 +743,61 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
     std::printf("  [PASS] test_five_modes_and_rpcn_credentials\n");
 }
 
+static void test_virtual_keyboard_setting(const fs::path& tmp)
+{
+    fs::path gd = tmp / "vkb_gd";
+    fs::path save_dir = gd / "savedata";
+    fs::create_directories(save_dir);
+
+    /* Default is Auto (Gamepad) */
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, save_dir.string().c_str());
+    assert(cfg.virtual_keyboard == acv::VirtualKeyboardMode::Auto);
+    assert(std::string(acv::virtual_keyboard_mode_label(acv::VirtualKeyboardMode::Auto)) == "Auto (Gamepad)");
+    assert(std::string(acv::virtual_keyboard_mode_label(acv::VirtualKeyboardMode::AlwaysOn)) == "Always ON");
+    assert(std::string(acv::virtual_keyboard_mode_label(acv::VirtualKeyboardMode::Off)) == "OFF");
+
+    /* Round-trip AlwaysOn */
+    cfg.virtual_keyboard = acv::VirtualKeyboardMode::AlwaysOn;
+    std::string err;
+    assert(acv::config_save(cfg, &err));
+    {
+        acv::LauncherConfig reloaded;
+        acv::config_init(reloaded, save_dir.string().c_str());
+        assert(reloaded.virtual_keyboard == acv::VirtualKeyboardMode::AlwaysOn);
+    }
+
+    /* Round-trip Off */
+    cfg.virtual_keyboard = acv::VirtualKeyboardMode::Off;
+    assert(acv::config_save(cfg, &err));
+    {
+        acv::LauncherConfig reloaded;
+        acv::config_init(reloaded, save_dir.string().c_str());
+        assert(reloaded.virtual_keyboard == acv::VirtualKeyboardMode::Off);
+    }
+
+    /* Round-trip Auto */
+    cfg.virtual_keyboard = acv::VirtualKeyboardMode::Auto;
+    assert(acv::config_save(cfg, &err));
+    {
+        acv::LauncherConfig reloaded;
+        acv::config_init(reloaded, save_dir.string().c_str());
+        assert(reloaded.virtual_keyboard == acv::VirtualKeyboardMode::Auto);
+    }
+
+    /* Invalid INI value falls back safely to Auto */
+    {
+        std::ofstream out(gd / "acv_launcher.ini");
+        out << "virtual_keyboard=nonsense_value\n";
+    }
+    {
+        acv::LauncherConfig reloaded;
+        acv::config_init(reloaded, save_dir.string().c_str());
+        assert(reloaded.virtual_keyboard == acv::VirtualKeyboardMode::Auto);
+    }
+    std::printf("  [PASS] test_virtual_keyboard_setting\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
@@ -755,6 +810,7 @@ int main()
     test_network_env_preservation(tmp);
     test_five_modes_and_rpcn_credentials(tmp);
     test_4k_filters_and_reticle_config(tmp);
+    test_virtual_keyboard_setting(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

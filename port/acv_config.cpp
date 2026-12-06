@@ -708,6 +708,16 @@ const char* reticle_color_label(ReticleColor c)
     }
 }
 
+const char* virtual_keyboard_mode_label(VirtualKeyboardMode mode)
+{
+    switch (mode) {
+    case VirtualKeyboardMode::AlwaysOn: return "Always ON";
+    case VirtualKeyboardMode::Off:      return "OFF";
+    case VirtualKeyboardMode::Auto:
+    default:                            return "Auto (Gamepad)";
+    }
+}
+
 const char* chase_elasticity_desc(int pct)
 {
     if (pct <= 65)  return "Tight";
@@ -1251,6 +1261,11 @@ bool config_load(LauncherConfig& cfg)
             else if (lv == "xbox360" || lv == "xbox" || lv == "360" || lv == "3") cfg.button_glyphs = ButtonGlyphMode::Xbox360;
             else if (lv == "steamdeck" || lv == "deck" || lv == "steam" || lv == "4") cfg.button_glyphs = ButtonGlyphMode::SteamDeck;
             else cfg.button_glyphs = ButtonGlyphMode::Auto;
+        } else if (key == "virtual_keyboard") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "on" || lv == "always" || lv == "1") cfg.virtual_keyboard = VirtualKeyboardMode::AlwaysOn;
+            else if (lv == "off" || lv == "0") cfg.virtual_keyboard = VirtualKeyboardMode::Off;
+            else cfg.virtual_keyboard = VirtualKeyboardMode::Auto;
         } else if (key == "mouse_menus") {
             cfg.mouse_menus = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "mouse_sensitivity") {
@@ -1343,6 +1358,10 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     else if (cfg.button_glyphs == ButtonGlyphMode::Xbox360) glyph_str = "xbox360";
     else if (cfg.button_glyphs == ButtonGlyphMode::SteamDeck) glyph_str = "steamdeck";
     oss << "button_glyphs=" << glyph_str << "\n";
+    const char* vkb_str = "auto";
+    if (cfg.virtual_keyboard == VirtualKeyboardMode::AlwaysOn) vkb_str = "on";
+    else if (cfg.virtual_keyboard == VirtualKeyboardMode::Off) vkb_str = "off";
+    oss << "virtual_keyboard=" << vkb_str << "\n";
     oss << "mouse_menus=" << (cfg.mouse_menus ? 1 : 0) << "\n";
     oss << "mouse_sensitivity=" << cfg.mouse_sensitivity << "\n";
     oss << "mouse_y_scale=" << cfg.mouse_y_scale << "\n";

@@ -186,6 +186,7 @@ enum ActionId {
     ACT_CYCLE_MOUSE_GAMMA,
     ACT_RESET_AIM_DEFAULTS,
     ACT_CYCLE_BUTTON_GLYPHS,
+    ACT_CYCLE_VIRTUAL_KEYBOARD,
     ACT_TOGGLE_MOUSE_MENUS,
     ACT_CYCLE_MOUSE_SENS,
     ACT_CYCLE_MOUSE_Y_SCALE,
@@ -196,6 +197,7 @@ enum ActionId {
     ACT_MODAL_CLEAR,
     ACT_MODAL_CANCEL,
     ACT_MODAL_TOGGLE_MASK,
+    ACT_MODAL_TOGGLE_VKB,
     ACT_MODAL_KEY,
     ACT_MODAL_BACKSPACE,
     ACT_MODAL_SHIFT,
@@ -205,6 +207,7 @@ enum ActionId {
     ACT_OSK_PASTE,
     ACT_OSK_CLEAR,
     ACT_OSK_CANCEL,
+    ACT_OSK_TOGGLE_VKB,
     ACT_OSK_KEY,
     ACT_OSK_BACKSPACE,
     ACT_OSK_SHIFT,
@@ -281,6 +284,8 @@ struct MenuState {
     std::string         modal_err;
     bool                modal_untouched = false;
     bool                modal_show_pass = false;
+    bool                modal_vkb_open = false;
+    bool                osk_vkb_open = false;
     int                 vkb_layer = 0; /* 0 = lower, 1 = UPPER, 2 = 123/symbols */
     uint64_t            confirm_quit_until_ms = 0;
     uint64_t            confirm_restart_until_ms = 0;
@@ -700,6 +705,20 @@ void scrub_string(std::string& s)
     }
 }
 
+bool initial_vkb_open_locked()
+{
+    switch (g_menu.cfg.virtual_keyboard) {
+    case acv::VirtualKeyboardMode::AlwaysOn:
+        return true;
+    case acv::VirtualKeyboardMode::Off:
+        return false;
+    case acv::VirtualKeyboardMode::Auto:
+    default:
+        /* Auto opens the on-screen key grid only for gamepad/Deck navigation or when KB+M is disabled. */
+        return g_menu.nav.pad_focus_active() || !g_menu.cfg.kbm_enabled;
+    }
+}
+
 void close_modal_locked()
 {
     g_menu.modal = ModalKind::None;
@@ -707,6 +726,7 @@ void close_modal_locked()
     g_menu.modal_err.clear();
     g_menu.modal_untouched = false;
     g_menu.modal_show_pass = false;
+    g_menu.modal_vkb_open = false;
 }
 
 void open_text_modal_locked(ModalKind mk, const std::string& initial)
@@ -716,6 +736,7 @@ void open_text_modal_locked(ModalKind mk, const std::string& initial)
     g_menu.modal_err.clear();
     g_menu.modal_untouched = !initial.empty();
     g_menu.modal_show_pass = false;
+    g_menu.modal_vkb_open = initial_vkb_open_locked();
     g_menu.vkb_layer = (mk == ModalKind::EditServerPort || mk == ModalKind::EditP2PPort) ? 2 : 0;
 }
 
@@ -1170,6 +1191,8 @@ void osk_host_open(const CellOskDialogChar* prompt, const CellOskDialogChar* tex
                                  ? Mode::InGameOverlay : Mode::InGameHidden;
         }
         g_menu.osk.open(prompt, text, limit);
+        g_menu.osk_vkb_open = initial_vkb_open_locked();
+        g_menu.vkb_layer = 0;
         g_menu.mode = Mode::InGameOsk;
         clear_nav_targets_locked(g_menu.nav.pad_focus_active());
         g_menu.pad_repeater.arm_suppress_on_next_poll();
@@ -1684,6 +1707,19 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             set_status_locked("Button Glyphs: Steam Deck (always show Steam Deck controller icons)");
         break;
     }
+    case ACT_CYCLE_VIRTUAL_KEYBOARD: {
+        const int dir = (param < 0) ? -1 : 1;
+        int next = (static_cast<int>(g_menu.cfg.virtual_keyboard) + dir + 3) % 3;
+        g_menu.cfg.virtual_keyboard = static_cast<acv::VirtualKeyboardMode>(next);
+        save_config_locked();
+        if (g_menu.cfg.virtual_keyboard == acv::VirtualKeyboardMode::Auto)
+            set_status_locked("On-Screen Keyboard: Auto (opens for gamepad / Steam Deck; hidden for PC KB+M)");
+        else if (g_menu.cfg.virtual_keyboard == acv::VirtualKeyboardMode::AlwaysOn)
+            set_status_locked("On-Screen Keyboard: Always ON in text modals and in-game OSK");
+        else
+            set_status_locked("On-Screen Keyboard: OFF (type with keyboard, or click KEYS anytime)");
+        break;
+    }
     case ACT_TOGGLE_MOUSE_MENUS:
         g_menu.cfg.mouse_menus = !g_menu.cfg.mouse_menus;
         apply_live_settings_locked();
@@ -1733,6 +1769,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_MODAL_TOGGLE_MASK:
         g_menu.modal_show_pass = !g_menu.modal_show_pass;
         break;
+    case ACT_MODAL_TOGGLE_VKB:
+        g_menu.modal_vkb_open = !g_menu.modal_vkb_open;
+        break;
     case ACT_MODAL_KEY:
         push_modal_char_locked(static_cast<unsigned>(param));
         break;
@@ -1778,6 +1817,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             *osk_finish_req = -1;
             *osk_finish_gen = g_menu.osk.generation;
         }
+        break;
+    case ACT_OSK_TOGGLE_VKB:
+        g_menu.osk_vkb_open = !g_menu.osk_vkb_open;
         break;
     case ACT_OSK_KEY:
         if (param >= 32 && param < 127) g_menu.osk.on_char(static_cast<uint32_t>(param));
@@ -1968,12 +2010,13 @@ void apply_menu_nav_locked(uint32_t triggered, int* osk_finish_req = nullptr,
     case acv::MenuNavCmdKind::Activate: {
         const bool is_osk_act = (cmd.action == ACT_OSK_OK || cmd.action == ACT_OSK_PASTE ||
                                  cmd.action == ACT_OSK_CLEAR || cmd.action == ACT_OSK_CANCEL ||
-                                 cmd.action == ACT_OSK_KEY || cmd.action == ACT_OSK_BACKSPACE ||
-                                 cmd.action == ACT_OSK_SHIFT);
+                                 cmd.action == ACT_OSK_TOGGLE_VKB || cmd.action == ACT_OSK_KEY ||
+                                 cmd.action == ACT_OSK_BACKSPACE || cmd.action == ACT_OSK_SHIFT);
         const bool is_modal_act = (cmd.action == ACT_MODAL_OK || cmd.action == ACT_MODAL_PASTE ||
                                    cmd.action == ACT_MODAL_CLEAR || cmd.action == ACT_MODAL_CANCEL ||
-                                   cmd.action == ACT_MODAL_TOGGLE_MASK || cmd.action == ACT_MODAL_KEY ||
-                                   cmd.action == ACT_MODAL_BACKSPACE || cmd.action == ACT_MODAL_SHIFT);
+                                   cmd.action == ACT_MODAL_TOGGLE_MASK || cmd.action == ACT_MODAL_TOGGLE_VKB ||
+                                   cmd.action == ACT_MODAL_KEY || cmd.action == ACT_MODAL_BACKSPACE ||
+                                   cmd.action == ACT_MODAL_SHIFT);
         if (g_menu.mode == Mode::InGameOsk) {
             if (is_osk_act) {
                 execute_action_locked(cmd.action, cmd.param, osk_finish_req, osk_finish_gen, nullptr);
@@ -2281,12 +2324,13 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 if (point_in(h, mx, my)) {
                     const bool is_osk_act = (h.action == ACT_OSK_OK || h.action == ACT_OSK_PASTE ||
                                              h.action == ACT_OSK_CLEAR || h.action == ACT_OSK_CANCEL ||
-                                             h.action == ACT_OSK_KEY || h.action == ACT_OSK_BACKSPACE ||
-                                             h.action == ACT_OSK_SHIFT);
+                                             h.action == ACT_OSK_TOGGLE_VKB || h.action == ACT_OSK_KEY ||
+                                             h.action == ACT_OSK_BACKSPACE || h.action == ACT_OSK_SHIFT);
                     const bool is_modal_act = (h.action == ACT_MODAL_OK || h.action == ACT_MODAL_PASTE ||
                                                h.action == ACT_MODAL_CLEAR || h.action == ACT_MODAL_CANCEL ||
-                                               h.action == ACT_MODAL_TOGGLE_MASK || h.action == ACT_MODAL_KEY ||
-                                               h.action == ACT_MODAL_BACKSPACE || h.action == ACT_MODAL_SHIFT);
+                                               h.action == ACT_MODAL_TOGGLE_MASK || h.action == ACT_MODAL_TOGGLE_VKB ||
+                                               h.action == ACT_MODAL_KEY || h.action == ACT_MODAL_BACKSPACE ||
+                                               h.action == ACT_MODAL_SHIFT);
                     if (g_menu.mode == Mode::InGameOsk) {
                         if (is_osk_act) execute_action_locked(h.action, h.param, &osk_finish_req, &osk_finish_gen, nullptr);
                     } else if (g_menu.modal != ModalKind::None) {
@@ -3610,7 +3654,9 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.acv_setting_row(c2, 148, cw, 38, "Mouse-Look",     g_menu.cfg.mouse_look ? "ON (Click/F2)" : "OFF", ACT_TOGGLE_MOUSE_LOOK);
         d.acv_setting_row(c1, 194, cw, 38, "Mouse Menus",    g_menu.cfg.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
         d.acv_setting_row(c2, 194, cw, 38, "Button Glyphs",  glyph_mode_label(g_menu.cfg.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
-        d.acv_button(c1, 240, rw - 28.0f, 36, "OPEN AIM & RETICLE CALIBRATION (ELASTICITY / COLOR / DEADZONE) ->",
+        d.acv_setting_row(c1, 240, cw, 36, "On-Screen Keyboard",
+                          acv::virtual_keyboard_mode_label(g_menu.cfg.virtual_keyboard), ACT_CYCLE_VIRTUAL_KEYBOARD);
+        d.acv_button(c2, 240, cw, 36, "AIM & RETICLE CALIBRATION ->",
                      ACT_TAB, static_cast<int>(Tab::AimReticle), 0, 0.94f);
 
         /* Quick-reference bindings card */
@@ -3749,9 +3795,10 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     const bool is_del = (g_menu.modal == ModalKind::DeleteConfirm);
     const bool is_pw  = (g_menu.modal == ModalKind::EditRpcnPass || g_menu.modal == ModalKind::EditRpcnNewPass);
     const bool digits_only = (g_menu.modal == ModalKind::EditServerPort || g_menu.modal == ModalKind::EditP2PPort);
+    const bool show_vkb = (!is_del && g_menu.modal_vkb_open);
 
     const float mw = is_del ? 600.0f : 680.0f;
-    const float mh = is_del ? 286.0f : (digits_only ? 380.0f : 504.0f);
+    const float mh = is_del ? 286.0f : (show_vkb ? (digits_only ? 380.0f : 504.0f) : 238.0f);
     const float mx = (1280.0f - mw) * 0.5f;
     const float my = (720.0f - mh) * 0.5f;
     d.grad(mx, my, mw, mh, 0x161E28F6u, 0x0A0E14F6u);
@@ -3787,9 +3834,13 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.acv_button(mx + 28,  my + 210, 260, 48, "CANCEL", ACT_MODAL_CANCEL, 0, 0, 1.0f, 20);
         d.acv_button(mx + 312, my + 210, 260, 48, "DELETE", ACT_MODAL_OK, 0, 2, 1.0f, 20);
     } else {
-        const char* hint = g_menu.modal_untouched
-            ? "Type, use keys below, or PASTE (replaces current value)  |  Enter/Start: Confirm  |  Esc/B: Cancel"
-            : "Type, use keys below, or Ctrl+V / PASTE  |  Enter/Start: Confirm  |  Esc/B: Cancel";
+        const char* hint = show_vkb
+            ? (g_menu.modal_untouched
+                ? "Type, use keys below, or PASTE (replaces current value)  |  Enter/Start: Confirm  |  Esc/B: Cancel"
+                : "Type, use keys below, or Ctrl+V / PASTE  |  Enter/Start: Confirm  |  Esc/B: Cancel")
+            : (g_menu.modal_untouched
+                ? "Type or Ctrl+V / PASTE (replaces current value)  |  Enter: Confirm  |  Esc: Cancel"
+                : "Type or Ctrl+V / PASTE  |  Enter: Confirm  |  Esc: Cancel");
         d.text(mx + 24, my + 60, 0.84f, kColTextDim, hint, mw - 48.0f);
 
         const float box_w = is_pw ? (mw - 144.0f) : (mw - 48.0f);
@@ -3814,15 +3865,19 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             d.text(mx + 24, my + 134, 0.88f, kColDangerHover, g_menu.modal_err.c_str(), mw - 48.0f);
         }
 
-        /* Gamepad & Mouse virtual key grid */
-        draw_virtual_keyboard_grid(d, mx + 24.0f, my + 162.0f, mw - 48.0f,
-                                   ACT_MODAL_KEY, ACT_MODAL_BACKSPACE, ACT_MODAL_SHIFT, digits_only);
+        if (show_vkb) {
+            /* Gamepad & Mouse virtual key grid (toggleable via Controls -> On-Screen Keyboard or KEYS button) */
+            draw_virtual_keyboard_grid(d, mx + 24.0f, my + 162.0f, mw - 48.0f,
+                                       ACT_MODAL_KEY, ACT_MODAL_BACKSPACE, ACT_MODAL_SHIFT, digits_only);
+        }
 
         const float by = my + mh - 62.0f;
-        d.acv_button(mx + 24,  by, 206, 44, "CONFIRM", ACT_MODAL_OK,     0, 1, 0.94f, 20);
-        d.acv_button(mx + 242, by, 134, 44, "PASTE",   ACT_MODAL_PASTE,  0, 0, 0.92f, 20);
-        d.acv_button(mx + 388, by, 126, 44, "CLEAR",   ACT_MODAL_CLEAR,  0, 0, 0.92f, 20);
-        d.acv_button(mx + 526, by, 130, 44, "CANCEL",  ACT_MODAL_CANCEL, 0, 0, 0.92f, 20);
+        d.acv_button(mx + 24,  by, 156, 44, "CONFIRM", ACT_MODAL_OK,         0, 1, 0.94f, 20);
+        d.acv_button(mx + 188, by, 108, 44, "PASTE",   ACT_MODAL_PASTE,      0, 0, 0.90f, 20);
+        d.acv_button(mx + 304, by, 102, 44, "CLEAR",   ACT_MODAL_CLEAR,      0, 0, 0.90f, 20);
+        d.acv_button(mx + 414, by, 122, 44, show_vkb ? "HIDE KEYS" : "KEYS",
+                     ACT_MODAL_TOGGLE_VKB, 0, 0, 0.88f, 20);
+        d.acv_button(mx + 544, by, 112, 44, "CANCEL",  ACT_MODAL_CANCEL,     0, 0, 0.90f, 20);
     }
 }
 
@@ -4224,31 +4279,35 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         d.acv_setting_row(lx + 12, r0 + rs * 7, col_w - 24, 36, "SPU Multi-Core Boost",
                           g_menu.cfg.spurs_boost > 0 ? "4 SPUs (ON)" : "1 SPU (OFF)", ACT_TOGGLE_SPURS);
 
-        /* Right Column: CONTROLS, GLYPHS & QUICK AIM SUMMARY */
+        /* Right Column: CONTROLS, GLYPHS & QUICK AIM SUMMARY (9 compact rows) */
         d.acv_bracket_group(rx, top_y, col_w, grp_h);
         d.text(rx + 14, top_y + 8, 0.90f, kColTitleOrange, "CONTROLS, GLYPHS & AIM SUMMARY");
         std::string aim_val = (g_menu.cfg.mouse_aim_mode == acv::MouseAimMode::ChaseReticle)
                             ? "Chase Reticle" : "Direct Stick";
-        d.acv_setting_row(rx + 12, r0 + rs * 0, col_w - 24, 36, "Mouse-Look Camera",
+        const float rr0 = top_y + 28.0f;
+        const float rrs = 37.5f;
+        d.acv_setting_row(rx + 12, rr0 + rrs * 0, col_w - 24, 32, "Mouse-Look Camera",
                           g_menu.cfg.mouse_look ? "ON (Click/F2)" : "OFF", ACT_TOGGLE_MOUSE_LOOK);
-        d.acv_setting_row(rx + 12, r0 + rs * 1, col_w - 24, 36, "Mouse Aim Mode",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 1, col_w - 24, 32, "Mouse Aim Mode",
                           aim_val.c_str(), ACT_TOGGLE_MOUSE_AIM_MODE);
-        d.acv_setting_row(rx + 12, r0 + rs * 2, col_w - 24, 36, "Mouse In-Game Menus",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 2, col_w - 24, 32, "Mouse In-Game Menus",
                           g_menu.cfg.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
-        d.acv_setting_row(rx + 12, r0 + rs * 3, col_w - 24, 36, "Button Glyphs",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 3, col_w - 24, 32, "Button Glyphs",
                           glyph_mode_label(g_menu.cfg.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
-        d.acv_setting_row(rx + 12, r0 + rs * 4, col_w - 24, 36, "Reticle Color",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 4, col_w - 24, 32, "On-Screen Keyboard",
+                          acv::virtual_keyboard_mode_label(g_menu.cfg.virtual_keyboard), ACT_CYCLE_VIRTUAL_KEYBOARD);
+        d.acv_setting_row(rx + 12, rr0 + rrs * 5, col_w - 24, 32, "Reticle Color",
                           acv::reticle_color_label(g_menu.cfg.reticle_color), ACT_CYCLE_RETICLE_COLOR,
                           -1.0f, reticle_base_rgb(g_menu.cfg.reticle_color) | 0xFFu);
-        d.acv_setting_row(rx + 12, r0 + rs * 5, col_w - 24, 36, "Scan Mode Blue Tint",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 6, col_w - 24, 32, "Scan Mode Blue Tint",
                           acv::scan_tint_mode_label(static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2))),
                           ACT_CYCLE_SCAN_TINT);
-        d.acv_setting_row(rx + 12, r0 + rs * 6, col_w - 24, 36, "Boost Screen Distortion",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 7, col_w - 24, 32, "Boost Screen Distortion",
                           acv::distortion_mode_label(static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2))),
                           ACT_CYCLE_DISTORTION);
 
         /* Direct jump to Aim & Reticle Calibration page */
-        d.acv_button(rx + 12, r0 + rs * 7, col_w - 24, 36.0f, "OPEN AIM & RETICLE CALIBRATION ->",
+        d.acv_button(rx + 12, rr0 + rrs * 8, col_w - 24, 34.0f, "OPEN AIM & RETICLE CALIBRATION ->",
                      ACT_OVERLAY_PAGE, 1, 0, 0.94f);
     } else if (g_menu.overlay_page == 1) {
         /* Page 1: DEDICATED AIM & RETICLE CALIBRATION (LIVE) */
@@ -4311,7 +4370,11 @@ void draw_ingame_osk_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     acv_ui_rect(d.ui, 0, 0, static_cast<float>(win_w), static_cast<float>(win_h), 0x04070ACCu);
     d.add_hit(0, 0, 1280, 720, ACT_NONE, 0);
 
-    const float px = 290.0f, py = 96.0f, pw = 700.0f, ph = 528.0f;
+    const bool show_vkb = g_menu.osk_vkb_open;
+    const float pw = 700.0f;
+    const float ph = show_vkb ? 528.0f : 238.0f;
+    const float px = (1280.0f - pw) * 0.5f;
+    const float py = (720.0f - ph) * 0.5f;
     d.grad(px, py, pw, ph, 0x161E28F6u, 0x0A0E14F6u);
     d.acv_chamfer_frame(px, py, pw, ph, 16.0f, kColCyan);
 
@@ -4327,7 +4390,10 @@ void draw_ingame_osk_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     d.text(px + pw - 118, py + 26, 0.95f, kColCyan, cnt_buf, 92.0f);
 
     d.text(px + 24, py + 62, 0.86f, kColTextDim,
-           "Type, use keys below, or Ctrl+V / PASTE  |  Start/Enter: Confirm  |  B/Esc: Cancel", pw - 48.0f);
+           show_vkb
+               ? "Type, use keys below, or Ctrl+V / PASTE  |  Start/Enter: Confirm  |  B/Esc: Cancel"
+               : "Type on keyboard or Ctrl+V / PASTE  |  Enter/Start: Confirm  |  Esc/B: Cancel",
+           pw - 48.0f);
 
     d.rect(px + 24, py + 86, pw - 48, 48, kColInsetBg);
     d.border(px + 24, py + 86, pw - 48, 48, 1.5f, kColCyan);
@@ -4338,15 +4404,19 @@ void draw_ingame_osk_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     }
     d.text(px + 38, py + 102, 1.0f, kColText, disp.c_str(), pw - 76.0f);
 
-    /* Real gamepad-navigable virtual keyboard grid */
-    draw_virtual_keyboard_grid(d, px + 24.0f, py + 150.0f, pw - 48.0f,
-                               ACT_OSK_KEY, ACT_OSK_BACKSPACE, ACT_OSK_SHIFT, false);
+    if (show_vkb) {
+        /* Real gamepad-navigable virtual keyboard grid (toggleable via Controls -> On-Screen Keyboard or KEYS) */
+        draw_virtual_keyboard_grid(d, px + 24.0f, py + 150.0f, pw - 48.0f,
+                                   ACT_OSK_KEY, ACT_OSK_BACKSPACE, ACT_OSK_SHIFT, false);
+    }
 
     const float by = py + ph - 62.0f;
-    d.acv_button(px + 24,  by, 214, 44, "CONFIRM (START)", ACT_OSK_OK,     0, 1, 0.94f, 40);
-    d.acv_button(px + 250, by, 130, 44, "PASTE",           ACT_OSK_PASTE,  0, 0, 0.92f, 40);
-    d.acv_button(px + 392, by, 122, 44, "CLEAR",           ACT_OSK_CLEAR,  0, 0, 0.92f, 40);
-    d.acv_button(px + 526, by, 150, 44, "CANCEL (B)",      ACT_OSK_CANCEL, 0, 0, 0.92f, 40);
+    d.acv_button(px + 24,  by, 166, 44, "CONFIRM (START)", ACT_OSK_OK,         0, 1, 0.92f, 40);
+    d.acv_button(px + 198, by, 108, 44, "PASTE",           ACT_OSK_PASTE,      0, 0, 0.90f, 40);
+    d.acv_button(px + 314, by, 102, 44, "CLEAR",           ACT_OSK_CLEAR,      0, 0, 0.90f, 40);
+    d.acv_button(px + 424, by, 122, 44, show_vkb ? "HIDE KEYS" : "KEYS",
+                 ACT_OSK_TOGGLE_VKB, 0, 0, 0.88f, 40);
+    d.acv_button(px + 554, by, 122, 44, "CANCEL (B)",      ACT_OSK_CANCEL,     0, 0, 0.90f, 40);
 }
 
 bool ui_mouse_debug_on()
