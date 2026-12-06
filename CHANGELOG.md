@@ -3,7 +3,7 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
-## [Unreleased]
+## [v0.2.1-beta] - 2026-12-06
 
 ### Online 60 FPS Unlocked (Vanilla+ Complete)
 - **Live 60 FPS Mode in Online Multiplayer (`port/acv_fps.{h,cpp}`, `port/acv_config.{h,cpp}`, `port/acv_menu.cpp`):**

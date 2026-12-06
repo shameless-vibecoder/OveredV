@@ -15,7 +15,7 @@ You need your own copy of the **US PlayStation 3 version (`BLUS30516`) with Upda
 
 ## Status
 
-**v0.2.0-beta** — Campaign, Order Missions, Bosses, Workshop, Assembly, Paint, Emblem Editor, Shop, Overed Weapons, FMV cinematics, and **live Online Multiplayer (including OveredV ↔ RPCS3 crossplay)** are playable. Expect beta rough edges.
+**v0.2.1-beta** — Campaign, Order Missions, Bosses, Workshop, Assembly, Paint, Emblem Editor, Shop, Overed Weapons, FMV cinematics, **live 60 FPS online & offline gameplay**, and **live Online Multiplayer (including OveredV ↔ RPCS3 crossplay)** are playable. Expect beta rough edges.
 
 - **Supported release:** US **`BLUS30516` v01.03** only (`BLES01440` Europe and `BLJM60378` Japan are not supported).
 

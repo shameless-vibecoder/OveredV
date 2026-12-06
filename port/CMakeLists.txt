@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.2.0
+    VERSION 0.2.1
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -402,7 +402,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)
 
 set_source_files_properties(acv_welcome.cpp acv_menu.cpp PROPERTIES
-    COMPILE_DEFINITIONS "OVEREDV_VERSION_STR=\"v${PROJECT_VERSION}-alpha\""
+    COMPILE_DEFINITIONS "OVEREDV_VERSION_STR=\"v${PROJECT_VERSION}-beta\""
 )
 
 # Windows system import libraries. dbghelp symbolizes crash-handler addresses
