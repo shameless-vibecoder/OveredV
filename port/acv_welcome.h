@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #ifndef OVEREDV_VERSION_STR
-#define OVEREDV_VERSION_STR "v0.2.1-beta"
+#define OVEREDV_VERSION_STR "v0.2.2-beta"
 #endif
 
 namespace acv {
@@ -17,8 +17,8 @@ inline constexpr uint32_t kWelcomeNoticeBodyId   = 1008u;
 inline constexpr const char* kWelcomeNoticeHeaderText = "OveredV - Welcome";
 inline constexpr const char* kWelcomeNoticeBodyText =
     "OveredV " OVEREDV_VERSION_STR "\n"
-    "OVERED crossplay (OveredV + RPCS3), friends & overed.link.\n"
-    "GitHub / bug reports:\n"
+    "OVERED crossplay (OveredV + RPCS3), World Mode & overed.link.\n"
+    "Invites never pause gameplay (ESC / L3+R3).\n"
     "https://github.com/shameless-vibecoder/OveredV";
 
 /* Pure ordered gate. Disabling or any unexpected message fails closed.

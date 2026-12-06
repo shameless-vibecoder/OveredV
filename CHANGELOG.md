@@ -3,6 +3,20 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.2.2-beta] - 2026-12-06
+
+### Non-Intrusive 1-Click Invite Join (OveredV ↔ RPCS3)
+- **Zero Gameplay Interruptions (`port/acv_social.{h,cpp}`, `port/acv_menu.cpp`, `patches/0061-scenp-basic-invite-join.patch`):**
+  - Incoming room invites and friend requests now queue cleanly (FIFO) so simultaneous notifications never overwrite each other, show device-aware hints (`[L3+R3]` on controller/Steam Deck vs `[ESC]` on KB+M), and leave a subtle corner pip (`1 INVITE` / `1 FRIEND REQ`) after expiring until you open **Online & Friends**. They **never** pause gameplay or pop up overlays.
+  - Added an explicit **`JOIN`** button (plus `+N` count) to the incoming invite banner inside `ESC` / `L3+R3` → **Online & Friends**. Clicking `JOIN` triggers ACV's native `sceNpBasic` invite-accept path (`sceNpBasicGetEvent` `0x0E` + `sceNpBasicRecvMessageAttachmentLoad` `0x64A704CC`) across both OveredV ↔ OveredV and OveredV ↔ RPCS3 invites.
+
+### Streamlined 4-Mode Online Stack, World Mode (Beta) & UI/UX Polish
+- **4 Online Modes & OveredLink Stack (`port/acv_config.{h,cpp}`, `port/acv_menu.cpp`, `port/acv_world.{h,cpp}`):**
+  - Simplified Online Modes to **`OFFLINE`**, **`OVERED`** (dedicated OveredLink RPCN server — separate from main public RPCS3 RPCN — with RPCS3 crossplay, friends, leaderboards, and opt-in **World Mode Beta** at `v.overed.link:50017` with pinned RSA key & automatic `GPROG.DAT` backup), **`INDEPENDENT`** (zero-account IP-private forced relay), and **`CUSTOM / LAN`** (self-hosted [OveredLink](https://github.com/shameless-vibecoder/OveredLink)).
+  - Multi-pass UI/UX polish across the Pre-Boot Launcher, In-Game Live Settings (`PILOT PROFILE`, disabled `COPY ROOM DETAILS` when outside a lobby, cleaner `ONLINE & FRIENDS` footer, higher legibility on Steam Deck, `ACCOUNT REMEMBERED` vs `VERIFIED` distinction, RPCS3 crossplay hint), and the **Setup Wizard** (`Update 01.03` shows cyan `AUTO-DOWNLOAD` badge instead of red `MISSING`, plus a 2-press `B` / `Esc` exit guard during configuration).
+
+---
+
 ## [v0.2.1-beta] - 2026-12-06
 
 ### Online 60 FPS Unlocked (Vanilla+ Complete)

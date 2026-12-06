@@ -1,0 +1,189 @@
+diff --git a/libs/network/sceNpBasic.c b/libs/network/sceNpBasic.c
+index 8984a210..fbc313d7 100644
+--- a/libs/network/sceNpBasic.c
++++ b/libs/network/sceNpBasic.c
+@@ -49,6 +49,14 @@ static np_gui_invite_hook_fn s_invite_hook = NULL;
+ static int s_invite_active = 0;
+ static u16 s_invite_main_type = 3;
+ 
++/* Pending user-accepted invitation (only queued when the user explicitly clicks JOIN in overlay) */
++static int  s_pending_inv_event = 0;
++static u32  s_next_inv_attach_id = 1;
++static u32  s_pending_inv_id = 0;
++static char s_pending_inv_from[17];
++static u8   s_pending_inv_data[256];
++static u32  s_pending_inv_data_size = 0;
++
+ /* Optional host social list providers (friends & block list) */
+ static np_social_list_count_fn s_friend_count_fn = NULL;
+ static np_social_list_entry_fn s_friend_entry_fn = NULL;
+@@ -135,6 +143,62 @@ void np_gui_finish_invite(s32 result)
+     cellSysutilQueueEvent(0, CELL_SYSUTIL_DRAWING_END, 0);
+ }
+ 
++int np_basic_has_context_handler(void)
++{
++    GUI_LOCK();
++    int has = (s_ctx_handler_opd != 0);
++    GUI_UNLOCK();
++    return has;
++}
++
++s32 np_basic_trigger_invite_join(const char* from_online_id, u64 room_id,
++                                 const u8* payload, u32 payload_len)
++{
++    u32 cb = 0, arg = 0, attach_id = 0, logged_size = 0;
++    char logged_from[17];
++    memset(logged_from, 0, sizeof(logged_from));
++    GUI_LOCK();
++    cb = s_ctx_handler_opd;
++    arg = s_ctx_handler_arg;
++    if (!cb) {
++        GUI_UNLOCK();
++        return (s32)SCE_NP_BASIC_ERROR_NOT_INITIALIZED;
++    }
++    if (s_next_inv_attach_id == 0) s_next_inv_attach_id = 1;
++    attach_id = s_next_inv_attach_id++;
++    s_pending_inv_id = attach_id;
++
++    memset(s_pending_inv_from, 0, sizeof(s_pending_inv_from));
++    if (from_online_id && from_online_id[0]) {
++        strncpy(s_pending_inv_from, from_online_id, 16);
++    }
++    memcpy(logged_from, s_pending_inv_from, sizeof(logged_from));
++
++    memset(s_pending_inv_data, 0, sizeof(s_pending_inv_data));
++    if (payload && payload_len >= 8) {
++        u32 n = payload_len > sizeof(s_pending_inv_data) ? (u32)sizeof(s_pending_inv_data) : payload_len;
++        memcpy(s_pending_inv_data, payload, n);
++        s_pending_inv_data_size = n;
++    } else {
++        /* Pack big-endian u64 room_id (exact 8-byte payload ACV func_014662D8 expects). */
++        for (int i = 7; i >= 0; --i) {
++            s_pending_inv_data[i] = (u8)(room_id & 0xFFu);
++            room_id >>= 8;
++        }
++        s_pending_inv_data_size = 8;
++    }
++    logged_size = s_pending_inv_data_size;
++    s_pending_inv_event = 1;
++    GUI_UNLOCK();
++
++    printf("[sceNpBasic] TriggerInviteJoin(from=\"%s\", attachId=%u, payload=%uB)\n",
++           logged_from, (unsigned)attach_id, (unsigned)logged_size);
++    /* 0x0E (14) = SCE_NP_BASIC_EVENT_INCOMING_BOOTABLE_INVITATION (verified in ACV func_0149AED4). */
++    u64 args[8] = { 0x0Eu, 0 /* CELL_OK */, (u64)attach_id, (u64)arg, 0, 0, 0, 0 };
++    cellSysutilQueueGuestCallbackArgs(cb, args);
++    return CELL_OK;
++}
++
+ /* ---------------------------------------------------------------------------
+  * API implementations
+  * -----------------------------------------------------------------------*/
+@@ -181,10 +245,83 @@ s32 sceNpBasicTerm(void)
+ #endif
+ s32 sceNpBasicGetEvent(u32* event, void* from, void* data, u32* size)
+ {
+-    /* out-params are GUEST EAs; the game checks the return (0x8002A66A) and
+-     * exits the drain BEFORE reading them, so we leave them untouched. */
+-    (void)event; (void)from; (void)data; (void)size;
+-    return (s32)SCE_NP_BASIC_ERROR_NO_EVENT;
++    u32 attach_id = 0;
++    char from_id[17];
++    int has_ev = 0;
++
++    GUI_LOCK();
++    if (s_pending_inv_event) {
++        has_ev = 1;
++        s_pending_inv_event = 0;
++        attach_id = s_pending_inv_id;
++        memcpy(from_id, s_pending_inv_from, sizeof(from_id));
++    }
++    GUI_UNLOCK();
++
++    if (!has_ev) {
++        /* out-params are GUEST EAs; the game checks the return (0x8002A66A) and
++         * exits the drain BEFORE reading them, so we leave them untouched. */
++        return (s32)SCE_NP_BASIC_ERROR_NO_EVENT;
++    }
++
++    u32 event_ea = (u32)(uintptr_t)event;
++    u32 from_ea  = (u32)(uintptr_t)from;
++    u32 data_ea  = (u32)(uintptr_t)data;
++    u32 size_ea  = (u32)(uintptr_t)size;
++    if (!event_ea || !data_ea || !size_ea)
++        return (s32)SCE_NP_BASIC_ERROR_INVALID_ARGUMENT;
++
++    u32 cap = vm_read32(size_ea);
++    if (cap < 0x20u)
++        return (s32)SCE_NP_BASIC_ERROR_OUT_OF_MEMORY;
++
++    vm_write32(event_ea, 0x0Eu);
++    if (from_ea) {
++        /* SceNpUserInfo: SceNpId (36B, onlineId at +0) + SceNpOnlineName (48B at +36) + avatarUrl (128B). */
++        u8* fdst = vm_ptr8(from_ea);
++        memset(fdst, 0, 212);
++        memcpy(fdst, from_id, 16);
++        memcpy(fdst + 36, from_id, 16);
++    }
++    /* SceNpBasicAttachmentData (verified in ACV func_0149AED4 loc_0149B1CC):
++     *   +0x00 u32 size (0x20), +0x10 u32 id (attach_id), +0x18 u32 type (2 = bootable invitation). */
++    u8* ddst = vm_ptr8(data_ea);
++    memset(ddst, 0, 0x20);
++    vm_write32(data_ea + 0x00u, 0x20u);
++    vm_write32(data_ea + 0x10u, attach_id);
++    vm_write32(data_ea + 0x18u, 2u);
++    vm_write32(size_ea, 0x20u);
++    printf("[sceNpBasic] GetEvent -> delivered 0x0E (attachId=%u, from=\"%s\")\n",
++           (unsigned)attach_id, from_id);
++    return CELL_OK;
++}
++
++s32 sceNpBasicRecvMessageAttachmentLoad(u32 id, u32 buf_ea, u32 size_ea)
++{
++    if (!buf_ea || !size_ea)
++        return (s32)SCE_NP_BASIC_ERROR_INVALID_ARGUMENT;
++
++    u8  local_buf[256];
++    u32 local_size = 0;
++    GUI_LOCK();
++    if (id != 0 && id == s_pending_inv_id && s_pending_inv_data_size > 0) {
++        local_size = s_pending_inv_data_size;
++        memcpy(local_buf, s_pending_inv_data, local_size);
++    }
++    GUI_UNLOCK();
++
++    if (local_size == 0)
++        return (s32)SCE_NP_BASIC_ERROR_DATA_NOT_FOUND;
++
++    u32 cap = vm_read32(size_ea);
++    u32 n = (cap < local_size) ? cap : local_size;
++    if (n > 0) {
++        memcpy(vm_ptr8(buf_ea), local_buf, n);
++    }
++    vm_write32(size_ea, n);
++    printf("[sceNpBasic] RecvMessageAttachmentLoad(id=%u) -> %u bytes\n",
++           (unsigned)id, (unsigned)n);
++    return CELL_OK;
+ }
+ 
+ s32 sceNpBasicRegisterHandler(SceNpBasicEventHandler handler,
+diff --git a/libs/network/sceNpBasic.h b/libs/network/sceNpBasic.h
+index 45afa9d4..1dcab281 100644
+--- a/libs/network/sceNpBasic.h
++++ b/libs/network/sceNpBasic.h
+@@ -119,8 +119,14 @@ s32 sceNpBasicAddBlockListEntry(const SceNpOnlineId* onlineId);
+ /* XMB GUI overlays (Invite / Message GUI & Profile GUI) */
+ s32 sceNpBasicSendMessageGui(u32 msg_ea, s32 container);
+ s32 sceNpBasicAbortGui(void);
++s32 sceNpBasicRecvMessageAttachmentLoad(u32 id, u32 buf_ea, u32 size_ea);
+ s32 sceNpProfileCallGui(u32 npId_ea, u32 cb_opd, u32 userdata_ea, u32 option);
+ 
++/* Host-triggered invite accept (only invoked on explicit user click inside OveredV overlay) */
++int np_basic_has_context_handler(void);
++s32 np_basic_trigger_invite_join(const char* from_online_id, u64 room_id,
++                                 const u8* payload, u32 payload_len);
++
+ /* Host overlay bridge for OveredV's native D3D12 Mini-XMB */
+ typedef struct NpGuiInviteRequest {
+     u16  main_type;

@@ -22,12 +22,13 @@ struct PilotPresenceInfo {
 };
 
 struct SocialInvite {
-    uint32_t    from_user = 0;
-    std::string from_name;
-    uint64_t    room_id = 0;
-    uint8_t     cur_players = 0;
-    uint8_t     max_players = 0;
-    uint64_t    received_ms = 0;
+    uint32_t             from_user = 0;
+    std::string          from_name;
+    uint64_t             room_id = 0;
+    uint8_t              cur_players = 0;
+    uint8_t              max_players = 0;
+    uint64_t             received_ms = 0;
+    std::vector<uint8_t> payload;
 };
 
 struct SocialRoomSnapshot {
@@ -52,11 +53,19 @@ struct PendingNpGuiEvent {
     uint64_t         room_id = 0;
 };
 
+enum class SocialToastKind : uint8_t {
+    None          = 0,
+    RoomInvite    = 1,
+    FriendRequest = 2,
+};
+
 struct SocialToast {
-    bool        active = false;
-    std::string title;
-    std::string detail;
-    float       remaining_sec = 0.0f;
+    bool            active = false;
+    SocialToastKind kind = SocialToastKind::None;
+    std::string     title;
+    std::string     detail;
+    float           remaining_sec = 0.0f;
+    size_t          queued_more = 0;
 };
 
 struct SocialSnapshot {
@@ -69,6 +78,8 @@ struct SocialSnapshot {
     std::vector<std::string>       blocked;
     std::vector<SocialInvite>      invites;
     SocialToast                    toast;
+    size_t                         unread_invites = 0;
+    size_t                         unread_friend_requests = 0;
     std::string                    last_feedback;
     bool                           last_feedback_err = false;
 };
@@ -94,9 +105,12 @@ void social_record_recent(const std::string& online_id);
 /* Presence, invites & Mini-XMB bridge */
 void social_tick(bool overlay_open);
 void social_request_presence_now();
+void social_mark_notifications_read();
 bool social_send_invite(const std::string& target_online_id, uint64_t room_id, std::string* err = nullptr);
+bool social_join_invite(size_t index, std::string* err = nullptr);
 void social_dismiss_invite(size_t index);
 void social_clear_invites();
+bool social_receive_invite_wire(const uint8_t* data, size_t len);
 
 /* Mini-XMB open/close coordination with acv_menu.cpp */
 PendingNpGuiEvent social_take_pending_gui_open();

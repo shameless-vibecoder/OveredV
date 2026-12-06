@@ -230,6 +230,7 @@ enum ActionId {
     ACT_SOCIAL_CARD_CLOSE,
     ACT_SOCIAL_ROOM_MEMBER,
     ACT_SOCIAL_COPY_ROOM,
+    ACT_SOCIAL_JOIN_INVITE,
     ACT_SOCIAL_VIEW_INVITE,
     ACT_SOCIAL_DISMISS_INVITE,
     ACT_SOCIAL_ACCEPT_FRIEND_REQ,
@@ -544,9 +545,9 @@ std::string format_server_summary(const acv::LauncherConfig& cfg)
     const auto ep = acv::active_server_endpoint(cfg);
     switch (ep.mode) {
     case acv::NetMode::Overed:
-        return cfg.world_mode ? "OVERED + WORLD" : "OVERED (Own RPCN)";
+        return cfg.world_mode ? "OVERED + WORLD" : "OVERED";
     case acv::NetMode::Independent:
-        return "INDEPENDENT (Relay)";
+        return "INDEPENDENT";
     case acv::NetMode::Custom:
         return ep.host + ":" + std::to_string(ep.port) +
                (ep.protocol == acv::ServerProtocol::Rpcn ? " [RPCN]" : " [PSNR]") +
@@ -611,6 +612,13 @@ void start_rpcn_auth_action_locked(RpcnAuthOp op)
             g_menu.rpcn_auth_ok = false;
             g_menu.rpcn_auth_err = true;
             g_menu.rpcn_auth_msg = (op == RpcnAuthOp::ResetPassword ? "New Password: " : "Password: ") + verr;
+            set_status_locked(g_menu.rpcn_auth_msg, true);
+            return;
+        }
+        if ((op == RpcnAuthOp::CreateAccount || op == RpcnAuthOp::ResetPassword) && active_pass.size() < 6) {
+            g_menu.rpcn_auth_ok = false;
+            g_menu.rpcn_auth_err = true;
+            g_menu.rpcn_auth_msg = "Password must be at least 6 characters";
             set_status_locked(g_menu.rpcn_auth_msg, true);
             return;
         }
@@ -1982,6 +1990,10 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         break;
     case ACT_SOCIAL_COPY_ROOM: {
         auto snap = acv::social_get_snapshot();
+        if (!snap.room.in_room) {
+            set_status_locked("Join or create a Free Battle room first to copy room details", true);
+            break;
+        }
         const auto ep = acv::active_server_endpoint(g_menu.cfg);
         const std::string host = ep.host.empty() ? std::string("v.overed.link") : ep.host;
         const int port = ep.port > 0 ? ep.port : 31313;
@@ -1994,9 +2006,24 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             copied = acv::input_set_clipboard_text(txt.c_str());
         }
         if (copied) {
-            set_status_locked("Copied room invite link: " + txt);
+            set_status_locked("Copied room details: " + txt);
         } else {
             set_status_locked("Clipboard copy unavailable — share manually: " + txt, true);
+        }
+        break;
+    }
+    case ACT_SOCIAL_JOIN_INVITE: {
+        if (param >= 0 && static_cast<size_t>(param) < g_menu.social_invites_cache.size()) {
+            const auto inv = g_menu.social_invites_cache[static_cast<size_t>(param)];
+            std::string err;
+            if (acv::social_join_invite(static_cast<size_t>(param), &err)) {
+                set_status_locked("Joining " + inv.from_name + "'s Room #" + std::to_string(inv.room_id) + "...");
+                g_menu.confirm_quit_until_ms = 0;
+                g_menu.confirm_restart_until_ms = 0;
+                if (resume_req) *resume_req = true;
+            } else {
+                set_status_locked(err.empty() ? "Could not join room right now" : err, true);
+            }
         }
         break;
     }
@@ -3337,12 +3364,12 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             const bool hov = d.add_focus_hit(rx + 10, ry, left_w - 20, 42, ACT_SELECT_SERVER, static_cast<int>(i), 0, false, &pad_foc);
             d.acv_gloss_bar(rx + 10, ry, left_w - 20, 42, sel, hov, false);
             if (pad_foc) d.draw_focus_frame(rx + 10, ry, left_w - 20, 42);
-            d.text(rx + 20, ry + 5.0f, 0.92f, (sel || hov) ? 0xF8FDFFFFu : kColText, srv.name.c_str(), left_w - 110.0f);
-            d.text(rx + 20, ry + 23.0f, 0.80f, (sel || hov) ? 0xD8F2FFFFu : kColTextDim, srv.note.c_str(), left_w - 110.0f);
+            d.text(rx + 20, ry + 5.0f, 0.94f, (sel || hov) ? 0xF8FDFFFFu : kColText, srv.name.c_str(), left_w - 110.0f);
+            d.text(rx + 20, ry + 23.0f, 0.86f, (sel || hov) ? 0xD8F2FFFFu : kColTextDim, srv.note.c_str(), left_w - 110.0f);
             if (sel) {
                 d.rect(rx + left_w - 86, ry + 11.0f, 68, 20, 0x091A22EEu);
                 d.border(rx + left_w - 86, ry + 11.0f, 68, 20, 1.0f, kColCyan);
-                d.text(rx + left_w - 77, ry + 15.0f, 0.78f, kColCyan, "ACTIVE");
+                d.text(rx + left_w - 77, ry + 15.0f, 0.82f, kColCyan, "ACTIVE");
             }
         }
 
@@ -3499,14 +3526,16 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                     draw_field_row(rx + 14, 428, 286, 36, "P2P Port", std::to_string(g_menu.cfg.p2p_port), ACT_EDIT_P2P_PORT, nullptr, 116.0f, 156.0f);
                     d.rect(rx + 308, 428, rw - 322, 36, 0x070B10DDu);
                     d.border(rx + 308, 428, rw - 322, 36, 1.0f, is_verified ? 0x4CE88CFFu : 0x364452FFu);
-                    std::string ready_txt = is_verified
-                        ? ("SIGNED IN AS " + g_menu.cfg.rpcn_username + "  (ready to launch — no email code needed)")
-                        : "Returning users sign in with Callsign + Password only.";
-                    d.text(rx + 320, 439, 0.86f, is_verified ? 0x4CE88CFFu : kColCyanSoft, ready_txt.c_str(), rw - 344);
+                    std::string ready_txt = g_menu.rpcn_auth_ok
+                        ? ("VERIFIED: " + g_menu.cfg.rpcn_username + "  (ready to launch)")
+                        : (is_verified
+                            ? ("ACCOUNT REMEMBERED: " + g_menu.cfg.rpcn_username + "  (ready to launch)")
+                            : "Returning pilots sign in with Callsign + Password only.");
+                    d.text(rx + 320, 439, 0.88f, (g_menu.rpcn_auth_ok || is_verified) ? 0x4CE88CFFu : kColCyanSoft, ready_txt.c_str(), rw - 344);
                 }
 
                 d.acv_button(rx + 14,  474, 210, 40,
-                             g_menu.rpcn_auth_busy ? "SIGNING IN..." : (is_verified ? "VERIFY CONNECTION" : "SIGN IN"),
+                             g_menu.rpcn_auth_busy ? "SIGNING IN..." : (is_verified ? "TEST SIGN-IN" : "SIGN IN"),
                              ACT_RPCN_TEST_LOGIN, 0, g_menu.rpcn_auth_busy ? 3 : 1, 0.90f, 10);
                 d.acv_button(rx + 232, 474, 206, 40,
                              g_menu.rpcn_need_code ? "HIDE CODE FIELD" : "FIRST-TIME CODE?",
@@ -3517,7 +3546,11 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                          : ((g_menu.rpcn_auth_ok || is_verified) ? 0x4CE88CFFu : 0x364452FFu));
                 std::string st = !g_menu.rpcn_auth_msg.empty()
                     ? g_menu.rpcn_auth_msg
-                    : (is_verified ? ("Account verified for " + g_menu.cfg.rpcn_username + ".") : "Separate from main RPCS3 RPCN — switch to CREATE above.");
+                    : (g_menu.rpcn_auth_ok
+                        ? ("Verified live as " + g_menu.cfg.rpcn_username + ".")
+                        : (is_verified
+                            ? ("Saved credentials for " + g_menu.cfg.rpcn_username + " (press TEST SIGN-IN to re-check).")
+                            : "New to OveredLink? Switch to CREATE above (separate from main RPCN)."));
                 d.text(rx + 458, 487, 0.86f,
                        g_menu.rpcn_auth_err ? kColDangerHover : ((g_menu.rpcn_auth_ok || is_verified) ? 0x4CE88CFFu : kColTextDim),
                        st.c_str(), rw - 484);
@@ -3528,15 +3561,15 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                 d.rect(rx + 326, 524, rw - 340, 36, 0x070B10DDu);
                 d.border(rx + 326, 524, rw - 340, 36, 1.0f,
                          g_menu.cfg.world_mode ? kColAccent : 0x364452FFu);
-                d.text(rx + 338, 535, 0.82f,
+                d.text(rx + 338, 535, 0.86f,
                        g_menu.cfg.world_mode ? kColAccent : kColTextDim,
                        g_menu.cfg.world_mode
-                           ? "v.overed.link:50017 (pinned RSA key) · Auto GPROG.DAT backup active"
-                           : "Opt-in ACVSV World Menu, Teams, Mercenaries & Seasons (auto-backs up saves)",
+                           ? "v.overed.link:50017 (pinned key) · Auto GPROG.DAT backup active"
+                           : "Opt-in World Mode: Teams, Conquest, Mercenaries & Seasons (auto-backup)",
                        rw - 364);
 
-                d.text(rx + 18, 570, 0.82f, kColCyanSoft,
-                       "Dedicated OveredLink RPCN server (not main RPCS3 RPCN) · First login uses noreply@overed.link code.", rw - 36);
+                d.text(rx + 18, 570, 0.86f, kColCyanSoft,
+                       "RPCS3 crossplay: Config -> RPCN -> Host v.overed.link : 31313 (separate from main RPCN)", rw - 36);
             } else if (g_menu.rpcn_panel == 1) {
                 /* CREATE ACCOUNT view */
                 draw_field_row(rx + 14,  384, 428, 36, "Callsign", udisp, ACT_EDIT_RPCN_USER, nullptr, 116.0f, 300.0f);
@@ -4001,6 +4034,7 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 
 void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, float grp_h)
 {
+    acv::social_mark_notifications_read();
     const auto snap = acv::social_get_snapshot();
     g_menu.social_invites_cache = snap.invites;
     g_menu.social_friend_reqs_cache = snap.friend_requests;
@@ -4025,21 +4059,29 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
     float list_y = top_y + 66.0f;
     int max_rows = 5;
 
-    /* Incoming invite banner (if any pending) */
+    /* Incoming invite banner (if any pending; JOIN triggers native ACV invite flow ONLY on click) */
     if (!snap.invites.empty()) {
         const auto& inv = snap.invites[0];
-        d.grad(lx + 12, list_y, col_w - 24, 42, 0x3D2E14EEu, 0x1D160BEEu);
-        d.border(lx + 12, list_y, col_w - 24, 42, 1.2f, kColTitleOrange);
+        d.grad(lx + 12, list_y, col_w - 24, 44, 0x3D2E14EEu, 0x1D160BEEu);
+        d.border(lx + 12, list_y, col_w - 24, 44, 1.2f, kColTitleOrange);
         char iline[128];
-        std::snprintf(iline, sizeof(iline), "INVITE: %s -> Room #%llu (%u/%u)",
-                      inv.from_name.c_str(), static_cast<unsigned long long>(inv.room_id),
-                      static_cast<unsigned>(inv.cur_players), static_cast<unsigned>(inv.max_players));
-        d.text(lx + 22, list_y + 6, 0.86f, kColTitleOrange, iline, 344.0f);
-        d.text(lx + 22, list_y + 23, 0.78f, kColTextDim,
-               "Join via Free Battle -> Search Rooms", 344.0f);
-        d.acv_button(lx + 374, list_y + 7, 72, 28, "CARD", ACT_SOCIAL_VIEW_INVITE, 0, 0, 0.80f);
-        d.acv_button(lx + 452, list_y + 7, 62, 28, "HIDE", ACT_SOCIAL_DISMISS_INVITE, 0, 2, 0.80f);
-        list_y += 48.0f;
+        if (snap.invites.size() > 1) {
+            std::snprintf(iline, sizeof(iline), "INVITE: %s (#%llu, %u/%u) +%zu",
+                          inv.from_name.c_str(), static_cast<unsigned long long>(inv.room_id),
+                          static_cast<unsigned>(inv.cur_players), static_cast<unsigned>(inv.max_players),
+                          snap.invites.size() - 1u);
+        } else {
+            std::snprintf(iline, sizeof(iline), "INVITE: %s -> Room #%llu (%u/%u)",
+                          inv.from_name.c_str(), static_cast<unsigned long long>(inv.room_id),
+                          static_cast<unsigned>(inv.cur_players), static_cast<unsigned>(inv.max_players));
+        }
+        d.text(lx + 20, list_y + 6, 0.88f, kColTitleOrange, iline, 286.0f);
+        d.text(lx + 20, list_y + 24, 0.82f, kColTextDim,
+               "Click JOIN to enter room directly", 286.0f);
+        d.acv_button(lx + 312, list_y + 8, 70, 28, "JOIN", ACT_SOCIAL_JOIN_INVITE, 0, 1, 0.84f);
+        d.acv_button(lx + 388, list_y + 8, 62, 28, "CARD", ACT_SOCIAL_VIEW_INVITE, 0, 0, 0.82f);
+        d.acv_button(lx + 456, list_y + 8, 58, 28, "HIDE", ACT_SOCIAL_DISMISS_INVITE, 0, 2, 0.82f);
+        list_y += 50.0f;
         max_rows -= 1;
     }
 
@@ -4167,7 +4209,7 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
         const bool is_fr = acv::social_is_friend(pid);
         const bool is_bl = acv::social_is_blocked(pid);
 
-        d.text(rx + 14, top_y + 8, 0.90f, kColTitleOrange, "PILOT PROFILE CARD (OVEREDV MINI-XMB)");
+        d.text(rx + 14, top_y + 8, 0.92f, kColTitleOrange, "PILOT PROFILE");
         d.rect(rx + 14, top_y + 32, col_w - 28, 86, kColInsetBg);
         d.border(rx + 14, top_y + 32, col_w - 28, 86, 1.0f, kColCyan);
 
@@ -4291,8 +4333,8 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
             }
         }
 
-        d.acv_button(rx + 14,  top_y + 196, 332, 38, "COPY ROOM INVITE LINK",
-                     ACT_SOCIAL_COPY_ROOM, 0, 1, 0.88f);
+        d.acv_button(rx + 14,  top_y + 196, 332, 38, "COPY ROOM DETAILS",
+                     ACT_SOCIAL_COPY_ROOM, 0, snap.room.in_room ? 1 : 3, 0.88f);
         d.acv_button(rx + 356, top_y + 196, 162, 38, "REFRESH", ACT_SOCIAL_REFRESH, 0, 0, 0.88f);
     }
 
@@ -4489,6 +4531,9 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     if (!g_menu.status_msg.empty()) {
         d.text(px + 36, py + 492, 0.92f, g_menu.status_is_err ? kColDangerHover : kColCyan,
                g_menu.status_msg.c_str(), pw - 72.0f);
+    } else if (g_menu.overlay_page == 2) {
+        d.text(px + 36, py + 492, 0.90f, kColCyanSoft,
+               "Invites and friend requests never pause gameplay — manage or JOIN rooms here anytime.", pw - 72.0f);
     } else if (g_menu.cfg.kbm_enabled) {
         d.text(px + 36, py + 492, 0.90f, kColCyanSoft,
                "WASD:Move  Mouse(Click/F2):Aim  LMB/RMB:Arms/Menu  Hold-Drag(Garage):Orbit  Q/E:Boost/Shldr  Space:Jump/OK", pw - 72.0f);
@@ -4496,7 +4541,10 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         d.text(px + 36, py + 492, 0.90f, kColCyanSoft,
                "Gamepad Mode active — press L3+R3 anytime to toggle Live Settings, Aim & Reticle, or Online & Friends.", pw - 72.0f);
     }
-    if (g_menu.cfg.kbm_enabled) {
+    if (g_menu.overlay_page == 2) {
+        d.text(px + 36, py + 513, 0.88f, kColTextDim,
+               "B / ESC / L3+R3 closes overlay  |  LB/RB switches Live Settings pages", pw - 72.0f);
+    } else if (g_menu.cfg.kbm_enabled) {
         d.text(px + 36, py + 513, 0.88f, kColTextDim,
                "LShift:HiBoost  C/Bksp:Scan/Back  R:Bay  Ctrl:Glide  V:Recon  Tab:Pause/View  P:Guide  Alt+Enter:Borderless", pw - 72.0f);
     } else {
@@ -4724,7 +4772,9 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         const bool show_welcome_bar = acv::welcome_is_active_now();
         const auto ssnap = acv::social_get_snapshot();
         const bool show_toast = ssnap.toast.active;
-        if (!ret.visible && !(hov.active && hov.has_hit) && !show_welcome_bar && !show_toast) return;
+        const size_t unread_total = ssnap.unread_invites + ssnap.unread_friend_requests;
+        const bool show_pip = (!show_toast && unread_total > 0);
+        if (!ret.visible && !(hov.active && hov.has_hit) && !show_welcome_bar && !show_toast && !show_pip) return;
         if (!g_menu.ui) {
             g_menu.ui = acv_ui_create(rsx_d3d12_device(), rsx_d3d12_queue(), rsx_d3d12_back_buffer_count());
             if (!g_menu.ui) return;
@@ -4733,7 +4783,7 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         if (ret.visible || (hov.active && hov.has_hit)) {
             draw_hud_cursors(g_menu.ui, width, height, ret, hov);
         }
-        if (show_toast) {
+        if (show_toast || show_pip) {
             const float sx = static_cast<float>(width) / 1280.0f;
             const float sy = static_cast<float>(height) / 720.0f;
             const float s  = std::min(sx, sy);
@@ -4741,14 +4791,51 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
             const float oy = (static_cast<float>(height) -  720.0f * s) * 0.5f;
             auto px = [&](float x) { return ox + x * s; };
             auto py = [&](float y) { return oy + y * s; };
-            const float tx = 796.0f, ty = 18.0f, tw = 466.0f, th = 64.0f;
-            acv_ui_rect_grad_v(g_menu.ui, px(tx), py(ty), tw * s, th * s, 0x1B2532EEu, 0x0B1018F2u);
-            acv_ui_border(g_menu.ui, px(tx), py(ty), tw * s, th * s, std::max(1.2f, 1.6f * s), kColTitleOrange);
-            acv_ui_rect(g_menu.ui, px(tx), py(ty), 5.0f * s, th * s, kColTitleOrange);
-            acv_ui_text_clipped(g_menu.ui, px(tx + 16.0f), py(ty + 11.0f), 0.92f * s, (tw - 28.0f) * s,
-                                kColTitleOrange, ssnap.toast.title.c_str());
-            acv_ui_text_clipped(g_menu.ui, px(tx + 16.0f), py(ty + 36.0f), 0.82f * s, (tw - 28.0f) * s,
-                                kColCyanSoft, ssnap.toast.detail.c_str());
+            const bool use_pad_hint = !g_menu.cfg.kbm_enabled || acv::input_has_connected_gamepad(false);
+            const char* hint_key = use_pad_hint ? "L3+R3" : "ESC";
+
+            if (show_toast) {
+                const bool is_fr = (ssnap.toast.kind == acv::SocialToastKind::FriendRequest);
+                const uint32_t acc = is_fr ? kColCyan : kColTitleOrange;
+                const float tx = 816.0f, ty = 16.0f, tw = 446.0f, th = 62.0f;
+                acv_ui_rect_grad_v(g_menu.ui, px(tx), py(ty), tw * s, th * s, 0x16202CE4u, 0x090D14ECu);
+                acv_ui_border(g_menu.ui, px(tx), py(ty), tw * s, th * s, std::max(1.2f, 1.5f * s), acc);
+                acv_ui_rect(g_menu.ui, px(tx), py(ty), 5.0f * s, th * s, acc);
+                char detail_buf[160];
+                if (ssnap.toast.queued_more > 0) {
+                    std::snprintf(detail_buf, sizeof(detail_buf), "%s  |  [%s] Menu (+%zu)",
+                                  ssnap.toast.detail.c_str(), hint_key, ssnap.toast.queued_more);
+                } else {
+                    std::snprintf(detail_buf, sizeof(detail_buf), "%s  |  [%s] Online & Friends",
+                                  ssnap.toast.detail.c_str(), hint_key);
+                }
+                acv_ui_text_clipped(g_menu.ui, px(tx + 15.0f), py(ty + 10.0f), 0.94f * s, (tw - 26.0f) * s,
+                                    acc, ssnap.toast.title.c_str());
+                acv_ui_text_clipped(g_menu.ui, px(tx + 15.0f), py(ty + 35.0f), 0.86f * s, (tw - 26.0f) * s,
+                                    kColCyanSoft, detail_buf);
+            } else {
+                /* Subtle non-blocking corner pip after toast fades; clears when Online & Friends opens */
+                const bool has_inv = (ssnap.unread_invites > 0);
+                const uint32_t acc = has_inv ? kColTitleOrange : kColCyan;
+                char pip[64];
+                if (ssnap.unread_invites > 0 && ssnap.unread_friend_requests > 0) {
+                    std::snprintf(pip, sizeof(pip), "%zu INV / %zu REQ  [%s]",
+                                  ssnap.unread_invites, ssnap.unread_friend_requests, hint_key);
+                } else if (ssnap.unread_invites > 0) {
+                    std::snprintf(pip, sizeof(pip), "%zu INVITE%s  [%s]",
+                                  ssnap.unread_invites, ssnap.unread_invites == 1 ? "" : "S", hint_key);
+                } else {
+                    std::snprintf(pip, sizeof(pip), "%zu FRIEND REQ  [%s]",
+                                  ssnap.unread_friend_requests, hint_key);
+                }
+                const float pw_pip = 212.0f, ph_pip = 28.0f;
+                const float tx = 1262.0f - pw_pip, ty = 16.0f;
+                acv_ui_rect(g_menu.ui, px(tx), py(ty), pw_pip * s, ph_pip * s, 0x0A1018CCu);
+                acv_ui_border(g_menu.ui, px(tx), py(ty), pw_pip * s, ph_pip * s, std::max(1.0f, 1.2f * s), acc);
+                acv_ui_rect(g_menu.ui, px(tx), py(ty), 4.0f * s, ph_pip * s, acc);
+                acv_ui_text_clipped(g_menu.ui, px(tx + 12.0f), py(ty + 7.0f), 0.84f * s, (pw_pip - 18.0f) * s,
+                                    acc, pip);
+            }
         }
         if (show_welcome_bar) {
             /* Interactive Welcome Screen footer bar: matches acv::kWelcomeGithubBtnRect in virtual 1280x720. */

@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -39,9 +40,9 @@ namespace {
 constexpr size_t kMaxFriends = 100;
 constexpr size_t kMaxBlocked = 100;
 constexpr size_t kMaxRecent  = 24;
-#ifndef ACV_SOCIAL_UNIT_TEST
 constexpr size_t kMaxInvites = 16;
-#endif
+constexpr size_t kMaxToastQueue = 8;
+constexpr uint64_t kToastDurationMs = 7500ull;
 
 std::string to_lower_ascii(const std::string& s)
 {
@@ -115,6 +116,12 @@ fs::path u8_path(const std::string& s) { return fs::path(utf8_to_wide_soc(s)); }
 fs::path u8_path(const std::string& s) { return fs::path(s); }
 #endif
 
+struct QueuedToast {
+    SocialToastKind kind = SocialToastKind::None;
+    std::string     title;
+    std::string     detail;
+};
+
 struct SocialState {
     std::mutex mu;
     std::string ini_path;
@@ -135,9 +142,13 @@ struct SocialState {
     std::vector<uint8_t> pending_invite_payload;
     void               (*wake_overlay_cb)(void) = nullptr;
 
-    std::string toast_title;
-    std::string toast_detail;
-    uint64_t    toast_until_ms = 0;
+    SocialToastKind          toast_kind = SocialToastKind::None;
+    std::string              toast_title;
+    std::string              toast_detail;
+    uint64_t                 toast_until_ms = 0;
+    std::deque<QueuedToast>  toast_queue;
+    size_t                   unread_invites = 0;
+    size_t                   unread_friend_requests = 0;
 
     std::string last_feedback;
     bool        last_feedback_err = false;
@@ -256,6 +267,44 @@ void record_recent_locked(const std::string& id)
     erase_ci(g_soc.recent, id);
     g_soc.recent.insert(g_soc.recent.begin(), id);
     if (g_soc.recent.size() > kMaxRecent) g_soc.recent.resize(kMaxRecent);
+}
+
+void advance_toast_locked(uint64_t now)
+{
+    if (now < g_soc.toast_until_ms && !g_soc.toast_title.empty()) return;
+    if (!g_soc.toast_queue.empty()) {
+        QueuedToast next = std::move(g_soc.toast_queue.front());
+        g_soc.toast_queue.pop_front();
+        g_soc.toast_kind = next.kind;
+        g_soc.toast_title = std::move(next.title);
+        g_soc.toast_detail = std::move(next.detail);
+        g_soc.toast_until_ms = now + kToastDurationMs;
+    } else {
+        g_soc.toast_kind = SocialToastKind::None;
+        g_soc.toast_title.clear();
+        g_soc.toast_detail.clear();
+        g_soc.toast_until_ms = 0;
+    }
+}
+
+void enqueue_toast_locked(SocialToastKind kind, const std::string& title, const std::string& detail, uint64_t now)
+{
+    advance_toast_locked(now);
+    if (now < g_soc.toast_until_ms && !g_soc.toast_title.empty()) {
+        // Deduplicate against currently visible toast or already-queued entries.
+        if (g_soc.toast_kind == kind && g_soc.toast_title == title && g_soc.toast_detail == detail) return;
+        for (const auto& q : g_soc.toast_queue) {
+            if (q.kind == kind && q.title == title && q.detail == detail) return;
+        }
+        if (g_soc.toast_queue.size() < kMaxToastQueue) {
+            g_soc.toast_queue.push_back({kind, title, detail});
+        }
+        return;
+    }
+    g_soc.toast_kind = kind;
+    g_soc.toast_title = title;
+    g_soc.toast_detail = detail;
+    g_soc.toast_until_ms = now + kToastDurationMs;
 }
 
 #ifndef ACV_SOCIAL_UNIT_TEST
@@ -381,36 +430,7 @@ void on_send_invite_reply(void* user, const psnr_msg* reply)
 void on_psnr_invite_push(const psnr_msg* push)
 {
     if (!push || push->type != PSNR_INVITE_RECEIVED || !push->data) return;
-    SocialInvite inv;
-    if (!social_parse_invite_push(push->data, push->len, inv)) return;
-    inv.received_ms = now_ms();
-
-    std::lock_guard<std::mutex> lk(g_soc.mu);
-    if (contains_ci(g_soc.blocked, inv.from_name)) return;
-    record_recent_locked(inv.from_name);
-    save_locked();
-
-    // Deduplicate same sender + room
-    for (auto it = g_soc.invites.begin(); it != g_soc.invites.end(); ++it) {
-        if (to_lower_ascii(it->from_name) == to_lower_ascii(inv.from_name) && it->room_id == inv.room_id) {
-            g_soc.invites.erase(it);
-            break;
-        }
-    }
-    g_soc.invites.insert(g_soc.invites.begin(), inv);
-    if (g_soc.invites.size() > kMaxInvites) g_soc.invites.resize(kMaxInvites);
-
-    char detail[128];
-    std::snprintf(detail, sizeof(detail), "Room #%llu (%u/%u)  |  Open Overlay (ESC / L3+R3)",
-                  static_cast<unsigned long long>(inv.room_id),
-                  static_cast<unsigned>(inv.cur_players),
-                  static_cast<unsigned>(inv.max_players));
-    g_soc.toast_title = "ROOM INVITE FROM " + inv.from_name;
-    g_soc.toast_detail = detail;
-    g_soc.toast_until_ms = inv.received_ms + 10000ull;
-    std::printf("[social] invite received from %s for room #%llu (%u/%u)\n",
-                inv.from_name.c_str(), static_cast<unsigned long long>(inv.room_id),
-                static_cast<unsigned>(inv.cur_players), static_cast<unsigned>(inv.max_players));
+    social_receive_invite_wire(push->data, push->len);
 }
 #endif
 
@@ -432,6 +452,13 @@ void social_init(const std::string& gamedata_dir, const std::string& self_online
     g_soc.pending_gui = {};
     g_soc.pending_invite_payload.clear();
     g_soc.active_gui_kind = PendingNpGuiKind::None;
+    g_soc.toast_kind = SocialToastKind::None;
+    g_soc.toast_title.clear();
+    g_soc.toast_detail.clear();
+    g_soc.toast_until_ms = 0;
+    g_soc.toast_queue.clear();
+    g_soc.unread_invites = 0;
+    g_soc.unread_friend_requests = 0;
     g_soc.last_feedback.clear();
     g_soc.last_feedback_err = false;
     g_soc.presence_dirty = true;
@@ -609,6 +636,48 @@ void social_request_presence_now()
     g_soc.presence_dirty = true;
 }
 
+void social_mark_notifications_read()
+{
+    std::lock_guard<std::mutex> lk(g_soc.mu);
+    g_soc.unread_invites = 0;
+    g_soc.unread_friend_requests = 0;
+}
+
+bool social_receive_invite_wire(const uint8_t* data, size_t len)
+{
+    SocialInvite inv;
+    if (!social_parse_invite_push(data, len, inv)) return false;
+    inv.received_ms = now_ms();
+
+    std::lock_guard<std::mutex> lk(g_soc.mu);
+    if (contains_ci(g_soc.blocked, inv.from_name)) return false;
+    record_recent_locked(inv.from_name);
+    save_locked();
+
+    // Deduplicate same sender + room
+    for (auto it = g_soc.invites.begin(); it != g_soc.invites.end(); ++it) {
+        if (to_lower_ascii(it->from_name) == to_lower_ascii(inv.from_name) && it->room_id == inv.room_id) {
+            g_soc.invites.erase(it);
+            break;
+        }
+    }
+    g_soc.invites.insert(g_soc.invites.begin(), inv);
+    if (g_soc.invites.size() > kMaxInvites) g_soc.invites.resize(kMaxInvites);
+    if (g_soc.unread_invites < g_soc.invites.size()) g_soc.unread_invites++;
+
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "Room #%llu (%u/%u)",
+                  static_cast<unsigned long long>(inv.room_id),
+                  static_cast<unsigned>(inv.cur_players),
+                  static_cast<unsigned>(inv.max_players));
+    enqueue_toast_locked(SocialToastKind::RoomInvite, "ROOM INVITE FROM " + inv.from_name, detail, inv.received_ms);
+    std::printf("[social] invite received from %s for room #%llu (%u/%u, %zuB payload)\n",
+                inv.from_name.c_str(), static_cast<unsigned long long>(inv.room_id),
+                static_cast<unsigned>(inv.cur_players), static_cast<unsigned>(inv.max_players),
+                inv.payload.size());
+    return true;
+}
+
 void social_tick(bool overlay_open)
 {
 #ifndef ACV_SOCIAL_UNIT_TEST
@@ -677,11 +746,13 @@ void social_tick(bool overlay_open)
                 }
                 if (!contains_ci(g_soc.toasted_friend_requests, rn)) {
                     g_soc.toasted_friend_requests.push_back(rn);
-                    if (now >= g_soc.toast_until_ms) {
-                        g_soc.toast_title = "FRIEND REQUEST FROM " + rn;
-                        g_soc.toast_detail = "Open Overlay (ESC / L3+R3) -> ONLINE & FRIENDS to Accept";
-                        g_soc.toast_until_ms = now + 10000ull;
+                    if (g_soc.unread_friend_requests < g_soc.friend_requests.size()) {
+                        g_soc.unread_friend_requests++;
                     }
+                    enqueue_toast_locked(SocialToastKind::FriendRequest,
+                                         "FRIEND REQUEST FROM " + rn,
+                                         "Accept in Online & Friends",
+                                         now);
                 }
             }
         } else {
@@ -784,11 +855,83 @@ bool social_send_invite(const std::string& target_online_id, uint64_t room_id, s
     return true;
 }
 
+bool social_join_invite(size_t index, std::string* err)
+{
+    SocialInvite inv;
+    {
+        std::lock_guard<std::mutex> lk(g_soc.mu);
+        if (index >= g_soc.invites.size()) {
+            if (err) *err = "Invite is no longer available";
+            return false;
+        }
+        inv = g_soc.invites[index];
+        if (g_soc.room.in_room && g_soc.room.room_id == inv.room_id && inv.room_id != 0) {
+            std::string msg = "Already in Room #" + std::to_string(inv.room_id);
+            g_soc.last_feedback = msg;
+            g_soc.last_feedback_err = false;
+            if (err) *err = msg;
+            return false;
+        }
+    }
+
+#ifndef ACV_SOCIAL_UNIT_TEST
+    if (!np_psnr_connected()) {
+        std::string msg = "Not connected to matchmaking server";
+        {
+            std::lock_guard<std::mutex> lk(g_soc.mu);
+            g_soc.last_feedback = msg;
+            g_soc.last_feedback_err = true;
+        }
+        if (err) *err = msg;
+        return false;
+    }
+    if (!np_basic_has_context_handler()) {
+        std::string msg = "Enter Online / Free Battle menu first, then click JOIN";
+        {
+            std::lock_guard<std::mutex> lk(g_soc.mu);
+            g_soc.last_feedback = msg;
+            g_soc.last_feedback_err = true;
+        }
+        if (err) *err = msg;
+        return false;
+    }
+    const s32 rc = np_basic_trigger_invite_join(
+        inv.from_name.c_str(),
+        inv.room_id,
+        inv.payload.empty() ? nullptr : inv.payload.data(),
+        static_cast<u32>(inv.payload.size()));
+    if (rc != 0) {
+        std::string msg = "Unable to start invite join right now";
+        {
+            std::lock_guard<std::mutex> lk(g_soc.mu);
+            g_soc.last_feedback = msg;
+            g_soc.last_feedback_err = true;
+        }
+        if (err) *err = msg;
+        return false;
+    }
+#endif
+
+    {
+        std::lock_guard<std::mutex> lk(g_soc.mu);
+        if (index < g_soc.invites.size() &&
+            g_soc.invites[index].room_id == inv.room_id &&
+            to_lower_ascii(g_soc.invites[index].from_name) == to_lower_ascii(inv.from_name)) {
+            g_soc.invites.erase(g_soc.invites.begin() + static_cast<ptrdiff_t>(index));
+        }
+        g_soc.unread_invites = 0;
+        g_soc.last_feedback = "Joining " + inv.from_name + "'s Room #" + std::to_string(inv.room_id) + "...";
+        g_soc.last_feedback_err = false;
+    }
+    return true;
+}
+
 void social_dismiss_invite(size_t index)
 {
     std::lock_guard<std::mutex> lk(g_soc.mu);
     if (index < g_soc.invites.size()) {
         g_soc.invites.erase(g_soc.invites.begin() + static_cast<ptrdiff_t>(index));
+        if (g_soc.unread_invites > g_soc.invites.size()) g_soc.unread_invites = g_soc.invites.size();
     }
 }
 
@@ -796,6 +939,7 @@ void social_clear_invites()
 {
     std::lock_guard<std::mutex> lk(g_soc.mu);
     g_soc.invites.clear();
+    g_soc.unread_invites = 0;
 }
 
 PendingNpGuiEvent social_take_pending_gui_open()
@@ -891,11 +1035,16 @@ SocialSnapshot social_get_snapshot()
         snap.recent.push_back(std::move(p));
     }
 
+    advance_toast_locked(now);
+    snap.unread_invites = std::min(g_soc.unread_invites, g_soc.invites.size());
+    snap.unread_friend_requests = std::min(g_soc.unread_friend_requests, g_soc.friend_requests.size());
     if (now < g_soc.toast_until_ms && !g_soc.toast_title.empty()) {
         snap.toast.active = true;
+        snap.toast.kind = g_soc.toast_kind;
         snap.toast.title = g_soc.toast_title;
         snap.toast.detail = g_soc.toast_detail;
         snap.toast.remaining_sec = static_cast<float>(g_soc.toast_until_ms - now) / 1000.0f;
+        snap.toast.queued_more = g_soc.toast_queue.size();
     }
     return snap;
 }
@@ -950,6 +1099,9 @@ bool social_parse_invite_push(const uint8_t* data, size_t len, SocialInvite& out
     out.max_players = data[29];
     uint16_t plen = static_cast<uint16_t>((static_cast<uint16_t>(data[30]) << 8) | data[31]);
     if (32u + plen != len || out.from_name.empty()) return false;
+    if (plen > 0) {
+        out.payload.assign(data + 32, data + 32 + plen);
+    }
     return true;
 }
 

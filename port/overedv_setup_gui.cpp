@@ -1939,7 +1939,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(224, 43, 0.95f, kColOrange, "// SETUP & RECOMPILER");
     font.draw(100, 68, 0.85f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
-    font.draw(kWinW - 92, 46, 0.95f, kColCyan, "v0.1");
+    font.draw(kWinW - 156, 46, 0.95f, kColCyan, "v0.2.2-beta");
 
     std::lock_guard<std::mutex> lk(app.mtx);
     const bool busy = app.worker_running.load();
@@ -1963,15 +1963,18 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             const char* btn2;
             int act2;
         };
-        const char* eb_badge = "MISSING";
+        const char* eb_badge = "AUTO-DOWNLOAD";
         if (app.scan.eboot_status == "decrypted") eb_badge = "VERIFIED";
         else if (app.scan.eboot_status == "encrypted") eb_badge = "AUTO-DECRYPT";
         else if (app.scan.eboot_status == "pkg") eb_badge = "PKG READY";
-        else if (app.scan.eboot_status == "auto_download") eb_badge = "AUTO-DOWNLOAD";
+        else if (app.scan.eboot_status == "auto_download" || app.scan.eboot_status.empty()) eb_badge = "AUTO-DOWNLOAD";
+        else if (!app.scan.eboot_ok) eb_badge = "AUTO-DOWNLOAD";
 
         const bool eb_cyan = (app.scan.eboot_status == "encrypted" ||
                               app.scan.eboot_status == "pkg" ||
-                              app.scan.eboot_status == "auto_download");
+                              app.scan.eboot_status == "auto_download" ||
+                              app.scan.eboot_status.empty() ||
+                              !app.scan.eboot_ok);
 
         RowCard rows[4] = {
             {
@@ -2161,11 +2164,13 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         font.draw((kWinW - font.measure(hdr, 1.45f)) * 0.5f, 284, 1.45f, kColGreen, hdr);
         const char* sub = "Your local Armored Core V game module compiled and verified cleanly.";
         font.draw((kWinW - font.measure(sub, 0.95f)) * 0.5f, 324, 0.95f, kColText, sub);
-        const char* sub2 = "Next time you double-click OveredV, it will skip setup and launch straight into the game.";
-        font.draw((kWinW - font.measure(sub2, 0.85f)) * 0.5f, 352, 0.85f, kColTextDim, sub2);
+        const char* sub2 = "Next screen: pick OVERED (Accounts / World / RPCS3), INDEPENDENT (No-Account), or Offline.";
+        font.draw((kWinW - font.measure(sub2, 0.85f)) * 0.5f, 352, 0.85f, kColCyan, sub2);
+        const char* sub3 = "Future launches skip setup automatically.";
+        font.draw((kWinW - font.measure(sub3, 0.82f)) * 0.5f, 374, 0.82f, kColTextDim, sub3);
         if (!app.done_module.empty()) {
             std::string m = "Game module: " + app.done_module;
-            font.draw_clipped(96, 396, 0.86f, kColCyanDim, m, static_cast<float>(kWinW - 192));
+            font.draw_clipped(96, 400, 0.84f, kColCyanDim, m, static_cast<float>(kWinW - 192));
         }
         add_button((kWinW - 280) / 2, 432, 280, 50, "LAUNCH OVEREDV", ACT_LAUNCH, 1, true);
         add_button(64, 584, 180, 48, "BACK TO SETUP", ACT_BACK_TO_SETUP, 0, true);
@@ -2863,6 +2868,7 @@ int main(int argc, char** argv)
 
     int stick_latch_y = 0;
     int stick_latch_x = 0;
+    Uint64 quit_arm_ms = 0;
 
     while (running) {
         SDL_Event ev;
@@ -2969,7 +2975,17 @@ int main(int argc, char** argv)
                     }
                 } else if (b == SDL_CONTROLLER_BUTTON_B) {
                     std::lock_guard<std::mutex> lk(app.mtx);
-                    if (app.mode != ViewMode::Building) running = false;
+                    if (app.mode == ViewMode::Configure) {
+                        const Uint64 now = SDL_GetTicks64();
+                        if (now <= quit_arm_ms) {
+                            running = false;
+                        } else {
+                            quit_arm_ms = now + 3500u;
+                            app.bootstrap_status = "Press B again within 3s to exit Setup.";
+                        }
+                    } else if (app.mode != ViewMode::Building) {
+                        running = false;
+                    }
                 }
             } else if (ev.type == SDL_KEYDOWN &&
                        (ev.key.keysym.sym == SDLK_F11 ||
@@ -2979,7 +2995,15 @@ int main(int argc, char** argv)
                 else SDL_MaximizeWindow(win);
             } else if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) {
                 std::lock_guard<std::mutex> lk(app.mtx);
-                if (app.mode != ViewMode::Building) {
+                if (app.mode == ViewMode::Configure) {
+                    const Uint64 now = SDL_GetTicks64();
+                    if (now <= quit_arm_ms) {
+                        running = false;
+                    } else {
+                        quit_arm_ms = now + 3500u;
+                        app.bootstrap_status = "Press Esc again within 3s to exit Setup.";
+                    }
+                } else if (app.mode != ViewMode::Building) {
                     running = false;
                 }
             } else if (ev.type == SDL_KEYDOWN &&

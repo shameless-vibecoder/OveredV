@@ -15,7 +15,7 @@ You need your own copy of the **US PlayStation 3 version (`BLUS30516`)** — the
 
 ## Status
 
-**v0.2.1-beta** — Campaign, Order Missions, Bosses, Workshop, Assembly, Paint, Emblem Editor, Shop, Overed Weapons, FMV cinematics, **live 60 FPS online & offline gameplay**, and **live Online Multiplayer (including OveredV ↔ RPCS3 crossplay)** are playable. Expect beta rough edges.
+**v0.2.2-beta** — Campaign, Order Missions, Bosses, Workshop, Assembly, Paint, Emblem Editor, Shop, Overed Weapons, FMV cinematics, **live 60 FPS online & offline gameplay**, **live Online Multiplayer (OveredV ↔ RPCS3 crossplay with non-intrusive 1-click invite join)**, and opt-in **World Mode (Beta)** are playable. Expect beta rough edges.
 
 - **Supported release:** US **`BLUS30516` v01.03** only (`BLES01440` Europe and `BLJM60378` Japan are not supported).
 
@@ -48,11 +48,11 @@ Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) 
   - Isolated **Save Profiles** (create/clone/delete slots without touching your main save), 3-page `ESC` / `L3+R3` in-game overlay (**Display & Controls**, **Aim & Reticle**, **Online & Friends**), and native in-window `cellOskDialog` text input.
 - **Online Multiplayer & RPCS3 Crossplay ([`overed.link`](https://overed.link/))**
   - **4 Online Modes:**
-    - **`OVERED` (`v.overed.link:31313`):** Dedicated OveredLink community server (runs the open-source RPCN server software separately from the main public RPCN network) with **live OveredV ↔ RPCS3 crossplay**, Ranked & Player Match Free Battles, Friends, Leaderboards, opt-in **World Mode (Beta)** (`v.overed.link:50017`), and Pilot Card / shareable friend links via **[`https://overed.link/`](https://overed.link/)**.
+    - **`OVERED` (`v.overed.link:31313`):** Dedicated OveredLink community server (runs the open-source RPCN server software separately from the main public RPCN network) with **live OveredV ↔ RPCS3 crossplay**, Ranked & Player Match Free Battles, Friends, non-intrusive 1-click room invites (passive HUD toast only — accept/join strictly inside `ESC` / `L3+R3` → **Online & Friends**), Leaderboards, opt-in **World Mode (Beta)** (`v.overed.link:50017`, Teams/Mercenaries/Conquest/World Bosses/Seasons), and Pilot Card / shareable friend links via **[`https://overed.link/`](https://overed.link/)**.
     - **`INDEPENDENT` (`v.overed.link:36100`):** Zero-account forced-relay IP-private PvP server (no port forwarding, no account required).
     - **`OFFLINE`** (zero network traffic) and **`CUSTOM / LAN`** (self-hosted [OveredLink](https://github.com/shameless-vibecoder/OveredLink) or RPCN server).
-  - Live unified **OVERED + INDEPENDENT Global Pilot Map** in both the launcher and **[`https://overed.link/`](https://overed.link/)** (coarse ~220 km region telemetry, RAM-only, zero IP logs).
-  - Self-hostable server stack (Relay, Web Portal, World Mode, Mail Bridge): **[`OveredLink`](https://github.com/shameless-vibecoder/OveredLink)**.
+  - Live unified **OVERED + INDEPENDENT Global Pilot Map** and **Conquest Territory Map** in **[`https://overed.link/`](https://overed.link/)** (coarse ~220 km region telemetry, RAM-only, zero IP logs).
+  - Self-hostable server stack with SSH **Admin TUI + CLI** (`overedlink admin`): **[`OveredLink`](https://github.com/shameless-vibecoder/OveredLink)**.
 
 ## What You Need
 

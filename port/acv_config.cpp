@@ -204,15 +204,15 @@ void init_default_servers(LauncherConfig& cfg)
         NetMode::Offline,
         "",
         0,
-        "Zero network traffic · Local saves",
+        "Solo campaign & garage · No network",
         true
     });
     cfg.servers.push_back({
-        "OVERED (Dedicated RPCN · World)",
+        "OVERED (Accounts · World · RPCS3)",
         NetMode::Overed,
         "v.overed.link",
         31313,
-        "Own RPCN server (not main RPCN) · RPCS3 · World Beta",
+        "Dedicated RPCN · Friends · World Beta",
         true
     });
     cfg.servers.push_back({
@@ -220,7 +220,7 @@ void init_default_servers(LauncherConfig& cfg)
         NetMode::Independent,
         "v.overed.link",
         36100,
-        "Instant Free Battle · IP-private forced relay · No login",
+        "No login · Play now · IP hidden",
         true
     });
     cfg.servers.push_back({
@@ -228,7 +228,7 @@ void init_default_servers(LauncherConfig& cfg)
         NetMode::Custom,
         cfg.custom_server_host,
         cfg.custom_server_port,
-        "LAN or self-hosted OveredLink (Relay / RPCN / World)",
+        "LAN or self-hosted OveredLink",
         true
     });
 }

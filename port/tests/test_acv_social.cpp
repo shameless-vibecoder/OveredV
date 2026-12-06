@@ -94,9 +94,50 @@ int main()
         assert(acv::social_parse_invite_push(pkt.data(), pkt.size(), inv));
         assert(inv.from_user == 9 && inv.from_name == "Enkidu" && inv.room_id == 5 &&
                inv.cur_players == 1 && inv.max_players == 2);
+        assert(inv.payload.size() == 8 && inv.payload[7] == 5);
 
         // Bad length rejected
         assert(!acv::social_parse_invite_push(pkt.data(), pkt.size() - 2, inv));
+
+        // Non-intrusive receive pipeline: toast queue + unread counter + join consume
+        acv::social_init(tmp.string(), "Testificate");
+        assert(acv::social_receive_invite_wire(pkt.data(), pkt.size()));
+        auto s1 = acv::social_get_snapshot();
+        assert(s1.invites.size() == 1 && s1.unread_invites == 1);
+        assert(s1.toast.active && s1.toast.kind == acv::SocialToastKind::RoomInvite);
+        assert(s1.toast.title == "ROOM INVITE FROM Enkidu" && s1.toast.queued_more == 0);
+
+        // Second simultaneous invite queues cleanly without overwriting active toast
+        std::vector<uint8_t> pkt2(32 + 8, 0);
+        pkt2[3] = 10;
+        std::memcpy(pkt2.data() + 4, "Raven", 5);
+        pkt2[27] = 9;
+        pkt2[28] = 2;
+        pkt2[29] = 4;
+        pkt2[31] = 8;
+        pkt2[39] = 9;
+        assert(acv::social_receive_invite_wire(pkt2.data(), pkt2.size()));
+        auto s2 = acv::social_get_snapshot();
+        assert(s2.invites.size() == 2 && s2.unread_invites == 2);
+        assert(s2.toast.title == "ROOM INVITE FROM Enkidu" && s2.toast.queued_more == 1);
+
+        // Opening overlay clears unread pip
+        acv::social_mark_notifications_read();
+        assert(acv::social_get_snapshot().unread_invites == 0);
+
+        // Explicit JOIN consumes invite & reports feedback
+        std::string jerr;
+        assert(acv::social_join_invite(0, &jerr));
+        auto s3 = acv::social_get_snapshot();
+        assert(s3.invites.size() == 1);
+        assert(s3.last_feedback.find("Joining Raven's Room #9") != std::string::npos);
+
+        // Blocked pilot's invite is silently dropped
+        assert(acv::social_block_pilot("Spammer", &err));
+        std::vector<uint8_t> pkt3(32 + 8, 0);
+        std::memcpy(pkt3.data() + 4, "Spammer", 7);
+        pkt3[27] = 77; pkt3[31] = 8; pkt3[39] = 77;
+        assert(!acv::social_receive_invite_wire(pkt3.data(), pkt3.size()));
     }
 
     // 4. Room share string formatting
