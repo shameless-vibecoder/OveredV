@@ -140,6 +140,66 @@ static void test_env_loading()
     cfg = acv::load_world_config_from_env();
     assert(!cfg.enabled);
 
+    /* Pinned official OVERED key */
+    assert(acv::validate_world_pubkey_pem(acv::official_overed_world_pubkey_pem()));
+
+    set_env_var("ACV_WORLD_SERVER", "v.overed.link:50017");
+    set_env_var("ACV_WORLD_PUBKEY", "builtin:overed");
+    set_env_var("ACV_WORLD_TRACE", nullptr);
+    cfg = acv::load_world_config_from_env();
+    assert(cfg.enabled);
+    assert(cfg.gate_host == "v.overed.link");
+    assert(cfg.gate_port == 50017);
+    assert(cfg.pubkey_pem == acv::official_overed_world_pubkey_pem());
+
+    /* Case-insensitive host normalization; trailing dots & empty labels rejected */
+    set_env_var("ACV_WORLD_SERVER", "V.OVERED.LINK:50017");
+    cfg = acv::load_world_config_from_env();
+    assert(cfg.enabled);
+    set_env_var("ACV_WORLD_SERVER", "V.OVERED.LINK.:50017");
+    cfg = acv::load_world_config_from_env();
+    assert(!cfg.enabled);
+    set_env_var("ACV_WORLD_SERVER", "v..overed.link:50017");
+    cfg = acv::load_world_config_from_env();
+    assert(!cfg.enabled);
+
+    /* builtin:overed MUST be rejected for non-official hosts */
+    set_env_var("ACV_WORLD_SERVER", "evil.example:50017");
+    cfg = acv::load_world_config_from_env();
+    assert(!cfg.enabled);
+    set_env_var("ACV_WORLD_SERVER", "127.0.0.1:50017");
+    cfg = acv::load_world_config_from_env();
+    assert(!cfg.enabled);
+    set_env_var("ACV_WORLD_SERVER", "v.overed.link.evil.com:50017");
+    cfg = acv::load_world_config_from_env();
+    assert(!cfg.enabled);
+
+#ifndef _WIN32
+    /* Symlinked PEM file MUST be rejected (O_NOFOLLOW) */
+    {
+        namespace fs = std::filesystem;
+        const fs::path sym_dir = fs::temp_directory_path() /
+                                 ("test_acv_world_sym_" + std::to_string(current_pid()));
+        std::error_code ec;
+        fs::remove_all(sym_dir, ec);
+        fs::create_directories(sym_dir, ec);
+        const fs::path real_pem = sym_dir / "real.pem";
+        const fs::path link_pem = sym_dir / "link.pem";
+        {
+            std::ofstream f(real_pem, std::ios::binary);
+            f << acv::official_overed_world_pubkey_pem();
+        }
+        fs::create_symlink(real_pem, link_pem, ec);
+        if (!ec) {
+            set_env_var("ACV_WORLD_SERVER", "127.0.0.1:50017");
+            set_env_var("ACV_WORLD_PUBKEY", link_pem.c_str());
+            cfg = acv::load_world_config_from_env();
+            assert(!cfg.enabled);
+        }
+        fs::remove_all(sym_dir, ec);
+    }
+#endif
+
     set_env_var("ACV_WORLD_SERVER", nullptr);
     set_env_var("ACV_WORLD_PUBKEY", nullptr);
     set_env_var("ACV_WORLD_TRACE", nullptr);

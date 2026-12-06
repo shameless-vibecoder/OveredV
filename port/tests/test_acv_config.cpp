@@ -64,6 +64,9 @@ static void clear_net_env()
     unsetenv("SPURS_ROUND_NOTIFY_SKIP");
     unsetenv("PAD_KEYS");
     unsetenv("ACV_LAUNCHER_PAD_KEYS");
+    unsetenv("ACV_WORLD_SERVER");
+    unsetenv("ACV_WORLD_PUBKEY");
+    unsetenv("ACV_LAUNCHER_WORLD");
     g_set_env.clear();
 }
 
@@ -781,7 +784,8 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         }
     }
 
-    /* 4. RPCN_SERVER env override picks OVERED when v.overed.link:31313 */
+    /* 4. RPCN_SERVER env override picks OVERED when v.overed.link:31313, and custom-host
+     * env credentials scope rpcn_cred_host in memory without persisting to rpcn_account.ini. */
     clear_net_env();
     setenv("RPCN_SERVER", "v.overed.link:31313", 1);
     setenv("RPCN_USERNAME", "EnvRaven", 1);
@@ -790,6 +794,23 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         acv::config_init(cfg, save_dir.string().c_str());
         assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Overed));
         assert(cfg.rpcn_username == "EnvRaven");
+        assert(cfg.rpcn_env_creds);
+    }
+    clear_net_env();
+    setenv("RPCN_SERVER", "127.0.0.1:31313", 1);
+    setenv("RPCN_USERNAME", "LanRaven", 1);
+    setenv("RPCN_PASSWORD", "TempPass123!", 1);
+    {
+        fs::path env_dir = save_dir.parent_path() / "env_cred_test" / "savedata";
+        fs::create_directories(env_dir);
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, env_dir.string().c_str());
+        assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Custom));
+        assert(cfg.rpcn_cred_host == "127.0.0.1");
+        assert(cfg.rpcn_env_creds);
+        std::string serr;
+        assert(acv::config_save(cfg, &serr));
+        assert(!fs::exists(env_dir.parent_path() / "rpcn_account.ini"));
     }
     clear_net_env();
     std::printf("  [PASS] test_five_modes_and_rpcn_credentials\n");
@@ -850,6 +871,121 @@ static void test_virtual_keyboard_setting(const fs::path& tmp)
     std::printf("  [PASS] test_virtual_keyboard_setting\n");
 }
 
+static void test_world_mode_config(const fs::path& tmp)
+{
+    clear_net_env();
+    fs::path gd = tmp / "world_gd";
+    fs::path save_dir = gd / "savedata";
+    fs::create_directories(save_dir);
+
+    /* Validator checks */
+    std::string err;
+    assert(acv::validate_world_pubkey_path("", &err));
+    assert(acv::validate_world_pubkey_path("./world-keys/PublicKey.pem", &err));
+    assert(acv::validate_world_pubkey_path("C:\\OveredV\\PublicKey.pem", &err));
+    assert(!acv::validate_world_pubkey_path("bad\npath.pem", &err));
+    assert(!acv::validate_world_pubkey_path(std::string(513, 'a'), &err));
+
+    /* Defaults: World Mode OFF, 127.0.0.1:50017, empty pubkey */
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, save_dir.string().c_str());
+    assert(!cfg.world_mode);
+    assert(cfg.world_server_host == "127.0.0.1");
+    assert(cfg.world_server_port == 50017);
+    assert(cfg.world_pubkey_path.empty());
+    assert(!cfg.user_world_override);
+
+    /* INI round-trip */
+    cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
+    cfg.world_mode = true;
+    cfg.world_server_host = "world.lan";
+    cfg.world_server_port = 50099;
+    cfg.world_pubkey_path = "/tmp/world_public.pem";
+    assert(acv::config_save(cfg, &err));
+
+    acv::LauncherConfig cfg2;
+    acv::config_init(cfg2, save_dir.string().c_str());
+    assert(cfg2.world_mode);
+    assert(cfg2.world_server_host == "world.lan");
+    assert(cfg2.world_server_port == 50099);
+    assert(cfg2.world_pubkey_path == "/tmp/world_public.pem");
+
+    /* OVERED + world_mode=true -> official pinned builtin:overed */
+    g_set_env.clear();
+    acv::config_apply_env(cfg2);
+    assert(g_set_env["ACV_WORLD_SERVER"] == "v.overed.link:50017");
+    assert(g_set_env["ACV_WORLD_PUBKEY"] == "builtin:overed");
+    assert(g_set_env["ACV_LAUNCHER_WORLD"] == "1");
+
+    /* OVERED + world_mode=false -> scrubbed */
+    cfg2.world_mode = false;
+    g_set_env.clear();
+    acv::config_apply_env(cfg2);
+    assert(g_set_env["ACV_WORLD_SERVER"] == "");
+    assert(g_set_env["ACV_WORLD_PUBKEY"] == "");
+
+    /* INDEPENDENT + world_mode=true -> ALWAYS scrubbed */
+    cfg2.world_mode = true;
+    cfg2.active_server_idx = static_cast<int>(acv::NetMode::Independent);
+    g_set_env.clear();
+    acv::config_apply_env(cfg2);
+    assert(g_set_env["ACV_WORLD_SERVER"] == "");
+    assert(g_set_env["ACV_WORLD_PUBKEY"] == "");
+
+    /* OFFLINE + world_mode=true -> ALWAYS scrubbed */
+    cfg2.active_server_idx = static_cast<int>(acv::NetMode::Offline);
+    g_set_env.clear();
+    acv::config_apply_env(cfg2);
+    assert(g_set_env["ACV_WORLD_SERVER"] == "");
+    assert(g_set_env["ACV_WORLD_PUBKEY"] == "");
+
+    /* CUSTOM + world_mode=true + valid host/port/pubkey -> exported */
+    cfg2.active_server_idx = static_cast<int>(acv::NetMode::Custom);
+    g_set_env.clear();
+    acv::config_apply_env(cfg2);
+    assert(g_set_env["ACV_WORLD_SERVER"] == "world.lan:50099");
+    assert(g_set_env["ACV_WORLD_PUBKEY"] == "/tmp/world_public.pem");
+
+    /* CUSTOM + world_mode=true + empty pubkey -> fail-closed scrubbed */
+    cfg2.world_pubkey_path.clear();
+    g_set_env.clear();
+    acv::config_apply_env(cfg2);
+    assert(g_set_env["ACV_WORLD_SERVER"] == "");
+    assert(g_set_env["ACV_WORLD_PUBKEY"] == "");
+
+    /* Explicit CLI ACV_WORLD_SERVER override (no ACV_LAUNCHER_WORLD) is preserved untouched */
+    clear_net_env();
+    setenv("ACV_WORLD_SERVER", "10.0.0.5:50017", 1);
+    setenv("ACV_WORLD_PUBKEY", "/custom/cli.pem", 1);
+    {
+        acv::LauncherConfig cfg_cli;
+        acv::config_init(cfg_cli, save_dir.string().c_str());
+        assert(cfg_cli.user_world_override);
+        g_set_env.clear();
+        acv::config_apply_env(cfg_cli);
+        assert(g_set_env.find("ACV_WORLD_SERVER") == g_set_env.end());
+        assert(g_set_env.find("ACV_WORLD_PUBKEY") == g_set_env.end());
+    }
+
+    /* Launcher-owned ACV_WORLD_SERVER inherited across re-exec is NOT treated as user override */
+    clear_net_env();
+    setenv("ACV_WORLD_SERVER", "v.overed.link:50017", 1);
+    setenv("ACV_WORLD_PUBKEY", "builtin:overed", 1);
+    setenv("ACV_LAUNCHER_WORLD", "1", 1);
+    {
+        acv::LauncherConfig cfg_reexec;
+        acv::config_init(cfg_reexec, save_dir.string().c_str());
+        assert(!cfg_reexec.user_world_override);
+        cfg_reexec.world_mode = false;
+        g_set_env.clear();
+        acv::config_apply_env(cfg_reexec);
+        assert(g_set_env["ACV_WORLD_SERVER"] == "");
+        assert(g_set_env["ACV_WORLD_PUBKEY"] == "");
+    }
+    clear_net_env();
+    std::printf("  [PASS] test_world_mode_config\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
@@ -863,6 +999,7 @@ int main()
     test_five_modes_and_rpcn_credentials(tmp);
     test_4k_filters_and_reticle_config(tmp);
     test_virtual_keyboard_setting(tmp);
+    test_world_mode_config(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

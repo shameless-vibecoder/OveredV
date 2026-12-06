@@ -16,6 +16,7 @@
 
 #ifndef _WIN32
 #  include <fcntl.h>
+#  include <sys/stat.h>
 #  include <unistd.h>
 #else
 #  ifndef NOMINMAX
@@ -48,6 +49,27 @@ constexpr size_t   kMaxPemBytes    = 4096u;
 constexpr size_t   kMaxHostLen     = 253u;
 constexpr size_t   kMaxSaveBytes   = 16u * 1024u * 1024u;
 
+/* Pinned PKCS#1 RSA-2048 public key for the official v.overed.link:50017 ACVSV Gate. */
+constexpr const char kOfficialOveredWorldPubKeyPem[] =
+    "-----BEGIN RSA PUBLIC KEY-----\n"
+    "MIIBCgKCAQEAuaUTozdRArcsQhcMlxqWP8xUgwLgSS3FI3KCxP+STsJe+xh1JYkz\n"
+    "i/2nO2ZK28vL0LDr0cOsxyKyrEmbOJnjfXp9Ik0CnnOEQJIPXPztsf803cgs6KUk\n"
+    "aRYYJ8VScvBiu/aQG1tkFOK+vfCJzuUEwqo9HEVgbgDLR8amxPOCgWP363xqn2ij\n"
+    "/9Lhz5ULFeuWJm23fV9qHF5jTs/5FLDjkpBtzBdGYntGR8CoAS9QdsDk/3GwBG+y\n"
+    "/M3DdVITzcednlKPI5ou4+gM9EtE/9KTKs7oAg7JXv+3b/wkQwQm4XtmStpo129O\n"
+    "rgvrK7WxeB98d82MJlOfh0/zC07T2PfviQIDAQAB\n"
+    "-----END RSA PUBLIC KEY-----\n";
+
+bool is_official_overed_world_host(const std::string& host)
+{
+    std::string h = host;
+    for (char& c : h) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    while (!h.empty() && h.back() == '.') h.pop_back();
+    return h == "v.overed.link" || h == "overed.link";
+}
+
 bool env_is_one(const char* name)
 {
     const char* v = std::getenv(name);
@@ -62,11 +84,88 @@ bool is_valid_host_char(unsigned char c)
            c == '.' || c == '-';
 }
 
+#ifdef _WIN32
+std::wstring utf8_to_wide_world(const std::string& s)
+{
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::string wide_to_utf8_world(const std::wstring& w)
+{
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+#endif
+
+std::filesystem::path u8_to_path_world(const std::string& s)
+{
+#ifdef _WIN32
+    return std::filesystem::path(utf8_to_wide_world(s));
+#else
+    return std::filesystem::path(s);
+#endif
+}
+
+std::string path_to_u8_world(const std::filesystem::path& p)
+{
+#ifdef _WIN32
+    return wide_to_utf8_world(p.native());
+#else
+    return p.native();
+#endif
+}
+
 bool read_file_bounded(const char* path, size_t max_bytes, std::string& out)
 {
     out.clear();
     if (!path || !path[0]) return false;
-    std::ifstream f(path, std::ios::in | std::ios::binary);
+#ifndef _WIN32
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    char buf[512];
+    size_t total = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            out.clear();
+            return false;
+        }
+        if (n == 0) break;
+        total += static_cast<size_t>(n);
+        if (total > max_bytes) {
+            close(fd);
+            out.clear();
+            return false;
+        }
+        out.append(buf, static_cast<size_t>(n));
+    }
+    close(fd);
+    return !out.empty();
+#else
+    const auto fpath = u8_to_path_world(path);
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(fpath, ec);
+    if (ec || !std::filesystem::exists(st) || std::filesystem::is_symlink(st) ||
+        !std::filesystem::is_regular_file(st)) {
+        return false;
+    }
+    std::ifstream f(fpath, std::ios::in | std::ios::binary);
     if (!f) return false;
     std::ostringstream ss;
     char buf[512];
@@ -82,6 +181,7 @@ bool read_file_bounded(const char* path, size_t max_bytes, std::string& out)
     }
     out = ss.str();
     return !out.empty();
+#endif
 }
 
 } // namespace
@@ -105,7 +205,10 @@ bool parse_world_server_endpoint(const char* raw,
     const std::string host = s.substr(0, colon);
     const std::string port_str = s.substr(colon + 1);
     if (host.empty() || host.size() > kMaxHostLen) return false;
-    if (host.front() == '-' || host.back() == '-' || host.front() == '.') return false;
+    if (host.front() == '-' || host.back() == '-' || host.front() == '.' || host.back() == '.') {
+        return false;
+    }
+    if (host.find("..") != std::string::npos) return false;
     for (unsigned char c : host) {
         if (!is_valid_host_char(c)) return false;
     }
@@ -147,6 +250,11 @@ bool validate_world_pubkey_pem(const std::string& pem)
     return has_spki || has_rsa;
 }
 
+const char* official_overed_world_pubkey_pem()
+{
+    return kOfficialOveredWorldPubKeyPem;
+}
+
 WorldModeConfig load_world_config_from_env()
 {
     WorldModeConfig cfg;
@@ -172,8 +280,17 @@ WorldModeConfig load_world_config_from_env()
         return cfg;
     }
 
-    if (!read_file_bounded(raw_pubkey, kMaxPemBytes, cfg.pubkey_pem) ||
-        !validate_world_pubkey_pem(cfg.pubkey_pem)) {
+    if (std::strcmp(raw_pubkey, "builtin:overed") == 0) {
+        if (!is_official_overed_world_host(cfg.gate_host)) {
+            std::fprintf(stderr,
+                         "[acv-world] builtin:overed pubkey is only permitted for v.overed.link; World Mode stays OFF\n");
+            cfg.gate_host.clear();
+            cfg.gate_port = 0;
+            return cfg;
+        }
+        cfg.pubkey_pem = kOfficialOveredWorldPubKeyPem;
+    } else if (!read_file_bounded(raw_pubkey, kMaxPemBytes, cfg.pubkey_pem) ||
+               !validate_world_pubkey_pem(cfg.pubkey_pem)) {
         std::fprintf(stderr,
                      "[acv-world] failed to load valid RSA PEM public key from ACV_WORLD_PUBKEY; World Mode stays OFF\n");
         cfg.gate_host.clear();
@@ -213,46 +330,6 @@ const WorldModeConfig& world_config()
 }
 
 namespace {
-
-#ifdef _WIN32
-std::wstring utf8_to_wide_world(const std::string& s)
-{
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-std::string wide_to_utf8_world(const std::wstring& w)
-{
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
-#endif
-
-std::filesystem::path u8_to_path_world(const std::string& s)
-{
-#ifdef _WIN32
-    return std::filesystem::path(utf8_to_wide_world(s));
-#else
-    return std::filesystem::path(s);
-#endif
-}
-
-std::string path_to_u8_world(const std::filesystem::path& p)
-{
-#ifdef _WIN32
-    return wide_to_utf8_world(p.native());
-#else
-    return p.native();
-#endif
-}
 
 /* Strictly match GPROG_YYYYMMDD_HHMMSS_NNNN.DAT (exact length 30) so user-named
  * files in world_backups/ are never touched or pruned. */

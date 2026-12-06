@@ -402,7 +402,7 @@ void load_rpcn_account_file(LauncherConfig& cfg)
 
 bool save_rpcn_account_file(const LauncherConfig& cfg, std::string* err)
 {
-    if (cfg.rpcn_ini_path.empty()) return true;
+    if (cfg.rpcn_ini_path.empty() || cfg.rpcn_env_creds) return true;
     const bool has_any = !cfg.rpcn_username.empty() || !cfg.rpcn_password.empty() ||
                          !cfg.rpcn_email.empty() || !cfg.rpcn_token.empty();
     std::error_code ec;
@@ -516,10 +516,31 @@ bool validate_server_host(const std::string& host, std::string* err)
         if (err) *err = "Host must be 1-128 characters";
         return false;
     }
+    if (host.front() == '-' || host.back() == '-' || host.front() == '.' || host.back() == '.' ||
+        host.find("..") != std::string::npos) {
+        if (err) *err = "Invalid hostname syntax";
+        return false;
+    }
     for (char c : host) {
-        unsigned char uc = static_cast<unsigned char>(c);
-        if (uc <= 0x20 || uc >= 0x7F || c == '/' || c == '\\' || c == ';' || c == '"' || c == '\'') {
-            if (err) *err = "Invalid character in server host";
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '-';
+        if (!ok) {
+            if (err) *err = "Host must contain letters, digits, '.' or '-' only";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validate_world_pubkey_path(const std::string& path, std::string* err)
+{
+    if (path.size() > 512) {
+        if (err) *err = "Path must be at most 512 characters";
+        return false;
+    }
+    for (unsigned char c : path) {
+        if (c < 0x20 || c == 0x7F) {
+            if (err) *err = "Path contains invalid control characters";
             return false;
         }
     }
@@ -796,6 +817,12 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     if (pk != nullptr && !launcher_owned_pk) {
         cfg.user_pad_keys_override = true;
     }
+    const char* ws_env = std::getenv("ACV_WORLD_SERVER");
+    const char* ws_owned = std::getenv("ACV_LAUNCHER_WORLD");
+    const bool launcher_owned_ws = (ws_owned && std::strcmp(ws_owned, "1") == 0);
+    if (ws_env && ws_env[0] && !launcher_owned_ws) {
+        cfg.user_world_override = true;
+    }
 
     init_default_servers(cfg);
     config_load(cfg);
@@ -832,14 +859,24 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
         }
     }
     // Preserve explicit RPCN_* / PSNR_SERVER / PS3_NET_ONLINE env overrides.
+    bool got_env_rpcn_creds = false;
     if (const char* e = std::getenv("RPCN_USERNAME"); e && *e) {
-        if (validate_online_id(e)) cfg.rpcn_username = e;
+        if (validate_online_id(e)) {
+            cfg.rpcn_username = e;
+            got_env_rpcn_creds = true;
+        }
     }
     if (const char* e = std::getenv("RPCN_PASSWORD"); e && *e) {
-        if (validate_rpcn_password(e)) cfg.rpcn_password = e;
+        if (validate_rpcn_password(e)) {
+            cfg.rpcn_password = e;
+            got_env_rpcn_creds = true;
+        }
     }
     if (const char* e = std::getenv("RPCN_TOKEN"); e && *e) {
-        if (validate_rpcn_token(e)) cfg.rpcn_token = e;
+        if (validate_rpcn_token(e)) {
+            cfg.rpcn_token = e;
+            got_env_rpcn_creds = true;
+        }
     }
     const char* env_online = std::getenv("PS3_NET_ONLINE");
     const bool explicit_offline = (env_online && std::strcmp(env_online, "0") == 0);
@@ -869,6 +906,10 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
                 }
                 cfg.active_server_idx = static_cast<int>(NetMode::Custom);
             }
+            if (got_env_rpcn_creds) {
+                cfg.rpcn_cred_host = host;
+                cfg.rpcn_env_creds = true;
+            }
         }
     } else if (const char* psnr = std::getenv("PSNR_SERVER"); psnr && *psnr) {
         std::string spec(psnr);
@@ -897,6 +938,9 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     }
 
     sync_custom_server_preset(cfg);
+    if (got_env_rpcn_creds) {
+        cfg.rpcn_env_creds = true;
+    }
     profiles_refresh(cfg);
 }
 
@@ -1181,6 +1225,15 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "p2p_port") {
             int p = 0;
             if (parse_port_strict(val, 1024, 65535, p)) cfg.p2p_port = p;
+        } else if (key == "world_mode") {
+            cfg.world_mode = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "world_server_host") {
+            if (validate_server_host(val)) cfg.world_server_host = val;
+        } else if (key == "world_server_port") {
+            int p = 0;
+            if (parse_port_strict(val, 1, 65535, p)) cfg.world_server_port = p;
+        } else if (key == "world_pubkey_path") {
+            if (validate_world_pubkey_path(val)) cfg.world_pubkey_path = val;
         } else if (key == "online_id") {
             if (validate_online_id(val)) cfg.online_id = val;
         } else if (key == "rsx_scale") {
@@ -1311,6 +1364,12 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "custom_server_proto=" << (cfg.custom_server_proto == ServerProtocol::Rpcn ? "rpcn" : "psnr") << "\n";
     oss << "custom_insecure_tls=" << (cfg.custom_insecure_tls ? 1 : 0) << "\n";
     oss << "p2p_port=" << cfg.p2p_port << "\n";
+    oss << "world_mode=" << (cfg.world_mode ? 1 : 0) << "\n";
+    oss << "world_server_host=" << cfg.world_server_host << "\n";
+    oss << "world_server_port=" << cfg.world_server_port << "\n";
+    if (!cfg.world_pubkey_path.empty()) {
+        oss << "world_pubkey_path=" << cfg.world_pubkey_path << "\n";
+    }
     oss << "online_id=" << cfg.online_id << "\n";
     oss << "rsx_scale=" << cfg.rsx_scale << "\n";
     oss << "rsx_aa=" << cfg.rsx_aa << "\n";
@@ -1476,6 +1535,39 @@ void config_apply_env(const LauncherConfig& cfg)
     // Only apply default when unset so an explicit SPURS_ROUND_NOTIFY_SKIP="" override is respected.
     if (std::getenv("SPURS_ROUND_NOTIFY_SKIP") == nullptr) {
         ps3_setenv("SPURS_ROUND_NOTIFY_SKIP", "40459180,01D7A980,01D7AA00");
+    }
+
+    if (!cfg.user_world_override) {
+        if (cfg.world_mode && ep.mode == NetMode::Overed) {
+            ps3_setenv("ACV_WORLD_SERVER", "v.overed.link:50017");
+            ps3_setenv("ACV_WORLD_PUBKEY", "builtin:overed");
+            ps3_setenv("ACV_LAUNCHER_WORLD", "1");
+        } else if (cfg.world_mode && ep.mode == NetMode::Custom) {
+            const std::string whost = validate_server_host(cfg.world_server_host)
+                                          ? cfg.world_server_host
+                                          : ep.host;
+            const int wport = (cfg.world_server_port >= 1 && cfg.world_server_port <= 65535)
+                                  ? cfg.world_server_port
+                                  : 50017;
+            if (validate_server_host(whost) && !cfg.world_pubkey_path.empty() &&
+                validate_world_pubkey_path(cfg.world_pubkey_path)) {
+                char wpbuf[16];
+                std::snprintf(wpbuf, sizeof(wpbuf), "%d", wport);
+                const std::string wend = whost + ":" + std::string(wpbuf);
+                ps3_setenv("ACV_WORLD_SERVER", wend.c_str());
+                ps3_setenv("ACV_WORLD_PUBKEY", cfg.world_pubkey_path.c_str());
+                ps3_setenv("ACV_LAUNCHER_WORLD", "1");
+            } else {
+                ps3_setenv("ACV_WORLD_SERVER", "");
+                ps3_setenv("ACV_WORLD_PUBKEY", "");
+                ps3_setenv("ACV_LAUNCHER_WORLD", "1");
+            }
+        } else {
+            /* Never arm World Mode in Offline, Independent, or when opt-in is OFF. */
+            ps3_setenv("ACV_WORLD_SERVER", "");
+            ps3_setenv("ACV_WORLD_PUBKEY", "");
+            ps3_setenv("ACV_LAUNCHER_WORLD", "1");
+        }
     }
 
     if (!cfg.user_pad_keys_override) {

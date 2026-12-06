@@ -146,8 +146,22 @@ static np_psnr_reply_fn s_reply_fn = NULL;
 static void* s_reply_user = NULL;
 
 static int s_mock_signed_in = 1;
+static int s_mock_rpcn_ticket_mode = 0; /* 0 = non-RPCN (local), 1 = signed RPCN ticket, -1 = RPCN fail */
+static uint8_t s_mock_rpcn_ticket[64];
+static uint32_t s_mock_rpcn_ticket_len = 0;
 int np_psnr_enabled(void) { return 1; }
-int np_psnr_is_rpcn(void) { return 0; }
+int np_psnr_is_rpcn(void) { return s_mock_rpcn_ticket_mode != 0; }
+int np_psnr_request_ticket(const char* service_id, const uint8_t* cookie, uint32_t cookie_len,
+                           uint8_t* out_buf, uint32_t out_cap, uint32_t* out_len)
+{
+    (void)service_id; (void)cookie; (void)cookie_len;
+    if (s_mock_rpcn_ticket_mode == 0) return 0;
+    if (s_mock_rpcn_ticket_mode < 0) return -1;
+    if (!out_buf || !out_len || s_mock_rpcn_ticket_len > out_cap) return -1;
+    memcpy(out_buf, s_mock_rpcn_ticket, s_mock_rpcn_ticket_len);
+    *out_len = s_mock_rpcn_ticket_len;
+    return 1;
+}
 int np_psnr_signed_in(void) { return s_mock_signed_in; }
 int np_psnr_connect(const char* comm_id) { (void)comm_id; return 0; }
 int np_psnr_connected(void) { return 1; }
@@ -624,6 +638,42 @@ static void test_np_online_ticket(void)
     /* Entitlements: 0 items in list, NOT_FOUND on single lookup */
     assert(sceNpManagerGetEntitlementIdList(NULL, 0) == 0);
     assert((u32)sceNpManagerGetEntitlementById(NULL, NULL) == SCE_NP_ERROR_ID_NOT_FOUND);
+
+    /* RPCN signed-ticket passthrough path */
+    s_mock_rpcn_ticket_mode = 1;
+    memset(s_mock_rpcn_ticket, 0x5Au, sizeof(s_mock_rpcn_ticket));
+    s_mock_rpcn_ticket[0] = 0x21u; s_mock_rpcn_ticket[1] = 0x01u;
+    s_mock_rpcn_ticket_len = 48u;
+    s_cb_opd = 0;
+    memset(s_cb_args, 0, sizeof(s_cb_args));
+    assert(sceNpManagerRequestTicket2(NULL, NULL, (const char*)(uintptr_t)svc_ea,
+                                      (const void*)(uintptr_t)cookie_ea, 33u, NULL, 0) == CELL_OK);
+    assert(s_cb_args[0] == (u64)SCE_NP_MANAGER_EVENT_GOT_TICKET && s_cb_args[1] == 48u);
+    vm_write32(size_ea, 1024u);
+    assert(sceNpManagerGetTicket((void*)(uintptr_t)buf_ea, (u32*)(uintptr_t)size_ea) == CELL_OK);
+    assert(vm_read32(size_ea) == 48u && memcmp(vm_base + buf_ea, s_mock_rpcn_ticket, 48u) == 0);
+
+    /* RPCN ticket failure fails closed with SCE_NP_ERROR_OFFLINE AND invalidates
+     * any previously cached ticket so GetTicket cannot return stale credentials. */
+    s_mock_rpcn_ticket_mode = -1;
+    s_cb_opd = 0;
+    assert((u32)sceNpManagerRequestTicket2(NULL, NULL, (const char*)(uintptr_t)svc_ea,
+                                           (const void*)(uintptr_t)cookie_ea, 33u, NULL, 0)
+           == SCE_NP_ERROR_OFFLINE);
+    assert(s_cb_opd == 0u);
+    vm_write32(size_ea, 1024u);
+    assert((u32)sceNpManagerGetTicket((void*)(uintptr_t)buf_ea, (u32*)(uintptr_t)size_ea)
+           == SCE_NP_ERROR_INVALID_STATE);
+    s_mock_rpcn_ticket_mode = 0;
+
+    /* Invalid control characters in serviceId are rejected */
+    {
+        u32 bad_svc_ea = 0x24100u;
+        memcpy(vm_base + bad_svc_ea, "BAD\nSVC", 8);
+        assert((u32)sceNpManagerRequestTicket2(NULL, NULL, (const char*)(uintptr_t)bad_svc_ea,
+                                               NULL, 0u, NULL, 0)
+               == SCE_NP_ERROR_INVALID_ARGUMENT);
+    }
 
     /* Unregister clears callback OPD so stale callback is not queued */
     assert(sceNpManagerUnregisterCallback() == CELL_OK);

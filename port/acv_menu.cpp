@@ -119,6 +119,9 @@ enum class ModalKind {
     EditServerHost,
     EditServerPort,
     EditP2PPort,
+    EditWorldHost,
+    EditWorldPort,
+    EditWorldPubkey,
     EditRpcnUser,
     EditRpcnPass,
     EditRpcnNewPass,
@@ -156,6 +159,10 @@ enum ActionId {
     ACT_RPCN_VIEW,
     ACT_TOGGLE_SERVER_PROTO,
     ACT_TOGGLE_INSECURE_TLS,
+    ACT_TOGGLE_WORLD_MODE,
+    ACT_EDIT_WORLD_HOST,
+    ACT_EDIT_WORLD_PORT,
+    ACT_EDIT_WORLD_PUBKEY,
     ACT_RPCN_CREATE_ACCOUNT,
     ACT_RPCN_TEST_LOGIN,
     ACT_RPCN_SEND_RESET,
@@ -239,6 +246,10 @@ struct MenuState {
     bool                cfg_ready = false;
     int                 boot_server_idx = 0;
     acv::ServerProtocol boot_server_proto = acv::ServerProtocol::Psnr;
+    bool                boot_world_mode = false;
+    std::string         boot_world_host;
+    int                 boot_world_port = 50017;
+    std::string         boot_world_pubkey;
 
     /* Async pre-boot RPCN Account Creation / Test Sign-In worker state */
     bool                rpcn_auth_busy = false;
@@ -354,7 +365,13 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
             const size_t eq = kv.find('=');
             const std::string k = (eq == std::string::npos) ? kv : kv.substr(0, eq);
             if (k == "ACV_SKIP_MENU" || k == "PAD_FILE" || k == "ACV_AUTOPAD" ||
-                k == "RPCN_PASSWORD" || k == "RPCN_TOKEN") return true;
+                k == "RPCN_PASSWORD" || k == "RPCN_TOKEN" ||
+                k == "RPCN_SERVER" || k == "RPCN_USERNAME" || k == "RPCN_INSECURE_TLS" ||
+                k == "PSNR_SERVER" || k == "PS3_NET_ONLINE" || k == "PS3_NP_ONLINE_ID" ||
+                k == "ACV_NET_MODE" || k == "ACV_SERVER_PROTO" ||
+                k == "ACV_SERVER_HOST" || k == "ACV_SERVER_PORT" ||
+                k == "RSX_SCALE" || k == "RSX_AA" || k == "RSX_OUTFILTER" || k == "RSX_ANISO" ||
+                k == "ACV_60FPS" || k == "ACV_SP_60FPS") return true;
             if (!default_savedata_dir.empty() &&
                 (k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT")) return true;
             if (clear_launcher_pad_keys && (k == "PAD_KEYS" || k == "ACV_LAUNCHER_PAD_KEYS")) return true;
@@ -399,6 +416,24 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
     SetEnvironmentVariableW(L"ACV_SKIP_MENU", skip_menu ? L"1" : L"0");
     SetEnvironmentVariableW(L"PAD_FILE", NULL);
     SetEnvironmentVariableW(L"ACV_AUTOPAD", NULL);
+    SetEnvironmentVariableW(L"RPCN_PASSWORD", NULL);
+    SetEnvironmentVariableW(L"RPCN_TOKEN", NULL);
+    SetEnvironmentVariableW(L"RPCN_SERVER", NULL);
+    SetEnvironmentVariableW(L"RPCN_USERNAME", NULL);
+    SetEnvironmentVariableW(L"RPCN_INSECURE_TLS", NULL);
+    SetEnvironmentVariableW(L"PSNR_SERVER", NULL);
+    SetEnvironmentVariableW(L"PS3_NET_ONLINE", NULL);
+    SetEnvironmentVariableW(L"PS3_NP_ONLINE_ID", NULL);
+    SetEnvironmentVariableW(L"ACV_NET_MODE", NULL);
+    SetEnvironmentVariableW(L"ACV_SERVER_PROTO", NULL);
+    SetEnvironmentVariableW(L"ACV_SERVER_HOST", NULL);
+    SetEnvironmentVariableW(L"ACV_SERVER_PORT", NULL);
+    SetEnvironmentVariableW(L"RSX_SCALE", NULL);
+    SetEnvironmentVariableW(L"RSX_AA", NULL);
+    SetEnvironmentVariableW(L"RSX_OUTFILTER", NULL);
+    SetEnvironmentVariableW(L"RSX_ANISO", NULL);
+    SetEnvironmentVariableW(L"ACV_60FPS", NULL);
+    SetEnvironmentVariableW(L"ACV_SP_60FPS", NULL);
     if (clear_launcher_pad_keys) {
         SetEnvironmentVariableW(L"PAD_KEYS", NULL);
         SetEnvironmentVariableW(L"ACV_LAUNCHER_PAD_KEYS", NULL);
@@ -504,11 +539,14 @@ std::string format_server_summary(const acv::LauncherConfig& cfg)
 {
     const auto ep = acv::active_server_endpoint(cfg);
     switch (ep.mode) {
-    case acv::NetMode::Overed:      return "OVERED (RPCN)";
-    case acv::NetMode::Independent: return "INDEPENDENT (Relay)";
+    case acv::NetMode::Overed:
+        return cfg.world_mode ? "OVERED + WORLD" : "OVERED (RPCN)";
+    case acv::NetMode::Independent:
+        return "INDEPENDENT (Relay)";
     case acv::NetMode::Custom:
         return ep.host + ":" + std::to_string(ep.port) +
-               (ep.protocol == acv::ServerProtocol::Rpcn ? " [RPCN]" : " [PSNR]");
+               (ep.protocol == acv::ServerProtocol::Rpcn ? " [RPCN]" : " [PSNR]") +
+               (cfg.world_mode ? " +W" : "");
     case acv::NetMode::Offline:
     default:
         return "Offline";
@@ -683,9 +721,10 @@ void start_rpcn_auth_action_locked(RpcnAuthOp op)
 size_t modal_max_len_locked(ModalKind mk)
 {
     if (mk == ModalKind::EditOnlineId || mk == ModalKind::AddFriend || mk == ModalKind::EditRpcnUser) return 16;
-    if (mk == ModalKind::EditServerPort || mk == ModalKind::EditP2PPort) return 5;
+    if (mk == ModalKind::EditServerPort || mk == ModalKind::EditP2PPort || mk == ModalKind::EditWorldPort) return 5;
     if (mk == ModalKind::EditRpcnPass || mk == ModalKind::EditRpcnNewPass || mk == ModalKind::EditRpcnToken) return 64;
-    if (mk == ModalKind::EditServerHost || mk == ModalKind::EditRpcnEmail) return 128;
+    if (mk == ModalKind::EditServerHost || mk == ModalKind::EditWorldHost || mk == ModalKind::EditRpcnEmail) return 128;
+    if (mk == ModalKind::EditWorldPubkey) return 256;
     return 32;
 }
 
@@ -736,14 +775,16 @@ void open_text_modal_locked(ModalKind mk, const std::string& initial)
     g_menu.modal_untouched = !initial.empty();
     g_menu.modal_show_pass = false;
     g_menu.modal_vkb_open = initial_vkb_open_locked();
-    g_menu.vkb_layer = (mk == ModalKind::EditServerPort || mk == ModalKind::EditP2PPort) ? 2 : 0;
+    g_menu.vkb_layer = (mk == ModalKind::EditServerPort || mk == ModalKind::EditP2PPort ||
+                        mk == ModalKind::EditWorldPort) ? 2 : 0;
 }
 
 void push_modal_char_locked(unsigned ch)
 {
     if (g_menu.modal == ModalKind::None || g_menu.modal == ModalKind::DeleteConfirm) return;
     if (ch < 32 || ch >= 127) return;
-    const bool digits_only = (g_menu.modal == ModalKind::EditServerPort || g_menu.modal == ModalKind::EditP2PPort);
+    const bool digits_only = (g_menu.modal == ModalKind::EditServerPort || g_menu.modal == ModalKind::EditP2PPort ||
+                              g_menu.modal == ModalKind::EditWorldPort);
     if (digits_only && (ch < '0' || ch > '9')) return;
     if (g_menu.modal_untouched) {
         scrub_string(g_menu.modal_input);
@@ -799,7 +840,8 @@ void paste_clipboard_into_modal_locked()
         return;
     }
     const bool keep_spaces = (g_menu.modal == ModalKind::EditRpcnPass || g_menu.modal == ModalKind::EditRpcnNewPass);
-    const bool digits_only = (g_menu.modal == ModalKind::EditServerPort || g_menu.modal == ModalKind::EditP2PPort);
+    const bool digits_only = (g_menu.modal == ModalKind::EditServerPort || g_menu.modal == ModalKind::EditP2PPort ||
+                              g_menu.modal == ModalKind::EditWorldPort);
     const size_t max_len = modal_max_len_locked(g_menu.modal);
 
     /* Trim leading/trailing newlines and (for non-passwords) surrounding whitespace. */
@@ -961,11 +1003,49 @@ void commit_modal_locked()
         }
         break;
     }
+    case ModalKind::EditWorldHost:
+        if (acv::validate_server_host(g_menu.modal_input, &err)) {
+            g_menu.cfg.world_server_host = g_menu.modal_input;
+            save_config_locked();
+            set_status_locked("World Gate host set to '" + g_menu.cfg.world_server_host + "'");
+            g_menu.modal = ModalKind::None;
+            g_menu.modal_err.clear();
+        } else {
+            g_menu.modal_err = err;
+        }
+        break;
+    case ModalKind::EditWorldPort: {
+        int p = 0;
+        if (acv::parse_port_strict(g_menu.modal_input, 1, 65535, p)) {
+            g_menu.cfg.world_server_port = p;
+            save_config_locked();
+            set_status_locked("World Gate port set to " + std::to_string(p));
+            g_menu.modal = ModalKind::None;
+            g_menu.modal_err.clear();
+        } else {
+            g_menu.modal_err = "Port must be an integer 1..65535";
+        }
+        break;
+    }
+    case ModalKind::EditWorldPubkey:
+        if (acv::validate_world_pubkey_path(g_menu.modal_input, &err)) {
+            g_menu.cfg.world_pubkey_path = g_menu.modal_input;
+            save_config_locked();
+            set_status_locked(g_menu.cfg.world_pubkey_path.empty()
+                                  ? "World PublicKey.pem path cleared"
+                                  : ("World PublicKey.pem path saved"));
+            g_menu.modal = ModalKind::None;
+            g_menu.modal_err.clear();
+        } else {
+            g_menu.modal_err = err;
+        }
+        break;
     case ModalKind::EditRpcnUser:
         if (g_menu.modal_input.empty() || acv::validate_online_id(g_menu.modal_input, &err)) {
             g_menu.cfg.rpcn_username = g_menu.modal_input;
             const auto ep = acv::active_server_endpoint(g_menu.cfg);
             if (!ep.host.empty()) g_menu.cfg.rpcn_cred_host = ep.host;
+            g_menu.cfg.rpcn_env_creds = false;
             g_menu.cfg.rpcn_verified = false;
             if (!g_menu.cfg.rpcn_username.empty()) {
                 acv::social_set_self_online_id(g_menu.cfg.rpcn_username);
@@ -987,6 +1067,7 @@ void commit_modal_locked()
             g_menu.cfg.rpcn_password = g_menu.modal_input;
             const auto ep = acv::active_server_endpoint(g_menu.cfg);
             if (!ep.host.empty()) g_menu.cfg.rpcn_cred_host = ep.host;
+            g_menu.cfg.rpcn_env_creds = false;
             g_menu.cfg.rpcn_verified = false;
             g_menu.rpcn_auth_ok = false;
             g_menu.rpcn_auth_err = false;
@@ -1028,6 +1109,7 @@ void commit_modal_locked()
             g_menu.cfg.rpcn_token = g_menu.modal_input;
             const auto ep = acv::active_server_endpoint(g_menu.cfg);
             if (!ep.host.empty()) g_menu.cfg.rpcn_cred_host = ep.host;
+            g_menu.cfg.rpcn_env_creds = false;
             save_config_locked();
             set_status_locked(g_menu.cfg.rpcn_token.empty()
                                   ? "Cleared verification / reset code"
@@ -1422,6 +1504,22 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         set_status_locked(g_menu.cfg.custom_insecure_tls
                               ? "Custom RPCN TLS: Self-Signed Certs Allowed"
                               : "Custom RPCN TLS: Strict Certificate Verification");
+        break;
+    case ACT_TOGGLE_WORLD_MODE:
+        g_menu.cfg.world_mode = !g_menu.cfg.world_mode;
+        save_config_locked();
+        set_status_locked(g_menu.cfg.world_mode
+                              ? "Experimental World Mode ENABLED (GPROG.DAT auto-backs up before launch)"
+                              : "Experimental World Mode disabled (standard Free Battle / Solo)");
+        break;
+    case ACT_EDIT_WORLD_HOST:
+        open_text_modal_locked(ModalKind::EditWorldHost, g_menu.cfg.world_server_host);
+        break;
+    case ACT_EDIT_WORLD_PORT:
+        open_text_modal_locked(ModalKind::EditWorldPort, std::to_string(g_menu.cfg.world_server_port));
+        break;
+    case ACT_EDIT_WORLD_PUBKEY:
+        open_text_modal_locked(ModalKind::EditWorldPubkey, g_menu.cfg.world_pubkey_path);
         break;
     case ACT_RPCN_CREATE_ACCOUNT:
         start_rpcn_auth_action_locked(RpcnAuthOp::CreateAccount);
@@ -3401,10 +3499,21 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                        g_menu.rpcn_auth_err ? kColDangerHover : ((g_menu.rpcn_auth_ok || is_verified) ? 0x4CE88CFFu : kColTextDim),
                        st.c_str(), rw - 484);
 
-                d.text(rx + 18, 534, 0.86f, kColTextDim,
-                       "First-time sign-in requires the one-time code emailed from noreply@overed.link. Returning logins skip it.", rw - 36);
-                d.text(rx + 18, 560, 0.86f, kColCyanSoft,
-                       "RPCS3 crossplay enabled (v.overed.link:31313). Credentials stay private in gamedata/rpcn_account.ini.", rw - 36);
+                d.acv_button(rx + 14, 524, 304, 36,
+                             g_menu.cfg.world_mode ? "WORLD MODE (BETA): ON" : "WORLD MODE (BETA): OFF",
+                             ACT_TOGGLE_WORLD_MODE, 0, g_menu.cfg.world_mode ? 1 : 0, 0.86f, 10);
+                d.rect(rx + 326, 524, rw - 340, 36, 0x070B10DDu);
+                d.border(rx + 326, 524, rw - 340, 36, 1.0f,
+                         g_menu.cfg.world_mode ? kColAccent : 0x364452FFu);
+                d.text(rx + 338, 535, 0.82f,
+                       g_menu.cfg.world_mode ? kColAccent : kColTextDim,
+                       g_menu.cfg.world_mode
+                           ? "v.overed.link:50017 (pinned key) · Auto GPROG.DAT backup active"
+                           : "Opt-in ACVSV World Menu, Teams, Mercenaries & Seasons (auto-backs up saves)",
+                       rw - 364);
+
+                d.text(rx + 18, 570, 0.82f, kColCyanSoft,
+                       "First-time sign-in uses emailed code from noreply@overed.link · RPCS3 crossplay enabled.", rw - 36);
             } else if (g_menu.rpcn_panel == 1) {
                 /* CREATE ACCOUNT view */
                 draw_field_row(rx + 14,  384, 428, 36, "Callsign", udisp, ACT_EDIT_RPCN_USER, nullptr, 116.0f, 300.0f);
@@ -3538,21 +3647,41 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                        g_menu.rpcn_auth_err ? kColDangerHover : (g_menu.rpcn_auth_ok ? 0x4CE88CFFu : kColCyanSoft),
                        st, rw - 458);
 
-                d.text(rx + 18, 552, 0.80f, kColTextDim,
-                       "Self-hosted RPCN (OveredLink / RipleyTom/rpcn): default port 31313 TCP (TLS) + 3657 UDP signaling.", rw - 36);
+                d.acv_button(rx + 14, 548, 224, 34,
+                             g_menu.cfg.world_mode ? "WORLD MODE: ON" : "WORLD MODE: OFF",
+                             ACT_TOGGLE_WORLD_MODE, 0, g_menu.cfg.world_mode ? 1 : 0, 0.82f, 8);
+                if (g_menu.cfg.world_mode) {
+                    draw_field_row(rx + 244, 548, 232, 34, "Gate", g_menu.cfg.world_server_host, ACT_EDIT_WORLD_HOST, nullptr, 56.0f, 166.0f);
+                    draw_field_row(rx + 482, 548, 128, 34, "Port", std::to_string(g_menu.cfg.world_server_port), ACT_EDIT_WORLD_PORT, nullptr, 46.0f, 74.0f);
+                    const std::string pdisp = g_menu.cfg.world_pubkey_path.empty() ? "(PublicKey.pem)" : g_menu.cfg.world_pubkey_path;
+                    draw_field_row(rx + 616, 548, rw - 630, 34, "Key", pdisp, ACT_EDIT_WORLD_PUBKEY, nullptr, 44.0f, rw - 684);
+                } else {
+                    d.text(rx + 248, 558, 0.80f, kColTextDim,
+                           "Self-hosted RPCN: 31313 TCP (TLS) + 3657 UDP · Toggle WORLD MODE for custom Gate", rw - 266);
+                }
             } else {
                 /* PSNR mode for CUSTOM / LAN */
-                draw_field_row(rx + 14, 422, rw - 28, 40, "Online ID / Callsign", g_menu.cfg.online_id, ACT_EDIT_ONLINE_ID,
+                draw_field_row(rx + 14, 418, rw - 28, 38, "Online ID / Callsign", g_menu.cfg.online_id, ACT_EDIT_ONLINE_ID,
                                "3-16 chars [A-Za-z0-9_-]");
-                draw_field_row(rx + 14, 472, rw - 28, 40, "P2P UDP Port", std::to_string(g_menu.cfg.p2p_port), ACT_EDIT_P2P_PORT,
+                draw_field_row(rx + 14, 464, rw - 28, 38, "P2P UDP Port", std::to_string(g_menu.cfg.p2p_port), ACT_EDIT_P2P_PORT,
                                "Default 3658 (unique per LAN client)");
-                d.rect(rx + 14, 526, rw - 28, 78, 0x070B10CCu);
-                d.border(rx + 14, 526, rw - 28, 78, 1.0f, 0x364452FFu);
-                d.text(rx + 28, 540, 0.84f, kColText,
-                       "Connects to a self-hosted or LAN OveredLink server (default 127.0.0.1:36100). Click PROTO to switch to RPCN.",
-                       rw - 56);
-                d.text(rx + 28, 566, 0.82f, kColTextDim,
-                       "No account required in PSNR mode. Forced relay keeps client IPs private when server relay is enabled.", rw - 56);
+                d.acv_button(rx + 14, 512, 224, 34,
+                             g_menu.cfg.world_mode ? "WORLD MODE: ON" : "WORLD MODE: OFF",
+                             ACT_TOGGLE_WORLD_MODE, 0, g_menu.cfg.world_mode ? 1 : 0, 0.82f, 8);
+                if (g_menu.cfg.world_mode) {
+                    draw_field_row(rx + 244, 512, 232, 34, "Gate", g_menu.cfg.world_server_host, ACT_EDIT_WORLD_HOST, nullptr, 56.0f, 166.0f);
+                    draw_field_row(rx + 482, 512, 128, 34, "Port", std::to_string(g_menu.cfg.world_server_port), ACT_EDIT_WORLD_PORT, nullptr, 46.0f, 74.0f);
+                    const std::string pdisp = g_menu.cfg.world_pubkey_path.empty() ? "(PublicKey.pem)" : g_menu.cfg.world_pubkey_path;
+                    draw_field_row(rx + 616, 512, rw - 630, 34, "Key", pdisp, ACT_EDIT_WORLD_PUBKEY, nullptr, 44.0f, rw - 684);
+                    d.text(rx + 18, 558, 0.80f, kColAccent,
+                           "Custom World Mode auto-backs up GPROG.DAT before launch. Set Key to your OveredLink PublicKey.pem.", rw - 36);
+                } else {
+                    d.text(rx + 248, 522, 0.80f, kColTextDim,
+                           "Enable for LAN / self-hosted ACVSV World Mode (auto GPROG.DAT backup)", rw - 266);
+                    d.text(rx + 18, 558, 0.80f, kColTextDim,
+                           "Connects to a self-hosted or LAN OveredLink server (default 127.0.0.1:36100). Click PROTO to switch to RPCN.",
+                           rw - 36);
+                }
             }
         }
     } else if (g_menu.tab == Tab::Settings) {
@@ -3756,7 +3885,8 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 
     const bool is_del = (g_menu.modal == ModalKind::DeleteConfirm);
     const bool is_pw  = (g_menu.modal == ModalKind::EditRpcnPass || g_menu.modal == ModalKind::EditRpcnNewPass);
-    const bool digits_only = (g_menu.modal == ModalKind::EditServerPort || g_menu.modal == ModalKind::EditP2PPort);
+    const bool digits_only = (g_menu.modal == ModalKind::EditServerPort || g_menu.modal == ModalKind::EditP2PPort ||
+                              g_menu.modal == ModalKind::EditWorldPort);
     const bool show_vkb = (!is_del && g_menu.modal_vkb_open);
 
     const float mw = is_del ? 600.0f : 680.0f;
@@ -3774,6 +3904,9 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     else if (g_menu.modal == ModalKind::EditServerHost)  title = "EDIT SERVER HOSTNAME / IP";
     else if (g_menu.modal == ModalKind::EditServerPort)  title = "EDIT SERVER PORT";
     else if (g_menu.modal == ModalKind::EditP2PPort)     title = "EDIT P2P UDP PORT";
+    else if (g_menu.modal == ModalKind::EditWorldHost)   title = "EDIT WORLD GATE HOSTNAME / IP";
+    else if (g_menu.modal == ModalKind::EditWorldPort)   title = "EDIT WORLD GATE PORT";
+    else if (g_menu.modal == ModalKind::EditWorldPubkey) title = "EDIT WORLD PUBLICKEY.PEM PATH";
     else if (g_menu.modal == ModalKind::EditRpcnUser)    title = "EDIT OVERED CALLSIGN";
     else if (g_menu.modal == ModalKind::EditRpcnPass)    title = "EDIT OVERED PASSWORD";
     else if (g_menu.modal == ModalKind::EditRpcnNewPass) title = "SET NEW RECOVERY PASSWORD";
@@ -4733,6 +4866,10 @@ extern "C" void acv_launcher_options_init(void)
     acv::input_set_pad_release_guard_hook(poll_pad_release_guard_unlocked);
     g_menu.boot_server_idx = g_menu.cfg.active_server_idx;
     g_menu.boot_server_proto = acv::active_server_endpoint(g_menu.cfg).protocol;
+    g_menu.boot_world_mode = g_menu.cfg.world_mode;
+    g_menu.boot_world_host = g_menu.cfg.world_server_host;
+    g_menu.boot_world_port = g_menu.cfg.world_server_port;
+    g_menu.boot_world_pubkey = g_menu.cfg.world_pubkey_path;
     g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
     if (const char* itab = std::getenv("ACV_MENU_INITIAL_TAB"); itab && itab[0]) {
         g_menu.tab = static_cast<Tab>(std::clamp(std::atoi(itab), 0, 4));
@@ -4841,8 +4978,15 @@ extern "C" void acv_launcher_prework(void)
         quit = g_menu.quit_requested && !g_menu.launch_requested;
         if (!quit) {
             const auto ep_now = acv::active_server_endpoint(g_menu.cfg);
+            const bool world_changed = !g_menu.cfg.user_world_override &&
+                ((g_menu.cfg.world_mode != g_menu.boot_world_mode) ||
+                 (g_menu.cfg.world_mode && ep_now.mode == acv::NetMode::Custom &&
+                  (g_menu.cfg.world_server_host != g_menu.boot_world_host ||
+                   g_menu.cfg.world_server_port != g_menu.boot_world_port ||
+                   g_menu.cfg.world_pubkey_path != g_menu.boot_world_pubkey)));
             net_mode_changed = (g_menu.cfg.active_server_idx != g_menu.boot_server_idx) ||
-                               (ep_now.protocol != g_menu.boot_server_proto);
+                               (ep_now.protocol != g_menu.boot_server_proto) ||
+                               world_changed;
             restart_savedata_dir = g_menu.cfg.default_savedata_dir;
             restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
             apply_runtime_env_and_creds_locked(g_menu.cfg);

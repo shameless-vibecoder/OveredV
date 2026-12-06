@@ -26,11 +26,14 @@ bool validate_world_pubkey_pem(const std::string& pem);
 
 /* Load World Mode configuration from environment variables:
  *   ACV_WORLD_SERVER  = host:port  (required to enable)
- *   ACV_WORLD_PUBKEY  = /path/to/PublicKey.pem (required to enable)
+ *   ACV_WORLD_PUBKEY  = /path/to/PublicKey.pem OR "builtin:overed" (only valid for v.overed.link / overed.link)
  *   ACV_WORLD_TRACE   = 1 (optional verbose login state / config trace)
  * Returns a disabled config (default OFF) unless both ACV_WORLD_SERVER and
  * ACV_WORLD_PUBKEY are set and valid. */
 WorldModeConfig load_world_config_from_env();
+
+/* Pinned PKCS#1 RSA-2048 public key for the official v.overed.link:50017 World Gate. */
+const char* official_overed_world_pubkey_pem();
 
 bool world_is_enabled();
 const WorldModeConfig& world_config();

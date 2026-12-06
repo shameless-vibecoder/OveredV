@@ -97,6 +97,13 @@ struct LauncherConfig {
     int            p2p_port = 3658;
     std::string    online_id = "PS3Player";
 
+    // Opt-in Experimental ACVSV World Mode (default OFF; auto-backs up GPROG.DAT before connecting).
+    bool           world_mode = false;
+    std::string    world_server_host = "127.0.0.1";
+    int            world_server_port = 50017;
+    std::string    world_pubkey_path;
+    bool           user_world_override = false; // runtime-only: preserve explicit ACV_WORLD_SERVER env var
+
     // Private RPCN account credentials (persisted separately in chmod-0600 rpcn_account.ini,
     // NEVER written to acv_launcher.ini, logged, or exported via OS process environment).
     std::string    rpcn_username;
@@ -105,6 +112,7 @@ struct LauncherConfig {
     std::string    rpcn_token;
     std::string    rpcn_cred_host = "v.overed.link"; // server host these credentials belong to
     bool           rpcn_verified = false;            // true after sign-in succeeded on rpcn_cred_host
+    bool           rpcn_env_creds = false;           // runtime-only: credentials came from CLI env (never persist to disk)
 
     // Display & runtime settings
     int         rsx_scale = 100;         // 100 (720p), 150 (1080p), 200 (1440p), 300 (4K)
@@ -168,6 +176,9 @@ bool validate_email_basic(const std::string& email, std::string* err = nullptr);
 
 // Strict validation for hostname / IP: 1..128 chars, printable ASCII without whitespace/control chars.
 bool validate_server_host(const std::string& host, std::string* err = nullptr);
+
+// Basic path validation for custom World Mode PublicKey.pem (0..512 printable chars, no control chars).
+bool validate_world_pubkey_path(const std::string& path, std::string* err = nullptr);
 
 // Resolve the active server endpoint (mode, protocol, host, port, TLS verification) from cfg.
 ActiveServerEndpoint active_server_endpoint(const LauncherConfig& cfg);
