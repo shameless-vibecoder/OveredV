@@ -11,7 +11,7 @@ Armored Core V splits online play across **two completely separate network plane
 | Plane | Transport & APIs | What It Powers | OveredV Status (`v0.2.1-beta`) |
 |---|---|---|---|
 | **Plane A: PSN / RPCN** | `sceNp`, `sceNp2` (`sceNpMatching2`), `sceNpScore`, `sceNpBasic`, `cellVoice`, `sys_net` `SOCK_DGRAM_P2P` (vports `7003, 7013, 6001, 6003, 6004`) | Sign-in identity, Friends/Invites, Free Battle (Ranked & Player Match), Leaderboards (Board `1`), Voice queues, P2P match transport | **Live & verified** (including live OveredV ↔ RPCS3 `0.0.43` crossplay on `v.overed.link:31313` and unlocked 60 FPS online) |
-| **Plane B: `ACVSV` Game Server** | **TCP Gate** (`50017`, length-prefixed + OpenSSL 0.9.8o RSA-2048 **OAEP / X9.31**) → **UDP Game Server** (`SOCK_DGRAM` **FSDP** + **AES-128-CWC** + **zlib** + **Protobuf 2.3.0** `ACVRequestMessage` / `ACVStructMessage`) | World Mode, Teams (Squads), Team Level & Shared Bank/Shop/Emblems, Territory Ownership & Defense Customizations, Conquest / Invasion Matchmaking, Mercenaries, Co-op Rendezvous, Mock Battle, Extra / World Bosses, Dynamic Regulations | **Phase 1 live-verified** (`overedv-world` Go server + opt-in `ACV_WORLD_SERVER` / `ACV_WORLD_PUBKEY` client hooks boot cleanly into the online **World Menu** across 32 live RPCs with zero protobuf errors or panics) |
+| **Plane B: `ACVSV` Game Server** | **TCP Gate** (`50017`, length-prefixed + OpenSSL 0.9.8o RSA-2048 **OAEP / X9.31**) → **UDP Game Server** (`SOCK_DGRAM` **FSDP** + **AES-128-CWC** + **zlib** + **Protobuf 2.3.0** `ACVRequestMessage` / `ACVStructMessage`) | World Mode, Teams (Squads), Team Level & Shared Bank/Shop/Emblems, Territory Ownership & Defense Customizations, Conquest / Invasion Matchmaking, Mercenaries, Co-op Rendezvous, Mock Battle, Extra / World Bosses, Dynamic Regulations | **Phase 1 live-verified** ([OveredLink](https://github.com/shameless-vibecoder/OveredLink) `overedlink` Go server + opt-in `ACV_WORLD_SERVER` / `ACV_WORLD_PUBKEY` client hooks with automatic pre-session `GPROG.DAT` rolling backups boot cleanly into the online **World Menu** across 32 live RPCs with zero protobuf errors or panics) |
 
 **Three major technical discoveries from `BLUS30516` v01.03 (verified in Phase 0):**
 
@@ -165,22 +165,22 @@ Phase 0 static analysis proved there are **no compiled-in EoS stubs** on `Scr_Is
 
 ## 5. Phased Revival Roadmap
 
-Because **RPCS3 + OveredV crossplay** already works over `OVERED` RPCN (`v.overed.link:31313`) for `sceNp` tickets, `sceNpMatching2` P2P rooms, and `SOCK_DGRAM_P2P` gameplay, reviving World Mode does **not** require replacing RPCN. Instead, a dedicated **`overedv-world`** server (pure Go + SQLite, alongside `overedv-rpcn`) implements Plane B (`ACVSV`), while P2P battles continue flowing over RPCN.
+Because **RPCS3 + OveredV crossplay** already works over `OVERED` RPCN (`v.overed.link:31313`) for `sceNp` tickets, `sceNpMatching2` P2P rooms, and `SOCK_DGRAM_P2P` gameplay, reviving World Mode does **not** require replacing RPCN. Instead, the standalone **[OveredLink](https://github.com/shameless-vibecoder/OveredLink)** server (`overedlink`, pure Go stdlib with atomic persistent storage, automated Seasons, and World Boss rotation) implements Plane B (`ACVSV`) alongside the Independent relay and `overed.link` web portal, while P2P battles continue flowing over RPCN.
 
 ### Phase 0 — Wire Framing, Crypto Handshake & v01.03 Gate Audit (Complete)
 1. Verified exact TCP Gate record framing, RSA-2048 OAEP/X9.31 handshake, 48-byte UDP handoff, FSDP 12-bit packed header, AES-128-CWC (with word-internal byte reversal on 12-byte CWC-HASH blocks), zlib framing, and 16-byte response status prefix.
 2. Identified the exact v01.03 EoS flag (`S+0x98`) and confirmed `Scr_IsServerConnected` and `WorldMenuSceneContextImpl` are live.
 3. Extracted 265 `ACVRequestMessage` Protobuf schemas and 184 RPC command ID bindings (`902, 1001..1162`).
 
-### Phase 1 — MVP World Server (`server/cmd/overedv-world` + `port/acv_world.cpp`) — **Live Verified**
-Clean-room Go server (stdlib only) + opt-in OveredV runtime hooks:
-- TCP Gate (`cmd 2` `GetServiceStatus`, `cmd 1` RSA challenge/key exchange, `cmd 3` PSN ticket → 48-byte UDP handoff) and UDP Game Server (FSDP + AES-128-CWC + zlib + Protobuf RPC dispatcher).
+### Phase 1 — MVP World Server ([OveredLink](https://github.com/shameless-vibecoder/OveredLink) `internal/world` + `port/acv_world.cpp`) — **Live Verified**
+Clean-room Go server (stdlib only, now hosted in the standalone [OveredLink](https://github.com/shameless-vibecoder/OveredLink) repo) + opt-in OveredV runtime hooks:
+- TCP Gate (`cmd 2` `GetServiceStatus`, `cmd 1` RSA challenge/key exchange, `cmd 3` PSN ticket with pluggable `TicketVerifier` → 48-byte UDP handoff) and UDP Game Server (FSDP + constant-time AES-128-CWC + zlib + Protobuf RPC dispatcher + atomic persistent state + automated Season & World Boss schedules).
 - Core session & lobby boot RPCs (32 live RPC calls verified end-to-end with zero `libprotobuf` errors or panics):
   - Session & profile: `WaitForUserLogin` (`902`), `GetServerDateTime` (`1095`), `ServerPing` (`1103`), `RequestCheckValidPlayer` (`1136`), `GetUserInfo` (`1001`), `GetUserInfoByPlayerID` (`1002`), `CreateUserInfo` (`1003`), `ModifyUserInfo` (`1004`), `RequestRegisterPlayer` (`1073`), `RequestCheckRegulationData` (`1067`), `RequestSyncOfflineData` (`1144`), `RequestSyncMoney` (`1145`), `RequestReportDisconnected` (`1162`).
   - AC / Garage / Emblem / DLC / Lists: `RequestGetPlayerEmblem` (`1054`), `RequestGetACData` (`1074`), `RequestRegisterACData` (`1075`, 26 KB sync-flushed zlib), `RequestGetGarageCustomInfo` (`1110`), `RequestGetPartsInventorySize` (`1111`), `RequestGetDLCStatus` (`1146`), `RequestGetDLCAdditionalInfo` (`1153`), empty-valid list/ack RPCs (`1033`, `1061`, `1064`, `1093`, `1097`, `1109`, `1147`).
   - World & Teams: `CreateTeam` (`1006`), `GetTeamInfo` (`1005`), `RequestSearchTeamIDList` (`1019`), `RequestGetWorldIDList` (`1043`), `RequestGetWorldInfo` (`1044`), `RequestGetWorldDataForAreaMenu` (`1088`), `RequestGetAreaIDList` (`1010`), `RequestGetAvailableBossMissionList` (`1131`).
 - Transparent in-memory OveredV override (`ACV_WORLD_SERVER=host:port` + `ACV_WORLD_PUBKEY=/path/to/PublicKey.pem`, default OFF) + online PSN v3.0 ticket support (`patches/0059-scenp-online-ticket.patch`).
-- **Save-data note:** When connecting an offline save (player ID `0`) to a server that returns a non-zero player ID on `1001 GetUserInfo`, ACV displays its stock *"Found save data on server. Using this data as a template..."* prompt before syncing AC data (`1075`). Players testing experimental World Mode should back up `gamedata/savedata/` (or use an isolated `PS3_SAVEDATA_ROOT`) until Phase 2 adds persistent SQLite storage and first-time registration flow.
+- **Save-data protection:** Before World Mode arms, `port/acv_world.cpp` automatically writes an atomic, deduplicated rolling pre-session backup of `GPROG.DAT` into `<PS3_SAVEDATA_ROOT>/world_backups/` (retaining the latest 10 versions), and `OveredLink` atomically persists player IDs, teams, and ACData across restarts (`state.json` + fail-closed corrupt-state check).
 
 ### Phase 2 — Mercenaries, Co-op Rendezvous & Mock Battle
 Implement ~20 additional RPCs:
@@ -199,4 +199,4 @@ Implement the remaining ~30 territory/warfare RPCs:
 
 Because `ACVSV` runs over standard `sys_net` TCP using `sys_ps3_network.properties` + `PublicKey.pem`:
 - **OveredV** players need zero manual file edits — OveredV intercepts both files in VFS memory and patches the v01.03 gate automatically at runtime.
-- **RPCS3** players can join the **exact same** `overedv-world` server using a tiny RPCS3 `patch.yml` (to re-enable the v01.03 gate) plus an override `sys_ps3_network.properties` & community `PublicKey.pem` — preserving full OveredV ↔ RPCS3 crossplay across Free Battles, Teams, Mercenaries, World Bosses, and Territory War.
+- **RPCS3** players can join the **exact same** [OveredLink](https://github.com/shameless-vibecoder/OveredLink) World server using a tiny RPCS3 `patch.yml` (to re-enable the v01.03 gate) plus an override `sys_ps3_network.properties` & community `PublicKey.pem` — preserving full OveredV ↔ RPCS3 crossplay across Free Battles, Teams, Mercenaries, World Bosses, and Territory War.

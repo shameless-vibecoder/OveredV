@@ -3,8 +3,10 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #  include <process.h>
@@ -143,11 +145,65 @@ static void test_env_loading()
     set_env_var("ACV_WORLD_TRACE", nullptr);
 }
 
+static void test_save_backup()
+{
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() /
+                          ("test_acv_world_bak_" + std::to_string(current_pid()));
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    const fs::path save_dir = base / "BLUS30516GAMEDAT0C8";
+    fs::create_directories(save_dir);
+
+    /* Missing GPROG.DAT returns false cleanly */
+    std::string out_path;
+    assert(!acv::backup_world_savedata(base.string(), &out_path));
+    assert(out_path.empty());
+
+    /* Create GPROG.DAT -> first backup succeeds */
+    const fs::path gprog = save_dir / "GPROG.DAT";
+    { std::ofstream f(gprog, std::ios::binary); f << "SAVE_VERSION_1"; }
+    std::string bak1;
+    assert(acv::backup_world_savedata(base.string(), &bak1, 3));
+    assert(!bak1.empty() && fs::is_regular_file(bak1));
+
+    /* Identical save -> deduplicates (returns same backup path without creating a second file) */
+    std::string bak_dup;
+    assert(acv::backup_world_savedata(base.string(), &bak_dup, 3));
+    assert(bak_dup == bak1);
+
+    /* Changing GPROG.DAT 4 times with max_keep=3 rolls oldest backups out and keeps newest content */
+    std::string last_bak;
+    for (int i = 2; i <= 5; ++i) {
+        std::ofstream f(gprog, std::ios::binary | std::ios::trunc);
+        f << "SAVE_VERSION_" << i;
+        f.close();
+        std::string bpath;
+        assert(acv::backup_world_savedata(base.string(), &bpath, 3));
+        assert(!bpath.empty() && fs::is_regular_file(bpath));
+        last_bak = bpath;
+    }
+
+    size_t count = 0;
+    for (const auto& entry : fs::directory_iterator(base / "world_backups")) {
+        if (entry.is_regular_file()) count++;
+    }
+    assert(count == 3);
+    {
+        std::ifstream latest_f(last_bak, std::ios::binary);
+        std::string latest_txt((std::istreambuf_iterator<char>(latest_f)), std::istreambuf_iterator<char>());
+        assert(latest_txt == "SAVE_VERSION_5");
+    }
+
+    fs::remove_all(base, ec);
+}
+
 int main()
 {
     test_parse_endpoint();
     test_validate_pem();
     test_env_loading();
+    test_save_backup();
     std::printf("[test_acv_world] all tests passed\n");
     return 0;
 }

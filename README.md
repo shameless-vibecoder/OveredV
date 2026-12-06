@@ -47,11 +47,12 @@ Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) 
 - **Launcher, Overlay & Saves**
   - Isolated **Save Profiles** (create/clone/delete slots without touching your main save), 3-page `ESC` / `L3+R3` in-game overlay (**Display & Controls**, **Aim & Reticle**, **Online & Friends**), and native in-window `cellOskDialog` text input.
 - **Online Multiplayer & RPCS3 Crossplay ([`overed.link`](https://overed.link/))**
-  - **5 Online Modes:**
-    - **`OVERED` (`v.overed.link:31313`):** Community RPCN v34 server with **live OveredV ↔ RPCS3 crossplay**, Ranked & Player Match Free Battles, Friends, Leaderboards, and email-verified account recovery via **[`https://overed.link/`](https://overed.link/)** (also supports adding, accepting, and removing friends from the web portal).
-    - **`UNRANKED` (`v.overed.link:36100`):** Zero-account forced-relay IP-private PvP server (no port forwarding, no account required).
-    - **`OFFLINE`**, **`LOCAL`** (LAN/localhost), and **`CUSTOM`** (self-hosted RPCN or PSNR).
-  - Live unified **OVERED + UNRANKED Global Pilot Map** in both the launcher and **[`https://overed.link/`](https://overed.link/)** (coarse ~220 km region telemetry, RAM-only, zero IP logs).
+  - **4 Online Modes:**
+    - **`OVERED` (`v.overed.link:31313`):** Community RPCN v34 server with **live OveredV ↔ RPCS3 crossplay**, Ranked & Player Match Free Battles, Friends, Leaderboards, and Pilot Card / shareable friend links via **[`https://overed.link/`](https://overed.link/)**.
+    - **`INDEPENDENT` (`v.overed.link:36100`):** Zero-account forced-relay IP-private PvP server (no port forwarding, no account required).
+    - **`OFFLINE`** (zero network traffic) and **`CUSTOM / LAN`** (self-hosted [OveredLink](https://github.com/shameless-vibecoder/OveredLink) or RPCN server).
+  - Live unified **OVERED + INDEPENDENT Global Pilot Map** in both the launcher and **[`https://overed.link/`](https://overed.link/)** (coarse ~220 km region telemetry, RAM-only, zero IP logs).
+  - Self-hostable server stack (Relay, Web Portal, World Mode, Mail Bridge): **[`OveredLink`](https://github.com/shameless-vibecoder/OveredLink)**.
 
 ## What You Need
 

@@ -102,6 +102,7 @@ class Json {
                         if (!hex4(low) || low < 0xdc00 || low > 0xdfff) return false;
                         cp = 0x10000U + ((cp - 0xd800U) << 10U) + low - 0xdc00U;
                     } else if (cp >= 0xdc00 && cp <= 0xdfff) return false;
+                    if (cp == 0) return false;
                     utf8(out, cp);
                     break;
                 }
@@ -173,7 +174,8 @@ class Json {
             if (!string(key) || !take(':')) return false;
             unsigned bit = key == "region" ? 1 : key == "lat" ? 2 : key == "lon" ? 4 :
                 key == "pilots" ? 8 : key == "open_rooms" ? 16 : key == "in_match" ? 32 :
-                key == "overed_pilots" ? 64 : key == "unranked_pilots" ? 128 : 0;
+                key == "overed_pilots" ? 64 : key == "unranked_pilots" ? 128 :
+                key == "independent_pilots" ? 256 : 0;
             if (!bit || (seen & bit)) return false;
             seen |= bit;
             bool ok = false;
@@ -185,7 +187,17 @@ class Json {
             case 16: ok = count(dot.open_rooms); break;
             case 32: ok = count(dot.in_match); break;
             case 64: ok = count(dot.overed_pilots); break;
-            case 128: ok = count(dot.unranked_pilots); break;
+            case 128:
+            case 256: {
+                int v = 0;
+                ok = count(v);
+                if (ok) {
+                    const unsigned other = (bit == 128) ? 256u : 128u;
+                    if ((seen & other) && v != dot.independent_pilots) ok = false;
+                    dot.independent_pilots = v;
+                }
+                break;
+            }
             }
             if (!ok) return false;
             if (take('}')) return (seen & 63u) == 63u;
@@ -214,7 +226,8 @@ public:
             if (!string(key) || !take(':')) return false;
             unsigned bit = key == "updated_unix" ? 1 : key == "total_pilots" ? 2 :
                 key == "open_rooms" ? 4 : key == "in_match" ? 8 : key == "regions" ? 16 :
-                key == "overed_pilots" ? 32 : key == "unranked_pilots" ? 64 : 0;
+                key == "overed_pilots" ? 32 : key == "unranked_pilots" ? 64 :
+                key == "independent_pilots" ? 128 : 0;
             if (!bit || (seen & bit)) return false;
             seen |= bit;
             bool ok = false;
@@ -225,7 +238,17 @@ public:
             case 8: ok = count(out.in_match); break;
             case 16: ok = regions(out.regions); break;
             case 32: ok = count(out.overed_pilots); break;
-            case 64: ok = count(out.unranked_pilots); break;
+            case 64:
+            case 128: {
+                int v = 0;
+                ok = count(v);
+                if (ok) {
+                    const unsigned other = (bit == 64) ? 128u : 64u;
+                    if ((seen & other) && v != out.independent_pilots) ok = false;
+                    out.independent_pilots = v;
+                }
+                break;
+            }
             }
             if (!ok) return false;
             if (take('}')) { whitespace(); return (seen & 31u) == 31u && pos_ == text_.size(); }
@@ -481,7 +504,11 @@ struct Client {
         }
     }
     ~Client() {
-        stop.store(true); cv.notify_one();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop.store(true);
+        }
+        cv.notify_all();
         if (worker.joinable()) worker.join();
     }
 };

@@ -301,8 +301,8 @@ static void test_network_env_preservation(const fs::path& tmp)
         acv::config_apply_env(cfg);
         assert(g_set_env["PS3_NET_ONLINE"] == "1");
         assert(g_set_env.find("PSNR_SERVER") == g_set_env.end());
-        /* Simulate explicit menu switch UNRANKED -> Offline */
-        cfg.active_server_idx = static_cast<int>(acv::NetMode::Unranked);
+        /* Simulate explicit menu switch INDEPENDENT -> Offline */
+        cfg.active_server_idx = static_cast<int>(acv::NetMode::Independent);
         cfg.online_without_psnr = false;
         acv::config_apply_env(cfg);
         assert(g_set_env["PS3_NET_ONLINE"] == "1");
@@ -409,8 +409,7 @@ static void test_network_env_preservation(const fs::path& tmp)
     }
     clear_net_env();
 
-    /* Case 9: Pre-v0.1.9 INI with untouched 127.0.0.1 default migrates to v.overed.link,
-     * while explicit v0.1.9+ 127.0.0.1 self-host config is preserved. */
+    /* Case 9: CUSTOM / LAN preset defaults to 127.0.0.1 and preserves explicit self-host config. */
     {
         fs::path ini = tmp / "nettest" / "acv_launcher.ini";
         std::ofstream f(ini);
@@ -419,19 +418,19 @@ static void test_network_env_preservation(const fs::path& tmp)
     {
         acv::LauncherConfig cfg;
         acv::config_init(cfg, save_dir.string().c_str());
-        assert(cfg.custom_server_host == "v.overed.link");
-        assert(cfg.servers[4].host == "v.overed.link");
+        assert(cfg.custom_server_host == "127.0.0.1");
+        assert(cfg.servers[3].host == "127.0.0.1");
     }
     {
         fs::path ini = tmp / "nettest" / "acv_launcher.ini";
         std::ofstream f(ini);
-        f << "[launcher]\nactive_server_idx=0\ncustom_server_host=127.0.0.1\ncheck_updates=1\n";
+        f << "[launcher]\nactive_server_idx=0\ncustom_server_host=my.lan.box\ncheck_updates=1\n";
     }
     {
         acv::LauncherConfig cfg;
         acv::config_init(cfg, save_dir.string().c_str());
-        assert(cfg.custom_server_host == "127.0.0.1");
-        assert(cfg.servers[4].host == "127.0.0.1");
+        assert(cfg.custom_server_host == "my.lan.box");
+        assert(cfg.servers[3].host == "my.lan.box");
     }
     clear_net_env();
 
@@ -642,16 +641,15 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
     fs::path save_dir = base / "rpcntest" / "savedata";
     fs::create_directories(save_dir);
 
-    /* 1. Five built-in presets + OVERED strict TLS + private rpcn_account.ini separation */
+    /* 1. Four built-in presets + OVERED strict TLS + private rpcn_account.ini separation */
     {
         acv::LauncherConfig cfg;
         acv::config_init(cfg, save_dir.string().c_str());
-        assert(cfg.servers.size() == 5);
+        assert(cfg.servers.size() == 4);
         assert(cfg.servers[0].mode == acv::NetMode::Offline);
         assert(cfg.servers[1].mode == acv::NetMode::Overed);
-        assert(cfg.servers[2].mode == acv::NetMode::Unranked);
-        assert(cfg.servers[3].mode == acv::NetMode::Local);
-        assert(cfg.servers[4].mode == acv::NetMode::Custom);
+        assert(cfg.servers[2].mode == acv::NetMode::Independent);
+        assert(cfg.servers[3].mode == acv::NetMode::Custom);
 
         cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
         cfg.rpcn_username = "EnkiduV";
@@ -708,57 +706,72 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         assert(g_set_env["ACV_60FPS"] == "1");
         assert(g_set_env["ACV_SP_60FPS"] == "1");
 
-        /* Switching to UNRANKED clears all RPCN_* secrets and sets PSNR_SERVER */
-        cfg.active_server_idx = static_cast<int>(acv::NetMode::Unranked);
+        /* Switching to INDEPENDENT clears all RPCN_* secrets and sets PSNR_SERVER */
+        cfg.active_server_idx = static_cast<int>(acv::NetMode::Independent);
         acv::config_apply_env(cfg);
         assert(g_set_env["PS3_NET_ONLINE"] == "1");
         assert(g_set_env["PSNR_SERVER"] == "v.overed.link:36100");
+        assert(g_set_env["ACV_NET_MODE"] == "independent");
         assert(g_set_env["RPCN_SERVER"] == "");
         assert(g_set_env["RPCN_PASSWORD"] == "");
         assert(g_set_env["ACV_60FPS"] == "1");
         assert(g_set_env["ACV_SP_60FPS"] == "1");
 
-        /* LOCAL with RPCN enables insecure_tls=1 ONLY for loopback/RFC1918 hosts */
-        cfg.active_server_idx = static_cast<int>(acv::NetMode::Local);
-        cfg.local_server_proto = acv::ServerProtocol::Rpcn;
-        cfg.local_server_host = "127.0.0.1";
-        cfg.local_server_port = 31313;
+        /* CUSTOM / LAN with RPCN auto-enables insecure_tls=1 for loopback/RFC1918 hosts */
+        cfg.active_server_idx = static_cast<int>(acv::NetMode::Custom);
+        cfg.custom_server_proto = acv::ServerProtocol::Rpcn;
+        cfg.custom_server_host = "127.0.0.1";
+        cfg.custom_server_port = 31313;
+        cfg.custom_insecure_tls = false;
         acv::config_apply_env(cfg);
         assert(g_set_env["RPCN_SERVER"] == "127.0.0.1:31313");
         assert(g_set_env["RPCN_INSECURE_TLS"] == "1");
 
-        /* Editing LOCAL host to a public domain must NOT disable TLS verification */
-        cfg.local_server_host = "v.overed.link";
+        /* Pointing CUSTOM / LAN at official v.overed.link must NEVER disable TLS verification */
+        cfg.custom_server_host = "v.overed.link";
+        cfg.custom_insecure_tls = true;
         assert(!acv::active_server_endpoint(cfg).insecure_tls);
+        cfg.custom_insecure_tls = false;
         assert(!acv::validate_rpcn_token("bad\ntoken"));
         assert(acv::validate_rpcn_token("valid_tok-123"));
     }
 
-    /* 3. Pre-v0.2 INI migration (active_server_idx=1 without net_mode) */
+    /* 3. Legacy v0.1 & v0.2 INI migration (unranked -> Independent, local -> Custom) */
     clear_net_env();
     {
         fs::path mig_dir = base / "mig_v01" / "savedata";
         fs::create_directories(mig_dir);
         fs::path ini = base / "mig_v01" / "acv_launcher.ini";
 
-        /* v0.1.11 default v.overed.link:36100 -> UNRANKED (2) */
+        /* v0.1.11 default v.overed.link:36100 -> INDEPENDENT (2) */
         { std::ofstream f(ini); f << "[launcher]\nactive_server_idx=1\ncustom_server_host=v.overed.link\ncustom_server_port=36100\ncheck_updates=1\n"; }
         {
             acv::LauncherConfig cfg;
             acv::config_init(cfg, mig_dir.string().c_str());
-            assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Unranked));
+            assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Independent));
         }
 
-        /* v0.1.11 127.0.0.1:36100 -> LOCAL (3) */
-        { std::ofstream f(ini); f << "[launcher]\nactive_server_idx=1\ncustom_server_host=127.0.0.1\ncustom_server_port=36100\ncheck_updates=1\n"; }
+        /* v0.2.1 net_mode=unranked -> INDEPENDENT (2) */
+        { std::ofstream f(ini); f << "[launcher]\nnet_mode=unranked\nactive_server_idx=2\n"; }
         {
             acv::LauncherConfig cfg;
             acv::config_init(cfg, mig_dir.string().c_str());
-            assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Local));
-            assert(cfg.local_server_host == "127.0.0.1");
+            assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Independent));
         }
 
-        /* v0.1.11 custom host -> CUSTOM (4) */
+        /* v0.2.1 net_mode=local -> CUSTOM / LAN (3) preserving local_server_* fields */
+        { std::ofstream f(ini); f << "[launcher]\nnet_mode=local\nactive_server_idx=3\nlocal_server_host=192.168.1.50\nlocal_server_port=31313\nlocal_server_proto=rpcn\n"; }
+        {
+            acv::LauncherConfig cfg;
+            acv::config_init(cfg, mig_dir.string().c_str());
+            assert(cfg.active_server_idx == static_cast<int>(acv::NetMode::Custom));
+            assert(cfg.custom_server_host == "192.168.1.50");
+            assert(cfg.custom_server_port == 31313);
+            assert(cfg.custom_server_proto == acv::ServerProtocol::Rpcn);
+            assert(acv::active_server_endpoint(cfg).insecure_tls);
+        }
+
+        /* v0.1.11 custom host -> CUSTOM (3) */
         { std::ofstream f(ini); f << "[launcher]\nactive_server_idx=1\ncustom_server_host=my.acv.example\ncustom_server_port=36199\ncheck_updates=1\n"; }
         {
             acv::LauncherConfig cfg;

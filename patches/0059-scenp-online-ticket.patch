@@ -79,7 +79,7 @@ index 555c2dd3..dd1d5680 100644
      return CELL_OK;
  }
  
-@@ -372,42 +402,270 @@ s32 sceNpBasicGetMatchingInvitationEntryCount(u32* count)
+@@ -372,42 +402,271 @@ s32 sceNpBasicGetMatchingInvitationEntryCount(u32* count)
      return CELL_OK;
  }
  
@@ -136,10 +136,11 @@ index 555c2dd3..dd1d5680 100644
 +
 +static int np_guest_range(u32 ea, u32 len)
 +{
++    /* Cover main memory, heap, and the 0xD0000000..0xDFFFFFFF PPU thread stack region. */
 +    return vm_base != NULL &&
 +           ea >= 0x00010000u &&
-+           ea < 0xD0000000u &&
-+           len <= (0xD0000000u - ea);
++           ea < 0xE0000000u &&
++           len <= (0xE0000000u - ea);
 +}
 +
 +static u32 np_build_v3_ticket(u8* out, u32 cap, const char* online_id,

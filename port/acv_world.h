@@ -35,6 +35,15 @@ WorldModeConfig load_world_config_from_env();
 bool world_is_enabled();
 const WorldModeConfig& world_config();
 
+/* Automatically create an atomic rolling pre-session backup of GPROG.DAT under
+ * <savedata_root>/world_backups/GPROG_<YYYYMMDD_HHMMSS>_<seq>.DAT before World Mode
+ * connects. Deduplicates against the latest existing backup and retains the newest
+ * max_keep backups (default 10). Returns true if a valid backup exists or was created,
+ * false if no GPROG.DAT exists yet or backup failed. */
+bool backup_world_savedata(const std::string& savedata_root,
+                           std::string* backup_path_out = nullptr,
+                           size_t max_keep = 10);
+
 #ifndef ACV_WORLD_UNIT_TEST
 void world_install_hooks();
 #endif

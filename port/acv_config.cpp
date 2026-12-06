@@ -169,7 +169,7 @@ void inspect_profile_dir(SaveProfileInfo& info)
                 if (mt > info.mtime) info.mtime = mt;
             }
             std::string fn = to_lower_ascii(path_to_u8(it->path().filename()));
-            if (fn == "gprog.dat" || fn == "param.sfo" || fn.find(".dat") != std::string::npos || sz > 0) {
+            if (fn == "gprog.dat" || fn == "param.sfo" || fn.find(".dat") != std::string::npos || (!st_ec && sz > 0)) {
                 info.has_save = true;
             }
         }
@@ -216,27 +216,19 @@ void init_default_servers(LauncherConfig& cfg)
         true
     });
     cfg.servers.push_back({
-        "UNRANKED (No Account · Relay)",
-        NetMode::Unranked,
+        "INDEPENDENT (No Account · Relay)",
+        NetMode::Independent,
         "v.overed.link",
         36100,
         "Instant Free Battle · IP-private forced relay",
         true
     });
     cfg.servers.push_back({
-        "LOCAL (LAN / Localhost)",
-        NetMode::Local,
-        cfg.local_server_host,
-        cfg.local_server_port,
-        "Local testing or LAN server (RPCN or PSNR)",
-        true
-    });
-    cfg.servers.push_back({
-        "CUSTOM (Self-Hosted)",
+        "CUSTOM / LAN (Self-Hosted)",
         NetMode::Custom,
         cfg.custom_server_host,
         cfg.custom_server_port,
-        "Any custom self-hosted RPCN or PSNR server",
+        "LAN or self-hosted OveredLink / RPCN server",
         true
     });
 }
@@ -244,12 +236,8 @@ void init_default_servers(LauncherConfig& cfg)
 void sync_custom_server_preset(LauncherConfig& cfg)
 {
     if (cfg.servers.size() >= 4) {
-        cfg.servers[3].host = cfg.local_server_host;
-        cfg.servers[3].port = cfg.local_server_port;
-    }
-    if (cfg.servers.size() >= 5) {
-        cfg.servers[4].host = cfg.custom_server_host;
-        cfg.servers[4].port = cfg.custom_server_port;
+        cfg.servers[3].host = cfg.custom_server_host;
+        cfg.servers[3].port = cfg.custom_server_port;
     }
 }
 
@@ -541,12 +529,11 @@ bool validate_server_host(const std::string& host, std::string* err)
 const char* net_mode_name(NetMode mode)
 {
     switch (mode) {
-    case NetMode::Overed:   return "OVERED";
-    case NetMode::Unranked: return "UNRANKED";
-    case NetMode::Local:    return "LOCAL";
-    case NetMode::Custom:   return "CUSTOM";
+    case NetMode::Overed:      return "OVERED";
+    case NetMode::Independent: return "INDEPENDENT";
+    case NetMode::Custom:      return "CUSTOM";
     case NetMode::Offline:
-    default:                return "Offline";
+    default:                   return "Offline";
     }
 }
 
@@ -570,19 +557,45 @@ bool validate_rpcn_token(const std::string& tok, std::string* err)
     return true;
 }
 
+bool is_official_overed_host(const std::string& host)
+{
+    std::string h = to_lower_ascii(trim_ascii(host));
+    while (!h.empty() && h.back() == '.') h.pop_back();
+    if (h == "overed.link") return true;
+    static constexpr const char kSuffix[] = ".overed.link";
+    constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
+    return h.size() > kSuffixLen &&
+           h.compare(h.size() - kSuffixLen, kSuffixLen, kSuffix) == 0;
+}
+
 bool is_local_or_rfc1918_host(const std::string& host)
 {
     std::string h = to_lower_ascii(trim_ascii(host));
+    while (!h.empty() && h.back() == '.') h.pop_back();
     if (h == "localhost" || h == "::1" || h == "[::1]") return true;
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    char extra = '\0';
-    if (std::sscanf(h.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) == 4 &&
-        a <= 255 && b <= 255 && c <= 255 && d <= 255) {
-        if (a == 127 || a == 10) return true;
-        if (a == 192 && b == 168) return true;
-        if (a == 172 && b >= 16 && b <= 31) return true;
-        if (a == 169 && b == 254) return true;
+    /* Strict dotted-quad decimal parser: rejects octal leading zeros (e.g. 010.1.1.1). */
+    unsigned oct[4] = {};
+    size_t pos = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (pos >= h.size()) return false;
+        size_t start = pos;
+        while (pos < h.size() && h[pos] >= '0' && h[pos] <= '9') ++pos;
+        size_t len = pos - start;
+        if (len == 0 || len > 3 || (len > 1 && h[start] == '0')) return false;
+        unsigned v = 0;
+        for (size_t k = start; k < pos; ++k) v = v * 10u + static_cast<unsigned>(h[k] - '0');
+        if (v > 255u) return false;
+        oct[i] = v;
+        if (i < 3) {
+            if (pos >= h.size() || h[pos] != '.') return false;
+            ++pos;
+        }
     }
+    if (pos != h.size()) return false;
+    if (oct[0] == 127 || oct[0] == 10) return true;
+    if (oct[0] == 192 && oct[1] == 168) return true;
+    if (oct[0] == 172 && oct[1] >= 16 && oct[1] <= 31) return true;
+    if (oct[0] == 169 && oct[1] == 254) return true;
     return false;
 }
 
@@ -601,33 +614,25 @@ ActiveServerEndpoint active_server_endpoint(const LauncherConfig& cfg)
         ep.port = 31313;
         ep.insecure_tls = false; /* ALWAYS strict Let's Encrypt verification for official OVERED */
         break;
-    case NetMode::Unranked:
+    case NetMode::Independent:
         ep.protocol = ServerProtocol::Psnr;
-        ep.mode_tag = "UNRANKED";
+        ep.mode_tag = "INDEPENDENT";
         ep.host = "v.overed.link";
         ep.port = 36100;
         ep.insecure_tls = false;
         break;
-    case NetMode::Local:
-        ep.protocol = cfg.local_server_proto;
-        ep.mode_tag = "LOCAL";
-        ep.host = cfg.local_server_host.empty() ? std::string("127.0.0.1") : cfg.local_server_host;
-        ep.port = (cfg.local_server_port >= 1 && cfg.local_server_port <= 65535)
-                      ? cfg.local_server_port
-                      : (cfg.local_server_proto == ServerProtocol::Rpcn ? 31313 : 36100);
-        /* Only allow self-signed certs on loopback / RFC1918 LAN addresses. */
-        ep.insecure_tls = is_local_or_rfc1918_host(ep.host);
-        break;
     case NetMode::Custom:
         ep.protocol = cfg.custom_server_proto;
         ep.mode_tag = "CUSTOM";
-        ep.host = cfg.custom_server_host.empty() ? std::string("v.overed.link") : cfg.custom_server_host;
+        ep.host = cfg.custom_server_host.empty() ? std::string("127.0.0.1") : cfg.custom_server_host;
         ep.port = (cfg.custom_server_port >= 1 && cfg.custom_server_port <= 65535)
                       ? cfg.custom_server_port
                       : (cfg.custom_server_proto == ServerProtocol::Rpcn ? 31313 : 36100);
-        ep.insecure_tls = (to_lower_ascii(ep.host) == "v.overed.link" || to_lower_ascii(ep.host) == "overed.link")
+        /* Always enforce strict TLS on official *.overed.link (incl. trailing dot);
+         * auto-allow self-signed certs on loopback/RFC1918 LAN. */
+        ep.insecure_tls = is_official_overed_host(ep.host)
                               ? false
-                              : cfg.custom_insecure_tls;
+                              : (cfg.custom_insecure_tls || is_local_or_rfc1918_host(ep.host));
         break;
     case NetMode::Offline:
     default:
@@ -855,11 +860,6 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
         if (validate_server_host(host)) {
             if (to_lower_ascii(host) == "v.overed.link" && port == 31313) {
                 cfg.active_server_idx = static_cast<int>(NetMode::Overed);
-            } else if (host == "127.0.0.1" || to_lower_ascii(host) == "localhost") {
-                cfg.local_server_host = host;
-                cfg.local_server_port = port;
-                cfg.local_server_proto = ServerProtocol::Rpcn;
-                cfg.active_server_idx = static_cast<int>(NetMode::Local);
             } else {
                 cfg.custom_server_host = host;
                 cfg.custom_server_port = port;
@@ -884,12 +884,7 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
         }
         if (validate_server_host(host)) {
             if (to_lower_ascii(host) == "v.overed.link" && port == 36100) {
-                cfg.active_server_idx = static_cast<int>(NetMode::Unranked);
-            } else if (host == "127.0.0.1" || to_lower_ascii(host) == "localhost") {
-                cfg.local_server_host = host;
-                cfg.local_server_port = port;
-                cfg.local_server_proto = ServerProtocol::Psnr;
-                cfg.active_server_idx = static_cast<int>(NetMode::Local);
+                cfg.active_server_idx = static_cast<int>(NetMode::Independent);
             } else {
                 cfg.custom_server_host = host;
                 cfg.custom_server_port = port;
@@ -1129,8 +1124,11 @@ bool config_load(LauncherConfig& cfg)
     std::ifstream in(u8_to_path(cfg.ini_path));
     if (!in.is_open()) return false;
 
-    bool saw_v019_schema = false;
     bool saw_net_mode = false;
+    bool migrated_from_local = false;
+    std::string legacy_local_host = "127.0.0.1";
+    int legacy_local_port = 36100;
+    ServerProtocol legacy_local_proto = ServerProtocol::Psnr;
     int raw_server_idx = -1;
     std::string line;
     while (std::getline(in, line)) {
@@ -1147,15 +1145,20 @@ bool config_load(LauncherConfig& cfg)
             saw_net_mode = true;
             std::string lv = to_lower_ascii(val);
             if (lv == "overed" || lv == "nest" || lv == "rpcn") cfg.active_server_idx = static_cast<int>(NetMode::Overed);
-            else if (lv == "unranked" || lv == "quick") cfg.active_server_idx = static_cast<int>(NetMode::Unranked);
-            else if (lv == "local" || lv == "lan") cfg.active_server_idx = static_cast<int>(NetMode::Local);
-            else if (lv == "custom") cfg.active_server_idx = static_cast<int>(NetMode::Custom);
+            else if (lv == "independent" || lv == "unranked" || lv == "quick") cfg.active_server_idx = static_cast<int>(NetMode::Independent);
+            else if (lv == "local" || lv == "lan") {
+                migrated_from_local = true;
+                cfg.active_server_idx = static_cast<int>(NetMode::Custom);
+            } else if (lv == "custom") cfg.active_server_idx = static_cast<int>(NetMode::Custom);
             else cfg.active_server_idx = static_cast<int>(NetMode::Offline);
         } else if (key == "active_server_idx") {
             int v = std::atoi(val.c_str());
             raw_server_idx = v;
-            if (!saw_net_mode && v >= 0 && v < static_cast<int>(cfg.servers.size())) {
-                cfg.active_server_idx = v;
+            if (!saw_net_mode && v >= 0) {
+                if (v == 4) v = static_cast<int>(NetMode::Custom);
+                if (v < static_cast<int>(cfg.servers.size())) {
+                    cfg.active_server_idx = v;
+                }
             }
         } else if (key == "custom_server_host") {
             if (validate_server_host(val)) cfg.custom_server_host = val;
@@ -1168,13 +1171,13 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "custom_insecure_tls") {
             cfg.custom_insecure_tls = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "local_server_host") {
-            if (validate_server_host(val)) cfg.local_server_host = val;
+            if (validate_server_host(val)) legacy_local_host = val;
         } else if (key == "local_server_port") {
             int p = 0;
-            if (parse_port_strict(val, 1, 65535, p)) cfg.local_server_port = p;
+            if (parse_port_strict(val, 1, 65535, p)) legacy_local_port = p;
         } else if (key == "local_server_proto") {
             std::string lv = to_lower_ascii(val);
-            cfg.local_server_proto = (lv == "rpcn" || lv == "0") ? ServerProtocol::Rpcn : ServerProtocol::Psnr;
+            legacy_local_proto = (lv == "rpcn" || lv == "0") ? ServerProtocol::Rpcn : ServerProtocol::Psnr;
         } else if (key == "p2p_port") {
             int p = 0;
             if (parse_port_strict(val, 1024, 65535, p)) cfg.p2p_port = p;
@@ -1205,10 +1208,8 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "skip_menu_on_boot") {
             cfg.skip_menu_on_boot = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "skip_boot_nags") {
-            saw_v019_schema = true;
             cfg.skip_boot_nags = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "check_updates") {
-            saw_v019_schema = true;
             cfg.check_updates = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "scan_tint") {
             std::string lv = to_lower_ascii(val);
@@ -1221,10 +1222,8 @@ bool config_load(LauncherConfig& cfg)
             else if (lv == "off" || lv == "2") cfg.screen_distortion = 2;
             else cfg.screen_distortion = 0;
         } else if (key == "discord_rpc") {
-            saw_v019_schema = true;
             cfg.discord_rpc = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "share_map_region") {
-            saw_v019_schema = true;
             cfg.share_map_region = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "kbm_enabled") {
             cfg.kbm_enabled = (val == "1" || to_lower_ascii(val) == "true");
@@ -1277,25 +1276,20 @@ bool config_load(LauncherConfig& cfg)
             cfg.mouse_invert_y = (val == "1" || to_lower_ascii(val) == "true");
         }
     }
-    // Migrate pre-v0.2 2-mode INIs (which lack net_mode) cleanly into the 5-mode layout.
-    if (!saw_net_mode) {
-        if (raw_server_idx == 1) {
-            const std::string lh = to_lower_ascii(cfg.custom_server_host);
-            if (lh == "v.overed.link" && cfg.custom_server_port == 36100) {
-                cfg.active_server_idx = static_cast<int>(NetMode::Unranked);
-            } else if (lh == "127.0.0.1" || lh == "localhost") {
-                cfg.local_server_host = cfg.custom_server_host;
-                cfg.local_server_port = cfg.custom_server_port;
-                cfg.local_server_proto = ServerProtocol::Psnr;
-                cfg.active_server_idx = static_cast<int>(NetMode::Local);
-            } else {
-                cfg.custom_server_proto = ServerProtocol::Psnr;
-                cfg.active_server_idx = static_cast<int>(NetMode::Custom);
-            }
-        }
-        // Migrate untouched v0.1.8 default (127.0.0.1 while Offline) to v.overed.link.
-        if (!saw_v019_schema && cfg.active_server_idx == 0 && cfg.custom_server_host == "127.0.0.1") {
-            cfg.custom_server_host = "v.overed.link";
+    // Seamless migration of legacy v0.2.x net_mode=local into the unified CUSTOM / LAN mode.
+    if (migrated_from_local) {
+        cfg.custom_server_host = legacy_local_host;
+        cfg.custom_server_port = legacy_local_port;
+        cfg.custom_server_proto = legacy_local_proto;
+    }
+    // Migrate pre-v0.2 2-mode INIs (which lack net_mode) cleanly into the 4-mode layout.
+    if (!saw_net_mode && raw_server_idx == 1) {
+        const std::string lh = to_lower_ascii(cfg.custom_server_host);
+        if (lh == "v.overed.link" && cfg.custom_server_port == 36100) {
+            cfg.active_server_idx = static_cast<int>(NetMode::Independent);
+        } else {
+            cfg.custom_server_proto = ServerProtocol::Psnr;
+            cfg.active_server_idx = static_cast<int>(NetMode::Custom);
         }
     }
     sync_custom_server_preset(cfg);
@@ -1316,9 +1310,6 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "custom_server_port=" << cfg.custom_server_port << "\n";
     oss << "custom_server_proto=" << (cfg.custom_server_proto == ServerProtocol::Rpcn ? "rpcn" : "psnr") << "\n";
     oss << "custom_insecure_tls=" << (cfg.custom_insecure_tls ? 1 : 0) << "\n";
-    oss << "local_server_host=" << cfg.local_server_host << "\n";
-    oss << "local_server_port=" << cfg.local_server_port << "\n";
-    oss << "local_server_proto=" << (cfg.local_server_proto == ServerProtocol::Rpcn ? "rpcn" : "psnr") << "\n";
     oss << "p2p_port=" << cfg.p2p_port << "\n";
     oss << "online_id=" << cfg.online_id << "\n";
     oss << "rsx_scale=" << cfg.rsx_scale << "\n";

@@ -1,12 +1,31 @@
 #include "acv_world.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <system_error>
+#include <vector>
+
+#ifndef _WIN32
+#  include <fcntl.h>
+#  include <unistd.h>
+#else
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 
 #ifndef ACV_WORLD_UNIT_TEST
 #  include "ps3emu/ppu_lift.h"
@@ -27,6 +46,7 @@ namespace {
 constexpr size_t   kMinPemBytes    = 64u;
 constexpr size_t   kMaxPemBytes    = 4096u;
 constexpr size_t   kMaxHostLen     = 253u;
+constexpr size_t   kMaxSaveBytes   = 16u * 1024u * 1024u;
 
 bool env_is_one(const char* name)
 {
@@ -192,6 +212,297 @@ const WorldModeConfig& world_config()
     return g_world_cfg;
 }
 
+namespace {
+
+#ifdef _WIN32
+std::wstring utf8_to_wide_world(const std::string& s)
+{
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::string wide_to_utf8_world(const std::wstring& w)
+{
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+#endif
+
+std::filesystem::path u8_to_path_world(const std::string& s)
+{
+#ifdef _WIN32
+    return std::filesystem::path(utf8_to_wide_world(s));
+#else
+    return std::filesystem::path(s);
+#endif
+}
+
+std::string path_to_u8_world(const std::filesystem::path& p)
+{
+#ifdef _WIN32
+    return wide_to_utf8_world(p.native());
+#else
+    return p.native();
+#endif
+}
+
+/* Strictly match GPROG_YYYYMMDD_HHMMSS_NNNN.DAT (exact length 30) so user-named
+ * files in world_backups/ are never touched or pruned. */
+bool is_managed_backup_name(const std::string& name)
+{
+    if (name.size() != 30u) return false;
+    if (name.compare(0, 6, "GPROG_") != 0) return false;
+    if (name[14] != '_' || name[21] != '_') return false;
+    if (name.compare(26, 4, ".DAT") != 0) return false;
+    auto all_digits = [&](size_t pos, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            if (name[pos + i] < '0' || name[pos + i] > '9') return false;
+        }
+        return true;
+    };
+    return all_digits(6, 8) && all_digits(15, 6) && all_digits(22, 4);
+}
+
+bool write_backup_atomic_nofollow(const std::filesystem::path& dst,
+                                  const std::filesystem::path& backup_dir,
+                                  const std::string& payload)
+{
+    static std::atomic<uint64_t> s_bak_seq{0};
+#ifndef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+    const std::string dst_str = dst.native();
+    std::string tmp_str;
+    int fd = -1;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const uint64_t seq = s_bak_seq.fetch_add(1, std::memory_order_relaxed);
+        tmp_str = dst_str + "." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp";
+        fd = open(tmp_str.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return false;
+    }
+    if (fd < 0) return false;
+    size_t written = 0;
+    while (written < payload.size()) {
+        ssize_t n = write(fd, payload.data() + written, payload.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp_str.c_str());
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (fsync(fd) != 0 || close(fd) != 0) {
+        unlink(tmp_str.c_str());
+        return false;
+    }
+    if (rename(tmp_str.c_str(), dst_str.c_str()) != 0) {
+        unlink(tmp_str.c_str());
+        return false;
+    }
+    int dfd = open(backup_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+    return true;
+#else
+    (void)backup_dir;
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+    const std::wstring dst_w = dst.native();
+    std::wstring tmp_w;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const uint64_t seq = s_bak_seq.fetch_add(1, std::memory_order_relaxed);
+        tmp_w = dst_w + L"." + std::to_wstring(pid) + L"." + std::to_wstring(seq) + L".tmp";
+        h = CreateFileW(tmp_w.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_FILE_EXISTS) return false;
+    }
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr) &&
+              written == static_cast<DWORD>(payload.size()) &&
+              FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!ok || !MoveFileExW(tmp_w.c_str(), dst_w.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp_w.c_str());
+        return false;
+    }
+    return true;
+#endif
+}
+
+} // namespace
+
+bool backup_world_savedata(const std::string& savedata_root,
+                           std::string* backup_path_out,
+                           size_t max_keep)
+{
+    if (backup_path_out) backup_path_out->clear();
+    if (savedata_root.empty() || max_keep == 0u) return false;
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root = u8_to_path_world(savedata_root);
+    const fs::path save_dir = root / "BLUS30516GAMEDAT0C8";
+    const fs::path src = save_dir / "GPROG.DAT";
+
+    const auto root_st = fs::symlink_status(root, ec);
+    if (ec || !fs::exists(root_st) || fs::is_symlink(root_st) || !fs::is_directory(root_st)) {
+        return false;
+    }
+    const auto dir_st = fs::symlink_status(save_dir, ec);
+    if (ec || !fs::exists(dir_st) || fs::is_symlink(dir_st) || !fs::is_directory(dir_st)) {
+        return false;
+    }
+    const auto src_st = fs::symlink_status(src, ec);
+    if (ec || !fs::exists(src_st) || fs::is_symlink(src_st) || !fs::is_regular_file(src_st)) {
+        return false;
+    }
+
+    std::string payload;
+    {
+        std::ifstream in(src, std::ios::in | std::ios::binary);
+        if (!in) return false;
+        char buf[8192];
+        while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
+            const auto got = static_cast<size_t>(in.gcount());
+            if (payload.size() + got > kMaxSaveBytes) return false;
+            payload.append(buf, got);
+            if (!in) break;
+        }
+        if (payload.empty()) return false;
+    }
+
+    const fs::path backup_dir = root / "world_backups";
+    const auto bdir_st = fs::symlink_status(backup_dir, ec);
+    if (!ec && fs::exists(bdir_st)) {
+        if (fs::is_symlink(bdir_st) || !fs::is_directory(bdir_st)) {
+            return false;
+        }
+    } else {
+        fs::create_directories(backup_dir, ec);
+        if (ec) return false;
+    }
+
+    auto collect_backups = [&]() {
+        std::vector<fs::path> list;
+        std::error_code it_ec;
+        for (const auto& entry : fs::directory_iterator(backup_dir, it_ec)) {
+            if (it_ec) break;
+            std::error_code st_ec;
+            const auto st = entry.symlink_status(st_ec);
+            if (st_ec || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
+            const std::string name = path_to_u8_world(entry.path().filename());
+            if (is_managed_backup_name(name)) {
+                list.push_back(entry.path());
+            } else if (name.size() > 10u && name.rfind("GPROG_", 0) == 0 &&
+                       name.compare(name.size() - 4u, 4u, ".tmp") == 0) {
+                std::error_code rm_ec;
+                fs::remove(entry.path(), rm_ec);
+            }
+        }
+        std::sort(list.begin(), list.end(), [](const fs::path& a, const fs::path& b) {
+            return path_to_u8_world(a.filename()) < path_to_u8_world(b.filename());
+        });
+        return list;
+    };
+
+    auto existing = collect_backups();
+    if (!existing.empty()) {
+        const fs::path& latest = existing.back();
+        std::error_code sz_ec;
+        if (fs::file_size(latest, sz_ec) == payload.size() && !sz_ec) {
+            std::ifstream prev(latest, std::ios::in | std::ios::binary);
+            if (prev) {
+                std::string prev_bytes(payload.size(), '\0');
+                prev.read(prev_bytes.data(), static_cast<std::streamsize>(prev_bytes.size()));
+                if (prev && static_cast<size_t>(prev.gcount()) == prev_bytes.size() &&
+                    prev_bytes == payload) {
+                    if (backup_path_out) *backup_path_out = path_to_u8_world(latest);
+                    return true;
+                }
+            }
+        }
+    }
+
+    const std::time_t now_t = std::time(nullptr);
+    std::tm tm_buf{};
+    bool time_ok = (now_t != static_cast<std::time_t>(-1));
+#ifdef _WIN32
+    if (time_ok) time_ok = (gmtime_s(&tm_buf, &now_t) == 0);
+#else
+    if (time_ok) time_ok = (gmtime_r(&now_t, &tm_buf) != nullptr);
+#endif
+    char stamp[32];
+    if (time_ok) {
+        std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                      tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                      tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    } else {
+        std::snprintf(stamp, sizeof(stamp), "00000000_000000");
+    }
+
+    unsigned start_seq = 0u;
+    const std::string stamp_prefix = std::string("GPROG_") + stamp + "_";
+    if (!existing.empty()) {
+        const std::string latest_name = path_to_u8_world(existing.back().filename());
+        if (latest_name.rfind(stamp_prefix, 0) == 0 && latest_name.size() == 30u) {
+            unsigned parsed = 0u;
+            for (size_t i = 22u; i < 26u; ++i) {
+                parsed = parsed * 10u + static_cast<unsigned>(latest_name[i] - '0');
+            }
+            if (parsed < 9999u) start_seq = parsed + 1u;
+        }
+    }
+
+    fs::path dst;
+    for (unsigned seq = start_seq; seq < 10000u; ++seq) {
+        char fname[64];
+        std::snprintf(fname, sizeof(fname), "GPROG_%s_%04u.DAT", stamp, seq);
+        fs::path cand = backup_dir / fname;
+        std::error_code ex_ec;
+        if (!fs::exists(cand, ex_ec)) {
+            dst = cand;
+            break;
+        }
+    }
+    if (dst.empty()) return false;
+
+    if (!write_backup_atomic_nofollow(dst, backup_dir, payload)) {
+        return false;
+    }
+
+    /* Re-verify backup_dir is still a real directory before pruning, and NEVER prune dst
+     * (protects against backwards system clock jumps). */
+    const auto bdir_post = fs::symlink_status(backup_dir, ec);
+    if (!ec && fs::exists(bdir_post) && !fs::is_symlink(bdir_post) && fs::is_directory(bdir_post)) {
+        existing = collect_backups();
+        for (auto it = existing.begin(); existing.size() > max_keep && it != existing.end(); ) {
+            if (path_to_u8_world(it->filename()) == path_to_u8_world(dst.filename())) {
+                ++it;
+                continue;
+            }
+            std::error_code rm_ec;
+            fs::remove(*it, rm_ec);
+            it = existing.erase(it);
+        }
+    }
+
+    if (backup_path_out) *backup_path_out = path_to_u8_world(dst);
+    return true;
+}
+
 #ifndef ACV_WORLD_UNIT_TEST
 
 namespace {
@@ -205,7 +516,7 @@ void drain_trampoline(ppu_context* ctx)
     }
 }
 
-constexpr uint32_t kGuestAddrLimit        = 0xD0000000u;
+constexpr uint32_t kGuestAddrLimit        = 0xE0000000u; /* covers 0xD0000000..0xDFFFFFFF PPU stack region */
 constexpr uint32_t kGlobalFlowObjPtr      = 0x01F455D4u;
 constexpr uint32_t kAddrTitleFlowInit     = 0x006DFDACu;
 constexpr uint32_t kAddrLobbyManagerEnter = 0x0088E368u;
@@ -493,6 +804,17 @@ void world_install_hooks()
     ensure_loaded();
     if (!g_world_cfg.enabled) {
         return;
+    }
+    try {
+        const char* save_root = std::getenv("PS3_SAVEDATA_ROOT");
+        const std::string root_str = (save_root && save_root[0]) ? save_root : "./gamedata/savedata";
+        std::string backup_path;
+        if (backup_world_savedata(root_str, &backup_path)) {
+            std::fprintf(stderr, "[acv-world] GPROG.DAT pre-session backup ready: %s\n",
+                         backup_path.c_str());
+        }
+    } catch (...) {
+        std::fprintf(stderr, "[acv-world] warning: pre-session GPROG.DAT backup skipped\n");
     }
     std::fprintf(stderr,
                  "[acv-world] experimental World Mode enabled: gate=%s:%u trace=%d\n",

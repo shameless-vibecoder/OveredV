@@ -11,11 +11,10 @@ namespace acv {
 static constexpr int kMaxCustomServers = 8;
 
 enum class NetMode : int {
-    Offline  = 0,
-    Overed   = 1, // OveredV RPCN server (v.overed.link:31313, TLS, accounts, ranked, RPCS3 crossplay)
-    Unranked = 2, // OveredV Unranked no-account forced-relay server (v.overed.link:36100)
-    Local    = 3, // LAN / Localhost server (default 127.0.0.1:36100)
-    Custom   = 4, // Self-hosted custom host:port (RPCN or PSNR)
+    Offline     = 0,
+    Overed      = 1, // OveredV RPCN server (v.overed.link:31313, TLS, accounts, ranked, RPCS3 crossplay)
+    Independent = 2, // OveredV Independent no-account forced-relay server (v.overed.link:36100)
+    Custom      = 3, // Self-hosted or LAN custom host:port (RPCN or PSNR)
 };
 
 enum class ServerProtocol : int {
@@ -26,7 +25,7 @@ enum class ServerProtocol : int {
 struct ActiveServerEndpoint {
     NetMode        mode = NetMode::Offline;
     ServerProtocol protocol = ServerProtocol::Psnr;
-    std::string    mode_tag;       // "OFFLINE", "OVERED", "UNRANKED", "LOCAL", "CUSTOM"
+    std::string    mode_tag;       // "OFFLINE", "OVERED", "INDEPENDENT", "CUSTOM"
     std::string    host;
     int            port = 0;
     bool           insecure_tls = false;
@@ -90,14 +89,11 @@ struct LauncherConfig {
 
     // Active selections (persisted in acv_launcher.ini)
     std::string    active_profile = "default";
-    int            active_server_idx = 0; // 0=Offline, 1=OVERED, 2=UNRANKED, 3=LOCAL, 4=CUSTOM
-    std::string    custom_server_host = "v.overed.link";
+    int            active_server_idx = 0; // 0=Offline, 1=OVERED, 2=INDEPENDENT, 3=CUSTOM/LAN
+    std::string    custom_server_host = "127.0.0.1";
     int            custom_server_port = 36100;
     ServerProtocol custom_server_proto = ServerProtocol::Psnr;
     bool           custom_insecure_tls = false;
-    std::string    local_server_host = "127.0.0.1";
-    int            local_server_port = 36100;
-    ServerProtocol local_server_proto = ServerProtocol::Psnr;
     int            p2p_port = 3658;
     std::string    online_id = "PS3Player";
 
@@ -176,7 +172,7 @@ bool validate_server_host(const std::string& host, std::string* err = nullptr);
 // Resolve the active server endpoint (mode, protocol, host, port, TLS verification) from cfg.
 ActiveServerEndpoint active_server_endpoint(const LauncherConfig& cfg);
 
-// Short display name for a NetMode ("Offline", "OVERED", "UNRANKED", "LOCAL", "CUSTOM").
+// Short display name for a NetMode ("Offline", "OVERED", "INDEPENDENT", "CUSTOM").
 const char* net_mode_name(NetMode mode);
 const char* server_protocol_label(ServerProtocol proto);
 

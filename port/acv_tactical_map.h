@@ -11,7 +11,7 @@ struct MapRegionDot {
     float lon = 0.0f;
     int pilots = 0;
     int overed_pilots = 0;
-    int unranked_pilots = 0;
+    int independent_pilots = 0;
     int open_rooms = 0;
     int in_match = 0;
 };
@@ -25,7 +25,7 @@ struct TacticalMapSnapshot {
     int64_t updated_unix = 0;
     int total_pilots = 0;
     int overed_pilots = 0;
-    int unranked_pilots = 0;
+    int independent_pilots = 0;
     int open_rooms = 0;
     int in_match = 0;
     std::vector<MapRegionDot> regions;

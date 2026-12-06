@@ -482,7 +482,7 @@ std::string map_host_for_cfg(const acv::LauncherConfig& cfg)
     if (ep.mode == acv::NetMode::Offline) {
         return {};
     }
-    if (ep.mode == acv::NetMode::Local || ep.mode == acv::NetMode::Custom) {
+    if (ep.mode == acv::NetMode::Custom) {
         return ep.host.empty() ? std::string("v.overed.link") : ep.host;
     }
     return "v.overed.link";
@@ -504,10 +504,8 @@ std::string format_server_summary(const acv::LauncherConfig& cfg)
 {
     const auto ep = acv::active_server_endpoint(cfg);
     switch (ep.mode) {
-    case acv::NetMode::Overed:   return "OVERED (RPCN)";
-    case acv::NetMode::Unranked: return "UNRANKED (Relay)";
-    case acv::NetMode::Local:
-        return std::string("LOCAL (") + (ep.protocol == acv::ServerProtocol::Rpcn ? "RPCN)" : "PSNR)");
+    case acv::NetMode::Overed:      return "OVERED (RPCN)";
+    case acv::NetMode::Independent: return "INDEPENDENT (Relay)";
     case acv::NetMode::Custom:
         return ep.host + ":" + std::to_string(ep.port) +
                (ep.protocol == acv::ServerProtocol::Rpcn ? " [RPCN]" : " [PSNR]");
@@ -922,16 +920,13 @@ void commit_modal_locked()
         break;
     case ModalKind::EditServerHost:
         if (acv::validate_server_host(g_menu.modal_input, &err)) {
-            const auto ep = acv::active_server_endpoint(g_menu.cfg);
-            if (ep.mode == acv::NetMode::Local) {
-                g_menu.cfg.local_server_host = g_menu.modal_input;
-                if (g_menu.cfg.servers.size() >= 4) g_menu.cfg.servers[3].host = g_menu.cfg.local_server_host;
-                set_status_locked("Local server host set to '" + g_menu.cfg.local_server_host + "'");
-            } else {
-                g_menu.cfg.custom_server_host = g_menu.modal_input;
-                if (g_menu.cfg.servers.size() >= 5) g_menu.cfg.servers[4].host = g_menu.cfg.custom_server_host;
-                set_status_locked("Custom server host set to '" + g_menu.cfg.custom_server_host + "'");
+            if (g_menu.cfg.custom_server_host != g_menu.modal_input) {
+                /* Reset sticky self-signed TLS opt-in whenever the target host changes. */
+                g_menu.cfg.custom_insecure_tls = false;
             }
+            g_menu.cfg.custom_server_host = g_menu.modal_input;
+            if (g_menu.cfg.servers.size() >= 4) g_menu.cfg.servers[3].host = g_menu.cfg.custom_server_host;
+            set_status_locked("Custom / LAN server host set to '" + g_menu.cfg.custom_server_host + "'");
             save_config_locked();
             g_menu.modal = ModalKind::None;
             g_menu.modal_err.clear();
@@ -942,16 +937,9 @@ void commit_modal_locked()
     case ModalKind::EditServerPort: {
         int p = 0;
         if (acv::parse_port_strict(g_menu.modal_input, 1, 65535, p)) {
-            const auto ep = acv::active_server_endpoint(g_menu.cfg);
-            if (ep.mode == acv::NetMode::Local) {
-                g_menu.cfg.local_server_port = p;
-                if (g_menu.cfg.servers.size() >= 4) g_menu.cfg.servers[3].port = p;
-                set_status_locked("Local server port set to " + std::to_string(p));
-            } else {
-                g_menu.cfg.custom_server_port = p;
-                if (g_menu.cfg.servers.size() >= 5) g_menu.cfg.servers[4].port = p;
-                set_status_locked("Custom server port set to " + std::to_string(p));
-            }
+            g_menu.cfg.custom_server_port = p;
+            if (g_menu.cfg.servers.size() >= 4) g_menu.cfg.servers[3].port = p;
+            set_status_locked("Custom / LAN server port set to " + std::to_string(p));
             save_config_locked();
             g_menu.modal = ModalKind::None;
             g_menu.modal_err.clear();
@@ -1380,22 +1368,12 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_EDIT_ONLINE_ID:
         open_text_modal_locked(ModalKind::EditOnlineId, g_menu.cfg.online_id);
         break;
-    case ACT_EDIT_HOST: {
-        const auto ep = acv::active_server_endpoint(g_menu.cfg);
-        open_text_modal_locked(ModalKind::EditServerHost,
-                               (ep.mode == acv::NetMode::Local)
-                                   ? g_menu.cfg.local_server_host
-                                   : g_menu.cfg.custom_server_host);
+    case ACT_EDIT_HOST:
+        open_text_modal_locked(ModalKind::EditServerHost, g_menu.cfg.custom_server_host);
         break;
-    }
-    case ACT_EDIT_PORT: {
-        const auto ep = acv::active_server_endpoint(g_menu.cfg);
-        open_text_modal_locked(ModalKind::EditServerPort,
-                               std::to_string((ep.mode == acv::NetMode::Local)
-                                                  ? g_menu.cfg.local_server_port
-                                                  : g_menu.cfg.custom_server_port));
+    case ACT_EDIT_PORT:
+        open_text_modal_locked(ModalKind::EditServerPort, std::to_string(g_menu.cfg.custom_server_port));
         break;
-    }
     case ACT_EDIT_P2P_PORT:
         open_text_modal_locked(ModalKind::EditP2PPort, std::to_string(g_menu.cfg.p2p_port));
         break;
@@ -1427,22 +1405,14 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         break;
     case ACT_TOGGLE_SERVER_PROTO: {
         const auto ep = acv::active_server_endpoint(g_menu.cfg);
-        if (ep.mode == acv::NetMode::Local) {
-            const bool to_rpcn = (g_menu.cfg.local_server_proto != acv::ServerProtocol::Rpcn);
-            g_menu.cfg.local_server_proto = to_rpcn ? acv::ServerProtocol::Rpcn : acv::ServerProtocol::Psnr;
-            if (to_rpcn && g_menu.cfg.local_server_port == 36100) g_menu.cfg.local_server_port = 31313;
-            else if (!to_rpcn && g_menu.cfg.local_server_port == 31313) g_menu.cfg.local_server_port = 36100;
-            if (g_menu.cfg.servers.size() >= 4) g_menu.cfg.servers[3].port = g_menu.cfg.local_server_port;
-            save_config_locked();
-            set_status_locked(std::string("LOCAL protocol: ") + acv::server_protocol_label(g_menu.cfg.local_server_proto));
-        } else if (ep.mode == acv::NetMode::Custom) {
+        if (ep.mode == acv::NetMode::Custom) {
             const bool to_rpcn = (g_menu.cfg.custom_server_proto != acv::ServerProtocol::Rpcn);
             g_menu.cfg.custom_server_proto = to_rpcn ? acv::ServerProtocol::Rpcn : acv::ServerProtocol::Psnr;
             if (to_rpcn && g_menu.cfg.custom_server_port == 36100) g_menu.cfg.custom_server_port = 31313;
             else if (!to_rpcn && g_menu.cfg.custom_server_port == 31313) g_menu.cfg.custom_server_port = 36100;
-            if (g_menu.cfg.servers.size() >= 5) g_menu.cfg.servers[4].port = g_menu.cfg.custom_server_port;
+            if (g_menu.cfg.servers.size() >= 4) g_menu.cfg.servers[3].port = g_menu.cfg.custom_server_port;
             save_config_locked();
-            set_status_locked(std::string("CUSTOM protocol: ") + acv::server_protocol_label(g_menu.cfg.custom_server_proto));
+            set_status_locked(std::string("CUSTOM / LAN protocol: ") + acv::server_protocol_label(g_menu.cfg.custom_server_proto));
         }
         break;
     }
@@ -3093,7 +3063,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 {
     const char* default_help =
         (g_menu.tab == Tab::Profiles)   ? "Manage isolated save profiles. Default keeps gamedata/savedata untouched."
-      : (g_menu.tab == Tab::Server)     ? "Select OFFLINE, OVERED (Account + RPCS3), UNRANKED (Relay), LOCAL, or CUSTOM."
+      : (g_menu.tab == Tab::Server)     ? "Select OFFLINE, OVERED (Account + RPCS3), INDEPENDENT (No-Account Relay), or CUSTOM / LAN."
       : (g_menu.tab == Tab::Settings)   ? "Display, AA, upscaler, 60 FPS, and audio (live via ESC / L3+R3)."
       : (g_menu.tab == Tab::Controls)   ? "Configure Keyboard & Mouse preset, menu mouse, and controller glyphs."
       : "Tune Chase Reticle, optics, deadzone & curve (live via ESC / L3+R3).";
@@ -3232,30 +3202,30 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
         d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
         d.text(rx + 14, 101, 1.05f, kColTitleOrange, "ONLINE MODES");
-        d.text(rx + 186, 102, 0.88f, kColTextDim, "OVERED (Account · Ranked · RPCS3)  |  UNRANKED (No-Account Relay)  |  OFFLINE", rw - 200.0f);
+        d.text(rx + 186, 102, 0.88f, kColTextDim, "OVERED (Account · Ranked · RPCS3)  |  INDEPENDENT (No-Account Relay)  |  OFFLINE", rw - 200.0f);
 
-        /* Top-Left: 5 Online Mode Presets (compact 36px cards) */
+        /* Top-Left: 4 Online Mode Presets (clean 44px cards) */
         const float left_w = 456.0f;
         const float top_h = 202.0f;
         d.acv_bracket_group(rx, 132, left_w, top_h);
-        for (size_t i = 0; i < g_menu.cfg.servers.size() && i < 5; i++) {
+        for (size_t i = 0; i < g_menu.cfg.servers.size() && i < 4; i++) {
             const auto& srv = g_menu.cfg.servers[i];
-            const float ry = 139.0f + static_cast<float>(i) * 38.0f;
+            const float ry = 140.0f + static_cast<float>(i) * 47.0f;
             const bool sel = (g_menu.cfg.active_server_idx == static_cast<int>(i));
             bool pad_foc = false;
-            const bool hov = d.add_focus_hit(rx + 10, ry, left_w - 20, 34, ACT_SELECT_SERVER, static_cast<int>(i), 0, false, &pad_foc);
-            d.acv_gloss_bar(rx + 10, ry, left_w - 20, 34, sel, hov, false);
-            if (pad_foc) d.draw_focus_frame(rx + 10, ry, left_w - 20, 34);
-            d.text(rx + 20, ry + 3.0f, 0.90f, (sel || hov) ? 0xF8FDFFFFu : kColText, srv.name.c_str(), left_w - 110.0f);
-            d.text(rx + 20, ry + 19.0f, 0.80f, (sel || hov) ? 0xD8F2FFFFu : kColTextDim, srv.note.c_str(), left_w - 110.0f);
+            const bool hov = d.add_focus_hit(rx + 10, ry, left_w - 20, 42, ACT_SELECT_SERVER, static_cast<int>(i), 0, false, &pad_foc);
+            d.acv_gloss_bar(rx + 10, ry, left_w - 20, 42, sel, hov, false);
+            if (pad_foc) d.draw_focus_frame(rx + 10, ry, left_w - 20, 42);
+            d.text(rx + 20, ry + 5.0f, 0.92f, (sel || hov) ? 0xF8FDFFFFu : kColText, srv.name.c_str(), left_w - 110.0f);
+            d.text(rx + 20, ry + 23.0f, 0.80f, (sel || hov) ? 0xD8F2FFFFu : kColTextDim, srv.note.c_str(), left_w - 110.0f);
             if (sel) {
-                d.rect(rx + left_w - 86, ry + 7.0f, 68, 20, 0x091A22EEu);
-                d.border(rx + left_w - 86, ry + 7.0f, 68, 20, 1.0f, kColCyan);
-                d.text(rx + left_w - 77, ry + 11.0f, 0.78f, kColCyan, "ACTIVE");
+                d.rect(rx + left_w - 86, ry + 11.0f, 68, 20, 0x091A22EEu);
+                d.border(rx + left_w - 86, ry + 11.0f, 68, 20, 1.0f, kColCyan);
+                d.text(rx + left_w - 77, ry + 15.0f, 0.78f, kColCyan, "ACTIVE");
             }
         }
 
-        /* Top-Right: Unified OVERED + UNRANKED Pilot Map (honors OFFLINE zero-network guarantee!) */
+        /* Top-Right: Unified OVERED + INDEPENDENT Pilot Map (honors OFFLINE zero-network guarantee!) */
         const auto ep = acv::active_server_endpoint(g_menu.cfg);
         const float mx = rx + left_w + 12.0f;
         const float mw = rw - left_w - 12.0f;
@@ -3294,11 +3264,11 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         }
         const acv::TacticalMapSnapshot msnap = acv::tactical_map_snapshot();
         d.text(mx + 10.0f, my + 5.0f, 0.82f, kColCyanSoft, "PILOT MAP", 110.0f);
-        /* Compact unified legend matching overed.link (orange=OVERED, cyan=UNRANKED, red/white=SORTIE) */
+        /* Compact unified legend matching overed.link (orange=OVERED, cyan=INDEPENDENT, red/white=SORTIE) */
         d.rect(mx + 110.0f, my + 8.0f, 7.0f, 7.0f, 0xFF8A2AFFu);
         d.text(mx + 121.0f, my + 5.0f, 0.78f, kColTextDim, "OVERED", 68.0f);
         d.rect(mx + 190.0f, my + 8.0f, 7.0f, 7.0f, 0x54D4F7FFu);
-        d.text(mx + 201.0f, my + 5.0f, 0.78f, kColTextDim, "UNRANKED", 84.0f);
+        d.text(mx + 201.0f, my + 5.0f, 0.78f, kColTextDim, "INDEP.", 84.0f);
         d.border(mx + 288.0f, my + 7.0f, 9.0f, 9.0f, 1.1f, 0x54D4F7FFu);
         d.text(mx + 301.0f, my + 5.0f, 0.78f, kColTextDim, "LOBBY", 54.0f);
         d.line(mx + 360.0f, my + 11.5f, mx + 368.0f, my + 11.5f, 1.6f, 0xFF554DFFu);
@@ -3321,12 +3291,12 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                 }
                 if (rg.pilots > 0) {
                     const bool has_ov = (rg.overed_pilots > 0);
-                    const bool has_un = (rg.unranked_pilots > 0);
-                    if (has_ov && has_un) {
+                    const bool has_in = (rg.independent_pilots > 0);
+                    if (has_ov && has_in) {
                         /* Split two-tone square matching overed.link mixed-sector indicator */
                         d.rect(px_r - 4.0f, py_r - 4.0f, 4.0f, 8.0f, 0xFF8A2AFFu);
                         d.rect(px_r,        py_r - 4.0f, 4.0f, 8.0f, 0x54D4F7FFu);
-                    } else if (has_ov || (!has_un && ep.mode == acv::NetMode::Overed)) {
+                    } else if (has_ov || (!has_in && ep.mode == acv::NetMode::Overed)) {
                         d.rect(px_r - 4.0f, py_r - 4.0f, 8.0f, 8.0f, 0xFF8A2AFFu);
                         d.rect(px_r - 2.0f, py_r - 2.0f, 4.0f, 4.0f, 0xFFE29AFFu);
                     } else {
@@ -3343,9 +3313,9 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             }
             const std::string host_tag = (map_host == "v.overed.link") ? std::string("OVERED.LINK") : map_host;
             char mbuf[144];
-            if (msnap.overed_pilots > 0 || msnap.unranked_pilots > 0) {
-                std::snprintf(mbuf, sizeof(mbuf), "PILOTS:%d (OV:%d UN:%d)  LOBBIES:%d  SORTIES:%d  [%s]",
-                              msnap.total_pilots, msnap.overed_pilots, msnap.unranked_pilots,
+            if (msnap.overed_pilots > 0 || msnap.independent_pilots > 0) {
+                std::snprintf(mbuf, sizeof(mbuf), "PILOTS:%d (OV:%d IN:%d)  LOBBIES:%d  SORTIES:%d  [%s]",
+                              msnap.total_pilots, msnap.overed_pilots, msnap.independent_pilots,
                               msnap.open_rooms, msnap.in_match, host_tag.c_str());
             } else {
                 std::snprintf(mbuf, sizeof(mbuf), "PILOTS: %d   LOBBIES: %d   SORTIES: %d   [%s]",
@@ -3486,9 +3456,9 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                 d.text(rx + 18, 538, 0.86f, kColCyanSoft,
                        "Your existing saved password is kept untouched until UPDATE PASS succeeds.", rw - 36);
             }
-        } else if (ep.mode == acv::NetMode::Unranked) {
+        } else if (ep.mode == acv::NetMode::Independent) {
             d.text(rx + 16, 351, 0.92f, kColTitleOrange,
-                   "UNRANKED SERVER  //  v.overed.link:36100 (NO-ACCOUNT FORCED-RELAY PRIVACY)");
+                   "INDEPENDENT SERVER  //  v.overed.link:36100 (NO-ACCOUNT FORCED-RELAY PRIVACY)");
             draw_field_row(rx + 14, 382, rw - 28, 42, "Online ID / Callsign", g_menu.cfg.online_id, ACT_EDIT_ONLINE_ID,
                            "3-16 chars [A-Za-z0-9_-] (no account needed)");
             draw_field_row(rx + 14, 434, rw - 28, 42, "P2P UDP Port", std::to_string(g_menu.cfg.p2p_port), ACT_EDIT_P2P_PORT,
@@ -3496,13 +3466,13 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 
             d.rect(rx + 14, 492, rw - 28, 112, 0x070B10CCu);
             d.border(rx + 14, 492, rw - 28, 112, 1.0f, 0x364452FFu);
-            d.text(rx + 28, 504, 0.90f, kColCyan, "UNRANKED NO-ACCOUNT RELAY MODE");
+            d.text(rx + 28, 504, 0.90f, kColCyan, "INDEPENDENT NO-ACCOUNT RELAY MODE");
             d.text(rx + 28, 530, 0.84f, kColText,
                    "- Zero account, password, or email required -- pick any callsign and jump straight into Free Battle.", rw - 56);
             d.text(rx + 28, 552, 0.84f, kColText,
                    "- All peer traffic is forced through the v.overed.link relay (peers only see 198.18.x.x virtual endpoints).", rw - 56);
             d.text(rx + 28, 574, 0.84f, kColTextDim,
-                   "- Ranked leaderboards are disabled on UNRANKED. Switch to OVERED above for ranked + RPCS3 crossplay.", rw - 56);
+                   "- Ranked leaderboards are disabled on INDEPENDENT. Switch to OVERED above for ranked + RPCS3 crossplay.", rw - 56);
         } else if (ep.mode == acv::NetMode::Offline) {
             d.text(rx + 16, 351, 0.92f, kColCyanSoft, "OFFLINE SOLO MODE  //  ZERO NETWORK TRAFFIC");
             draw_field_row(rx + 14, 386, rw - 28, 44, "Offline Callsign", g_menu.cfg.online_id, ACT_EDIT_ONLINE_ID,
@@ -3515,14 +3485,13 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             d.text(rx + 28, 518, 0.84f, kColText,
                    "- 60 FPS mode can be toggled live in Display & Audio (works in both Offline and Online modes).", rw - 56);
             d.text(rx + 28, 546, 0.84f, kColCyanSoft,
-                   "- Select OVERED (Ranked + RPCS3 Crossplay) or UNRANKED (No-Account Relay) above to go online.", rw - 56);
+                   "- Select OVERED (Ranked + RPCS3 Crossplay) or INDEPENDENT (No-Account Relay) above to go online.", rw - 56);
         } else {
-            /* LOCAL or CUSTOM server mode */
-            const bool is_local = (ep.mode == acv::NetMode::Local);
-            const bool is_rpcn  = (ep.protocol == acv::ServerProtocol::Rpcn);
+            /* CUSTOM / LAN self-hosted server mode */
+            const bool is_lan  = acv::is_local_or_rfc1918_host(ep.host);
+            const bool is_rpcn = (ep.protocol == acv::ServerProtocol::Rpcn);
             d.text(rx + 16, 350, 0.90f, kColTitleOrange,
-                   is_local ? "LOCAL / LAN SERVER PARAMETERS (CLICK OR PRESS A TO EDIT)"
-                            : "CUSTOM SELF-HOSTED SERVER PARAMETERS (CLICK OR PRESS A TO EDIT)");
+                   "CUSTOM / LAN SELF-HOSTED SERVER PARAMETERS (CLICK OR PRESS A TO EDIT)");
 
             /* Row 1: Host (left) | Port (mid) | Protocol toggle (right) */
             draw_field_row(rx + 14, 374, 434, 34, "Host", ep.host, ACT_EDIT_HOST, nullptr, 86.0f, 336.0f);
@@ -3537,14 +3506,14 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                 draw_field_row(rx + 14,  414, 428, 34, "RPCN User", udisp, ACT_EDIT_RPCN_USER, nullptr, 128.0f, 288.0f);
                 draw_field_row(rx + 450, 414, rw - 464, 34, "Password", mask_password_str(g_menu.cfg.rpcn_password), ACT_EDIT_RPCN_PASS, nullptr, 116.0f, 300.0f);
 
-                /* Row 3: Optional Verify Code | P2P Port | TLS Verify (Custom only) */
+                /* Row 3: Optional Verify Code | P2P Port | TLS Verify */
                 const std::string tdisp = g_menu.cfg.rpcn_token.empty() ? "(first login only)" : g_menu.cfg.rpcn_token;
                 draw_field_row(rx + 14,  454, 428, 34, "Verify Code", tdisp, ACT_EDIT_RPCN_TOKEN, nullptr, 128.0f, 288.0f);
                 draw_field_row(rx + 450, 454, 204, 34, "P2P", std::to_string(g_menu.cfg.p2p_port), ACT_EDIT_P2P_PORT, nullptr, 64.0f, 128.0f);
-                if (is_local) {
+                if (is_lan) {
                     d.rect(rx + 662, 454, rw - 676, 34, 0x070B10DDu);
                     d.border(rx + 662, 454, rw - 676, 34, 1.0f, 0x364452FFu);
-                    d.text(rx + 672, 464, 0.78f, kColCyanSoft, "TLS: Local Self-Signed OK", rw - 696);
+                    d.text(rx + 672, 464, 0.78f, kColCyanSoft, "TLS: LAN Self-Signed OK", rw - 696);
                 } else {
                     d.acv_button(rx + 662, 454, rw - 676, 34,
                                  g_menu.cfg.custom_insecure_tls ? "TLS: SELF-SIGNED" : "TLS: STRICT VERIFY",
@@ -3570,9 +3539,9 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                        st, rw - 458);
 
                 d.text(rx + 18, 552, 0.80f, kColTextDim,
-                       "Self-hosted RPCN (RipleyTom/rpcn): default port 31313 TCP (TLS) + 3657 UDP signaling. Credentials stay private in rpcn_account.ini.", rw - 36);
+                       "Self-hosted RPCN (OveredLink / RipleyTom/rpcn): default port 31313 TCP (TLS) + 3657 UDP signaling.", rw - 36);
             } else {
-                /* PSNR mode for LOCAL / CUSTOM */
+                /* PSNR mode for CUSTOM / LAN */
                 draw_field_row(rx + 14, 422, rw - 28, 40, "Online ID / Callsign", g_menu.cfg.online_id, ACT_EDIT_ONLINE_ID,
                                "3-16 chars [A-Za-z0-9_-]");
                 draw_field_row(rx + 14, 472, rw - 28, 40, "P2P UDP Port", std::to_string(g_menu.cfg.p2p_port), ACT_EDIT_P2P_PORT,
@@ -3580,8 +3549,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                 d.rect(rx + 14, 526, rw - 28, 78, 0x070B10CCu);
                 d.border(rx + 14, 526, rw - 28, 78, 1.0f, 0x364452FFu);
                 d.text(rx + 28, 540, 0.84f, kColText,
-                       is_local ? "Connects to a local/LAN overedv-server (psnr) instance. Default 127.0.0.1:36100."
-                                : "Connects to a self-hosted overedv-server (psnr) instance. Click PROTO above to switch to RPCN.",
+                       "Connects to a self-hosted or LAN OveredLink server (default 127.0.0.1:36100). Click PROTO to switch to RPCN.",
                        rw - 56);
                 d.text(rx + 28, 566, 0.82f, kColTextDim,
                        "No account required in PSNR mode. Forced relay keeps client IPs private when server relay is enabled.", rw - 56);
@@ -4082,7 +4050,7 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
                           ep.mode_tag.c_str(), self_id.c_str(), ep.host.c_str(), ep.port,
                           ep.protocol == acv::ServerProtocol::Rpcn ? "RPCN TLS" : "Forced Relay");
         } else if (ep.mode == acv::NetMode::Offline) {
-            std::snprintf(srv_line, sizeof(srv_line), "OFFLINE MODE  (Switch to OVERED or UNRANKED in Pre-Boot Menu)");
+            std::snprintf(srv_line, sizeof(srv_line), "OFFLINE MODE  (Switch to OVERED or INDEPENDENT in Pre-Boot Menu)");
         } else if (rpcn_err_buf[0]) {
             srv_col = kColDangerHover;
             std::snprintf(srv_line, sizeof(srv_line), "RPCN ERROR [%s]: %s", ep.mode_tag.c_str(), rpcn_err_buf);

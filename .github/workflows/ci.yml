@@ -170,24 +170,3 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-  server-go:
-    name: Self-Hostable Server (Go 1.23)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.23'
-          cache: false
-      - name: Vet, Race-Test, and Build overedv-server and overedv-world
-        working-directory: server
-        run: |
-          go vet ./...
-          go test -v -race ./...
-          CGO_ENABLED=0 go build -o /tmp/overedv-server ./cmd/overedv-server
-          /tmp/overedv-server -h 2>&1 | head -n 5 || true
-          CGO_ENABLED=0 go build -o /tmp/overedv-world ./cmd/overedv-world
-          /tmp/overedv-world -h 2>&1 | head -n 5 || true
-          python3 -m py_compile discord-bot/bot.py

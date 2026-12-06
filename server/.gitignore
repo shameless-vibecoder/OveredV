@@ -1,5 +1,0 @@
-.env
-data/
-/overedv-server
-__pycache__/
-*.pyc
