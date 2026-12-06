@@ -1,6 +1,6 @@
 # OveredV — Armored Core V (`BLUS30516` v01.03) End-User Setup & Build Guide
 
-This repository contains **zero game assets, keys, or Sony firmware bytes**. To run the static recompilation, supply your own legally dumped PlayStation 3 disc files, v01.03 update, and PS3 firmware modules.
+This repository contains **zero game assets, keys, or Sony firmware bytes**. To run the static recompilation, supply your own legally dumped PlayStation 3 disc files and PS3 firmware modules (the official v01.03 PSN update can be downloaded automatically by the OveredV Setup Wizard).
 
 ## 0. Quickest Path — All-in-One Graphical Setup AppImage (Recommended)
 
@@ -30,7 +30,7 @@ On the player's machine, **no Python or C/C++ compiler install is required** —
 - **Pinned runtime:** `ps3recomp/` checked out at commit `9ff4bd239f6c22ec03efc3fc0de52993ded21fbc` (can be cloned automatically via `python3 scripts/acv_setup.py --clone-ps3recomp`)
 - **User-supplied game & firmware files:**
   1. **Base disc dump (`BLUS30516`):** `PS3_GAME/` (mounted read-only as `PS3_VFS_ROOT`)
-  2. **Update `01.03`:** Installed under `gamedata/dev_hdd0/game/BLUS30516/USRDIR/` and decrypted `EBOOT.BIN` -> `work/game/EBOOT.elf`
+  2. **Update `01.03`:** Downloaded & installed automatically by the graphical Setup Wizard (or installed manually under `gamedata/dev_hdd0/game/BLUS30516/USRDIR/` with decrypted `EBOOT.BIN` -> `work/game/EBOOT.elf`)
   3. **PS3 firmware PRXs (decrypted from official PS3 firmware `4.8x`–`4.92+`):**
      - `work/firmware/libsre.prx` (from `dev_flash/sys/external/libsre.sprx`)
      - `work/firmware/libspurs_jq.prx` (from `dev_flash/sys/external/libspurs_jq.sprx`)
@@ -81,7 +81,7 @@ Subsequent incremental builds only re-lift changed stages:
 
 ## 4. Launch & Configuration
 
-Launch with the built-in D3D12 pre-boot menu (`Save Profiles`, `Online (Exp.)`, `Display & Audio`, `Controls (KB+M)`, `Aim & Reticle`):
+Launch with the built-in D3D12 pre-boot menu (`Save Profiles`, `Online Modes`, `Display & Audio`, `Controls (KB+M)`, `Aim & Reticle`):
 
 ```bash
 # Linux AppImage (after ./scripts/build_appimage.sh)
@@ -107,7 +107,7 @@ run.bat
   - Default Type-A layout: `W/A/S/D` move (`LAlt` walk), Mouse (`I/J/K/L` fallback) camera, `LMB`/`RMB` right/left arm weapons (`R2`/`L2`), `Q`/`E` (`Mouse4`/`Mouse3`/`Mouse5`) shoulders (`L1`/`R1`), `Space`/`Enter` Jump/Confirm (`Cross`), `LShift`/`F` High Boost (`Square`), `C`/`Backspace` Scan/Back (`Circle`), `R`/`1` Bay Switch (`Triangle`), `LCtrl`/`X` Glide Boost (`L3`), `V`/`G` Recon (`R3`), `Tab` Mission Pause Menu (`Select`), `P`/`F4` Freeze Pause / Button Guide (`Start`), Arrow keys (D-pad).
 - Save profiles are isolated under `gamedata/profiles/<name>/` (your `Default` save in `gamedata/savedata/` is never overwritten by custom profiles).
 - **Online Modes & RPCS3 Crossplay (`OFFLINE` / `OVERED` / `INDEPENDENT` / `CUSTOM / LAN`):**
-  - **`OVERED` (`v.overed.link:31313`, RPCN v34 TLS):** Full **OveredV ↔ RPCS3** crossplay, Ranked & Player Match Free Battles, Friends, and Leaderboards. Create or recover an account in-launcher or on **[`https://overed.link/`](https://overed.link/)** (one-time email verification code required on first login; subsequent sign-ins need only callsign + password). RPCS3 players join the same server by setting RPCN host to `v.overed.link:31313`.
+  - **`OVERED` (`v.overed.link:31313`, dedicated RPCN v34 TLS):** Runs the open-source RPCN server software on OveredLink's own server (separate from the main public RPCN network — register an OveredLink account in-launcher or on **[`https://overed.link/`](https://overed.link/)**). Full **OveredV ↔ RPCS3** crossplay, Ranked & Player Match Free Battles, Friends, Leaderboards, and opt-in **World Mode (Beta)** (`v.overed.link:50017`). One-time email verification on first login; subsequent sign-ins need only callsign + password. RPCS3 players join by setting RPCN host to `v.overed.link:31313`.
   - **`INDEPENDENT` (`v.overed.link:36100`, forced-relay PSNR):** Zero-account IP-private Free Battle PvP (no port forwarding or account required).
   - **`CUSTOM / LAN`:** Connect to a LAN or self-hosted [OveredLink](https://github.com/shameless-vibecoder/OveredLink) (PSNR/World) or RPCN server, or pass `--psnr host[:port] --username Callsign` (configurable `P2P UDP Port` default `3658` — set distinct P2P ports such as `3659` when running multiple clients on the same machine). Offline solo play remains the default.
 - **In-Window Keyboard Text Input (`cellOskDialog`) & Toggleable On-Screen Keyboard:** Prompts such as `Name AC`, `Pilot Name`, and `Save AC Data` open a native D3D12 text-input dialog inside the game window on both Linux and Windows (`Enter` confirm, `Ctrl+V` / `PASTE` clipboard paste, `Del`/`CLEAR` clear, `Esc` cancel). Configure **`On-Screen Keyboard`** (`Auto (Gamepad)` / `Always ON` / `OFF`) in `Controls` or the in-game overlay so PC keyboard users get a compact input box by default while gamepad/Steam Deck users get the virtual key grid automatically (or click **`KEYS` / `HIDE KEYS`** anytime). Set `PS3_OSK_TEXT="<value>"` for scripted input or `ACV_OSK_OVERLAY=0` to disable the native overlay (automatically disabled under `PS3_NO_USER_INPUT=1`, `PAD_FILE`, or `ACV_AUTOPAD=1`).

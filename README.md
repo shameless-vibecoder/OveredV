@@ -11,7 +11,7 @@
 
 OveredV is a static recompilation of *Armored Core V* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp).
 
-You need your own copy of the **US PlayStation 3 version (`BLUS30516`) with Update `01.03`**. This repository contains **no game files, no assets, no keys, and no Sony firmware**.
+You need your own copy of the **US PlayStation 3 version (`BLUS30516`)** — the official **PSN Update `01.03`** does not need to be sourced manually and can be downloaded & installed automatically through the OveredV launcher. This repository contains **no game files, no assets, no keys, and no Sony firmware**.
 
 ## Status
 
@@ -48,7 +48,7 @@ Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) 
   - Isolated **Save Profiles** (create/clone/delete slots without touching your main save), 3-page `ESC` / `L3+R3` in-game overlay (**Display & Controls**, **Aim & Reticle**, **Online & Friends**), and native in-window `cellOskDialog` text input.
 - **Online Multiplayer & RPCS3 Crossplay ([`overed.link`](https://overed.link/))**
   - **4 Online Modes:**
-    - **`OVERED` (`v.overed.link:31313`):** Community RPCN v34 server with **live OveredV ↔ RPCS3 crossplay**, Ranked & Player Match Free Battles, Friends, Leaderboards, and Pilot Card / shareable friend links via **[`https://overed.link/`](https://overed.link/)**.
+    - **`OVERED` (`v.overed.link:31313`):** Dedicated OveredLink community server (runs the open-source RPCN server software separately from the main public RPCN network) with **live OveredV ↔ RPCS3 crossplay**, Ranked & Player Match Free Battles, Friends, Leaderboards, opt-in **World Mode (Beta)** (`v.overed.link:50017`), and Pilot Card / shareable friend links via **[`https://overed.link/`](https://overed.link/)**.
     - **`INDEPENDENT` (`v.overed.link:36100`):** Zero-account forced-relay IP-private PvP server (no port forwarding, no account required).
     - **`OFFLINE`** (zero network traffic) and **`CUSTOM / LAN`** (self-hosted [OveredLink](https://github.com/shameless-vibecoder/OveredLink) or RPCN server).
   - Live unified **OVERED + INDEPENDENT Global Pilot Map** in both the launcher and **[`https://overed.link/`](https://overed.link/)** (coarse ~220 km region telemetry, RAM-only, zero IP logs).
@@ -56,7 +56,7 @@ Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) 
 
 ## What You Need
 
-- Your own legally dumped PS3 copy of *Armored Core V* (**`BLUS30516`** US) + **Update `01.03`**.
+- Your own legally dumped PS3 copy of *Armored Core V* (**`BLUS30516`** US). The official **PSN Update `01.03`** can be downloaded automatically by the OveredV launcher during setup (or supplied as a local `.pkg` / already-updated folder).
 - PS3 firmware modules **`libsre.sprx`** and **`libspurs_jq.sprx`** (automatically found if you have RPCS3 with PS3 firmware installed).
 - **RPCS3** (used once during setup to decrypt your files), or already-decrypted `EBOOT.elf` + `.prx` files.
 - A 64-bit x86-64 Linux (Vulkan GPU) or Windows 10/11 (DirectX 12 GPU) PC with SSE4.1 (and an internet connection on first run if portable build tools need to be fetched).

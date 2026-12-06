@@ -112,6 +112,42 @@ int main()
         assert(text.find("Pilot: Testificate") != std::string::npos);
     }
 
+    // 5. Invite wire builder: default 8B room_id fallback + preserved raw ACV attachment bytes
+    {
+        auto def_wire = acv::social_build_invite_wire("Enkidu", 0x1122334455667788ull, nullptr, 0);
+        assert(def_wire.size() == 16 + 8 + 2 + 8);
+        assert(std::memcmp(def_wire.data(), "Enkidu", 6) == 0);
+        assert(def_wire[24] == 0 && def_wire[25] == 8);
+        assert(def_wire[26] == 0x11 && def_wire[33] == 0x88);
+
+        const uint8_t acv_blob[20] = {
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A,
+            0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04,
+            0xAA, 0xBB, 0xCC, 0xDD
+        };
+        auto raw_wire = acv::social_build_invite_wire("Raven", 0x2A, acv_blob, sizeof(acv_blob));
+        assert(raw_wire.size() == 16 + 8 + 2 + sizeof(acv_blob));
+        assert(raw_wire[24] == 0 && raw_wire[25] == sizeof(acv_blob));
+        assert(std::memcmp(raw_wire.data() + 26, acv_blob, sizeof(acv_blob)) == 0);
+
+        // Oversized payload is clamped to 256 bytes (PSNR & sceNpBasic limit)
+        std::vector<uint8_t> big(400, 0x5A);
+        auto clamp_wire = acv::social_build_invite_wire("Raven", 9, big.data(), big.size());
+        assert(clamp_wire.size() == 16 + 8 + 2 + 256);
+        assert(clamp_wire[24] == 0x01 && clamp_wire[25] == 0x00);
+    }
+
+    // 6. Accepting a friend request succeeds even if already present in local social.ini (mutually accepts on RPCN)
+    {
+        acv::social_init(tmp.string(), "Testificate");
+        assert(acv::social_add_friend("CrossplayPal", &err));
+        assert(acv::social_accept_friend_request("CrossplayPal", &err));
+        assert(acv::social_is_friend("CrossplayPal"));
+        assert(acv::social_accept_friend_request("RPCS3Buddy", &err));
+        assert(acv::social_is_friend("RPCS3Buddy"));
+        assert(!acv::social_accept_friend_request("Testificate", &err)); // self rejected
+    }
+
     fs::remove_all(tmp, ec);
     std::printf("All acv_social tests passed\n");
     return 0;

@@ -12,6 +12,7 @@
 #include "acv_updater.h"
 #include "acv_visual_clarity.h"
 #include "acv_welcome.h"
+#include "acv_world.h"
 #include "cellOskDialog.h"
 #include "ps3emu/ps3_knob.h"
 #include "rpcn/rpcn.h"
@@ -231,6 +232,8 @@ enum ActionId {
     ACT_SOCIAL_COPY_ROOM,
     ACT_SOCIAL_VIEW_INVITE,
     ACT_SOCIAL_DISMISS_INVITE,
+    ACT_SOCIAL_ACCEPT_FRIEND_REQ,
+    ACT_SOCIAL_DECLINE_FRIEND_REQ,
     ACT_SOCIAL_REFRESH,
 };
 
@@ -288,6 +291,7 @@ struct MenuState {
     std::vector<std::string>       social_visible_list;
     std::vector<std::string>       social_room_members;
     std::vector<acv::SocialInvite> social_invites_cache;
+    std::vector<std::string>       social_friend_reqs_cache;
 
     ModalKind           modal = ModalKind::None;
     std::string         modal_input;
@@ -540,7 +544,7 @@ std::string format_server_summary(const acv::LauncherConfig& cfg)
     const auto ep = acv::active_server_endpoint(cfg);
     switch (ep.mode) {
     case acv::NetMode::Overed:
-        return cfg.world_mode ? "OVERED + WORLD" : "OVERED (RPCN)";
+        return cfg.world_mode ? "OVERED + WORLD" : "OVERED (Own RPCN)";
     case acv::NetMode::Independent:
         return "INDEPENDENT (Relay)";
     case acv::NetMode::Custom:
@@ -2007,6 +2011,25 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             set_status_locked("Dismissed invite");
         }
         break;
+    case ACT_SOCIAL_ACCEPT_FRIEND_REQ:
+        if (param >= 0 && static_cast<size_t>(param) < g_menu.social_friend_reqs_cache.size()) {
+            const std::string pilot = g_menu.social_friend_reqs_cache[static_cast<size_t>(param)];
+            std::string err;
+            if (acv::social_accept_friend_request(pilot, &err)) {
+                acv::social_request_presence_now();
+                set_status_locked("Accepted friend request from '" + pilot + "'");
+            } else {
+                set_status_locked(err, true);
+            }
+        }
+        break;
+    case ACT_SOCIAL_DECLINE_FRIEND_REQ:
+        if (param >= 0 && static_cast<size_t>(param) < g_menu.social_friend_reqs_cache.size()) {
+            const std::string pilot = g_menu.social_friend_reqs_cache[static_cast<size_t>(param)];
+            acv::social_decline_friend_request(pilot);
+            set_status_locked("Declined friend request from '" + pilot + "'");
+        }
+        break;
     case ACT_SOCIAL_REFRESH:
         acv::social_request_presence_now();
         start_tactical_map_fetch_for_host(map_host_for_cfg(g_menu.cfg));
@@ -3161,7 +3184,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 {
     const char* default_help =
         (g_menu.tab == Tab::Profiles)   ? "Manage isolated save profiles. Default keeps gamedata/savedata untouched."
-      : (g_menu.tab == Tab::Server)     ? "Select OFFLINE, OVERED (Account + RPCS3), INDEPENDENT (No-Account Relay), or CUSTOM / LAN."
+      : (g_menu.tab == Tab::Server)     ? "Select OFFLINE, OVERED (Own RPCN + World + RPCS3), INDEPENDENT (Relay), or CUSTOM / LAN."
       : (g_menu.tab == Tab::Settings)   ? "Display, AA, upscaler, 60 FPS, and audio (live via ESC / L3+R3)."
       : (g_menu.tab == Tab::Controls)   ? "Configure Keyboard & Mouse preset, menu mouse, and controller glyphs."
       : "Tune Chase Reticle, optics, deadzone & curve (live via ESC / L3+R3).";
@@ -3300,7 +3323,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
         d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
         d.text(rx + 14, 101, 1.05f, kColTitleOrange, "ONLINE MODES");
-        d.text(rx + 186, 102, 0.88f, kColTextDim, "OVERED (Account · Ranked · RPCS3)  |  INDEPENDENT (No-Account Relay)  |  OFFLINE", rw - 200.0f);
+        d.text(rx + 186, 102, 0.88f, kColTextDim, "OVERED (Own RPCN · World · RPCS3)  |  INDEPENDENT (No-Account Relay)  |  OFFLINE", rw - 200.0f);
 
         /* Top-Left: 4 Online Mode Presets (clean 44px cards) */
         const float left_w = 456.0f;
@@ -3455,7 +3478,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                                      (g_menu.cfg.rpcn_cred_host.empty() || g_menu.cfg.rpcn_cred_host == "v.overed.link");
 
             /* Header + clean 3-tab state switcher: SIGN IN | CREATE | RECOVER */
-            d.text(rx + 16, 353, 0.92f, kColTitleOrange, "OVERED ACCOUNT  //  v.overed.link:31313", 400.0f);
+            d.text(rx + 16, 353, 0.92f, kColTitleOrange, "OVEREDLINK ACCOUNT  //  v.overed.link:31313", 436.0f);
             d.acv_button(rx + 462, 347, 134, 28, "SIGN IN", ACT_RPCN_VIEW, 0, g_menu.rpcn_panel == 0 ? 1 : 0, 0.86f, 11);
             d.acv_button(rx + 604, 347, 134, 28, "CREATE",  ACT_RPCN_VIEW, 1, g_menu.rpcn_panel == 1 ? 1 : 0, 0.86f, 11);
             d.acv_button(rx + 746, 347, 134, 28, "RECOVER", ACT_RPCN_VIEW, 2, g_menu.rpcn_panel == 2 ? 1 : 0, 0.86f, 11);
@@ -3494,7 +3517,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                          : ((g_menu.rpcn_auth_ok || is_verified) ? 0x4CE88CFFu : 0x364452FFu));
                 std::string st = !g_menu.rpcn_auth_msg.empty()
                     ? g_menu.rpcn_auth_msg
-                    : (is_verified ? ("Account verified for " + g_menu.cfg.rpcn_username + ".") : "No account yet? Switch to CREATE above.");
+                    : (is_verified ? ("Account verified for " + g_menu.cfg.rpcn_username + ".") : "Separate from main RPCS3 RPCN — switch to CREATE above.");
                 d.text(rx + 458, 487, 0.86f,
                        g_menu.rpcn_auth_err ? kColDangerHover : ((g_menu.rpcn_auth_ok || is_verified) ? 0x4CE88CFFu : kColTextDim),
                        st.c_str(), rw - 484);
@@ -3508,12 +3531,12 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                 d.text(rx + 338, 535, 0.82f,
                        g_menu.cfg.world_mode ? kColAccent : kColTextDim,
                        g_menu.cfg.world_mode
-                           ? "v.overed.link:50017 (pinned key) · Auto GPROG.DAT backup active"
+                           ? "v.overed.link:50017 (pinned RSA key) · Auto GPROG.DAT backup active"
                            : "Opt-in ACVSV World Menu, Teams, Mercenaries & Seasons (auto-backs up saves)",
                        rw - 364);
 
                 d.text(rx + 18, 570, 0.82f, kColCyanSoft,
-                       "First-time sign-in uses emailed code from noreply@overed.link · RPCS3 crossplay enabled.", rw - 36);
+                       "Dedicated OveredLink RPCN server (not main RPCS3 RPCN) · First login uses noreply@overed.link code.", rw - 36);
             } else if (g_menu.rpcn_panel == 1) {
                 /* CREATE ACCOUNT view */
                 draw_field_row(rx + 14,  384, 428, 36, "Callsign", udisp, ACT_EDIT_RPCN_USER, nullptr, 116.0f, 300.0f);
@@ -3536,8 +3559,8 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 
                 d.text(rx + 18, 534, 0.86f, kColTextDim,
                        "After creating your account, check your inbox for the one-time verification code and complete SIGN IN.", rw - 36);
-                d.text(rx + 18, 560, 0.86f, kColCyanSoft,
-                       "Same account works on https://overed.link, OveredV Launcher, and RPCS3.", rw - 36);
+                d.text(rx + 18, 560, 0.84f, kColCyanSoft,
+                       "Creates an OveredLink account (not main RPCS3 RPCN) — works on overed.link, OveredV & RPCS3.", rw - 36);
             } else {
                 /* RECOVER view: Step 1 Send Reset Code -> Step 2 Reset Code + New Password (does not clobber saved password!) */
                 draw_field_row(rx + 14,  384, 344, 36, "Callsign", udisp, ACT_EDIT_RPCN_USER, nullptr, 106.0f, 224.0f);
@@ -3581,7 +3604,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             d.text(rx + 28, 552, 0.84f, kColText,
                    "- All peer traffic is forced through the v.overed.link relay (peers only see 198.18.x.x virtual endpoints).", rw - 56);
             d.text(rx + 28, 574, 0.84f, kColTextDim,
-                   "- Ranked leaderboards are disabled on INDEPENDENT. Switch to OVERED above for ranked + RPCS3 crossplay.", rw - 56);
+                   "- Ranked, Friends & World Mode require OVERED (dedicated RPCN server) for OveredV + RPCS3 crossplay.", rw - 56);
         } else if (ep.mode == acv::NetMode::Offline) {
             d.text(rx + 16, 351, 0.92f, kColCyanSoft, "OFFLINE SOLO MODE  //  ZERO NETWORK TRAFFIC");
             draw_field_row(rx + 14, 386, rw - 28, 44, "Offline Callsign", g_menu.cfg.online_id, ACT_EDIT_ONLINE_ID,
@@ -3594,7 +3617,7 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             d.text(rx + 28, 518, 0.84f, kColText,
                    "- 60 FPS mode can be toggled live in Display & Audio (works in both Offline and Online modes).", rw - 56);
             d.text(rx + 28, 546, 0.84f, kColCyanSoft,
-                   "- Select OVERED (Ranked + RPCS3 Crossplay) or INDEPENDENT (No-Account Relay) above to go online.", rw - 56);
+                   "- Select OVERED (Own RPCN + World + RPCS3) or INDEPENDENT (No-Account Relay) above to go online.", rw - 56);
         } else {
             /* CUSTOM / LAN self-hosted server mode */
             const bool is_lan  = acv::is_local_or_rfc1918_host(ep.host);
@@ -3980,6 +4003,7 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
 {
     const auto snap = acv::social_get_snapshot();
     g_menu.social_invites_cache = snap.invites;
+    g_menu.social_friend_reqs_cache = snap.friend_requests;
     g_menu.social_room_members = snap.room.members;
 
     const float col_w = 532.0f;
@@ -4016,7 +4040,28 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
         d.acv_button(lx + 374, list_y + 7, 72, 28, "CARD", ACT_SOCIAL_VIEW_INVITE, 0, 0, 0.80f);
         d.acv_button(lx + 452, list_y + 7, 62, 28, "HIDE", ACT_SOCIAL_DISMISS_INVITE, 0, 2, 0.80f);
         list_y += 48.0f;
-        max_rows = 4;
+        max_rows -= 1;
+    }
+
+    /* Incoming RPCN friend request banner (OveredV <-> RPCS3 mutual friends) */
+    if (!snap.friend_requests.empty()) {
+        const std::string& req_pilot = snap.friend_requests[0];
+        d.grad(lx + 12, list_y, col_w - 24, 42, 0x163846EEu, 0x0B1E28EEu);
+        d.border(lx + 12, list_y, col_w - 24, 42, 1.2f, kColCyan);
+        char fline[128];
+        if (snap.friend_requests.size() > 1) {
+            std::snprintf(fline, sizeof(fline), "FRIEND REQUEST: %s (+%zu more)",
+                          req_pilot.c_str(), snap.friend_requests.size() - 1u);
+        } else {
+            std::snprintf(fline, sizeof(fline), "FRIEND REQUEST: %s", req_pilot.c_str());
+        }
+        d.text(lx + 22, list_y + 6, 0.86f, kColCyan, fline, 326.0f);
+        d.text(lx + 22, list_y + 23, 0.78f, kColTextDim,
+               "OveredLink RPCN friend request (OveredV / RPCS3)", 326.0f);
+        d.acv_button(lx + 356, list_y + 7, 80, 28, "ACCEPT", ACT_SOCIAL_ACCEPT_FRIEND_REQ, 0, 1, 0.80f);
+        d.acv_button(lx + 442, list_y + 7, 72, 28, "DENY",   ACT_SOCIAL_DECLINE_FRIEND_REQ, 0, 2, 0.80f);
+        list_y += 48.0f;
+        max_rows -= 1;
     }
 
     const auto& src_list = (g_menu.social_subtab == 0) ? snap.friends : snap.recent;
@@ -4152,7 +4197,7 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
         const auto ep_card = acv::active_server_endpoint(g_menu.cfg);
         d.text(rx + 28, top_y + 96, 0.80f, kColTextDim,
                (ep_card.protocol == acv::ServerProtocol::Rpcn)
-                   ? "Connected via RPCN TLS (Direct P2P + RPCS3 crossplay enabled)"
+                   ? "Connected via OveredLink RPCN (own server · RPCS3 crossplay)"
                    : "Peer IP protected by forced relay (198.18.x.x virtual endpoint)",
                col_w - 56);
 
@@ -4178,19 +4223,21 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
             np_rpcn_last_error(rpcn_err_buf, sizeof(rpcn_err_buf));
         }
         uint32_t srv_col = snap.psnr_connected ? 0x4CE88CFFu : kColTextDim;
+        const bool world_on = acv::world_is_enabled();
         if (snap.psnr_connected) {
-            std::snprintf(srv_line, sizeof(srv_line), "ONLINE [%s]: %s @ %s:%d (%s)",
-                          ep.mode_tag.c_str(), self_id.c_str(), ep.host.c_str(), ep.port,
-                          ep.protocol == acv::ServerProtocol::Rpcn ? "RPCN TLS" : "Forced Relay");
+            std::snprintf(srv_line, sizeof(srv_line), "ONLINE [%s%s]: %s @ %s:%d (%s)",
+                          ep.mode_tag.c_str(), world_on ? "+WORLD" : "",
+                          self_id.c_str(), ep.host.c_str(), ep.port,
+                          ep.protocol == acv::ServerProtocol::Rpcn ? "Own RPCN" : "Forced Relay");
         } else if (ep.mode == acv::NetMode::Offline) {
             std::snprintf(srv_line, sizeof(srv_line), "OFFLINE MODE  (Switch to OVERED or INDEPENDENT in Pre-Boot Menu)");
         } else if (rpcn_err_buf[0]) {
             srv_col = kColDangerHover;
             std::snprintf(srv_line, sizeof(srv_line), "RPCN ERROR [%s]: %s", ep.mode_tag.c_str(), rpcn_err_buf);
         } else {
-            std::snprintf(srv_line, sizeof(srv_line), "STANDBY [%s]: %s:%d (%s)",
-                          ep.mode_tag.c_str(), ep.host.c_str(), ep.port,
-                          ep.protocol == acv::ServerProtocol::Rpcn ? "RPCN" : "PSNR");
+            std::snprintf(srv_line, sizeof(srv_line), "STANDBY [%s%s]: %s:%d (%s)",
+                          ep.mode_tag.c_str(), world_on ? "+WORLD" : "", ep.host.c_str(), ep.port,
+                          ep.protocol == acv::ServerProtocol::Rpcn ? "Own RPCN" : "PSNR");
         }
         d.text(rx + 26, top_y + 42, 0.84f, srv_col, srv_line, col_w - 52);
 
@@ -4224,11 +4271,24 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
                 d.text(cx + 38.0f, cy + 7.0f, 0.84f, kColCyanSoft, more_buf, 130.0f);
             }
         } else {
-            d.text(rx + 26, top_y + 74, 0.88f, kColText, "Not currently in a Free Battle lobby.", col_w - 52);
-            d.text(rx + 26, top_y + 98, 0.84f, kColTextDim,
-                   "Create or join a Free Battle lobby in ACV to invite friends directly.", col_w - 52);
-            d.text(rx + 26, top_y + 122, 0.84f, kColCyanSoft,
-                   "Tip: Selecting a pilot or 'Invite Friend' in ACV opens this panel cleanly.", col_w - 52);
+            if (world_on) {
+                const auto& wc = acv::world_config();
+                char wline[128];
+                std::snprintf(wline, sizeof(wline), "WORLD MODE (BETA): ACTIVE @ %s:%u",
+                              wc.gate_host.c_str(), static_cast<unsigned>(wc.gate_port));
+                d.text(rx + 26, top_y + 68, 0.86f, kColAccent, wline, col_w - 52);
+                d.text(rx + 26, top_y + 94, 0.84f, kColText, "Not currently in a Free Battle lobby.", col_w - 52);
+                d.text(rx + 26, top_y + 118, 0.82f, kColTextDim,
+                       "Create or join a Free Battle lobby to invite friends directly.", col_w - 52);
+                d.text(rx + 26, top_y + 142, 0.82f, kColCyanSoft,
+                       "Tip: Accept incoming RPCS3 friend requests on the left, or invite via lobby.", col_w - 52);
+            } else {
+                d.text(rx + 26, top_y + 74, 0.88f, kColText, "Not currently in a Free Battle lobby.", col_w - 52);
+                d.text(rx + 26, top_y + 98, 0.84f, kColTextDim,
+                       "Create or join a Free Battle lobby in ACV to invite friends directly.", col_w - 52);
+                d.text(rx + 26, top_y + 122, 0.84f, kColCyanSoft,
+                       "Tip: Accept incoming RPCS3 friend requests on the left, or invite via lobby.", col_w - 52);
+            }
         }
 
         d.acv_button(rx + 14,  top_y + 196, 332, 38, "COPY ROOM INVITE LINK",
@@ -4288,7 +4348,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     /* Top Page Switcher (3 Pages) + Live Telemetry Strip */
     d.focus_zone = acv::kNavZoneTopTabs;
     const auto ssnap_hdr = acv::social_get_snapshot();
-    const size_t n_inv = ssnap_hdr.invites.size();
+    const size_t n_inv = ssnap_hdr.invites.size() + ssnap_hdr.friend_requests.size();
 
     bool pad_p0 = false;
     const bool hov_p0 = d.add_focus_hit(px + 22.0f, py + 58.0f, 206.0f, 32.0f, ACT_OVERLAY_PAGE, 0,

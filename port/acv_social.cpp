@@ -79,7 +79,6 @@ uint64_t read_be64(const uint8_t* p)
     return (static_cast<uint64_t>(read_be32(p)) << 32) | read_be32(p + 4);
 }
 
-#ifndef ACV_SOCIAL_UNIT_TEST
 void write_be64(uint8_t* p, uint64_t v)
 {
     for (int i = 7; i >= 0; --i) {
@@ -93,7 +92,6 @@ void write_be16(uint8_t* p, uint16_t v)
     p[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
     p[1] = static_cast<uint8_t>(v & 0xFFu);
 }
-#endif
 
 std::string read_fixed16(const uint8_t* p)
 {
@@ -123,6 +121,8 @@ struct SocialState {
     std::string self_id;
 
     std::vector<std::string> friends;
+    std::vector<std::string> friend_requests;
+    std::vector<std::string> toasted_friend_requests;
     std::vector<std::string> blocked;
     std::vector<std::string> recent;
     std::unordered_map<std::string, PilotPresenceInfo> presence_by_lower;
@@ -130,9 +130,10 @@ struct SocialState {
     SocialRoomSnapshot room;
     std::vector<SocialInvite> invites;
 
-    PendingNpGuiEvent pending_gui;
-    PendingNpGuiKind  active_gui_kind = PendingNpGuiKind::None;
-    void            (*wake_overlay_cb)(void) = nullptr;
+    PendingNpGuiEvent    pending_gui;
+    PendingNpGuiKind     active_gui_kind = PendingNpGuiKind::None;
+    std::vector<uint8_t> pending_invite_payload;
+    void               (*wake_overlay_cb)(void) = nullptr;
 
     std::string toast_title;
     std::string toast_detail;
@@ -286,6 +287,11 @@ void on_np_invite_gui(const NpGuiInviteRequest* req)
         g_soc.pending_gui.kind = PendingNpGuiKind::Invite;
         g_soc.pending_gui.target_online_id.clear();
         g_soc.pending_gui.room_id = (req && req->room_id) ? req->room_id : g_soc.room.room_id;
+        g_soc.pending_invite_payload.clear();
+        if (req && req->data_size > 0) {
+            const size_t n = std::min<size_t>(req->data_size, sizeof(req->data));
+            g_soc.pending_invite_payload.assign(req->data, req->data + n);
+        }
         g_soc.active_gui_kind = PendingNpGuiKind::Invite;
         g_soc.presence_dirty = true;
         wake_cb = g_soc.wake_overlay_cb;
@@ -419,9 +425,12 @@ void social_init(const std::string& gamedata_dir, const std::string& self_online
         g_soc.ini_path.clear();
     }
     g_soc.self_id = self_online_id;
+    g_soc.friend_requests.clear();
+    g_soc.toasted_friend_requests.clear();
     g_soc.presence_by_lower.clear();
     g_soc.invites.clear();
     g_soc.pending_gui = {};
+    g_soc.pending_invite_payload.clear();
     g_soc.active_gui_kind = PendingNpGuiKind::None;
     g_soc.last_feedback.clear();
     g_soc.last_feedback_err = false;
@@ -474,6 +483,7 @@ bool social_add_friend(const std::string& online_id, std::string* err)
         return false;
     }
     erase_ci(g_soc.blocked, id);
+    erase_ci(g_soc.friend_requests, id);
     g_soc.friends.push_back(id);
     g_soc.presence_dirty = true;
     save_locked();
@@ -483,6 +493,53 @@ bool social_add_friend(const std::string& online_id, std::string* err)
     }
 #endif
     return true;
+}
+
+bool social_accept_friend_request(const std::string& online_id, std::string* err)
+{
+    std::string id = trim_ascii(online_id);
+    if (!validate_online_id(id, err)) return false;
+    std::lock_guard<std::mutex> lk(g_soc.mu);
+    if (!g_soc.self_id.empty() && to_lower_ascii(id) == to_lower_ascii(g_soc.self_id)) {
+        if (err) *err = "Cannot add yourself as a friend";
+        return false;
+    }
+    erase_ci(g_soc.blocked, id);
+    erase_ci(g_soc.friend_requests, id);
+    if (!contains_ci(g_soc.friends, id)) {
+        if (g_soc.friends.size() >= kMaxFriends) {
+            if (err) *err = "Friends list is full (max 100)";
+            return false;
+        }
+        g_soc.friends.push_back(id);
+    }
+    g_soc.presence_dirty = true;
+    g_soc.last_feedback = "Accepted friend request from " + id;
+    g_soc.last_feedback_err = false;
+    save_locked();
+#ifndef ACV_SOCIAL_UNIT_TEST
+    if (np_psnr_is_rpcn() && np_psnr_connected()) {
+        np_rpcn_add_friend(id.c_str());
+    }
+#endif
+    return true;
+}
+
+bool social_decline_friend_request(const std::string& online_id)
+{
+    std::string id = trim_ascii(online_id);
+    if (id.empty()) return false;
+    std::lock_guard<std::mutex> lk(g_soc.mu);
+    const bool had = erase_ci(g_soc.friend_requests, id);
+    g_soc.last_feedback = "Declined friend request from " + id;
+    g_soc.last_feedback_err = false;
+#ifndef ACV_SOCIAL_UNIT_TEST
+    if (np_psnr_is_rpcn() && np_psnr_connected()) {
+        np_rpcn_remove_friend(id.c_str());
+        return true;
+    }
+#endif
+    return had;
 }
 
 bool social_remove_friend(const std::string& online_id)
@@ -605,6 +662,30 @@ void social_tick(bool overlay_open)
                 g_soc.presence_by_lower[to_lower_ascii(fn)] = std::move(pi);
             }
             if (friends_changed) save_locked();
+
+            char reqs[RPCN_MAX_FRIENDS][17];
+            const int nreq = np_rpcn_get_friend_requests(reqs, RPCN_MAX_FRIENDS);
+            g_soc.friend_requests.clear();
+            for (int i = 0; i < nreq; i++) {
+                reqs[i][16] = '\0';
+                std::string rn(reqs[i]);
+                if (rn.empty() || !validate_online_id(rn)) continue;
+                if (!g_soc.self_id.empty() && to_lower_ascii(rn) == to_lower_ascii(g_soc.self_id)) continue;
+                if (contains_ci(g_soc.blocked, rn)) continue;
+                if (!contains_ci(g_soc.friend_requests, rn)) {
+                    g_soc.friend_requests.push_back(rn);
+                }
+                if (!contains_ci(g_soc.toasted_friend_requests, rn)) {
+                    g_soc.toasted_friend_requests.push_back(rn);
+                    if (now >= g_soc.toast_until_ms) {
+                        g_soc.toast_title = "FRIEND REQUEST FROM " + rn;
+                        g_soc.toast_detail = "Open Overlay (ESC / L3+R3) -> ONLINE & FRIENDS to Accept";
+                        g_soc.toast_until_ms = now + 10000ull;
+                    }
+                }
+            }
+        } else {
+            g_soc.friend_requests.clear();
         }
 
         const uint64_t interval_ms = overlay_open ? 4000ull : 15000ull;
@@ -641,18 +722,39 @@ void social_tick(bool overlay_open)
 #endif
 }
 
+std::vector<uint8_t> social_build_invite_wire(const std::string& target_online_id, uint64_t room_id,
+                                              const uint8_t* payload, size_t payload_len)
+{
+    const bool use_custom = (payload != nullptr && payload_len > 0);
+    const size_t plen = use_custom ? std::min<size_t>(payload_len, 256u) : 8u;
+    std::vector<uint8_t> body(16u + 8u + 2u + plen, 0);
+    std::memcpy(body.data(), target_online_id.data(), std::min<size_t>(16u, target_online_id.size()));
+    write_be64(body.data() + 16, room_id);
+    write_be16(body.data() + 24, static_cast<uint16_t>(plen));
+    if (use_custom) {
+        std::memcpy(body.data() + 26, payload, plen);
+    } else {
+        write_be64(body.data() + 26, room_id);
+    }
+    return body;
+}
+
 bool social_send_invite(const std::string& target_online_id, uint64_t room_id, std::string* err)
 {
     std::string target = trim_ascii(target_online_id);
     if (!validate_online_id(target, err)) return false;
 
     uint64_t rid = room_id;
+    std::vector<uint8_t> payload;
     {
         std::lock_guard<std::mutex> lk(g_soc.mu);
         if (rid == 0) rid = g_soc.room.room_id;
         if (!g_soc.self_id.empty() && to_lower_ascii(target) == to_lower_ascii(g_soc.self_id)) {
             if (err) *err = "Cannot invite yourself";
             return false;
+        }
+        if (g_soc.active_gui_kind == PendingNpGuiKind::Invite && !g_soc.pending_invite_payload.empty()) {
+            payload = g_soc.pending_invite_payload;
         }
     }
     if (rid == 0) {
@@ -665,16 +767,14 @@ bool social_send_invite(const std::string& target_online_id, uint64_t room_id, s
         if (err) *err = "Not connected to matchmaking server";
         return false;
     }
-    // Wire: target_name:fixed[16] | room_id:u64 | payload_len:u16(8) | payload:u64(room_id)
-    uint8_t body[16 + 8 + 2 + 8];
-    std::memset(body, 0, sizeof(body));
-    std::memcpy(body, target.data(), std::min<size_t>(16, target.size()));
-    write_be64(body + 16, rid);
-    write_be16(body + 24, 8);
-    write_be64(body + 26, rid);
+    // Wire: target_name:fixed[16] | room_id:u64 | payload_len:u16 | payload[payload_len]
+    // Preserves ACV's raw sceNpBasicSendMessageGui attachment bytes when invited via ACV's Invite button.
+    const std::vector<uint8_t> body = social_build_invite_wire(
+        target, rid, payload.empty() ? nullptr : payload.data(), payload.size());
 
     auto* user_copy = new std::string(target);
-    uint32_t req = np_psnr_request(PSNR_SEND_INVITE, body, sizeof(body), on_send_invite_reply, user_copy);
+    uint32_t req = np_psnr_request(PSNR_SEND_INVITE, body.data(), static_cast<uint32_t>(body.size()),
+                                   on_send_invite_reply, user_copy);
     if (req == 0) {
         delete user_copy;
         if (err) *err = "Failed sending invite (offline)";
@@ -719,6 +819,7 @@ void social_finish_active_gui(bool invite_sent)
         std::lock_guard<std::mutex> lk(g_soc.mu);
         kind = g_soc.active_gui_kind;
         g_soc.active_gui_kind = PendingNpGuiKind::None;
+        g_soc.pending_invite_payload.clear();
     }
 #ifndef ACV_SOCIAL_UNIT_TEST
     if (kind == PendingNpGuiKind::Profile) {
@@ -754,6 +855,7 @@ SocialSnapshot social_get_snapshot()
 #endif
     snap.self_online_id = g_soc.self_id;
     snap.room = g_soc.room;
+    snap.friend_requests = g_soc.friend_requests;
     snap.blocked = g_soc.blocked;
     snap.invites = g_soc.invites;
     snap.last_feedback = g_soc.last_feedback;

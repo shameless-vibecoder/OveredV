@@ -64,6 +64,7 @@ struct SocialSnapshot {
     std::string                    self_online_id;
     SocialRoomSnapshot             room;
     std::vector<PilotPresenceInfo> friends;
+    std::vector<std::string>       friend_requests;
     std::vector<PilotPresenceInfo> recent;
     std::vector<std::string>       blocked;
     std::vector<SocialInvite>      invites;
@@ -79,6 +80,8 @@ void social_set_self_online_id(const std::string& self_online_id);
 
 /* Friends / block / recent management (persists atomically to gamedata/social.ini) */
 bool social_add_friend(const std::string& online_id, std::string* err = nullptr);
+bool social_accept_friend_request(const std::string& online_id, std::string* err = nullptr);
+bool social_decline_friend_request(const std::string& online_id);
 bool social_remove_friend(const std::string& online_id);
 bool social_is_friend(const std::string& online_id);
 
@@ -106,7 +109,9 @@ PilotPresenceInfo social_lookup_pilot(const std::string& online_id);
 std::string       social_format_room_share_text(const SocialRoomSnapshot& room, const std::string& self_id,
                                                 const std::string& server_host, int server_port);
 
-/* Pure wire parsers (exposed for unit tests) */
+/* Pure wire builders & parsers (exposed for unit tests) */
+std::vector<uint8_t> social_build_invite_wire(const std::string& target_online_id, uint64_t room_id,
+                                              const uint8_t* payload, size_t payload_len);
 bool social_parse_presence_reply(const uint8_t* data, size_t len, std::vector<PilotPresenceInfo>& out);
 bool social_parse_invite_push(const uint8_t* data, size_t len, SocialInvite& out);
 
