@@ -8,21 +8,22 @@
 
 Armored Core V splits online play across **two completely separate network planes**:
 
-| Plane | Transport & APIs | What It Powers | OveredV Status (`v0.2.0-beta`) |
+| Plane | Transport & APIs | What It Powers | OveredV Status (`v0.2.1-beta`) |
 |---|---|---|---|
-| **Plane A: PSN / RPCN** | `sceNp`, `sceNp2` (`sceNpMatching2`), `sceNpScore`, `sceNpBasic`, `cellVoice`, `sys_net` `SOCK_DGRAM_P2P` (vports `7003, 7013, 6001, 6003, 6004`) | Sign-in identity, Friends/Invites, Free Battle (Ranked & Player Match), Leaderboards (Board `1`), Voice queues, P2P match transport | **Live & verified** (including live OveredV ↔ RPCS3 `0.0.43` crossplay on `v.overed.link:31313`) |
-| **Plane B: `ACVSV` Game Server** | Raw TCP (`sys_net` `socket`/`connect`/`send`/`recv`) + statically linked **OpenSSL 0.9.8o** (RSA-2048 + AES-CBC) + **Google Protobuf 2.3.0** (`ACVRequestMessage` / `ACVStructMessage`) | World Mode, Teams (Squads), Team Level & Shared Bank/Shop/Emblems, Territory Ownership & Defense Customizations, Conquest / Invasion Matchmaking, Mercenaries, Co-op Rendezvous, Mock Battle, Extra / World Bosses, Dynamic Regulations | **Disabled in v01.03** by FromSoftware's 2014 End-of-Service patch; client stack is still compiled inside `EBOOT.elf` |
+| **Plane A: PSN / RPCN** | `sceNp`, `sceNp2` (`sceNpMatching2`), `sceNpScore`, `sceNpBasic`, `cellVoice`, `sys_net` `SOCK_DGRAM_P2P` (vports `7003, 7013, 6001, 6003, 6004`) | Sign-in identity, Friends/Invites, Free Battle (Ranked & Player Match), Leaderboards (Board `1`), Voice queues, P2P match transport | **Live & verified** (including live OveredV ↔ RPCS3 `0.0.43` crossplay on `v.overed.link:31313` and unlocked 60 FPS online) |
+| **Plane B: `ACVSV` Game Server** | **TCP Gate** (`50017`, length-prefixed + OpenSSL 0.9.8o RSA-2048 **OAEP / X9.31**) → **UDP Game Server** (`SOCK_DGRAM` **FSDP** + **AES-128-CWC** + **zlib** + **Protobuf 2.3.0** `ACVRequestMessage` / `ACVStructMessage`) | World Mode, Teams (Squads), Team Level & Shared Bank/Shop/Emblems, Territory Ownership & Defense Customizations, Conquest / Invasion Matchmaking, Mercenaries, Co-op Rendezvous, Mock Battle, Extra / World Bosses, Dynamic Regulations | **Phase 1 live-verified** (`overedv-world` Go server + opt-in `ACV_WORLD_SERVER` / `ACV_WORLD_PUBKEY` client hooks boot cleanly into the online **World Menu** across 32 live RPCs with zero protobuf errors or panics) |
 
-**Three major technical discoveries from `BLUS30516` v01.03:**
+**Three major technical discoveries from `BLUS30516` v01.03 (verified in Phase 0):**
 
-1. **No HTTP/HTTPS or Sony TUS dependency:** `EBOOT.elf` imports **zero** `cellHttp`, `cellHttps`, `cellSsl`, or `sceNpTus` functions. Its entire World Mode backend speaks a self-contained **Protobuf 2.3.0 over raw TCP** protocol (`ACVSV`) secured with statically linked OpenSSL 0.9.8o — the same architectural lineage FromSoftware later evolved for *Armored Core: Verdict Day* and *Dark Souls II/III*.
+1. **No HTTP/HTTPS or Sony TUS dependency:** `EBOOT.elf` imports **zero** `cellHttp`, `cellHttps`, `cellSsl`, or `sceNpTus` functions. Its entire World Mode backend speaks a two-stage **TCP Gate → UDP FSDP + AES-128-CWC** Protobuf 2.3.0 protocol (`ACVSV`) secured with statically linked OpenSSL 0.9.8o — the same architectural lineage FromSoftware later evolved for *Armored Core: Verdict Day* and *Dark Souls II/III*.
 2. **Runtime-loaded server address & RSA public key (zero disc patching needed):**
-   - Server host, port, environment ID, and dummy-server toggle are read from `sys_ps3_network.properties` (`ACVGameServer.IP`, `ACVGameServer.Port`, `Network.EnvironmentID`, `ACVGameServer.UseDummy`), with fallback defaults in `EBOOT.elf` (`acv-ps3-us.fromsoftware.jp:50011`, overridden to port `50017` on the US retail disc).
-   - The server's 2048-bit RSA public key is loaded at runtime from `game_bind:/system/PublicKey.pem` (a standard SubjectPublicKeyInfo PEM file), **not** hardcoded into `EBOOT.elf`.
-   - OveredV's existing VFS open/stat hooks (`patches/0051-fs-stat-open-hooks.patch`) can transparently redirect both `sys_ps3_network.properties` and `PublicKey.pem` to a community World Server without touching a single disc file.
-3. **The full `ACVSV` client & all 382 Protobuf schemas are still inside `EBOOT.elf` v01.03:**
-   - All **329 `ACVRequestMessage.*`** classes (155 RPC requests/commands) and **53 `ACVStructMessage.*`** regulation/parts parameter structs remain compiled into v01.03, alongside `AcvServerInterface.cpp`, `TerritoryMatchJob.cpp`, `MercenarySession.cpp`, `MercenaryEmployerScene.cpp`, `MercenaryEntryScene.cpp`, `AcPartsBuyerServerImpl.cpp`, and `WorldMenuSceneContextImpl.cpp`.
-   - Patch `01.03` disabled World Mode via end-of-service gates — most visibly hardcoding the Lua bridge `Scr_IsServerConnected` (`OPD 0x01C5E1F8` → `func_006EACCC`) to `return 0;` (`li r3, 0; blr`), routing World Menu into `WorldMenuSceneContextFakeImpl` / `ServerlessWorldMissionSelectScene` and graying out `@grayout_Conquest`, `@grayout_Mercenary`, `@grayout_Practice`, `@grayout_Join`, `@grayout_Enlist`, `@grayout_Trade`, `@grayout_Chat`, and `@grayout_Operation`.
+   - Server host, port, and environment ID are loaded at runtime into an in-memory login config struct (`sys_ps3_network.properties` / `game_bind:/system/PublicKey.pem`), **not** hardcoded into `EBOOT.elf`.
+   - OveredV hooks `AcvServerClient::Initialize` (`0x016F4F2C`, virtual `vtable[2]`, zero direct callers) in `port/acv_world.cpp` to transparently override the Gate host, port, and `PublicKey.pem` bytes in guest memory without touching a single disc file or rebuilding `overedv_game.so`.
+3. **Zero compiled-in EoS stubs — the full `ACVSV` client & `WorldMenuSceneContextImpl` are live in v01.03:**
+   - All **329 `ACVRequestMessage.*`** classes (197 RPC bindings, 184 mapped across IDs `902, 1001..1162`) and **53 `ACVStructMessage.*`** regulation/parts structs remain intact in v01.03.
+   - `Scr_IsServerConnected` (`OPD 0x01C5E4A8` → `0x0082BF80`) is **live** (calls `0x0020AAE4` → `AcvServerInterface::GetInstance()->vfn[6]` → `m_0x20->vfn[5]()`). (`0x006EACCC` was `Scr_IsMenuDebug`, a linker-folded generic `return 0` — never hook it!)
+   - `WorldMenuSceneContextImpl` (`0x00904E98`) is unconditionally constructed at `0x007781E8` (`WorldMenuSceneContextFakeImpl` is only used by `DbMenuViewer`).
+   - Patch `01.03` disabled World Mode via a single runtime state flag **`S+0x98` (`*(u32*)0x01F455D4 + 0xA4`)** initialized to `0` in `0x0097F6BC` / `0x0097F5D8`. Setting `S+0x98 = 1` in `TitleFlowInit` (`0x006DFDAC`) automatically activates the intact online `SetupJob` login flow, online `WelcomeTips` (`0x00996A98`), and online `LobbySceneManager` (`0x0088E368` → World Menu).
 
 ---
 
@@ -57,33 +58,42 @@ ACV uses a single Sony `sceNpScore` board for Free Battle rankings:
 | `Network.EnvironmentID` | `0` | `0` |
 | `ACVGameServer.UseDummy` | `false` | `false` |
 
-There is also a built-in developer dummy-server hook (`ACVGameServer.UseDummy = true`, referencing `dummyserverdata:/User.xml`), which is worth testing in isolation as a local UI/scene harness during Phase 0.
+`ACVGameServer.UseDummy` is dead in retail v01.03 (default registered at `0x0024EE14`, never read; `dummyserverdata:/User.xml` has no code references).
 
-### 3.2 Transport, Crypto & Auth Entrypoints (`0x018B0000..0x01909000`)
-Tracing direct callers of `sys_net` and `sceNp` import stubs locates the compiled `ACVSV` client library:
+### 3.2 Verified Wire Framing, Crypto & Login Sequence (`0x01867000..0x018F2000`)
 
-- **TCP Socket & Connect Layer (`ppu_recomp_054.cpp`):**
-  - `socket` (`0x01909680`) → `func_018DAB68`
-  - `connect` (`0x019095A0`) → `func_018DAD90` ← `func_018DAD8C` ← `func_018DAD08` ← `func_018DAC70` ← `func_018DAC64` ← `func_018DAC34`
-- **DNS Resolution (`ppu_recomp_053.cpp` / `074.cpp`):**
-  - `gethostbyname` (`0x019095E0`) → `func_018BF0CC` / `func_018BF0D8` ← `func_018BEA68` ← `func_018BEA24` ← `func_018BE848` ← `func_018BE838` ← `func_018BE830`
-- **PSN Auth Ticket Exchange (`ppu_recomp_053.cpp`):**
-  - `sceNpManagerRequestTicket2` (`0x019098E0`) + `sceNpManagerGetTicket` (`0x01909880`) → `func_018B3730` ← `func_018B372C` ← `func_018B32A8` ← `func_018B2B9C` ← `func_018B22DC` ← `func_018B2128`
-- **Crypto Stack:**
-  - Statically linked **OpenSSL 0.9.8o** (`rsa_eay`, `rsa_oaep`, `rsa_pk1`, `e_aes` AES-128/192/256-CBC, `camellia`, `sha256`, `md_rand`, `x509`/`pem`) plus a Dantelion2 `NullCipher` class (`0x0198D148`).
-  - Loads server RSA-2048 public key from `game_bind:/system/PublicKey.pem` to protect the session-key/auth handshake before switching to symmetric AES encryption for framed Protobuf RPCs.
-- **Two-Stage Port Handoff:**
-  - Presence of `GetServiceStatus` / `GetServiceStatusResponse` and `GetConnectGameServerPortIdResponse` confirms the classic FromSoftware two-stage login flow:
-    1. Connect to **Login / Gate Server** (`ACVGameServer.IP:50017`), verify service status & PSN ticket (`sceNpManagerGetTicket`), perform RSA-2048 key exchange, and receive the assigned **Game Server port** (`GetConnectGameServerPortIdResponse`).
-    2. Connect to the **Game Server** on that port, establish the encrypted Protobuf RPC session (plus `RequestGetSALTForACOPAuthentication` / `RequestACOPAuthentication` where used), and exchange `ACVRequestMessage` RPCs.
+Phase 0 static analysis and Phase 1 live packet verification established the exact bit-level wire specification:
+
+- **Stage 1 — TCP Gate (`50017`, `0x018DAB68` / `0x018C19A0`):**
+  - Record framing: `[BE16 len]` wrapping the **12-byte ACV fragment header** (`BE32 asmID, BE32 total, BE16 idx, BE16 fragLen`) + **16-byte Gate envelope** (`[BE32 cmd][BE32 corrID][BE64 param]`) + `body` (`len = 28 + len(body)`). Server responses echo `corrID` and `param` with **`cmd = 0`**.
+  - Server responses carry a **16-byte status prefix** (`[BE32 result][BE32 detail][BE32 rel_sec][BE32 ext_len]`) **outside** RSA.
+  - Public key format: OpenSSL **PKCS#1** `BEGIN RSA PUBLIC KEY` (426 bytes for RSA-2048; `PEM_read_bio_RSAPublicKey` rejects PKIX/SPKI `BEGIN PUBLIC KEY`).
+  - **Client → Server RSA:** OpenSSL 0.9.8o **RSA-2048 OAEP** (SHA-1, `padding = 4`).
+  - **Server → Client RSA:** OpenSSL 0.9.8o **RSA-2048 X9.31** (`padding = 5`: `6A || data || CC` or `6B || BB..BB || BA || data || CC`, with `min(r, n-r)` low-nibble `0xC` recovery).
+  - Exact login sequence (`0x018B3730`, state word at `+0x3C`, live-verified `0 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 10`):
+    1. `cmd 2`: OAEP(`GetServiceStatus`) → X9.31(`GetServiceStatusResponse{f1 = 2}`).
+    2. `cmd 1`: OAEP(`cfg[+0x70](8B) || client_challenge(8B)`) (`hdr = 0x0041435600010007` on `BLUS30516` v01.03) → X9.31(`client_challenge(8B) || server_half(8B)` = 16-byte symmetric session key).
+    3. `sceNpManagerRequestTicket2` (33-byte cookie = `session_key[16] || rand[16] || flag[1]`; callback expects **event `255`**, `result = ticket_len > 0`; implemented in `patches/0059-scenp-online-ticket.patch`).
+    4. `cmd 3`: raw PSN v3.0 ticket bytes (208 bytes with cookie) → fixed **48-byte Game Server handoff**: `[BE64 sessionID][4B ipv4][BE16 udp_port][BE16 0][8x BE32 FSDP options: 65536, 65536, 16384, 16384, 128, 300000, 25000, 12]`.
+    5. Close TCP Gate and open UDP Game Server socket.
+- **Stage 2 — UDP Game Server (`SOCK_DGRAM`, FSDP + AES-128-CWC):**
+  - **Client → Server UDP:** `session[8] || nonce[11] || tag[16] || auth_flag[1] || ciphertext`, with `AAD = nonce || session || auth_flag`; when `auth_flag != 0`, plaintext is `NP_id[16] || FSDP_datagram`.
+  - **Server → Client UDP:** `nonce[11] || tag[16] || ciphertext`, with `AAD = nonce`, `plaintext = FSDP_datagram`.
+  - **AES-128-CWC (`0x018ED2E8` / `0x018ED3E8`):** `Z = BE128(AES_K(0xC0 || 0x00*15)) & (2^127 - 1)`, CTR starts at counter `1` (`Yi = 0x80 || nonce[11] || BE32(i)`), prime `p = 2^127 - 1` (preserving non-canonical `p`), and **word-internal byte reversal** (`reverse(b[0:4]) || reverse(b[4:8]) || reverse(b[8:12])`) on each 12-byte CWC-HASH input block.
+  - **FSDP Header (7 bytes inside CWC plaintext):** `F5 02 | seq_lo | ((seq_hi<<4)|(ack_hi&0xF)) | ack_lo | type | win` (12-bit mod-4096 inclusive ACK; types `02` SYN, `32` SYN+ACK, `31` ACK, `03` accounting ACK, `05` heartbeat, `04/34` data end, `08/38` data cont, `06/36` FIN, `07` RST). Client SYN payload is 8 bytes: `12 10 <platform> <product> <BE32 recv_cap>` (`03 01` on PS3 US).
+  - **Upper RPC Framing (inside FSDP data stream):** 12-byte ACV fragment header (`BE32 asmID, BE32 total, BE16 idx, BE16 len`) → 8-byte RPC envelope (`BE32 rpcID, BE32 corrID`; responses set `rpcID = 0` and echo `corrID`) → compression wrapper (`0x00 || raw` or `0x01 || BE32(origLen) || zlib`, `windowBits=15`) → (on responses) 16-byte status prefix + Protobuf.
+  - **Live-discovered ACV `Z_SYNC_FLUSH` quirk (`func_018BCE7C`):** For compressed client requests (`>= 3072B`, e.g., `RPC 1075 RequestRegisterACData` at 26,126B), ACV calls `ZlibOutputStream::Flush()` (`Z_SYNC_FLUSH`, ending in `00 00 ff ff`) and snapshots the compressed byte count *before* calling `Close()`, omitting the `BFINAL=1` block and 4-byte Adler-32 trailer. `DecodeBody` accepts `io.ErrUnexpectedEOF` after reading the exact declared `origLen` bytes **only** when the compressed stream ends in `00 00 ff ff`.
+  - **First Game Server RPC:** `902` (`WaitForUserLogin`, sent with `auth_flag = 1`).
+  - **Protobuf 2.3.0 `required` fields:** ACV compiles against `libprotobuf-lite` 2.3.0 and rejects any response missing a `required` field (`IsInitialized()` bitmask check). Every Phase 1 response schema in `server/internal/world/proto.go` was verified against its compiled `IsInitialized()` / `MergePartialFromCodedStream()` routines in `EBOOT.elf`. Notably, `1088 RequestGetWorldDataForAreaMenu` requires at least one `AreaDataForAreaMenu` entry in `WorldDataForAreaMenu.F2` (empty `F2` triggers an assertion in `AcvServerDataGetter.cpp(1530)`).
 - **Peer-to-Peer Session Layer (`FSDP` + `sceNpMatching2`):**
-  - Dantelion2's `FSDPChannel` / `FSDPInputStream` / `FSDPOutputStream` (`0x019929C0..0x01992BD8`) and `SquadMatchSessionInteraction` / `MissionSessionManager` / `CorpsSession` / `MercenarySession` run on top of `sceNpMatching2` rooms + `sys_net` `SOCK_DGRAM_P2P` once the Game Server assigns match participants, map/territory metadata, and session keys (`RequestCreateBattleSession`, `RequestLockBattleSession`, `ArbitrationBattleSessionKey`).
+  - Once the Game Server assigns match participants and session keys (`RequestCreateBattleSession`, `RequestLockBattleSession`, `ArbitrationBattleSessionKey`), match transport flows over `sceNpMatching2` rooms + `sys_net` `SOCK_DGRAM_P2P` on Plane A.
 
-### 3.3 The Patch `v01.03` End-of-Service Gate
-In `BLUS30516` v01.03:
-- `Scr_IsServerConnected` (`OPD 0x01C5E1F8` → `func_006EACCC`) is compiled as an unconditional `return 0;` (`ctx->gpr[3] = 0; return;`), causing Lua UI scripts to lock out server-backed World Menu entries (`@grayout_Conquest`, `@grayout_Mercenary`, `@grayout_Practice`, `@grayout_Join`, `@grayout_Enlist`, `@grayout_Trade`, `@grayout_Chat`, `@grayout_Operation`).
-- World Menu instantiates `WorldMenuSceneContextFakeImpl` / `ServerlessWorldMissionSelectScene` instead of `WorldMenuSceneContextImpl`, and the boot flow skips `AcvServerInterface` login and shows the `"Notice of Online Service Termination"` page (`welcometips.fmg` IDs `8` / `1008`).
-- **Open Phase 0 verification item:** Audit all callers of `AcvServerInterface` and `WorldMenuSceneContextImpl` in `work/recomp/` (and compare against v01.02 behavior if needed) to enumerate **every** v01.03 end-of-service short-circuit beyond `func_006EACCC`, confirming whether re-enabling `WorldMenuSceneContextImpl` and `AcvServerInterface::Connect` requires only targeted PPU hooks in `port/` (just like OveredV's existing `acv_welcome` and `acv_fps` hooks).
+### 3.3 The Patch `v01.03` End-of-Service Gate (Resolved)
+Phase 0 static analysis proved there are **no compiled-in EoS stubs** on `Scr_IsServerConnected`, `WorldMenuSceneContextImpl`, or `AcvServerInterface`:
+- `Scr_IsServerConnected` (`OPD 0x01C5E4A8` → `0x0082BF80`) is live and queries `AcvServerInterface::GetInstance()->vfn[6]` (`0x00FBE710`).
+- `WorldMenuSceneContextImpl` (`0x00904E98`) is unconditionally constructed at `0x007781E8`.
+- **The actual v01.03 EoS switch is `S+0x98` (`*(u32*)0x01F455D4 + 0xA4`)**, initialized to `0` in `0x0097F6BC` and `0x0097F5D8`.
+- Setting `S+0x98 = 1` in `port/acv_world.cpp` (`TitleFlowInit` `0x006DFDAC`, gated behind `ACV_WORLD_SERVER` + `ACV_WORLD_PUBKEY`, default OFF) enables the full online `SetupJob` login, online `WelcomeTips` (`0x00996A98`), and online `LobbySceneManager` (`0x0088E368`) with zero `overedv_game.so` rebuild and zero impact on offline / OVERED Free Battle play.
 
 ---
 
@@ -157,19 +167,20 @@ In `BLUS30516` v01.03:
 
 Because **RPCS3 + OveredV crossplay** already works over `OVERED` RPCN (`v.overed.link:31313`) for `sceNp` tickets, `sceNpMatching2` P2P rooms, and `SOCK_DGRAM_P2P` gameplay, reviving World Mode does **not** require replacing RPCN. Instead, a dedicated **`overedv-world`** server (pure Go + SQLite, alongside `overedv-rpcn`) implements Plane B (`ACVSV`), while P2P battles continue flowing over RPCN.
 
-### Phase 0 — Wire Framing, Crypto Handshake & v01.03 Gate Audit (Prerequisite)
-1. Reverse-engineer `func_018B2128..func_018DAC70` (`ppu_recomp_053.cpp` / `054.cpp`) to document exact TCP record framing:
-   - Header size, endianness, message-type enum IDs for every `ACVRequestMessage`, sequence/correlation IDs, and compression flags (if any).
-   - Exact RSA-2048 padding (`OAEP` vs `PKCS#1 v1.5`), AES key/IV derivation, and PSN ticket verification bytes.
-2. Audit every v01.03 end-of-service gate (`Scr_IsServerConnected` at `0x006EACCC`, `AcvServerInterface` boot login, `WorldMenuSceneContextImpl` vs `WorldMenuSceneContextFakeImpl`) and determine whether clean PPU runtime hooks in OveredV (plus optional `.prx`/patch for RPCS3 players!) re-enable the full online World Menu cleanly.
-3. Extract exact Protobuf field numbers & wire types for the core Phase 1 messages directly from the generated `MergePartialFromCodedStream` / `SerializeWithCachedSizes` methods in `ACVRequestMessage.pb.cc` (automatically verifiable via unit tests).
+### Phase 0 — Wire Framing, Crypto Handshake & v01.03 Gate Audit (Complete)
+1. Verified exact TCP Gate record framing, RSA-2048 OAEP/X9.31 handshake, 48-byte UDP handoff, FSDP 12-bit packed header, AES-128-CWC (with word-internal byte reversal on 12-byte CWC-HASH blocks), zlib framing, and 16-byte response status prefix.
+2. Identified the exact v01.03 EoS flag (`S+0x98`) and confirmed `Scr_IsServerConnected` and `WorldMenuSceneContextImpl` are live.
+3. Extracted 265 `ACVRequestMessage` Protobuf schemas and 184 RPC command ID bindings (`902, 1001..1162`).
 
-### Phase 1 — MVP World Server ("Online World Menu, Teams & World Bosses")
-Implement ~30 core RPCs in a new `server/cmd/overedv-world` Go daemon (SQLite persistence, per-user rate limiting, strict ticket/account binding to `overedv-rpcn`):
-- Login / Gate handoff (`GetServiceStatus`, `GetConnectGameServerPortIdResponse`, `ServerPing`, `GetServerDateTime`, `RequestCheckRegulationData`).
-- Player registration, money sync, and **Teams** (create/join/leave team, roster, Team Level/EXP, team bulletin, shared emblems, AC Data upload/download, online shop lineup).
-- **World Bosses unlocked (`RequestGetAvailableBossMissionList`)**: lets solo pilots and 4-player squads sortie against Exusia, Type-D No.5, LiV, etc. on demand or on a community rotation!
-- Transparent OveredV VFS override for `sys_ps3_network.properties` and `PublicKey.pem` gated behind an opt-in launcher toggle (`World Mode Server`), keeping vanilla Free Battle & Offline untouched.
+### Phase 1 — MVP World Server (`server/cmd/overedv-world` + `port/acv_world.cpp`) — **Live Verified**
+Clean-room Go server (stdlib only) + opt-in OveredV runtime hooks:
+- TCP Gate (`cmd 2` `GetServiceStatus`, `cmd 1` RSA challenge/key exchange, `cmd 3` PSN ticket → 48-byte UDP handoff) and UDP Game Server (FSDP + AES-128-CWC + zlib + Protobuf RPC dispatcher).
+- Core session & lobby boot RPCs (32 live RPC calls verified end-to-end with zero `libprotobuf` errors or panics):
+  - Session & profile: `WaitForUserLogin` (`902`), `GetServerDateTime` (`1095`), `ServerPing` (`1103`), `RequestCheckValidPlayer` (`1136`), `GetUserInfo` (`1001`), `GetUserInfoByPlayerID` (`1002`), `CreateUserInfo` (`1003`), `ModifyUserInfo` (`1004`), `RequestRegisterPlayer` (`1073`), `RequestCheckRegulationData` (`1067`), `RequestSyncOfflineData` (`1144`), `RequestSyncMoney` (`1145`), `RequestReportDisconnected` (`1162`).
+  - AC / Garage / Emblem / DLC / Lists: `RequestGetPlayerEmblem` (`1054`), `RequestGetACData` (`1074`), `RequestRegisterACData` (`1075`, 26 KB sync-flushed zlib), `RequestGetGarageCustomInfo` (`1110`), `RequestGetPartsInventorySize` (`1111`), `RequestGetDLCStatus` (`1146`), `RequestGetDLCAdditionalInfo` (`1153`), empty-valid list/ack RPCs (`1033`, `1061`, `1064`, `1093`, `1097`, `1109`, `1147`).
+  - World & Teams: `CreateTeam` (`1006`), `GetTeamInfo` (`1005`), `RequestSearchTeamIDList` (`1019`), `RequestGetWorldIDList` (`1043`), `RequestGetWorldInfo` (`1044`), `RequestGetWorldDataForAreaMenu` (`1088`), `RequestGetAreaIDList` (`1010`), `RequestGetAvailableBossMissionList` (`1131`).
+- Transparent in-memory OveredV override (`ACV_WORLD_SERVER=host:port` + `ACV_WORLD_PUBKEY=/path/to/PublicKey.pem`, default OFF) + online PSN v3.0 ticket support (`patches/0059-scenp-online-ticket.patch`).
+- **Save-data note:** When connecting an offline save (player ID `0`) to a server that returns a non-zero player ID on `1001 GetUserInfo`, ACV displays its stock *"Found save data on server. Using this data as a template..."* prompt before syncing AC data (`1075`). Players testing experimental World Mode should back up `gamedata/savedata/` (or use an isolated `PS3_SAVEDATA_ROOT`) until Phase 2 adds persistent SQLite storage and first-time registration flow.
 
 ### Phase 2 — Mercenaries, Co-op Rendezvous & Mock Battle
 Implement ~20 additional RPCs:

@@ -21,6 +21,7 @@
 #include "acv_ui_mouse.h"
 #include "acv_visual_clarity.h"
 #include "acv_welcome.h"
+#include "acv_world.h"
 
 /* ---------------------------------------------------------------------------
  * PRX loading
@@ -116,6 +117,7 @@ void ps3_title_options_init(void)
     acv::ui_mouse_install_hooks();
     acv::welcome_install_hooks();
     acv::visual_clarity_install_hooks();
+    acv::world_install_hooks();
 }
 
 void ps3_title_prework(void)

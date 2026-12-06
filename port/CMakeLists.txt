@@ -216,6 +216,7 @@ add_executable(${PROJECT_NAME}
     acv_ui_mouse.cpp
     acv_glyphs.cpp
     acv_welcome.cpp
+    acv_world.cpp
     acv_updater.cpp
     acv_visual_clarity.cpp
     acv_discord.cpp

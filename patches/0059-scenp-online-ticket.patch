@@ -1,0 +1,407 @@
+diff --git a/libs/network/sceNp.c b/libs/network/sceNp.c
+index 555c2dd3..dd1d5680 100644
+--- a/libs/network/sceNp.c
++++ b/libs/network/sceNp.c
+@@ -16,6 +16,21 @@
+ #include "np_psnr.h"
+ #include "../system/cellSysutil.h"
+ 
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  include <windows.h>
++static SRWLOCK s_np_lock = SRWLOCK_INIT;
++#  define NP_LOCK()   AcquireSRWLockExclusive(&s_np_lock)
++#  define NP_UNLOCK() ReleaseSRWLockExclusive(&s_np_lock)
++#else
++#  include <pthread.h>
++static pthread_mutex_t s_np_lock = PTHREAD_MUTEX_INITIALIZER;
++#  define NP_LOCK()   pthread_mutex_lock(&s_np_lock)
++#  define NP_UNLOCK() pthread_mutex_unlock(&s_np_lock)
++#endif
++
+ 
+ /* ---------------------------------------------------------------------------
+  * Internal state
+@@ -25,6 +40,11 @@ static int  s_np_initialized = 0;
+ static int  s_score_initialized = 0;
+ static char s_fake_username[SCE_NP_ONLINEID_MAX_LENGTH + 1] = "PS3Player";
+ 
++#define NP_TICKET_MAX_SIZE 2048u
++static u8  s_ticket_buf[NP_TICKET_MAX_SIZE];
++static u32 s_ticket_len   = 0;
++static int s_ticket_valid = 0;
++
+ /* ---------------------------------------------------------------------------
+  * Configuration
+  * -----------------------------------------------------------------------*/
+@@ -78,7 +98,11 @@ s32 sceNpTerm(void)
+     if (!s_np_initialized)
+         return SCE_NP_ERROR_NOT_INITIALIZED;
+ 
+-    s_np_initialized = 0;
++    NP_LOCK();
++    s_np_initialized  = 0;
++    s_ticket_valid    = 0;
++    s_ticket_len      = 0;
++    NP_UNLOCK();
+     return CELL_OK;
+ }
+ 
+@@ -275,10 +299,12 @@ s32 sceNpManagerRegisterCallback(SceNpManagerCallback callback, void* arg)
+ {
+     if (!s_np_initialized)
+         return SCE_NP_ERROR_NOT_INITIALIZED;
+-    s_npmgr_cb     = callback;
+-    s_npmgr_cb_arg = arg;
++    NP_LOCK();
++    s_npmgr_cb        = callback;
++    s_npmgr_cb_arg    = arg;
+     s_npmgr_cb_opd    = (u32)(size_t)callback;   /* raw guest OPD */
+     s_npmgr_cb_arg_ea = (u32)(size_t)arg;
++    NP_UNLOCK();
+     printf("[sceNp] ManagerRegisterCallback()\n");
+     /* Online: tell the title it is signed in, as the console does once the
+      * manager reaches ONLINE. Delivered on its next cellSysutilCheckCallback,
+@@ -305,8 +331,12 @@ s32 sceNpManagerRegisterCallback(SceNpManagerCallback callback, void* arg)
+ 
+ s32 sceNpManagerUnregisterCallback(void)
+ {
+-    s_npmgr_cb     = NULL;
+-    s_npmgr_cb_arg = NULL;
++    NP_LOCK();
++    s_npmgr_cb        = NULL;
++    s_npmgr_cb_arg    = NULL;
++    s_npmgr_cb_opd    = 0;
++    s_npmgr_cb_arg_ea = 0;
++    NP_UNLOCK();
+     return CELL_OK;
+ }
+ 
+@@ -372,42 +402,270 @@ s32 sceNpBasicGetMatchingInvitationEntryCount(u32* count)
+     return CELL_OK;
+ }
+ 
+-/* ---- Offline ticket / entitlement path (Armored Core V) ----------------------
+- * ACV's "DLCCheck" boot thread calls sceNpManagerRequestTicket2 and then waits
+- * for the ticket event that a signed-in NP manager would deliver through the
+- * registered callback. The unresolved-import fake (CELL_OK) made that thread wait
+- * forever on the "MAIN SYSTEM ENGAGED" loading screen. A signed-out PS3 answers
+- * SCE_NP_ERROR_OFFLINE at once, and the title goes on without its DLC check, so
+- * that is what these report. The entitlement queries are the same situation. */
+-s32 sceNpManagerRequestTicket2(const void* npId, const void* cookie, u32 cookieSize,
+-                               const char* entitlementId, u32 consumedCount,
+-                               const void* cookie2, u32 cookie2Size)
++/* ---- Ticket / entitlement path -----------------------------------------------
++ * When signed out, return SCE_NP_ERROR_OFFLINE immediately so boot DLC checks
++ * do not stall. When signed in (np_psnr_signed_in()), synthesize a PS3 NP v3.0
++ * TLV ticket carrying the active online ID, service ID, timestamps, and the
++ * caller's cookie bytes, then deliver SCE_NP_MANAGER_EVENT_GOT_TICKET (255)
++ * with result = ticket length to the registered NP manager callback. */
++static void np_put_be16(u8* p, u16 v)
++{
++    p[0] = (u8)(v >> 8);
++    p[1] = (u8)(v & 0xFFu);
++}
++
++static void np_put_be32(u8* p, u32 v)
++{
++    p[0] = (u8)(v >> 24);
++    p[1] = (u8)((v >> 16) & 0xFFu);
++    p[2] = (u8)((v >> 8) & 0xFFu);
++    p[3] = (u8)(v & 0xFFu);
++}
++
++static void np_put_be64(u8* p, u64 v)
++{
++    np_put_be32(p, (u32)(v >> 32));
++    np_put_be32(p + 4, (u32)(v & 0xFFFFFFFFu));
++}
++
++static int np_tlv_append(u8* dst, u32 cap, u32* pos, u16 type,
++                         const void* data, u16 len)
++{
++    if (*pos + 4u + (u32)len > cap)
++        return 0;
++    np_put_be16(dst + *pos, type);
++    np_put_be16(dst + *pos + 2u, len);
++    if (len > 0 && data)
++        memcpy(dst + *pos + 4u, data, len);
++    else if (len > 0)
++        memset(dst + *pos + 4u, 0, len);
++    *pos += 4u + (u32)len;
++    return 1;
++}
++
++static int np_guest_range(u32 ea, u32 len)
++{
++    return vm_base != NULL &&
++           ea >= 0x00010000u &&
++           ea < 0xD0000000u &&
++           len <= (0xD0000000u - ea);
++}
++
++static u32 np_build_v3_ticket(u8* out, u32 cap, const char* online_id,
++                              const char* service_id, const u8* cookie,
++                              u32 cookie_size)
+ {
+-    (void)npId; (void)cookie; (void)cookieSize; (void)entitlementId; (void)consumedCount;
+-    (void)cookie2; (void)cookie2Size;
+-    printf("[sceNp] ManagerRequestTicket2() -> SCE_NP_ERROR_OFFLINE (signed out)\n");
+-    return SCE_NP_ERROR_OFFLINE;
++    u8 body[1536];
++    u32 bpos = 0;
++
++    if (!online_id || !online_id[0])
++        online_id = "PS3Player";
++
++    u8 serial[20];
++    memset(serial, 0xA5, sizeof(serial));
++    u8 issuer[4];
++    np_put_be32(issuer, 0x00000100u);
++
++    u64 now_ms = (u64)time(NULL) * 1000ull;
++    u8 issued[8], expire[8];
++    np_put_be64(issued, now_ms);
++    np_put_be64(expire, now_ms + 3600000ull);
++
++    /* Deterministic 64-bit user ID from online ID (FNV-1a). */
++    u64 uid_val = 0xCBF29CE484222325ull;
++    for (const char* p = online_id; *p; ++p) {
++        uid_val ^= (u8)*p;
++        uid_val *= 0x100000001B3ull;
++    }
++    u8 uid[8];
++    np_put_be64(uid, uid_val);
++
++    char id_buf[SCE_NP_ONLINEID_MAX_LENGTH + 1];
++    memset(id_buf, 0, sizeof(id_buf));
++    strncpy(id_buf, online_id, SCE_NP_ONLINEID_MAX_LENGTH);
++    u16 id_len = (u16)(strlen(id_buf) + 1u);
++
++    const u8 region[4] = { 'u', 's', 0, 0 };
++    const u8 domain[4] = { 'c', '9', 0, 0 };
++
++    char svc_buf[24];
++    memset(svc_buf, 0, sizeof(svc_buf));
++    if (service_id && service_id[0])
++        strncpy(svc_buf, service_id, sizeof(svc_buf) - 1u);
++    else
++        strncpy(svc_buf, "UP0700-BLUS30516_00", sizeof(svc_buf) - 1u);
++
++    /* Indices 0..10 match PSN v3.0 ticket section 0x3000 TLV ordering;
++     * index 5 (type 4) holds the NUL-terminated online ID. */
++    if (!np_tlv_append(body, sizeof(body), &bpos, 8u, serial, (u16)sizeof(serial)) ||
++        !np_tlv_append(body, sizeof(body), &bpos, 1u, issuer, (u16)sizeof(issuer)) ||
++        !np_tlv_append(body, sizeof(body), &bpos, 7u, issued, (u16)sizeof(issued)) ||
++        !np_tlv_append(body, sizeof(body), &bpos, 7u, expire, (u16)sizeof(expire)) ||
++        !np_tlv_append(body, sizeof(body), &bpos, 2u, uid, (u16)sizeof(uid)) ||
++        !np_tlv_append(body, sizeof(body), &bpos, 4u, id_buf, id_len) ||
++        !np_tlv_append(body, sizeof(body), &bpos, 8u, region, (u16)sizeof(region)) ||
++        !np_tlv_append(body, sizeof(body), &bpos, 4u, domain, (u16)sizeof(domain)) ||
++        !np_tlv_append(body, sizeof(body), &bpos, 8u, svc_buf, (u16)sizeof(svc_buf)) ||
++        !np_tlv_append(body, sizeof(body), &bpos, 0x3010u, NULL, 0u)) {
++        return 0;
++    }
++    if (cookie && cookie_size > 0u) {
++        if (!np_tlv_append(body, sizeof(body), &bpos, 8u, cookie, (u16)cookie_size))
++            return 0;
++    }
++
++    u8 footer[24];
++    u32 fpos = 0;
++    if (!np_tlv_append(footer, sizeof(footer), &fpos, 8u, NULL, 20u))
++        return 0;
++
++    u32 sections_len = (4u + bpos) + (4u + fpos);
++    if (8u + sections_len > cap)
++        return 0;
++
++    /* 8-byte ticket header: version 3.0 + big-endian sections byte length */
++    out[0] = 0x30u; out[1] = 0x00u; out[2] = 0x00u; out[3] = 0x00u;
++    np_put_be32(out + 4u, sections_len);
++    u32 pos = 8u;
++    if (!np_tlv_append(out, cap, &pos, 0x3000u, body, (u16)bpos) ||
++        !np_tlv_append(out, cap, &pos, 0x3002u, footer, (u16)fpos)) {
++        return 0;
++    }
++    return pos;
++}
++
++s32 sceNpManagerRequestTicket2(const void* npId, const void* version,
++                               const char* serviceId, const void* cookie,
++                               u32 cookieSize, const char* entitlementId,
++                               u32 consumedCount)
++{
++    (void)npId; (void)version; (void)entitlementId; (void)consumedCount;
++
++    if (!s_np_initialized)
++        return SCE_NP_ERROR_NOT_INITIALIZED;
++
++    if (!np_psnr_signed_in()) {
++        printf("[sceNp] ManagerRequestTicket2() -> SCE_NP_ERROR_OFFLINE (signed out)\n");
++        return SCE_NP_ERROR_OFFLINE;
++    }
++
++    if (cookieSize > 1024u || (cookieSize > 0u && !cookie))
++        return SCE_NP_ERROR_INVALID_ARGUMENT;
++
++    char svc_copy[25];
++    memset(svc_copy, 0, sizeof(svc_copy));
++    if (serviceId) {
++        u32 svc_ea = (u32)(uintptr_t)serviceId;
++        if (!np_guest_range(svc_ea, 24u))
++            return SCE_NP_ERROR_INVALID_ARGUMENT;
++        const char* host_svc = GUEST_PTR(serviceId, const char*);
++        for (u32 i = 0; i < 24u && host_svc[i]; ++i)
++            svc_copy[i] = host_svc[i];
++    }
++
++    u8 cookie_copy[1024];
++    if (cookieSize > 0u) {
++        u32 cookie_ea = (u32)(uintptr_t)cookie;
++        if (!np_guest_range(cookie_ea, cookieSize))
++            return SCE_NP_ERROR_INVALID_ARGUMENT;
++        const u8* host_cookie = GUEST_PTR(cookie, const u8*);
++        memcpy(cookie_copy, host_cookie, cookieSize);
++    }
++
++    const char* online_id = np_psnr_online_id();
++
++    u32 ticket_len = 0;
++
++    NP_LOCK();
++    ticket_len = np_build_v3_ticket(s_ticket_buf, NP_TICKET_MAX_SIZE, online_id,
++                                    svc_copy[0] ? svc_copy : NULL,
++                                    cookieSize > 0u ? cookie_copy : NULL,
++                                    cookieSize);
++    if (ticket_len > 0u) {
++        s_ticket_len   = ticket_len;
++        s_ticket_valid = 1;
++        if (s_npmgr_cb_opd != 0u) {
++            const u64 args[8] = {
++                (u64)SCE_NP_MANAGER_EVENT_GOT_TICKET,
++                (u64)ticket_len,
++                (u64)s_npmgr_cb_arg_ea,
++                0, 0, 0, 0, 0
++            };
++            cellSysutilQueueGuestCallbackArgs(s_npmgr_cb_opd, args);
++        }
++    }
++    NP_UNLOCK();
++
++    if (ticket_len == 0u)
++        return SCE_NP_ERROR_INTERNAL;
++
++    printf("[sceNp] ManagerRequestTicket2(svc=\"%s\", cookie=%uB) -> queued event 255 (%uB ticket)\n",
++           svc_copy[0] ? svc_copy : "", (unsigned)cookieSize, (unsigned)ticket_len);
++    return CELL_OK;
+ }
+ 
+ s32 sceNpManagerGetTicket(void* buffer, u32* bufferSize)
+ {
+-    (void)buffer; (void)bufferSize;
+-    printf("[sceNp] ManagerGetTicket() -> SCE_NP_ERROR_INVALID_STATE (no ticket)\n");
+-    return SCE_NP_ERROR_INVALID_STATE;
++    if (!s_np_initialized)
++        return SCE_NP_ERROR_NOT_INITIALIZED;
++    if (!bufferSize)
++        return SCE_NP_ERROR_INVALID_ARGUMENT;
++
++    u32 size_ea = (u32)(uintptr_t)bufferSize;
++    u32 buf_ea  = (u32)(uintptr_t)buffer;
++    if (!np_guest_range(size_ea, 4u))
++        return SCE_NP_ERROR_INVALID_ARGUMENT;
++
++    NP_LOCK();
++    if (!s_ticket_valid || s_ticket_len == 0u) {
++        NP_UNLOCK();
++        printf("[sceNp] ManagerGetTicket() -> SCE_NP_ERROR_INVALID_STATE (no ticket)\n");
++        return SCE_NP_ERROR_INVALID_STATE;
++    }
++    u32 tlen = s_ticket_len;
++    if (buf_ea == 0u) {
++        NP_UNLOCK();
++        vm_write32(size_ea, tlen);
++        return CELL_OK;
++    }
++    u32 cap = vm_read32(size_ea);
++    if (cap < tlen) {
++        NP_UNLOCK();
++        vm_write32(size_ea, tlen);
++        return SCE_NP_ERROR_INSUFFICIENT_BUFFER;
++    }
++    if (!np_guest_range(buf_ea, tlen)) {
++        NP_UNLOCK();
++        return SCE_NP_ERROR_INVALID_ARGUMENT;
++    }
++    memcpy(GUEST_PTR(buffer, void*), s_ticket_buf, tlen);
++    NP_UNLOCK();
++    vm_write32(size_ea, tlen);
++    return CELL_OK;
+ }
+ 
+ s32 sceNpManagerGetEntitlementIdList(void* entIdList, u32 entIdListNum)
+ {
+     (void)entIdList; (void)entIdListNum;
+-    printf("[sceNp] ManagerGetEntitlementIdList(n=%u) -> SCE_NP_ERROR_OFFLINE\n", (unsigned)entIdListNum);
+-    return SCE_NP_ERROR_OFFLINE;
++    if (!s_np_initialized)
++        return SCE_NP_ERROR_NOT_INITIALIZED;
++    if (!np_psnr_signed_in()) {
++        printf("[sceNp] ManagerGetEntitlementIdList(n=%u) -> SCE_NP_ERROR_OFFLINE\n", (unsigned)entIdListNum);
++        return SCE_NP_ERROR_OFFLINE;
++    }
++    return 0;
+ }
+ 
+ s32 sceNpManagerGetEntitlementById(const char* entId, void* ent)
+ {
+     (void)entId; (void)ent;
+-    printf("[sceNp] ManagerGetEntitlementById() -> SCE_NP_ERROR_OFFLINE\n");
+-    return SCE_NP_ERROR_OFFLINE;
++    if (!s_np_initialized)
++        return SCE_NP_ERROR_NOT_INITIALIZED;
++    if (!np_psnr_signed_in()) {
++        printf("[sceNp] ManagerGetEntitlementById() -> SCE_NP_ERROR_OFFLINE\n");
++        return SCE_NP_ERROR_OFFLINE;
++    }
++    return SCE_NP_ERROR_ID_NOT_FOUND;
+ }
+ 
+ /* NPDRM availability check: edat.c decrypts EDAT/SDAT files transparently at
+diff --git a/libs/network/sceNp.h b/libs/network/sceNp.h
+index 484768f6..b8de60a6 100644
+--- a/libs/network/sceNp.h
++++ b/libs/network/sceNp.h
+@@ -23,6 +23,7 @@ extern "C" {
+ #define SCE_NP_ERROR_ALREADY_INITIALIZED        0x8002aa02
+ #define SCE_NP_ERROR_INVALID_ARGUMENT           0x8002aa03
+ #define SCE_NP_ERROR_OUT_OF_MEMORY              0x8002aa04
++#define SCE_NP_ERROR_INSUFFICIENT_BUFFER        0x8002aa05
+ #define SCE_NP_ERROR_ID_NOT_FOUND               0x8002aa06
+ #define SCE_NP_ERROR_SESSION_RUNNING            0x8002aa07
+ #define SCE_NP_ERROR_INVALID_STATE              0x8002aa0a
+@@ -122,6 +123,7 @@ s32 sceNpGetMyLanguages(SceNpMyLanguages* langs);
+ #define SCE_NP_MANAGER_STATUS_GETTING_PROFILE   1
+ #define SCE_NP_MANAGER_STATUS_LOGGING_IN        2
+ #define SCE_NP_MANAGER_STATUS_ONLINE            3
++#define SCE_NP_MANAGER_EVENT_GOT_TICKET         255
+ 
+ typedef void (*SceNpManagerCallback)(s32 event, s32 result, void* arg);
+ 
+@@ -133,6 +135,13 @@ s32 sceNpManagerGetOnlineId(SceNpOnlineId* onlineId);
+ s32 sceNpManagerGetOnlineName(SceNpOnlineName* onlineName);
+ s32 sceNpManagerGetAvatarUrl(SceNpAvatarUrl* avatarUrl);
+ s32 sceNpManagerGetAccountAge(s32* age);
++s32 sceNpManagerRequestTicket2(const void* npId, const void* version,
++                               const char* serviceId, const void* cookie,
++                               u32 cookieSize, const char* entitlementId,
++                               u32 consumedCount);
++s32 sceNpManagerGetTicket(void* buffer, u32* bufferSize);
++s32 sceNpManagerGetEntitlementIdList(void* entIdList, u32 entIdListNum);
++s32 sceNpManagerGetEntitlementById(const char* entId, void* ent);
+ s32 sceNpDrmIsAvailable(const void* k_licensee, const char* path);
+ 
+ /* Set the fake PSN username (call before sceNpInit if desired) */

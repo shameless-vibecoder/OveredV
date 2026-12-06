@@ -87,6 +87,8 @@ jobs:
           /tmp/test_acv_tactical_map
           clang++ $FLAGS -DACV_SOCIAL_UNIT_TEST port/tests/test_acv_social.cpp port/acv_social.cpp port/acv_config.cpp -o /tmp/test_acv_social
           /tmp/test_acv_social
+          clang++ $FLAGS -DACV_WORLD_UNIT_TEST port/tests/test_acv_world.cpp port/acv_world.cpp -o /tmp/test_acv_world
+          /tmp/test_acv_world
           clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
           /tmp/overedv-setup --help >/dev/null 2>&1 || true
 
@@ -95,7 +97,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py
 
-      - name: Verify ps3recomp patch series (0001..0058) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0059) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -159,6 +161,8 @@ jobs:
           Run-Checked .\test_acv_tactical_map.exe @()
           Run-Checked cl ($flags + @("/DACV_SOCIAL_UNIT_TEST", "port/tests/test_acv_social.cpp", "port/acv_social.cpp", "port/acv_config.cpp", "/Fe:test_acv_social.exe"))
           Run-Checked .\test_acv_social.exe @()
+          Run-Checked cl ($flags + @("/DACV_WORLD_UNIT_TEST", "port/tests/test_acv_world.cpp", "port/acv_world.cpp", "/Fe:test_acv_world.exe"))
+          Run-Checked .\test_acv_world.exe @()
 
       - name: Run Python test suites on Windows
         run: |
@@ -177,11 +181,13 @@ jobs:
         with:
           go-version: '1.23'
           cache: false
-      - name: Vet, Race-Test, and Build overedv-server
+      - name: Vet, Race-Test, and Build overedv-server and overedv-world
         working-directory: server
         run: |
           go vet ./...
           go test -v -race ./...
           CGO_ENABLED=0 go build -o /tmp/overedv-server ./cmd/overedv-server
           /tmp/overedv-server -h 2>&1 | head -n 5 || true
+          CGO_ENABLED=0 go build -o /tmp/overedv-world ./cmd/overedv-world
+          /tmp/overedv-world -h 2>&1 | head -n 5 || true
           python3 -m py_compile discord-bot/bot.py

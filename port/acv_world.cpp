@@ -1,0 +1,514 @@
+#include "acv_world.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+
+#ifndef ACV_WORLD_UNIT_TEST
+#  include "ps3emu/ppu_lift.h"
+#  include "acv_game_calls.h"
+extern "C" {
+extern uint8_t* vm_base;
+void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+#ifndef g_trampoline_fn
+extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#endif
+}
+#endif
+
+namespace acv {
+
+namespace {
+
+constexpr size_t   kMinPemBytes    = 64u;
+constexpr size_t   kMaxPemBytes    = 4096u;
+constexpr size_t   kMaxHostLen     = 253u;
+
+bool env_is_one(const char* name)
+{
+    const char* v = std::getenv(name);
+    return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
+}
+
+bool is_valid_host_char(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') ||
+           c == '.' || c == '-';
+}
+
+bool read_file_bounded(const char* path, size_t max_bytes, std::string& out)
+{
+    out.clear();
+    if (!path || !path[0]) return false;
+    std::ifstream f(path, std::ios::in | std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    char buf[512];
+    size_t total = 0;
+    while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+        const auto got = static_cast<size_t>(f.gcount());
+        total += got;
+        if (total > max_bytes) {
+            return false;
+        }
+        ss.write(buf, static_cast<std::streamsize>(got));
+        if (!f) break;
+    }
+    out = ss.str();
+    return !out.empty();
+}
+
+} // namespace
+
+bool parse_world_server_endpoint(const char* raw,
+                                 std::string& host_out,
+                                 uint16_t& port_out)
+{
+    host_out.clear();
+    port_out = 0;
+    if (!raw || !raw[0]) return false;
+
+    const std::string s(raw);
+    const size_t colon = s.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= s.size()) {
+        return false;
+    }
+    /* Reject multiple colons (e.g. IPv6 literals — ACV Gate uses IPv4/DNS). */
+    if (s.find(':') != colon) return false;
+
+    const std::string host = s.substr(0, colon);
+    const std::string port_str = s.substr(colon + 1);
+    if (host.empty() || host.size() > kMaxHostLen) return false;
+    if (host.front() == '-' || host.back() == '-' || host.front() == '.') return false;
+    for (unsigned char c : host) {
+        if (!is_valid_host_char(c)) return false;
+    }
+
+    if (port_str.empty() || port_str.size() > 5) return false;
+    if (port_str.size() > 1 && port_str[0] == '0') return false;
+    uint32_t port_val = 0;
+    for (unsigned char c : port_str) {
+        if (c < '0' || c > '9') return false;
+        port_val = port_val * 10u + static_cast<uint32_t>(c - '0');
+    }
+    if (port_val == 0u || port_val > 65535u) return false;
+
+    host_out = host;
+    port_out = static_cast<uint16_t>(port_val);
+    return true;
+}
+
+bool validate_world_pubkey_pem(const std::string& pem)
+{
+    if (pem.size() < kMinPemBytes || pem.size() > kMaxPemBytes) return false;
+    /* Reject embedded NUL bytes (OpenSSL BIO_new_mem_buf / PEM reader expects text)
+     * and never accept files containing private key blocks. */
+    if (pem.find('\0') != std::string::npos) return false;
+    if (pem.find("PRIVATE KEY") != std::string::npos) return false;
+
+    const auto spki_beg = pem.find("-----BEGIN PUBLIC KEY-----");
+    const auto spki_end = pem.find("-----END PUBLIC KEY-----");
+    const bool has_spki = spki_beg != std::string::npos &&
+                          spki_end != std::string::npos &&
+                          spki_beg < spki_end;
+
+    const auto rsa_beg = pem.find("-----BEGIN RSA PUBLIC KEY-----");
+    const auto rsa_end = pem.find("-----END RSA PUBLIC KEY-----");
+    const bool has_rsa = rsa_beg != std::string::npos &&
+                         rsa_end != std::string::npos &&
+                         rsa_beg < rsa_end;
+
+    return has_spki || has_rsa;
+}
+
+WorldModeConfig load_world_config_from_env()
+{
+    WorldModeConfig cfg;
+    cfg.trace = env_is_one("ACV_WORLD_TRACE");
+
+    const char* raw_server = std::getenv("ACV_WORLD_SERVER");
+    const char* raw_pubkey = std::getenv("ACV_WORLD_PUBKEY");
+    if (!raw_server || !raw_server[0]) {
+        return cfg;
+    }
+
+    if (!parse_world_server_endpoint(raw_server, cfg.gate_host, cfg.gate_port)) {
+        std::fprintf(stderr,
+                     "[acv-world] ignoring invalid ACV_WORLD_SERVER value (expected host:port)\n");
+        return cfg;
+    }
+
+    if (!raw_pubkey || !raw_pubkey[0]) {
+        std::fprintf(stderr,
+                     "[acv-world] ACV_WORLD_SERVER set without ACV_WORLD_PUBKEY; World Mode stays OFF\n");
+        cfg.gate_host.clear();
+        cfg.gate_port = 0;
+        return cfg;
+    }
+
+    if (!read_file_bounded(raw_pubkey, kMaxPemBytes, cfg.pubkey_pem) ||
+        !validate_world_pubkey_pem(cfg.pubkey_pem)) {
+        std::fprintf(stderr,
+                     "[acv-world] failed to load valid RSA PEM public key from ACV_WORLD_PUBKEY; World Mode stays OFF\n");
+        cfg.gate_host.clear();
+        cfg.gate_port = 0;
+        cfg.pubkey_pem.clear();
+        return cfg;
+    }
+
+    cfg.enabled = true;
+    return cfg;
+}
+
+namespace {
+
+WorldModeConfig g_world_cfg;
+std::once_flag  g_world_once;
+
+void ensure_loaded()
+{
+    std::call_once(g_world_once, []() {
+        g_world_cfg = load_world_config_from_env();
+    });
+}
+
+} // namespace
+
+bool world_is_enabled()
+{
+    ensure_loaded();
+    return g_world_cfg.enabled;
+}
+
+const WorldModeConfig& world_config()
+{
+    ensure_loaded();
+    return g_world_cfg;
+}
+
+#ifndef ACV_WORLD_UNIT_TEST
+
+namespace {
+
+void drain_trampoline(ppu_context* ctx)
+{
+    while (g_trampoline_fn) {
+        auto fn = g_trampoline_fn;
+        g_trampoline_fn = nullptr;
+        fn(ctx);
+    }
+}
+
+constexpr uint32_t kGuestAddrLimit        = 0xD0000000u;
+constexpr uint32_t kGlobalFlowObjPtr      = 0x01F455D4u;
+constexpr uint32_t kAddrTitleFlowInit     = 0x006DFDACu;
+constexpr uint32_t kAddrLobbyManagerEnter = 0x0088E368u;
+constexpr uint32_t kAddrSetupJobBuilder   = 0x009890A8u;
+constexpr uint32_t kAddrServerIfaceInit   = 0x00FCF1E8u;
+constexpr uint32_t kAddrServerClientInit  = 0x016F4F2Cu;
+constexpr uint32_t kAddrLoginTick         = 0x018B3730u;
+
+inline bool guest_range(uint64_t va, uint64_t len)
+{
+    return vm_base != nullptr &&
+           va >= 0x00010000ull &&
+           va < kGuestAddrLimit &&
+           len <= static_cast<uint64_t>(kGuestAddrLimit) - va;
+}
+
+/* Read a Dinkumware PS3 std::string with a 4-byte allocator prefix:
+ *   +0x00: allocator ptr
+ *   +0x04: 16-byte SSO buffer OR heap ptr (when cap > 0xF)
+ *   +0x14: uint32 size
+ *   +0x18: uint32 capacity */
+std::string read_guest_dinkum_string(uint32_t str_ea)
+{
+    if (!guest_range(str_ea, 0x1Cu)) return {};
+    const uint32_t len = vm_read32(str_ea + 0x14u);
+    const uint32_t cap = vm_read32(str_ea + 0x18u);
+    if (len == 0u || len > 512u) return {};
+    const uint32_t data_ea = (cap > 0xFu) ? vm_read32(str_ea + 0x04u) : (str_ea + 0x04u);
+    if (!guest_range(data_ea, len)) return {};
+    return std::string(reinterpret_cast<const char*>(vm_base + data_ea), len);
+}
+
+std::atomic<bool> g_flag98_enabled_once{false};
+std::atomic<uint32_t> g_last_login_state{0xFFFFFFFFu};
+
+/* Arm the v01.03 online-mode flag S+0x98 = *(u32*)0x01F455D4 + 0xA4. */
+bool arm_online_flag_from_global(const char* site)
+{
+    if (!g_world_cfg.enabled) return false;
+    if (!guest_range(kGlobalFlowObjPtr, 4u)) return false;
+    const uint32_t x_ea = vm_read32(kGlobalFlowObjPtr);
+    if (!guest_range(x_ea, 0xACu)) return false;
+    const uint32_t prev = vm_read32(x_ea + 0xA4u);
+    if (prev == 0u) {
+        vm_write32(x_ea + 0xA4u, 1u);
+        std::fprintf(stderr,
+                     "[acv-world] %s: armed online World Mode flag S+0x98 (X=0x%08x, %u -> 1)\n",
+                     site, x_ea, prev);
+    }
+    return true;
+}
+
+/* Virtual Title/Flow init (0x006DFDAC, direct_callers=0).
+ * Calls 0x00777E74 -> 0x0097F5D8 which resets S+0x98=0 in v01.03.
+ * Re-arm S+0x98=1 right after reset so Boot/WelcomeTips/Lobby all see online mode. */
+void hook_world_title_flow_init(ppu_context* ctx)
+{
+    ACV_LIFTED_FN(006DFDAC)(ctx);
+    drain_trampoline(ctx);
+    if (arm_online_flag_from_global("TitleFlowInit(0x006DFDAC)")) {
+        g_flag98_enabled_once.store(true, std::memory_order_release);
+    }
+}
+
+/* Virtual LobbySceneManager::Enter (0x0088E368, direct_callers=0).
+ * Calls 0x00777EA4 (builds online SetupJobs if S+0x98!=0) and 0x00778198
+ * (selects online World Lobby vs ServerlessWorldMissionSelectScene). */
+void hook_world_lobby_enter(ppu_context* ctx)
+{
+    if (g_world_cfg.enabled && !g_flag98_enabled_once.load(std::memory_order_acquire)) {
+        if (arm_online_flag_from_global("LobbyEnter(0x0088E368)")) {
+            g_flag98_enabled_once.store(true, std::memory_order_release);
+        }
+    }
+    if (g_world_cfg.trace) {
+        const uint32_t x_ea = guest_range(kGlobalFlowObjPtr, 4u) ? vm_read32(kGlobalFlowObjPtr) : 0u;
+        const uint32_t flag = (x_ea && guest_range(x_ea, 0xACu)) ? vm_read32(x_ea + 0xA4u) : 0u;
+        std::fprintf(stderr,
+                     "[acv-world] LobbySceneManager::Enter(0x0088E368, this=0x%08x) S+0x98=%u\n",
+                     static_cast<uint32_t>(ctx->gpr[3]), flag);
+    }
+    ACV_LIFTED_FN(0088E368)(ctx);
+    drain_trampoline(ctx);
+}
+
+/* Virtual SetupJob builder (0x009890A8, direct_callers=0). */
+void hook_world_setup_job(ppu_context* ctx)
+{
+    if (g_world_cfg.enabled) {
+        const uint32_t ctx_ea = static_cast<uint32_t>(ctx->gpr[3]);
+        if (guest_range(ctx_ea, 8u)) {
+            const uint32_t s_ea = vm_read32(ctx_ea + 4u);
+            if (guest_range(s_ea, 0xA0u)) {
+                const uint32_t prev = vm_read32(s_ea + 0x98u);
+                if (prev == 0u && !g_flag98_enabled_once.exchange(true)) {
+                    vm_write32(s_ea + 0x98u, 1u);
+                }
+                if (g_world_cfg.trace) {
+                    std::fprintf(stderr,
+                                 "[acv-world] SetupJob(0x009890A8) S=0x%08x S+0x98=%u\n",
+                                 s_ea, vm_read32(s_ea + 0x98u));
+                }
+            }
+        }
+    }
+    ACV_LIFTED_FN(009890A8)(ctx);
+    drain_trampoline(ctx);
+}
+
+/* Virtual AcvServerInterface::Initialize (0x00FCF1E8, direct_callers=0). */
+void hook_world_interface_init(ppu_context* ctx)
+{
+    if (g_world_cfg.trace) {
+        std::fprintf(stderr,
+                     "[acv-world] AcvServerInterface::Initialize(this=0x%08x, param=0x%08x)\n",
+                     static_cast<uint32_t>(ctx->gpr[3]),
+                     static_cast<uint32_t>(ctx->gpr[4]));
+    }
+    ACV_LIFTED_FN(00FCF1E8)(ctx);
+    drain_trampoline(ctx);
+    if (g_world_cfg.trace) {
+        std::fprintf(stderr,
+                     "[acv-world] AcvServerInterface::Initialize -> %u\n",
+                     static_cast<uint32_t>(ctx->gpr[3]));
+    }
+}
+
+/* Virtual AcvServerClient::Initialize (0x016F4F2C, vtable[2], direct_callers=0).
+ * Overrides the stack-allocated login config struct at r4:
+ *   +0x00 (0x1D): Gate hostname std::string
+ *   +0x20 (u16):  Gate TCP port
+ *   +0x24 (u32):  PublicKey.pem guest pointer
+ *   +0x28 (u32):  PublicKey.pem byte length
+ * AcvServerClient (0x0186AD40) deep-copies every field into its own heap buffers
+ * before returning, so we temporarily patch r4 using a valid PPC64 stack frame
+ * and restore the caller's original cfg bytes before returning to 0x00FCE6BC so
+ * its Dinkumware std::string destructors free the exact original allocations. */
+void hook_world_client_init(ppu_context* ctx)
+{
+    if (!g_world_cfg.enabled) {
+        ACV_LIFTED_FN(016F4F2C)(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+
+    const uint32_t cfg_ea = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint64_t saved_sp = ctx->gpr[1];
+    const size_t host_len = g_world_cfg.gate_host.size();
+    const size_t pem_len  = g_world_cfg.pubkey_pem.size();
+    /* Leave 0x70 bytes at new_sp for PPC64 callee linkage/LR save area,
+     * followed by 256 bytes for host string + PEM bytes. */
+    const uint32_t frame_sz = static_cast<uint32_t>((0x70u + 256u + pem_len + 16u + 15u) & ~15u);
+
+    if (!guest_range(cfg_ea, 0x80u) ||
+        saved_sp < 0x00020000ull + frame_sz ||
+        saved_sp >= kGuestAddrLimit) {
+        std::fprintf(stderr,
+                     "[acv-world] cannot override client config (cfg=0x%08x, sp=0x%08llx)\n",
+                     cfg_ea, static_cast<unsigned long long>(saved_sp));
+        ACV_LIFTED_FN(016F4F2C)(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+
+    if (g_world_cfg.trace) {
+        const std::string orig_host = read_guest_dinkum_string(cfg_ea + 0x00u);
+        const uint16_t orig_port    = vm_read16(cfg_ea + 0x20u);
+        const uint32_t orig_pem_len = vm_read32(cfg_ea + 0x28u);
+        const std::string orig_svc  = read_guest_dinkum_string(cfg_ea + 0x4Cu);
+        const uint64_t orig_hdr     = vm_read64(cfg_ea + 0x70u);
+        const uint32_t orig_78      = vm_read32(cfg_ea + 0x78u);
+        const int32_t  orig_7c      = static_cast<int32_t>(vm_read32(cfg_ea + 0x7Cu));
+        std::fprintf(stderr,
+                     "[acv-world] stock cfg: host=\"%s\" port=%u pem=%uB svc=\"%s\" "
+                     "hdr=0x%016llx f78=0x%08x f7c=%d\n",
+                     orig_host.c_str(), static_cast<unsigned>(orig_port),
+                     orig_pem_len, orig_svc.c_str(),
+                     static_cast<unsigned long long>(orig_hdr), orig_78, orig_7c);
+    }
+
+    const uint64_t new_sp  = (saved_sp - frame_sz) & ~0xFull;
+    if (!guest_range(new_sp, frame_sz)) {
+        std::fprintf(stderr,
+                     "[acv-world] guest stack range invalid for override (new_sp=0x%08llx, sz=%u)\n",
+                     static_cast<unsigned long long>(new_sp), frame_sz);
+        ACV_LIFTED_FN(016F4F2C)(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+
+    uint8_t saved_cfg[0x2Cu];
+    std::memcpy(saved_cfg, vm_base + cfg_ea, sizeof(saved_cfg));
+
+    struct CfgRestoreGuard {
+        ppu_context* ctx;
+        uint32_t     cfg_ea;
+        uint64_t     saved_sp;
+        const uint8_t* saved_cfg;
+        size_t       saved_len;
+        ~CfgRestoreGuard() {
+            std::memcpy(vm_base + cfg_ea, saved_cfg, saved_len);
+            ctx->gpr[1] = saved_sp;
+        }
+    } guard{ctx, cfg_ea, saved_sp, saved_cfg, sizeof(saved_cfg)};
+
+    const uint32_t host_ea = static_cast<uint32_t>(new_sp + 0x70u);
+    const uint32_t pem_ea  = static_cast<uint32_t>(new_sp + 0x170u);
+
+    vm_write64(new_sp, saved_sp);
+    std::memcpy(vm_base + host_ea, g_world_cfg.gate_host.data(), host_len);
+    vm_base[host_ea + host_len] = 0u;
+    std::memcpy(vm_base + pem_ea, g_world_cfg.pubkey_pem.data(), pem_len);
+    vm_base[pem_ea + pem_len] = 0u;
+
+    /* Preserve allocator pointer at cfg+0x00; replace string buffer/len/cap. */
+    if (host_len <= 15u) {
+        std::memset(vm_base + cfg_ea + 0x04u, 0, 16u);
+        std::memcpy(vm_base + cfg_ea + 0x04u, g_world_cfg.gate_host.data(), host_len);
+        vm_write32(cfg_ea + 0x14u, static_cast<uint32_t>(host_len));
+        vm_write32(cfg_ea + 0x18u, 0xFu);
+    } else {
+        vm_write32(cfg_ea + 0x04u, host_ea);
+        vm_write32(cfg_ea + 0x14u, static_cast<uint32_t>(host_len));
+        vm_write32(cfg_ea + 0x18u, static_cast<uint32_t>(host_len | 0xFu));
+    }
+    vm_write8(cfg_ea + 0x1Cu, 0u);
+    vm_write16(cfg_ea + 0x20u, g_world_cfg.gate_port);
+    vm_write32(cfg_ea + 0x24u, pem_ea);
+    vm_write32(cfg_ea + 0x28u, static_cast<uint32_t>(pem_len));
+
+    ctx->gpr[1] = new_sp;
+    std::fprintf(stderr,
+                 "[acv-world] redirecting ACVSV Gate -> %s:%u (PublicKey.pem %zuB)\n",
+                 g_world_cfg.gate_host.c_str(),
+                 static_cast<unsigned>(g_world_cfg.gate_port),
+                 pem_len);
+
+    ACV_LIFTED_FN(016F4F2C)(ctx);
+    drain_trampoline(ctx);
+
+    if (g_world_cfg.trace) {
+        std::fprintf(stderr,
+                     "[acv-world] AcvServerClient::Initialize -> %u\n",
+                     static_cast<uint32_t>(ctx->gpr[3]));
+    }
+}
+
+/* Virtual AcvServerLogin::Tick (0x018B3730, direct_callers=0). */
+void hook_world_login_tick(ppu_context* ctx)
+{
+    const uint32_t self_ea = static_cast<uint32_t>(ctx->gpr[3]);
+    uint32_t pre_state = 0xFFFFFFFFu;
+    if (g_world_cfg.trace && guest_range(self_ea, 0xC8u)) {
+        pre_state = vm_read32(self_ea + 0x3Cu);
+    }
+    ACV_LIFTED_FN(018B3730)(ctx);
+    drain_trampoline(ctx);
+    if (g_world_cfg.trace && guest_range(self_ea, 0xC8u)) {
+        const uint32_t post_state = vm_read32(self_ea + 0x3Cu);
+        const uint32_t prev_logged = g_last_login_state.load(std::memory_order_relaxed);
+        if (post_state != prev_logged || pre_state != post_state) {
+            g_last_login_state.store(post_state, std::memory_order_relaxed);
+            const uint32_t svc_status  = vm_read32(self_ea + 0x68u);
+            const uint8_t  ticket_flag = vm_read8(self_ea + 0xC0u);
+            const uint64_t session_id  = vm_read64(self_ea + 0x90u);
+            const uint32_t game_ip     = vm_read32(self_ea + 0x98u);
+            const uint16_t game_port   = vm_read16(self_ea + 0x9Cu);
+            std::fprintf(stderr,
+                         "[acv-world] Login_Tick state %u -> %u (svc=%u ticket=%u "
+                         "session=0x%016llx game=%u.%u.%u.%u:%u)\n",
+                         pre_state, post_state, svc_status,
+                         static_cast<unsigned>(ticket_flag),
+                         static_cast<unsigned long long>(session_id),
+                         (game_ip >> 24) & 0xFFu, (game_ip >> 16) & 0xFFu,
+                         (game_ip >> 8) & 0xFFu, game_ip & 0xFFu,
+                         static_cast<unsigned>(game_port));
+        }
+    }
+}
+
+} // namespace
+
+void world_install_hooks()
+{
+    ensure_loaded();
+    if (!g_world_cfg.enabled) {
+        return;
+    }
+    std::fprintf(stderr,
+                 "[acv-world] experimental World Mode enabled: gate=%s:%u trace=%d\n",
+                 g_world_cfg.gate_host.c_str(),
+                 static_cast<unsigned>(g_world_cfg.gate_port),
+                 g_world_cfg.trace ? 1 : 0);
+    ppu_register_function(kAddrTitleFlowInit,    hook_world_title_flow_init);
+    ppu_register_function(kAddrLobbyManagerEnter, hook_world_lobby_enter);
+    ppu_register_function(kAddrSetupJobBuilder,  hook_world_setup_job);
+    ppu_register_function(kAddrServerIfaceInit,  hook_world_interface_init);
+    ppu_register_function(kAddrServerClientInit, hook_world_client_init);
+    if (g_world_cfg.trace) {
+        ppu_register_function(kAddrLoginTick, hook_world_login_tick);
+    }
+}
+
+#endif // ACV_WORLD_UNIT_TEST
+
+} // namespace acv

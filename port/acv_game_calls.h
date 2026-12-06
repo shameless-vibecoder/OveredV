@@ -36,15 +36,21 @@
 /* Direct lifted PPU functions hooked or called by port/ */
 #define ACV_DIRECT_GAME_CALLS(X) \
     X(004987A0) /* CMenuSliderCtrl::SetPos */ \
+    X(006DFDAC) /* Boot/Title GameFlow init (resets S+0x98) */ \
     X(00825E48) /* WelcomeTips::Init */ \
     X(00827E50) /* WelcomeTips owner Update */ \
+    X(0088E368) /* LobbySceneManager::Enter (online jobs & lobby gate) */ \
     X(00986250) /* Boot message task Start */ \
+    X(009890A8) /* SetupJob builder (World Mode S+0x98 gate) */ \
     X(00CF16D0) /* CLockSightManager::Update */ \
+    X(00FCF1E8) /* AcvServerInterface::Initialize */ \
     X(0117ABE0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \
     X(0117AE68) /* DLDefaultFlipController_Ps3Gcm::SetFlipMode */ \
     X(011ABD60) /* DLFrameSkipFlipController_Ps3Gcm::Flip */ \
     X(011AC518) /* DLFrameSkipFlipController_Ps3Gcm::SetFlipMode */ \
-    X(011C6BC4) /* CMenuManager::Update per-frame virtual */
+    X(011C6BC4) /* CMenuManager::Update per-frame virtual */ \
+    X(016F4F2C) /* AcvServerClient::Initialize (ACVSV config override) */ \
+    X(018B3730) /* AcvServerLogin::Tick */
 
 #define ACV_ALL_GAME_CALLS(X) \
     ACV_DIRECT_GAME_CALLS(X) \
@@ -82,14 +88,20 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 }
 #define ACV_LIFTED_FN(HEX) acv_game_calls::f_##HEX
 #define func_004987A0 acv_game_calls::f_004987A0
+#define func_006DFDAC acv_game_calls::f_006DFDAC
 #define func_00825E48 acv_game_calls::f_00825E48
 #define func_00827E50 acv_game_calls::f_00827E50
+#define func_0088E368 acv_game_calls::f_0088E368
 #define func_00986250 acv_game_calls::f_00986250
+#define func_009890A8 acv_game_calls::f_009890A8
 #define func_00CF16D0 acv_game_calls::f_00CF16D0
+#define func_00FCF1E8 acv_game_calls::f_00FCF1E8
 #define func_0117ABE0 acv_game_calls::f_0117ABE0
 #define func_0117AE68 acv_game_calls::f_0117AE68
 #define func_011ABD60 acv_game_calls::f_011ABD60
 #define func_011AC518 acv_game_calls::f_011AC518
 #define func_011C6BC4 acv_game_calls::f_011C6BC4
+#define func_016F4F2C acv_game_calls::f_016F4F2C
+#define func_018B3730 acv_game_calls::f_018B3730
 #endif /* PS3_GAME_SPLIT */
 #endif /* __cplusplus */

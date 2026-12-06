@@ -1,0 +1,42 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace acv {
+
+struct WorldModeConfig {
+    bool        enabled   = false;
+    bool        trace     = false;
+    std::string gate_host;
+    uint16_t    gate_port = 0;
+    std::string pubkey_pem;
+};
+
+/* Parse a strict "host:port" Gate Server endpoint (IPv4 or DNS hostname,
+ * port 1..65535). Rejects empty hosts, whitespace/control chars, IPv6 brackets,
+ * leading zeros/signs, or out-of-range ports. */
+bool parse_world_server_endpoint(const char* raw,
+                                 std::string& host_out,
+                                 uint16_t& port_out);
+
+/* Validate an RSA SubjectPublicKeyInfo / PKCS#1 PEM public key payload
+ * loaded for ACVSV Gate handshake overrides. */
+bool validate_world_pubkey_pem(const std::string& pem);
+
+/* Load World Mode configuration from environment variables:
+ *   ACV_WORLD_SERVER  = host:port  (required to enable)
+ *   ACV_WORLD_PUBKEY  = /path/to/PublicKey.pem (required to enable)
+ *   ACV_WORLD_TRACE   = 1 (optional verbose login state / config trace)
+ * Returns a disabled config (default OFF) unless both ACV_WORLD_SERVER and
+ * ACV_WORLD_PUBKEY are set and valid. */
+WorldModeConfig load_world_config_from_env();
+
+bool world_is_enabled();
+const WorldModeConfig& world_config();
+
+#ifndef ACV_WORLD_UNIT_TEST
+void world_install_hooks();
+#endif
+
+} // namespace acv

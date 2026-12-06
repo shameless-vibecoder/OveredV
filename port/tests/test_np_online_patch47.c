@@ -145,9 +145,10 @@ static uint32_t s_req_len = 0;
 static np_psnr_reply_fn s_reply_fn = NULL;
 static void* s_reply_user = NULL;
 
+static int s_mock_signed_in = 1;
 int np_psnr_enabled(void) { return 1; }
 int np_psnr_is_rpcn(void) { return 0; }
-int np_psnr_signed_in(void) { return 1; }
+int np_psnr_signed_in(void) { return s_mock_signed_in; }
 int np_psnr_connect(const char* comm_id) { (void)comm_id; return 0; }
 int np_psnr_connected(void) { return 1; }
 const char* np_psnr_online_id(void) { return "TestRaven"; }
@@ -539,6 +540,101 @@ static void test_cell_voice_queues(void)
     printf("  [PASS] test_cell_voice_queues\n");
 }
 
+static void test_np_online_ticket(void)
+{
+    assert(sceNpInit(0x10000, NULL) == CELL_OK);
+
+    u32 svc_ea    = 0x50000u;
+    u32 cookie_ea = 0x50100u;
+    u32 size_ea   = 0x50200u;
+    u32 buf_ea    = 0x50300u;
+    strcpy((char*)(vm_base + svc_ea), "UP0700-BLUS30516_00");
+    for (u32 i = 0; i < 33u; i++) vm_base[cookie_ea + i] = (u8)(0x40u + i);
+
+    /* Signed-out path preserves SCE_NP_ERROR_OFFLINE */
+    s_mock_signed_in = 0;
+    assert((u32)sceNpManagerRequestTicket2(NULL, NULL, (const char*)(uintptr_t)svc_ea,
+                                           (const void*)(uintptr_t)cookie_ea, 33u, NULL, 0)
+           == SCE_NP_ERROR_OFFLINE);
+    assert((u32)sceNpManagerGetTicket(NULL, (u32*)(uintptr_t)size_ea) == SCE_NP_ERROR_INVALID_STATE);
+    assert((u32)sceNpManagerGetEntitlementIdList(NULL, 0) == SCE_NP_ERROR_OFFLINE);
+    assert((u32)sceNpManagerGetEntitlementById(NULL, NULL) == SCE_NP_ERROR_OFFLINE);
+
+    /* Signed-in path generates v3.0 TLV ticket and fires event 255 */
+    s_mock_signed_in = 1;
+    s_cb_opd = 0;
+    memset(s_cb_args, 0, sizeof(s_cb_args));
+    assert(sceNpManagerRegisterCallback((SceNpManagerCallback)(uintptr_t)0x01C01234u,
+                                        (void*)(uintptr_t)0x00023456u) == CELL_OK);
+    s_cb_opd = 0;
+    memset(s_cb_args, 0, sizeof(s_cb_args));
+    assert(sceNpManagerRequestTicket2(NULL, NULL, (const char*)(uintptr_t)svc_ea,
+                                      (const void*)(uintptr_t)cookie_ea, 33u, NULL, 0)
+           == CELL_OK);
+    assert(s_cb_opd == 0x01C01234u);
+    assert(s_cb_args[0] == (u64)SCE_NP_MANAGER_EVENT_GOT_TICKET);
+    assert(s_cb_args[1] > 100u && s_cb_args[1] < 2048u);
+    assert(s_cb_args[2] == 0x00023456u);
+
+    /* Size query */
+    vm_write32(size_ea, 0u);
+    assert(sceNpManagerGetTicket(NULL, (u32*)(uintptr_t)size_ea) == CELL_OK);
+    u32 tlen = vm_read32(size_ea);
+    assert(tlen == (u32)s_cb_args[1]);
+
+    /* Undersized buffer rejected with required size written back */
+    vm_write32(size_ea, 16u);
+    assert((u32)sceNpManagerGetTicket((void*)(uintptr_t)buf_ea, (u32*)(uintptr_t)size_ea)
+           == SCE_NP_ERROR_INSUFFICIENT_BUFFER);
+    assert(vm_read32(size_ea) == tlen);
+
+    /* Full ticket copy + TLV structure check (matches overedv-world TicketOnlineID) */
+    vm_write32(size_ea, 1024u);
+    assert(sceNpManagerGetTicket((void*)(uintptr_t)buf_ea, (u32*)(uintptr_t)size_ea) == CELL_OK);
+    assert(vm_read32(size_ea) == tlen);
+    const u8* t = vm_base + buf_ea;
+    assert(t[0] == 0x30u && t[1] == 0x00u);
+    u32 body_total = ((u32)t[4] << 24) | ((u32)t[5] << 16) | ((u32)t[6] << 8) | (u32)t[7];
+    assert(body_total == tlen - 8u);
+    u16 sec_type = (u16)(((u16)t[8] << 8) | t[9]);
+    u16 sec_len  = (u16)(((u16)t[10] << 8) | t[11]);
+    assert(sec_type == 0x3000u && (u32)sec_len + 12u <= tlen);
+    const u8* p = t + 12u;
+    const u8* end = p + sec_len;
+    int found_id = 0, found_cookie = 0;
+    for (int idx = 0; p + 4u <= end; idx++) {
+        u16 itype = (u16)(((u16)p[0] << 8) | p[1]);
+        u16 ilen  = (u16)(((u16)p[2] << 8) | p[3]);
+        p += 4u;
+        assert(p + ilen <= end);
+        if (idx == 5) {
+            assert(itype == 4u && ilen == strlen("TestRaven") + 1u);
+            assert(memcmp(p, "TestRaven", ilen) == 0);
+            found_id = 1;
+        }
+        if (idx == 10) {
+            assert(itype == 8u && ilen == 33u);
+            assert(memcmp(p, vm_base + cookie_ea, 33u) == 0);
+            found_cookie = 1;
+        }
+        p += ilen;
+    }
+    assert(found_id && found_cookie);
+
+    /* Entitlements: 0 items in list, NOT_FOUND on single lookup */
+    assert(sceNpManagerGetEntitlementIdList(NULL, 0) == 0);
+    assert((u32)sceNpManagerGetEntitlementById(NULL, NULL) == SCE_NP_ERROR_ID_NOT_FOUND);
+
+    /* Unregister clears callback OPD so stale callback is not queued */
+    assert(sceNpManagerUnregisterCallback() == CELL_OK);
+    s_cb_opd = 0;
+    assert(sceNpManagerRequestTicket2(NULL, NULL, NULL, NULL, 0u, NULL, 0) == CELL_OK);
+    assert(s_cb_opd == 0u);
+
+    assert(sceNpTerm() == CELL_OK);
+    printf("  [PASS] test_np_online_ticket\n");
+}
+
 int main(void)
 {
     vm_base = (uint8_t*)calloc(1, 1u << 20);
@@ -546,6 +642,7 @@ int main(void)
     printf("Running Patch 0047 online/score/voice unit tests...\n");
     test_np_score();
     test_np_matching2_and_np();
+    test_np_online_ticket();
     test_cell_voice_queues();
     free(vm_base);
     printf("ALL PATCH 0047 ONLINE/VOICE TESTS PASSED!\n");
