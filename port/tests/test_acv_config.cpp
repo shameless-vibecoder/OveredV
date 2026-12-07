@@ -1115,7 +1115,7 @@ static void test_mute_unfocused_and_bug_report_summary(const fs::path& base)
     cfg.custom_server_proto = acv::ServerProtocol::Rpcn;
     cfg.world_mode = true;
     cfg.world_server_host = "10.20.30.40";
-    cfg.world_pubkey_path = "/home/privateuser/keys/publickey.pem";
+    cfg.world_pubkey_path = "/var/tmp/privateuser/keys/publickey.pem";
     cfg.online_id = "PrivateOnlineID";
     cfg.rpcn_username = "PrivateRpcnUser";
     cfg.rpcn_password = "SuperSecretPassword!";
