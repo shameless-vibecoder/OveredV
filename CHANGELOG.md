@@ -3,6 +3,22 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.2.5-beta] - 2026-12-07
+
+### Cross-Play Rendezvous & NAT Compatibility Fix (OveredV <-> RPCS3)
+- **Eliminated False NAT Type Mismatch (`0x7A1C`) When Joining Cross-Play Rooms (`patches/0064-matching2-signaling-abi-and-nat-sync.patch`, `port/tests/test_np_online_patch47.c`):**
+  - Fixed a Matching2 signaling race where joining a World Mode Team Rendezvous / Mock Battle / Free Battle room hosted by RPCS3 (or another OveredV client) failed with *"There are NAT Type compatibility issues with one of the participants. Could not join."*
+  - **Fast RPCN SIGN v3 Lockstep Signaling:** `sceNpMatching2` now processes inbound signaling updates on `P2P_SIG` (`0x11`) immediately without stalling on an unrelated recv timer, exchanges `SIGN_REQ` / `SIGN_ACK` directly via RPCN v34 relay/direct paths, and delivers `SIG_EV_Established` (`0x5102`) cleanly before the game's NAT check window expires.
+  - **Pre-Established P2P Packet Gate:** Incoming UDP game packets from a peer whose `SIG_EV_Established` (`0x5102`) notification is still queued are held back until signaling establishment is delivered, matching retail PS3/RPCS3 ordering so ACV's signaling-ready check never trips prematurely.
+  - **Exact PS3 SDK Matching2 Struct ABI & Capacity:** Fixed `SceNpMatching2RoomMemberDataInternal` (exact 80-byte layout) and internal binary attribute struct alignment (24 bytes), propagated `world_id` on `JoinRoom`, raised PSNR `MAX_PEERS` to `32`, and reported `STUN_OK` from `cellNetCtlGetNatInfo()`.
+
+### RPCS3 World Mode Setup & Maintenance
+- **RPCS3 World Mode Guide & Repo Hygiene (`docs/setup-guide.md`, `patches/0062-matching2-team-session-and-rpcn-fixes.patch`):**
+  - Documented retail `v01.03` `EnvironmentID=50011` patching alongside the OveredLink RPCS3 patch generator so RPCS3 cross-play pilots see World Mode sessions cleanly.
+  - Removed dead `room_has_pwd` checks in patch `0062` and cleaned up CI/repo hygiene across Linux and Windows workflows.
+
+---
+
 ## [v0.2.4-beta] - 2026-12-07
 
 ### Native 16:10 (Steam Deck) & Ultrawide Hor+ Aspect Ratio + Custom FOV
