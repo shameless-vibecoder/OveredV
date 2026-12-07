@@ -30,7 +30,6 @@ void acv_ui_line(AcvUiDraw* ui, float x0, float y0, float x1, float y1,
                  float thickness, uint32_t rgba);
 void acv_ui_border(AcvUiDraw* ui, float x, float y, float w, float h,
                    float thickness, uint32_t rgba);
-void acv_ui_text(AcvUiDraw* ui, float x, float y, float scale, uint32_t rgba, const char* text);
 void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float scale, float max_w,
                          uint32_t rgba, const char* text);
 float acv_ui_text_width(const char* text, float scale);

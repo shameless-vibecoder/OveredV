@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/spu_table.json and scripts/acv_setup.py."""
 import json
-import os
 import re
 import struct
 import subprocess

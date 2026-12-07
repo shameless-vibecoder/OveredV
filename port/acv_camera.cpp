@@ -435,11 +435,6 @@ void camera_update_window_size(unsigned win_w, unsigned win_h)
     sync_aspect_locked();
 }
 
-float camera_get_effective_aspect()
-{
-    return g_target_aspect.load(std::memory_order_acquire);
-}
-
 float camera_get_last_orig_fov_deg()
 {
     return g_last_orig_fov_deg.load(std::memory_order_acquire);
@@ -450,7 +445,6 @@ float camera_get_last_orig_fov_deg()
 void  camera_install_hooks() {}
 void  camera_set_config(AspectMode, int, bool) {}
 void  camera_update_window_size(unsigned, unsigned) {}
-float camera_get_effective_aspect() { return kNativeAspect; }
 float camera_get_last_orig_fov_deg() { return 45.0f; }
 
 #endif /* ACV_CAMERA_UNIT_TEST */

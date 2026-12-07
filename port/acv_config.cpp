@@ -772,17 +772,6 @@ bool validate_world_pubkey_path(const std::string& path, std::string* err)
     return true;
 }
 
-const char* net_mode_name(NetMode mode)
-{
-    switch (mode) {
-    case NetMode::Overed:      return "OVERED";
-    case NetMode::Independent: return "INDEPENDENT";
-    case NetMode::Custom:      return "CUSTOM";
-    case NetMode::Offline:
-    default:                   return "Offline";
-    }
-}
-
 const char* server_protocol_label(ServerProtocol proto)
 {
     return (proto == ServerProtocol::Rpcn) ? "RPCN (TLS)" : "PSNR (Relay)";

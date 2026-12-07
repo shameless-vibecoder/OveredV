@@ -8,8 +8,6 @@
 
 namespace acv {
 
-static constexpr int kMaxCustomServers = 8;
-
 enum class NetMode : int {
     Offline     = 0,
     Overed      = 1, // OveredV RPCN server (v.overed.link:31313, TLS, accounts, ranked, RPCS3 crossplay)
@@ -197,8 +195,6 @@ bool validate_world_pubkey_path(const std::string& path, std::string* err = null
 // Resolve the active server endpoint (mode, protocol, host, port, TLS verification) from cfg.
 ActiveServerEndpoint active_server_endpoint(const LauncherConfig& cfg);
 
-// Short display name for a NetMode ("Offline", "OVERED", "INDEPENDENT", "CUSTOM").
-const char* net_mode_name(NetMode mode);
 const char* server_protocol_label(ServerProtocol proto);
 
 // Strict decimal integer port parser: rejects whitespace, signs, trailing junk, and overflow.

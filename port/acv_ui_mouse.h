@@ -205,7 +205,6 @@ inline constexpr const char* kOveredvIssuesUrl =
 /* Runtime API (no-op stubs in unit-test builds). */
 void     ui_mouse_install_hooks();
 void     ui_mouse_set_enabled(bool enabled);
-bool     ui_mouse_enabled();
 bool     ui_mouse_is_active();
 void     ui_mouse_update_viewport(unsigned win_w, unsigned win_h);
 void     ui_mouse_on_move(float wx, float wy);

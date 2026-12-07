@@ -52,15 +52,11 @@ void        glyphs_set_mode(GlyphMode mode);
 void        glyphs_set_kbm_enabled(bool enabled);
 void        glyphs_notify_kbm_activity();
 void        glyphs_notify_gamepad_activity(GlyphScheme pad_scheme = GlyphScheme::PlayStation);
-GlyphScheme glyphs_active_scheme();
 
 /* Called periodically from the frame / UI hook on any thread (rate-limited internally).
  * Discovers ACV's loaded s1_ps3_0000 256x128 DXT5 sheet in guest memory, snapshots the
  * original PS3 bytes once, and hot-swaps between original PS3 and original KB+M DXT5
  * whenever active_scheme() changes. */
 void glyphs_tick(bool keys_out);
-
-/* Force immediate re-application (e.g. after toggling KB+M in F1 overlay). */
-void glyphs_sync_now();
 
 } // namespace acv

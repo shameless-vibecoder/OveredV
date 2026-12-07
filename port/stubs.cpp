@@ -36,66 +36,6 @@
 /* ps3_load_prx_modules: provided by work/gen/prx_glue.c (firmware LLE); boot_main has a weak no-op. */
 
 /* ---------------------------------------------------------------------------
- * Example: Override a specific NID
- *
- * The module system resolves function imports by NID.  To replace a default
- * HLE stub with custom logic, register your function at init time.
- * -----------------------------------------------------------------------*/
-
-/*
- * Example: override cellGcmSetFlipMode (NID 0xA53D12AE) to force vsync.
- *
- *   static void my_cellGcmSetFlipMode(u32 mode)
- *   {
- *       printf("[hook] cellGcmSetFlipMode: forcing VSYNC (was %u)\n", mode);
- *       // Force vsync regardless of what the game requested
- *       cellGcmSetFlipMode(CELL_GCM_DISPLAY_VSYNC);
- *   }
- *
- * Then in your init code:
- *
- *   ps3::modules::override_nid(0xA53D12AE,
- *       reinterpret_cast<void*>(my_cellGcmSetFlipMode));
- */
-
-/* ---------------------------------------------------------------------------
- * Example: Hook into module loading
- *
- * You can intercept cellSysmoduleLoadModule to perform custom actions
- * when a particular module is loaded.
- * -----------------------------------------------------------------------*/
-
-/*
- *   static s32 my_loadmodule_hook(u16 id)
- *   {
- *       printf("[hook] Module 0x%04X loaded\n", id);
- *
- *       if (id == CELL_SYSMODULE_AUDIO) {
- *           // Perform custom audio backend initialization
- *           init_my_audio_backend();
- *       }
- *
- *       // Call the original implementation
- *       return cellSysmoduleLoadModule(id);
- *   }
- */
-
-/* ---------------------------------------------------------------------------
- * Game-specific patches
- *
- * Sometimes you need to patch recompiled code at specific addresses.
- * Use the patch system to modify behavior without editing generated code.
- * -----------------------------------------------------------------------*/
-
-/*
- *   // Skip an integrity check at guest address 0x00812FA0
- *   ps3::patches::nop_range(0x00812FA0, 0x00812FB0);
- *
- *   // Replace a function call with a direct return
- *   ps3::patches::force_return(0x009A1000, 0);  // return 0
- */
-
-/* ---------------------------------------------------------------------------
  * Shadow stack storage (the lift was made with --shadow-stack).
  * ppu_recomp.h defines DS_SHADOW_STACK and each lifted function pushes its guest
  * address here for the length of the call, so a crash can print a guest

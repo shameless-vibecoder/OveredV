@@ -14,8 +14,8 @@ body:
     id: version
     attributes:
       label: OveredV Version
-      description: Release tag or git commit (e.g. `v0.1.8-alpha`)
-      placeholder: "v0.1.8-alpha"
+      description: Release tag or git commit (e.g. `v0.2.4-beta`)
+      placeholder: "v0.2.4-beta"
     validations:
       required: true
 
@@ -57,7 +57,7 @@ body:
         - "Mission Gameplay / Combat"
         - "Audio / Music / Cutscenes (FMV)"
         - "Controls / Mouse / Controller / Glyphs"
-        - "Online (psnr Experimental)"
+        - "Online (OVERED / World Mode / INDEPENDENT / RPCS3 Crossplay)"
     validations:
       required: true
 
@@ -72,9 +72,9 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs (`overedv.log` or `work/build.log`)
+      label: Logs & Diagnostic Info (`COPY BUG INFO`, `overedv.log`, or `work/build.log`)
       description: |
-        Paste or attach the relevant log (drag-and-drop works in GitHub issues):
+        Click **COPY BUG INFO** in OveredV (privacy-safe diagnostic summary) and paste it here, along with the relevant log (drag-and-drop works in GitHub issues):
         - **Linux:** `~/.local/share/OveredV/overedv.log` or `~/.local/share/OveredV/work/build.log` (or terminal output)
         - **Windows:** `%LOCALAPPDATA%\OveredV\overedv.log` or `%LOCALAPPDATA%\OveredV\work\build.log`
       render: text

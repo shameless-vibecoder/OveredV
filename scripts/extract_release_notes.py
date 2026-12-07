@@ -25,8 +25,8 @@ FOOTER_TEMPLATE = """\
 - **Windows 10 / 11 (x64, DirectX 12):** Download **`OveredV-win64.zip`**, extract it, and double-click **`OveredV.exe`**.
 
 ### First-Time Setup & Updating
-- **Updating from a previous OveredV alpha:** Simply replace your `OveredV-x86_64.AppImage` (or `OveredV-win64.zip` folder). Your compiled game module (`overedv_game.so` / `.dll`), saves, and shader cache stay intact unless a release explicitly notes a rebuild.
-- **First-time setup:** Launch OveredV to open the built-in graphical **Setup Wizard**, point it at your own legally dumped PS3 copy of **Armored Core V (`BLUS30516` US)** + **Update `01.03`** + **PS3 firmware** (auto-detected if RPCS3 is installed), and click **Start Setup & Build** (pass `--setup` anytime to re-open the wizard).
+- **Updating from a previous OveredV release:** Simply replace your `OveredV-x86_64.AppImage` (or `OveredV-win64.zip` folder). Your compiled game module (`overedv_game.so` / `.dll`), saves, and shader cache stay intact unless a release explicitly notes a rebuild.
+- **First-time setup:** Launch OveredV to open the built-in graphical **Setup Wizard**, point it at your own legally dumped PS3 copy of **Armored Core V (`BLUS30516` US)** + **PS3 firmware** (auto-detected if RPCS3 is installed; official **Update `01.03`** and portable build tools download automatically), and click **Start Setup & Build** (pass `--setup` anytime to re-open the wizard).
 
 ### Clean-Room Notice
 These release binaries contain **zero copyrighted game files, game code, encryption keys, or Sony PS3 firmware**.
@@ -121,7 +121,7 @@ def compose_release_notes(tag: str, changelog_text: str, repo_dir: Path | None =
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Generate GitHub Release notes from CHANGELOG.md")
-    ap.add_argument("--tag", required=True, help="Release tag (e.g. v0.1.7-alpha)")
+    ap.add_argument("--tag", required=True, help="Release tag (e.g. v0.2.4-beta)")
     ap.add_argument("--changelog", default="CHANGELOG.md", help="Path to CHANGELOG.md")
     ap.add_argument("--repo", default=".", help="Git repository root for fallback log")
     ap.add_argument("--out", default="-", help="Output markdown file path (or '-' for stdout)")

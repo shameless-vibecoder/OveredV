@@ -2144,11 +2144,6 @@ void ui_mouse_set_enabled(bool enabled)
     }
 }
 
-bool ui_mouse_enabled()
-{
-    return g_ui_mouse.enabled.load(std::memory_order_acquire);
-}
-
 bool ui_mouse_is_active()
 {
     if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return false;
@@ -2333,7 +2328,6 @@ LockSightState ui_get_lock_sight_state()
 
 void ui_mouse_install_hooks() {}
 void ui_mouse_set_enabled(bool) {}
-bool ui_mouse_enabled() { return false; }
 bool ui_mouse_is_active() { return false; }
 void ui_mouse_update_viewport(unsigned, unsigned) {}
 void ui_mouse_on_move(float, float) {}

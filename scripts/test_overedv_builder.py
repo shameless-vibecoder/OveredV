@@ -413,7 +413,6 @@ class TestOveredvBuilder(unittest.TestCase):
             self.assertFalse(info["can_build"])
 
     def test_pack_llvm_rejects_escaping_symlinks(self):
-        import io
         import tarfile
         import pack_llvm
 

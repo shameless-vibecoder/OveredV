@@ -30,7 +30,7 @@ jobs:
     name: Pack stripped LLVM (Windows x64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download official LLVM 22.1.8 Windows archive & licenses
         shell: pwsh
@@ -60,7 +60,7 @@ jobs:
           python -B -c "import zipfile; zipfile.ZipFile('dist/llvm-win64-$env:PKG_VERSION.zip').extractall('work/unpacked')"
           python -B scripts/pack_llvm.py smoke --tools work\unpacked --work work\smoke
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: llvm-win64
           path: dist/*
@@ -69,7 +69,7 @@ jobs:
     name: Pack stripped LLVM (Linux x64, glibc 2.35)
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download official LLVM 22.1.8 Linux archive & licenses
         run: |
@@ -112,7 +112,7 @@ jobs:
           LD_LIBRARY_PATH="$PWD/work/unpacked/lib" ldd work/unpacked/bin/clang work/unpacked/bin/ld.lld
           python3 -B scripts/pack_llvm.py smoke --tools work/unpacked --work work/smoke
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: llvm-linux-x64
           path: dist/*
@@ -122,7 +122,7 @@ jobs:
     needs: [pack-windows, pack-linux]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
 

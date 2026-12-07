@@ -67,7 +67,6 @@ CameraProjectionResult camera_compute_projection(float orig_aspect, float orig_f
 void  camera_install_hooks();
 void  camera_set_config(AspectMode mode, int fov_offset_deg, bool user_rsx_aspect_override);
 void  camera_update_window_size(unsigned win_w, unsigned win_h);
-float camera_get_effective_aspect();
 float camera_get_last_orig_fov_deg();
 
 } // namespace acv

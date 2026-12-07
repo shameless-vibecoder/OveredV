@@ -12,7 +12,9 @@
 #include "rsx_d3d12_backend.h"
 
 #ifdef _WIN32
-#  define WIN32_LEAN_AND_MEAN
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
 #  include <windows.h>
 #  include <d3d12.h>
 #  include <dxgi1_4.h>
@@ -619,11 +621,6 @@ void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float scale, float max
     }
 }
 
-void acv_ui_text(AcvUiDraw* ui, float x, float y, float scale, uint32_t rgba, const char* text)
-{
-    acv_ui_text_clipped(ui, x, y, scale, 0.0f, rgba, text);
-}
-
 void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
                            unsigned win_w, unsigned win_h)
 {
@@ -758,8 +755,6 @@ void acv_ui_line(AcvUiDraw* ui, float x0, float y0, float x1, float y1, float t,
 { (void)ui; (void)x0; (void)y0; (void)x1; (void)y1; (void)t; (void)c; }
 void acv_ui_border(AcvUiDraw* ui, float x, float y, float w, float h, float t, uint32_t c)
 { (void)ui; (void)x; (void)y; (void)w; (void)h; (void)t; (void)c; }
-void acv_ui_text(AcvUiDraw* ui, float x, float y, float s, uint32_t c, const char* t)
-{ (void)ui; (void)x; (void)y; (void)s; (void)c; (void)t; }
 void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float s, float m, uint32_t c, const char* t)
 { (void)ui; (void)x; (void)y; (void)s; (void)m; (void)c; (void)t; }
 float acv_ui_text_width(const char* t, float s) { (void)t; (void)s; return 0.0f; }

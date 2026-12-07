@@ -3,7 +3,7 @@
 This document tracks the planned **Vanilla+** features, 60 FPS work, and self-hostable online/community infrastructure for **OveredV** (*Armored Core V* `BLUS30516` v01.03 static recompilation).
 
 ### Design Principles
-- **Clean-room & zero game assets:** Every feature lives in `port/`, `scripts/`, `patches/`, or `server/` — zero copyrighted game/firmware bytes are redistributed.
+- **Clean-room & zero game assets:** Every feature lives in `port/`, `scripts/`, `patches/`, or the standalone [`OveredLink`](https://github.com/shameless-vibecoder/OveredLink) server repo — zero copyrighted game/firmware bytes are redistributed.
 - **Vanilla+ faithful:** Preserve ACV's core visual identity, balance, and feel; make PC enhancements optional and live-toggleable where possible.
 - **No mandatory external dependencies:** Discord integration is strictly optional (gracefully no-ops without Discord, zero OAuth/proprietary SDKs).
 - **Self-hostable & IP-private online:** Anyone can host their own OveredV server; the official community server is pre-configured as the default. Public matchmaking relays gameplay traffic through the server so player IPs are never exposed to peers.
@@ -20,9 +20,9 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 4. **Visual Clarity Toggles (Live in `ESC` / `L3+R3` Overlay):** **DONE** (`port/acv_visual_clarity.{h,cpp}`, `patches/0054-rsx-draw-constant-override-hook.patch`, verified live with 6/6 AC Test Arena GPU screenshots).
    - **Scan Mode Blue Tint:** `Vanilla` / `Subtle (35%)` / `Clean (Neutral)` (`0x732df126817cf0f3`).
    - **Boost Screen Distortion:** `Vanilla` / `Reduced (35%)` / `Off` (`0x4c83462429063a85`, `0xb4a532c9274041f4`).
-5. **Follow-Up Quality-of-Life Additions (Next):**
-   - **Mute Audio on Window Unfocus** (`mute_unfocused=0|1`).
-   - **One-Click "Copy Bug Report Summary"** button in Pre-Boot / `ESC` menu.
+5. **Follow-Up Quality-of-Life Additions (`v0.2.4-beta` — SHIPPED):**
+   - **Mute Audio on Window Unfocus:** **DONE** (`patches/0063-audio-host-mute.patch`, `mute_unfocused=0|1`).
+   - **One-Click Privacy-Safe "Copy Bug Report Summary":** **DONE** (`port/acv_menu.cpp`, pure ASCII sanitized diagnostic snapshot).
 
 ---
 
@@ -43,16 +43,16 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 
 1. **Self-Hostable Server Stack ([`OveredLink`](https://github.com/shameless-vibecoder/OveredLink)):** **DONE** — split into the standalone `OveredLink` repository (`overedlink` pure-Go stdlib binary unifying the Independent `psnr` forced-relay server, embedded `overed.link` web portal + Pilot Card + shareable friend links, ACVSV World Server with atomic persistence & automated Seasons/Bosses, and localhost mail bridge; Docker Compose + Caddy + optional Discord bot). Deployed live at `v.overed.link:36100` / `https://overed.link/` as the pre-configured community default while keeping full custom/self-hosted support.
 2. **Forced-Relay Privacy Mode (`psnr` + `np_psnr.c` + `sysNet.c`):** **DONE** (`patches/0055-psnr-forced-relay-route-flag.patch`, `-relay-only=true` default, RFC 2544 `198.18.x.x` synthetic peer endpoints + `ROUTE` flags `0x03` before `ROOM_JOINED`/`MEMBER_JOINED` + relay routing ahead of `sys_net` LAN checks; zero peer IP exposure).
-3. **Halo 3-Style Live Pilot Tactical Map:** **DONE** (`server/internal/psnr/http.go`, `server/web/index.html`, `server/scripts/build_geoip_csv.py`, `port/acv_tactical_map.{h,cpp}`, Natural Earth 110m vector world radar in both web UI and Pre-Boot `Online` tab; 2° coarse ~220 km RAM-only GeoIP lookup with zero IP logs and live ACV `0xD0000000` in-match detection).
-4. **100% Optional Discord Integration:** **CORE IPC + BOT DONE** (`port/acv_discord.{h,cpp}`, `server/discord-bot/bot.py`, zero SDKs/OAuth, silent no-op when Discord is absent or disabled). Rich per-scene telemetry hooks & `ACTIVITY_JOIN` deep-links ready to expand once an optional Discord Application ID is registered.
+3. **Halo 3-Style Live Pilot Tactical Map:** **DONE** (`OveredLink` `internal/psnr/http.go`, `web/index.html`, `web/app.js`, `scripts/build_geoip_csv.py`, and OveredV `port/acv_tactical_map.{h,cpp}`; Natural Earth 110m vector world radar in both web UI and Pre-Boot `Online` tab; 2° coarse ~220 km RAM-only GeoIP lookup with zero IP logs and live ACV `0xD0000000` in-match detection).
+4. **100% Optional Discord Integration:** **CORE IPC + BOT DONE** (`port/acv_discord.{h,cpp}`, `OveredLink` `discord-bot/bot.py`, zero SDKs/OAuth, silent no-op when Discord is absent or disabled). Rich per-scene telemetry hooks & `ACTIVITY_JOIN` deep-links ready to expand once an optional Discord Application ID is registered.
 5. **2-Device Multiplayer Live Verification (PC + Steam Deck):** **VERIFIED** — live room creation, search, join, forced-relay UDP gameplay sync, sortie launch/completion, and clean room teardown verified across PC + Steam Deck through `v.overed.link:36100`. Multi-player stress testing and optional reserved-handle/account sign-in remain next.
 
 ---
 
-## Wave 4 — Extended PC & Community Vanilla+ QoL
+## Wave 4 — Extended PC & Community Vanilla+ QoL (`v0.2.4-beta` & Ongoing)
 
-- **Native 16:10 (Steam Deck `1280×800`) & Ultrawide (`21:9` / `32:9`) Hor+ Support** (no stretched HUD) + **Custom FOV Slider**.
-- **Full Keybind Remapping UI** in Pre-Boot Launcher + modern AC6-style preset + separate Combat vs Sniper/Zoom sensitivity sliders.
-- **Native Gyro Aim** on Steam Deck & DualSense (via SDL2 IMU sensors).
-- **Shadow Map Resolution Multiplier & LOD / Draw-Distance Bias** + subtle first-run shader-compile toast.
-- **In-Launcher Save Profile Tools:** One-click **"Create PvP-Ready Profile"** (`acv_save_edit.py --mp-ready`) directly in the Save Profiles tab + **AC Schematic & 128-Layer Emblem Share Codes** (import/export directly from `GPROG.DAT`).
+- **Native 16:10 (Steam Deck `1280×800`) & Ultrawide (`21:9` / `32:9`) Hor+ Support + Custom FOV Slider:** **SHIPPED (`v0.2.4-beta`)** (`port/acv_camera.{h,cpp}`, sniper-scope taper below `35°`).
+- **Keybind Remapping UI + `AC6 Modern` Preset + Independent Sniper/Zoom Sensitivity:** **SHIPPED (`v0.2.4-beta`)** (`port/acv_input.{h,cpp}`, `port/acv_menu.cpp`).
+- **Native SDL2 IMU Gyro Aim** on Steam Deck & DualSense (Linux/SteamOS): **SHIPPED (`v0.2.4-beta`)** (`port/acv_input.{h,cpp}`).
+- **One-Click `+ PVP-READY CLONE`** directly in Pre-Boot `Save Profiles`: **SHIPPED (`v0.2.4-beta`)** (`port/acv_save_pvp.{h,cpp}`).
+- **Next Up:** Custom saveable control schemes (incl. IJKL left-handed preset), native-feeling mouse nav on controller menus & Mission Select reticle, crisp uncompressed RGBA8 clean-room button prompts, tabbed menus matching `overed.link`, official Portable Mode + transparent file locations, **AC Schematic & 128-Layer Emblem Share Codes**, **Shadow Map Resolution Multiplier & LOD Bias**, and first-run shader-compile toast.

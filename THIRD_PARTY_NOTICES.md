@@ -10,13 +10,21 @@ firmware.
 ### Fira Sans (SIL Open Font License 1.1)
 - **Used in:** `port/acv_font.h` (pre-baked `32x32` signed-distance-field glyph
   atlas for the Setup Wizard, in-window D3D12 launcher, and `ESC` / `L3+R3` HUD
-  overlay).
-- **Upstream:** Fira Sans by Carrois Apostrophe / Mozilla (`FiraSans-Medium`).
+  overlay) and `port/acv_glyphs_data.h` (`FiraSans-Bold` glyphs rendered into
+  procedural KB+M / Xbox / Steam Deck button prompt sheets).
+- **Upstream:** Fira Sans by Carrois Apostrophe / Mozilla (`FiraSans-Medium`,
+  `FiraSans-Bold`).
 - **Copyright:** Digitized data copyright 2012-2018: The Mozilla Foundation,
   Telefonica S.A., Carrois Corporate GbR and bBox Type GmbH.
 - **License:** SIL Open Font License, Version 1.1 (`OFL-1.1`). No Reserved Font
   Names are claimed by this project; the embedded SDF tables are used strictly
   as UI typography within the compiled executables.
+
+### Natural Earth 110m Cultural & Physical Vector Data (Public Domain)
+- **Used in:** `port/acv_tactical_map.cpp` (simplified `110m` world coastline
+  polygons rendered in the pre-boot live Pilot Map).
+- **Upstream:** Natural Earth (`https://www.naturalearthdata.com/`).
+- **License:** Public Domain (CC0 equivalent).
 
 <details>
 <summary>SIL Open Font License Version 1.1 (Full Text)</summary>

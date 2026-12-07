@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to publish (e.g. v0.1.8-alpha)'
+        description: 'Release tag to publish (e.g. v0.2.4-beta)'
         required: true
-        default: 'v0.1.8-alpha'
         type: string
       prerelease:
         description: 'Mark GitHub Release as pre-release'
@@ -51,7 +50,7 @@ jobs:
       FFMPEG_DIR: ${{ github.workspace }}/.ci-cache/ffmpeg
       SDL2_DIR: ${{ github.workspace }}/.ci-cache/sdl2
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -69,7 +68,7 @@ jobs:
 
       - name: Restore portable SDL2 2.32.8 cache
         id: sdl2-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.SDL2_DIR }}
           key: overedv-sdl2-${{ env.SDL2_SRC_SHA256 }}-dlopen-ubuntu-22.04-v1
@@ -118,7 +117,7 @@ jobs:
 
       - name: Restore vkd3d + Vulkan Headers cache
         id: vkd3d-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.DEPS_DIR }}
           key: overedv-vkd3d-${{ env.VKD3D_VERSION }}-vk-${{ env.VULKAN_HEADERS_VERSION }}-ubuntu-22.04-v2
@@ -154,7 +153,7 @@ jobs:
 
       - name: Restore minimal LGPL FFmpeg cache
         id: ffmpeg-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.FFMPEG_DIR }}
           key: overedv-ffmpeg-${{ env.FFMPEG_SHA256 }}-mpeg2-ubuntu-22.04-v2
@@ -277,7 +276,7 @@ jobs:
           test -s /tmp/ci_linux_wiz.bmp
           ls -lh dist/OveredV-x86_64.AppImage
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: dist/OveredV-x86_64.AppImage
@@ -291,10 +290,27 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Setup MSVC Developer Shell
-        uses: ilammy/msvc-dev-cmd@v1
+      - name: Setup MSVC Developer Environment (x64)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ tools not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+              $k = $matches[1]; $v = $matches[2]
+              if ($k -ieq 'PATH') {
+                $v -split ';' | Where-Object { $_ } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              } elseif ($before[$k.ToUpperInvariant()] -cne $v) {
+                "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+            }
+          }
 
       - name: Download & verify LLVM 22.1.8 (clang-cl 22+ required by MSVC 14.52 STL)
         run: |
@@ -505,9 +521,9 @@ jobs:
             1. Extract this entire zip folder somewhere writable (e.g. C:\Games\OveredV).
             2. Double-click OveredV.exe.
             3. Follow the on-screen Setup Wizard to point at your own PS3 copy of
-               Armored Core V (BLUS30516) + Update 01.03 + PS3 firmware.
-               (No Python or C++ compiler install needed - OveredV downloads portable
-               build tools automatically on first run.)
+               Armored Core V (BLUS30516) + PS3 firmware.
+               (Update 01.03 and portable build tools download automatically on first run —
+               no Python or C++ compiler install needed.)
             4. Click "LAUNCH OVEREDV". Every launch after that opens the game directly.
 
           TIPS:
@@ -558,7 +574,7 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\OveredV-win64.zip" -CompressionLevel Optimal
           Get-Item dist\OveredV-win64.zip | Format-Table Name, Length
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: dist/OveredV-win64.zip
@@ -570,16 +586,16 @@ jobs:
     if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-linux
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-windows
           path: dist

@@ -13,7 +13,12 @@
 
 #ifndef ACV_GLYPHS_UNIT_TEST
 #  ifdef _WIN32
-#    define WIN32_LEAN_AND_MEAN
+#    ifndef NOMINMAX
+#      define NOMINMAX
+#    endif
+#    ifndef WIN32_LEAN_AND_MEAN
+#      define WIN32_LEAN_AND_MEAN
+#    endif
 #    include <windows.h>
 #  else
 #    include "win32_compat.h"
@@ -406,12 +411,6 @@ void glyphs_notify_gamepad_activity(GlyphScheme pad_scheme)
     g_glyphs.tracker.on_gamepad_activity(pad_scheme);
 }
 
-GlyphScheme glyphs_active_scheme()
-{
-    std::lock_guard<std::mutex> lk(g_glyphs.mtx);
-    return g_glyphs.tracker.active_scheme();
-}
-
 void glyphs_tick(bool keys_out)
 {
     const uint64_t t_now = now_us();
@@ -428,26 +427,13 @@ void glyphs_tick(bool keys_out)
     }
 }
 
-void glyphs_sync_now()
-{
-    const uint64_t t_now = now_us();
-    std::lock_guard<std::mutex> lk(g_glyphs.mtx);
-    g_glyphs.scan_attempts = 0;
-    g_glyphs.last_scan_us  = 0;
-    ensure_discovered_locked(t_now);
-    g_glyphs.last_verify_us = t_now;
-    apply_scheme_locked(g_glyphs.tracker.active_scheme());
-}
-
 #else /* ACV_GLYPHS_UNIT_TEST */
 
 void        glyphs_set_mode(GlyphMode) {}
 void        glyphs_set_kbm_enabled(bool) {}
 void        glyphs_notify_kbm_activity() {}
 void        glyphs_notify_gamepad_activity(GlyphScheme) {}
-GlyphScheme glyphs_active_scheme() { return GlyphScheme::PlayStation; }
 void        glyphs_tick(bool) {}
-void        glyphs_sync_now() {}
 
 #endif /* ACV_GLYPHS_UNIT_TEST */
 

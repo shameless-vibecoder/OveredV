@@ -10,7 +10,7 @@ jobs:
     name: Linux Unit Tests & Repo Hygiene (Clang + ASan/UBSan)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Clang and SDL2 toolchain
         run: |
@@ -20,7 +20,7 @@ jobs:
       - name: Repo hygiene check (no workstation paths, author emails in patches, or game binaries)
         run: |
           set -euo pipefail
-          if git grep -n -E "(^|[^A-Za-z0-9_])(/run/media/|/home/[a-zA-Z][a-zA-Z0-9._-]*/|/Users/[a-zA-Z][a-zA-Z0-9._-]*/)" -- ':!.github/workflows/ci.yml'; then
+          if git grep -n -E "(^|[^A-Za-z0-9_])(/run/media/|/home/[a-zA-Z][a-zA-Z0-9._-]*/|/Users/[a-zA-Z][a-zA-Z0-9._-]*/|C:[\\\\/]+Users[\\\\/]+)" -- ':!.github/workflows/ci.yml'; then
             echo "ERROR: Hardcoded workstation path found in tracked files" >&2
             exit 1
           fi
@@ -28,7 +28,7 @@ jobs:
             echo "ERROR: Personal author email header found in patches/" >&2
             exit 1
           fi
-          if git ls-files | grep -E "(^(work|build|gamedata|AppDir)/|\.(AppImage|so|dll)$|overedv_game\.|build_manifest\.json$)"; then
+          if git ls-files | grep -E "(^(work|build|gamedata|game|AppDir)/|PS3_GAME/|GPROG\.DAT|\.(AppImage|so|dll|rap|rifkey|pem|edat|sdat|elf|prx|sprx|dcx|bnd|tpf|fsb|fev|pam|bhd|bdt)$|overedv_game\.|build_manifest\.json$)"; then
             echo "ERROR: Generated, packaged AppImage, or game-derived files tracked in git" >&2
             exit 1
           fi
@@ -52,6 +52,8 @@ jobs:
           PY
           bash -n run.sh
           bash -n scripts/build_appimage.sh
+          bash -n scripts/apply_patches.sh
+          bash -n scripts/relift_fmod_master.sh
           test -f LICENSE
           test -f THIRD_PARTY_NOTICES.md
 
@@ -94,7 +96,7 @@ jobs:
           clang++ $FLAGS -DACV_WORLD_UNIT_TEST port/tests/test_acv_world.cpp port/acv_world.cpp -o /tmp/test_acv_world
           /tmp/test_acv_world
           clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
-          /tmp/overedv-setup --help >/dev/null 2>&1 || true
+          /tmp/overedv-setup --help >/dev/null
 
       - name: Run Python test suites
         run: |
@@ -123,10 +125,27 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Setup MSVC Developer Shell
-        uses: ilammy/msvc-dev-cmd@v1
+      - name: Setup MSVC Developer Environment (x64)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ tools not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+              $k = $matches[1]; $v = $matches[2]
+              if ($k -ieq 'PATH') {
+                $v -split ';' | Where-Object { $_ } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              } elseif ($before[$k.ToUpperInvariant()] -cne $v) {
+                "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+            }
+          }
 
       - name: Build and run standalone C++ unit tests on Windows
         run: |

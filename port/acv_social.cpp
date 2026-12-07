@@ -18,6 +18,9 @@
 #  include <fcntl.h>
 #  include <unistd.h>
 #else
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
@@ -933,13 +936,6 @@ void social_dismiss_invite(size_t index)
         g_soc.invites.erase(g_soc.invites.begin() + static_cast<ptrdiff_t>(index));
         if (g_soc.unread_invites > g_soc.invites.size()) g_soc.unread_invites = g_soc.invites.size();
     }
-}
-
-void social_clear_invites()
-{
-    std::lock_guard<std::mutex> lk(g_soc.mu);
-    g_soc.invites.clear();
-    g_soc.unread_invites = 0;
 }
 
 PendingNpGuiEvent social_take_pending_gui_open()

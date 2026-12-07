@@ -44,8 +44,7 @@ void* acv_host_malloc(size_t sz)
     return malloc(sz);
 }
 
-#define ACV_GT_DECL_(n) extern void n(void);
-/* Exclude acv_host_yield / acv_host_mono_ms which have full prototypes above. */
+/* Runtime symbols provided by host (acv_host_yield / acv_host_mono_ms / acv_host_malloc are defined above). */
 extern void spu_overlay_register_region_at(void);
 extern void spu_overlay_register_sig_region_at(void);
 extern void spu_coh_is_reserved(void);
@@ -56,7 +55,6 @@ extern void spu_interp_run_until(void);
 extern void spu_indirect_branch_mt(void);
 extern void spu_call_invoke(void);
 extern void spu_depth_sample(void);
-#undef ACV_GT_DECL_
 
 void* ps3_game_title_fn(const char* name)
 {

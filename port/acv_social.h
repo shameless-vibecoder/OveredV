@@ -109,7 +109,6 @@ void social_mark_notifications_read();
 bool social_send_invite(const std::string& target_online_id, uint64_t room_id, std::string* err = nullptr);
 bool social_join_invite(size_t index, std::string* err = nullptr);
 void social_dismiss_invite(size_t index);
-void social_clear_invites();
 bool social_receive_invite_wire(const uint8_t* data, size_t len);
 
 /* Mini-XMB open/close coordination with acv_menu.cpp */

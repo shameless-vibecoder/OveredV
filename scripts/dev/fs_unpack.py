@@ -15,7 +15,6 @@ TSV strings escape backslashes, tabs, carriage returns, and newlines.
 import argparse
 from pathlib import Path
 import struct
-import sys
 import zlib
 
 

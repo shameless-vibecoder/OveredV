@@ -2028,8 +2028,13 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         apply_live_settings_locked();
         save_config_locked();
         const auto gm = static_cast<acv::GyroAimMode>(g_menu.cfg.gyro_mode);
+#ifdef _WIN32
+        set_status_locked(std::string("IMU Gyro Aim: ") +
+                          acv::gyro_aim_mode_label(gm) + " (saved; SDL2 gyro active on Linux/SteamOS)");
+#else
         set_status_locked(std::string("IMU Gyro Aim (Steam Deck / DualSense): ") +
                           acv::gyro_aim_mode_label(gm) + " (applied live)");
+#endif
         break;
     }
     case ACT_CYCLE_GYRO_SENS: {
@@ -4255,7 +4260,11 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.acv_setting_row(c2, 146, cw, 36, "Mouse-Look",     g_menu.cfg.mouse_look ? "ON (Click/F2)" : "OFF", ACT_TOGGLE_MOUSE_LOOK);
         d.acv_setting_row(c1, 190, cw, 36, "Mouse Menus",    g_menu.cfg.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
         d.acv_setting_row(c2, 190, cw, 36, "Button Glyphs",  glyph_mode_label(g_menu.cfg.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
+#ifdef _WIN32
+        d.acv_setting_row(c1, 234, cw, 36, "Gyro Aim (Linux)", acv::gyro_aim_mode_label(cur_gyro), ACT_CYCLE_GYRO_MODE);
+#else
         d.acv_setting_row(c1, 234, cw, 36, "Gyro Aim (Deck/DS)", acv::gyro_aim_mode_label(cur_gyro), ACT_CYCLE_GYRO_MODE);
+#endif
         d.acv_setting_row(c2, 234, cw, 36, "Gyro Sensitivity",
                           (std::to_string(std::clamp(g_menu.cfg.gyro_sensitivity, 25, 300)) + "%").c_str(),
                           ACT_CYCLE_GYRO_SENS,
@@ -4987,8 +4996,13 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
                           aim_val.c_str(), ACT_TOGGLE_MOUSE_AIM_MODE);
         d.acv_setting_row(rx + 12, rr0 + rrs * 2, col_w - 24, 30, "Mouse In-Game Menus",
                           g_menu.cfg.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
+#ifdef _WIN32
+        d.acv_setting_row(rx + 12, rr0 + rrs * 3, col_w - 24, 30, "Gyro Aim (Linux)",
+                          acv::gyro_aim_mode_label(ov_gyro), ACT_CYCLE_GYRO_MODE);
+#else
         d.acv_setting_row(rx + 12, rr0 + rrs * 3, col_w - 24, 30, "Gyro Aim (Deck/DS)",
                           acv::gyro_aim_mode_label(ov_gyro), ACT_CYCLE_GYRO_MODE);
+#endif
         d.acv_setting_row(rx + 12, rr0 + rrs * 4, col_w - 24, 30, "Gyro Sensitivity",
                           (std::to_string(std::clamp(g_menu.cfg.gyro_sensitivity, 25, 300)) + "%").c_str(),
                           ACT_CYCLE_GYRO_SENS,
