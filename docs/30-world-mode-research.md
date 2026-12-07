@@ -49,16 +49,16 @@ ACV uses a single Sony `sceNpScore` board for Free Battle rankings:
 ## 3. `ACVSV` Client Architecture & Key Addresses
 
 ### 3.1 Configuration Loading (`func_0024D960`)
-`func_0024D960` (called by `func_0021FF78`) populates the Dantelion2 property store with defaults from TOC offsets `-0x7D20` through `-0x7D08` before overlaying `sys_ps3_network.properties`:
+`func_0024D960` (called by `func_0021FF78`) first loads `/dev_bdvd/PS3_GAME/USRDIR/system/sys_ps3_network.properties` (at `0x0024EA0C`) and `sys_ps3_debug.properties` (at `0x0024EC38`), and then **unconditionally overwrites** the Dantelion2 property store via `func_011F4FB0` with v01.03 hardcoded values from TOC offsets `-0x7D20` through `-0x7D08`:
 
-| Property Key | Default in `EBOOT.elf` | Retail US `sys_ps3_network.properties` |
+| Property Key | Retail US Disc `sys_ps3_network.properties` (v01.00) | Hardcoded Override in v01.03 `EBOOT.elf` |
 |---|---|---|
-| `ACVGameServer.IP` | `acv-ps3-us.fromsoftware.jp` | `ec2-50-18-136-254.us-west-1.compute.amazonaws.com` |
-| `ACVGameServer.Port` | `50011` | `50017` |
-| `Network.EnvironmentID` | `0` | `0` |
-| `ACVGameServer.UseDummy` | `false` | `false` |
+| `ACVGameServer.IP` | `ec2-50-18-136-254.us-west-1.compute.amazonaws.com` | `acv-ps3-us.fromsoftware.jp` (`0x01926178`) |
+| `ACVGameServer.Port` | `50017` | `50011` (`0x019261D8`, `TOC[-0x7D14]`) |
+| `Network.EnvironmentID` | `0` | `50011` (reuses `r26 = 0x019261D8` at `0x0024EDE8`; read by `func_00EF1768` into Matching2 room attr `0x4F`) |
+| `ACVGameServer.UseDummy` | `false` | `false` (`0x01926218` key / `0x01926248` value) |
 
-`ACVGameServer.UseDummy` is dead in retail v01.03 (default registered at `0x0024EE14`, never read; `dummyserverdata:/User.xml` has no code references).
+`ACVGameServer.UseDummy` is dead in retail v01.03 (registered at `0x0024EE5C`, never read; `dummyserverdata:/User.xml` has no code references). Because `Network.EnvironmentID` is pooled with `0x019261D8` (`"50011"`), retail PS3 v01.03, unpatched RPCS3, and OveredV all create and filter Matching2 rooms (Free Battle, Team Session, Mock Battle, Territory) with searchable int attr `0x4F = 50011`. Any RPCS3 Game Patch that redirects `ACVGameServer.Port` MUST preserve `0x019261D8 = "50011"` and `0x0024EDE8` (e.g. by redirecting `0x0024ED54` to the unused `0x01926218` slot) so RPCS3 stays on `0x4F = 50011`.
 
 ### 3.2 Verified Wire Framing, Crypto & Login Sequence (`0x01867000..0x018F2000`)
 

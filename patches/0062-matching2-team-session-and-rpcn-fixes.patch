@@ -92,31 +92,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          int wrote_mine = 0;
          for (int i = 0; i < mine.n && !wrote_mine; i++) {
              if (mine.a[i].kind == 1 && mine.a[i].id == 0x59) {
-@@ -1070,6 +1089,7 @@
-         uint64_t room_id = psnr_get64(p);
-         pb_w pb; pb_w_init(&pb);
-         pb_w_u64(&pb, 1, room_id);
-+        if (room_has_pwd) pb_w_bytes(&pb, 2, room_pwd, 8);
-         wire = pack_com_and_pb(cid, &pb, &wire_len);
-         pb_w_free(&pb);
-     } else if (psnr_type == PSNR_SET_ROOM_DATA && p && len >= 11) {
-@@ -1080,6 +1100,7 @@
-         const uint8_t* dp = p + 11;
-         pb_w pb; pb_w_init(&pb);
-         pb_w_u64(&pb, 1, room_id);
-+        if (room_has_pwd) pb_w_bytes(&pb, 2, room_pwd, 8);
-         if (which == 0) {
-             rpcn_cmd = RPCN_CMD_SET_ROOM_DATA_EXTERNAL;
-             r_attrs ext;
-@@ -1114,6 +1135,7 @@
-         if (12u + ml > len) return 0;
-         pb_w pb; pb_w_init(&pb);
-         pb_w_u64(&pb, 1, room_id);
-+        if (room_has_pwd) pb_w_bytes(&pb, 2, room_pwd, 8);
-         pb_w_uint8_msg(&pb, 2, to == 0 ? 1 : 2); /* 1=BROADCAST, 2=UNICAST */
-         if (to != 0) pb_w_uint16_msg(&pb, 3, to);
-         pb_w_bytes(&pb, 4, p + 12, ml);
-@@ -2024,6 +2046,21 @@
+@@ -2024,6 +2043,21 @@
      }
      RUNLOCK();
  }
