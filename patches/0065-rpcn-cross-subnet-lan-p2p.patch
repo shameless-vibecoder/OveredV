@@ -1,0 +1,150 @@
+diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+--- a/libs/network/rpcn/np_rpcn.c
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -123,6 +123,8 @@
+ static r_pending         s_pend[RPCN_PENDING_MAX];
+ static uint64_t          s_next_probe_ms = 0;
+ static int               s_probed_ok = 0;
++static uint8_t           s_ext_ip[4] = {0};
++static int               s_ext_ip_valid = 0;
+ static uint64_t          s_sig_rl_window_ms = 0;
+ static int               s_sig_rl_count = 0;
+ 
+@@ -201,6 +203,18 @@
+     s_tkt_done = 1;
+ }
+ 
++/* Unicast RFC 1918 private LAN address (10/8, 172.16/12, 192.168/16),
++ * excluding .0/.255 network/broadcast last-octets. Explicitly excludes
++ * loopback (127/8), link-local/cloud metadata (169.254/16), CGNAT, and
++ * multicast (>=224). */
++static int is_rfc1918_unicast(const uint8_t ip[4])
++{
++    if (ip[3] == 0 || ip[3] == 255) return 0;
++    return ip[0] == 10 ||
++           (ip[0] == 172 && (ip[1] & 0xF0u) == 16u) ||
++           (ip[0] == 192 && ip[1] == 168);
++}
++
+ static int peer_ip_allowed(const uint8_t ip[4], const char* what)
+ {
+     uint8_t own[4] = {0};
+@@ -208,6 +222,14 @@
+     RLOCK();
+     if (s_cli) { rpcn_local_ipv4(s_cli, own); has_own = 1; }
+     RUNLOCK();
++    if (has_own && is_rfc1918_unicast(own) && is_rfc1918_unicast(ip)) {
++        /* Same-WAN multi-subnet / dual-router / VLAN home LAN peer: RPCN
++         * substitutes peers' private LAN IPs when two players share one
++         * external IP, even across subnets (e.g. 192.168.1.x <-> 192.168.2.x).
++         * Loopback, link-local/metadata, and non-RFC1918 local ranges still
++         * fall through to ps3_net_ip_allowed(). */
++        return 1;
++    }
+     return ps3_net_ip_allowed(ip, has_own ? own : NULL, what);
+ }
+ 
+@@ -728,6 +750,8 @@
+     s_friend_count = 0;
+     s_req_recv_count = 0;
+     s_probed_ok = 0;
++    s_ext_ip_valid = 0;
++    memset(s_ext_ip, 0, sizeof(s_ext_ip));
+     defer_clear_locked();
+     if (s_tkt_pkt_id != 0) {
+         ticket_complete_locked(NULL);
+@@ -898,6 +922,8 @@
+     s_last_err[0] = '\0';
+     s_next_probe_ms = 0;
+     s_probed_ok = 0;
++    s_ext_ip_valid = 0;
++    memset(s_ext_ip, 0, sizeof(s_ext_ip));
+     RUNLOCK();
+ 
+     printf("[rpcn] connected to %s:%u as \"%s\" (user %lld, %s, srv %u, world %u, %d friends)\n",
+@@ -1820,6 +1846,8 @@
+             s_peer_count = 0;
+             s_owner_member_id = 0;
+             s_probed_ok = 0;
++            s_ext_ip_valid = 0;
++            memset(s_ext_ip, 0, sizeof(s_ext_ip));
+             defer_clear_locked();
+             if (s_tkt_pkt_id != 0) {
+                 ticket_complete_locked(NULL);
+@@ -1890,7 +1918,12 @@
+     if (from_port == RPCN_SIGNALING_PORT && memcmp(from_ip, sip, 4) == 0 &&
+         len >= 9 && p[0] == 0 && p[1] == 0 && p[2] == 0) {
+         int first = 0;
++        int ext_pub = !ps3_net_ip_local(p + 3);
+         RLOCK();
++        if (ext_pub) {
++            memcpy(s_ext_ip, p + 3, 4);
++            s_ext_ip_valid = 1;
++        }
+         if (!s_probed_ok) { s_probed_ok = 1; first = 1; }
+         RUNLOCK();
+         if (first) {
+@@ -1922,10 +1955,20 @@
+             int ip_zero = (s_peers[i].ip[0] == 0 && s_peers[i].ip[1] == 0 &&
+                            s_peers[i].ip[2] == 0 && s_peers[i].ip[3] == 0);
+             int npid_ok = (peer_npid[0] != '\0' && eq_ci(s_peers[i].npid, peer_npid));
++            /* Double-NAT / multi-subnet LAN & NAT-hairpin support: if RPCN
++             * gave us a peer's RFC 1918 LAN IP (e.g. behind a secondary/travel
++             * router) and their initial SIGN arrives from the intermediate
++             * RFC 1918 router WAN IP or our own hairpinned external IP, update
++             * the peer's live endpoint once before marking connected. */
++            int lan_nat_match = !s_peers[i].connected && npid_ok && ip_ok &&
++                                is_rfc1918_unicast(s_peers[i].ip) &&
++                                (is_rfc1918_unicast(from_ip) ||
++                                 (s_ext_ip_valid && memcmp(from_ip, s_ext_ip, 4) == 0));
+             if ((memcmp(s_peers[i].ip, from_ip, 4) == 0 && (peer_npid[0] == '\0' || npid_ok)) ||
+-                (ip_zero && npid_ok && ip_ok)) {
++                (ip_zero && npid_ok && ip_ok) ||
++                lan_nat_match) {
+                 matched = 1;
+-                if (ip_zero) memcpy(s_peers[i].ip, from_ip, 4);
++                if (ip_zero || lan_nat_match) memcpy(s_peers[i].ip, from_ip, 4);
+                 s_peers[i].port = from_port;
+                 if (cmd == RPCN_SIG_CONNECT || cmd == RPCN_SIG_CONNECT_ACK || cmd == RPCN_SIG_CONFIRM) {
+                     s_peers[i].connected = 1;
+@@ -2197,6 +2240,8 @@
+                 s_peer_count = 0;
+                 s_owner_member_id = 0;
+                 s_probed_ok = 0;
++                s_ext_ip_valid = 0;
++                memset(s_ext_ip, 0, sizeof(s_ext_ip));
+                 defer_clear_locked();
+                 ticket_complete_locked(NULL);
+                 done = 1;
+diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
+--- a/libs/network/sysNet.c
++++ b/libs/network/sysNet.c
+@@ -649,7 +649,7 @@
+     int n;
+     if (!is_rpcn && np_psnr_p2p_route(f, len + hdr_len, (const uint8_t*)&to->sin_addr, ntohs(to->sin_port)))
+         n = (int)(len + hdr_len);   /* went through psnr's relay */
+-    else if (!reachable(to)) {
++    else if (!reachable(to) && !(is_rpcn && np_psnr_peer_known_addr((const uint8_t*)&to->sin_addr))) {
+         if (f != small) free(f);
+         return fail(SYS_NET_EHOSTUNREACH);
+     } else
+@@ -884,7 +884,8 @@
+             return 0;
+         }
+     }
+-    if (!reachable(&a)) return fail(SYS_NET_ECONNREFUSED);
++    if (!reachable(&a) && !(s_sockets[s].p2p && np_psnr_is_rpcn() && np_psnr_peer_known_addr((const uint8_t*)&a.sin_addr)))
++        return fail(SYS_NET_ECONNREFUSED);
+     if (connect(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR) {
+ #ifdef _WIN32
+         if (WSAGetLastError() == WSAEWOULDBLOCK) return fail(SYS_NET_EINPROGRESS);
+@@ -979,7 +980,8 @@
+     if (s_sockets[s].p2p && np_psnr_p2p_route(GUEST_PTR(EA(buf), const char*), len,
+                                              (const uint8_t*)&a.sin_addr, ntohs(a.sin_port)))
+         return (int32_t)len;   /* went through psnr's relay */
+-    if (!reachable(&a)) return fail(SYS_NET_EHOSTUNREACH);
++    if (!reachable(&a) && !(s_sockets[s].p2p && np_psnr_is_rpcn() && np_psnr_peer_known_addr((const uint8_t*)&a.sin_addr)))
++        return fail(SYS_NET_EHOSTUNREACH);
+     if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
+     int n = sendto(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0,
+                    (struct sockaddr*)&a, sizeof(a));

@@ -117,6 +117,8 @@ jobs:
           /tmp/test_np_online_patch47
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_acv_rpcn.c ps3recomp/libs/network/rpcn/rpcn.c -o /tmp/test_acv_rpcn
           /tmp/test_acv_rpcn
+          clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_np_rpcn_lan.c ps3recomp/libs/network/ps3_net.c -lpthread -o /tmp/test_np_rpcn_lan
+          /tmp/test_np_rpcn_lan
 
   windows-tests:
     name: Windows Unit Tests (MSVC + Win32 Headers)
