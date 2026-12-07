@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ---- Independent PS3 SDK ABI layout verification ---- */
 typedef struct {
@@ -166,8 +167,15 @@ int np_psnr_signed_in(void) { return s_mock_signed_in; }
 int np_psnr_connect(const char* comm_id) { (void)comm_id; return 0; }
 int np_psnr_connected(void) { return 1; }
 const char* np_psnr_online_id(void) { return "TestRaven"; }
+static int s_mock_peer_connected = 0;
+static uint32_t s_mock_world_id = 65537u;
+static int (*s_mock_sig_pending_fn)(const uint8_t ip[4], uint16_t port) = NULL;
+static void (*s_mock_push_fn)(const psnr_msg*) = NULL;
+static void (*s_mock_tick_fn)(void) = NULL;
 int np_psnr_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port)
 { (void)member_id; (void)ip; (void)port; return 0; }
+int np_psnr_peer_connected(uint16_t member_id)
+{ (void)member_id; return s_mock_peer_connected; }
 static uint32_t s_worlds[2] = { 65537u, 65538u };
 int np_psnr_world_list(uint32_t* out, int max_count)
 {
@@ -175,14 +183,16 @@ int np_psnr_world_list(uint32_t* out, int max_count)
     for (int i = 0; i < n; i++) out[i] = s_worlds[i];
     return n;
 }
-void np_psnr_set_world_id(uint32_t world_id) { (void)world_id; }
+uint32_t np_psnr_world_id(void) { return s_mock_world_id; }
+void np_psnr_set_world_id(uint32_t world_id) { if (world_id) s_mock_world_id = world_id; }
 void np_psnr_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_mask)
 {
     (void)pwd; (void)has_pwd; (void)slot_mask;
 }
-void np_psnr_pump(void) {}
-void np_psnr_on_push(void (*fn)(const psnr_msg*)) { (void)fn; }
-void np_psnr_on_tick(void (*fn)(void)) { (void)fn; }
+void np_psnr_pump(void) { if (s_mock_tick_fn) s_mock_tick_fn(); }
+void np_psnr_on_push(void (*fn)(const psnr_msg*)) { s_mock_push_fn = fn; }
+void np_psnr_on_tick(void (*fn)(void)) { s_mock_tick_fn = fn; }
+void np_psnr_on_sig_pending(int (*fn)(const uint8_t ip[4], uint16_t port)) { s_mock_sig_pending_fn = fn; }
 void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port) { (void)user; (void)ip; (void)port; }
 void np_psnr_peer_left(uint32_t user) { (void)user; }
 uint32_t np_psnr_request(uint8_t type, const void* body, uint32_t len, np_psnr_reply_fn fn, void* user)
@@ -697,6 +707,153 @@ static void test_np_online_ticket(void)
     printf("  [PASS] test_np_online_ticket\n");
 }
 
+static void test_np_matching2_abi_and_signaling(void)
+{
+    unsetenv("PS3_NP_SIGNALING_DELAY_MS");
+    s_mock_rpcn_ticket_mode = 1; /* enables np_psnr_is_rpcn() == 1 */
+    s_mock_peer_connected = 0;
+    s_mock_world_id = 65538u;
+
+    assert(sceNpInit(65536, NULL) == CELL_OK);
+    assert(sceNpMatching2Init2(0, 0, 0) == CELL_OK);
+    assert(s_mock_sig_pending_fn != NULL);
+
+    u32 comm_ea = 0x36000u, ctx_ea = 0x36020u, opt_ea = 0x36030u, reqid_ea = 0x36040u;
+    u32 req_ea = 0x36100u, buf_ea = 0x37000u;
+    memcpy(vm_base + comm_ea, "NPWR03050", 9);
+    assert(sceNpMatching2CreateContext(0, comm_ea, 0, ctx_ea, 0) == CELL_OK);
+    u16 ctx = vm_read16(ctx_ea);
+    vm_write32(opt_ea, 0xCAFEu);
+    assert(sceNpMatching2ContextStartAsync(ctx, 0) == CELL_OK);
+    assert(sceNpMatching2RegisterRoomEventCallback(ctx, 0x1100u, 0xA1u) == CELL_OK);
+    assert(sceNpMatching2RegisterSignalingCallback(ctx, 0x5100u, 0xA2u) == CELL_OK);
+
+    /* Join room 3 with no explicit worldId in JoinRoomRequest; worldId 65538 must propagate. */
+    memset(vm_base + req_ea, 0, 64);
+    vm_write64(req_ea, 3ull);
+    assert(sceNpMatching2JoinRoom(ctx, req_ea, opt_ea, reqid_ea) == CELL_OK);
+
+    /* Synthesize PSNR_ROOM_JOINED with 2 room internal attrs (0x57, 0x58) and
+     * 2 members: Kryptonaut (16, owner, 198.51.100.10:3658, bin attr 0x59) and Enkidu (33, me). */
+    u8 r[256], *w = r;
+    w = psnr_put64(w, 3ull);
+    w = psnr_put16(w, 33u);     /* me */
+    w = psnr_put16(w, 16u);     /* owner */
+    *w++ = 20u;                 /* maxSlot */
+    w = psnr_put32(w, 0x80000000u);
+    w = psnr_put16(w, 0u);      /* external attrs: 0 bytes */
+    /* internal room bin attrs: (id:u16 | kind:u8 | len:u16 | bytes) x2 -> 10B */
+    w = psnr_put16(w, 10u);
+    w = psnr_put16(w, 0x57u); *w++ = 1u; w = psnr_put16(w, 0u);
+    w = psnr_put16(w, 0x58u); *w++ = 1u; w = psnr_put16(w, 0u);
+    *w++ = 2u;                  /* 2 members */
+    /* Member 16: Kryptonaut (owner), bin attr 0x59 len=3 "xyz" -> 5 + 3 = 8B */
+    w = psnr_put16(w, 16u); w = psnr_put32(w, 1001u);
+    memset(w, 0, 16); memcpy(w, "Kryptonaut", 10); w += 16;
+    *w++ = 198u; *w++ = 51u; *w++ = 100u; *w++ = 10u; w = psnr_put16(w, 3658u); *w++ = 1u;
+    w = psnr_put16(w, 8u);
+    w = psnr_put16(w, 0x59u); *w++ = 1u; w = psnr_put16(w, 3u); memcpy(w, "xyz", 3); w += 3;
+    /* Member 33: Enkidu (me), bin attr 0x59 len=0 -> 5B */
+    w = psnr_put16(w, 33u); w = psnr_put32(w, 1002u);
+    memset(w, 0, 16); memcpy(w, "Enkidu", 6); w += 16;
+    *w++ = 198u; *w++ = 51u; *w++ = 100u; *w++ = 11u; w = psnr_put16(w, 3658u); *w++ = 0u;
+    w = psnr_put16(w, 5u);
+    w = psnr_put16(w, 0x59u); *w++ = 1u; w = psnr_put16(w, 0u);
+
+    deliver_reply(PSNR_ROOM_JOINED, r, (u32)(w - r));
+    assert(s_cb_opd == 0xCAFEu && s_cb_args[2] == 0x0102u && s_cb_args[4] == 0u);
+    u32 ev_key = (u32)s_cb_args[3];
+    assert(sceNpMatching2GetEventData(ctx, ev_key, buf_ea, 4096u) > 0);
+
+    /* Verify exact PS3 SDK SceNpMatching2RoomDataInternal (80 B) & RoomBinAttrInternal (24 B) */
+    u32 rd = vm_read32(buf_ea);
+    assert(vm_read32(rd + 4) == 65538u);           /* worldId propagated */
+    assert(vm_read64(rd + 16) == 3ull);            /* roomId */
+    assert(vm_read32(rd + 32) == 20u);             /* maxSlot */
+    assert(vm_read32(rd + 40) == 2u);              /* membersNum */
+    assert(vm_read32(rd + 68) == 2u);              /* roomBinAttrInternalNum */
+    u32 rba = vm_read32(rd + 64);
+    assert(rba != 0u);
+    assert(vm_read16(rba + 8) == 16u && vm_read16(rba + 12) == 0x57u && vm_read32(rba + 16) != 0u && vm_read32(rba + 20) == 0u);
+    assert(vm_read16(rba + 24 + 8) == 16u && vm_read16(rba + 24 + 12) == 0x58u && vm_read32(rba + 24 + 20) == 0u);
+    assert(vm_read8(rd + 72) == 1u);               /* signalingOptParam.type == MESH */
+
+    /* Verify exact PS3 SDK SceNpMatching2RoomMemberDataInternal (80 B) & RoomMemberBinAttrInternal (24 B) */
+    u32 owner_m = vm_read32(rd + 48);
+    u32 me_m    = vm_read32(rd + 44);
+    assert(owner_m != 0u && me_m != 0u && owner_m != me_m);
+    assert(vm_read16(owner_m + 56) == 16u);
+    assert(vm_read32(owner_m + 60) == 0u);          /* roomGroup == NULL (not polluted by flagAttr) */
+    assert(vm_read8(owner_m + 64) == 2u);           /* natType == 2 */
+    assert(vm_read32(owner_m + 68) == 0x80000000u); /* flagAttr == OWNER */
+    assert(vm_read32(owner_m + 76) == 1u);          /* roomMemberBinAttrInternalNum */
+    u32 mba = vm_read32(owner_m + 72);
+    assert(mba != 0u && vm_read16(mba + 8) == 0x59u && vm_read32(mba + 16) == 3u);
+    assert(memcmp(vm_base + vm_read32(mba + 12), "xyz", 3) == 0);
+
+    assert(vm_read16(me_m + 56) == 33u);
+    assert(vm_read32(me_m + 60) == 0u);
+    assert(vm_read8(me_m + 64) == 2u);
+    assert(vm_read32(me_m + 68) == 0u);             /* non-owner flagAttr == 0 */
+    assert(vm_read32(me_m + 76) == 1u);
+    u32 me_mba = vm_read32(me_m + 72);
+    assert(me_mba != 0u && vm_read16(me_mba + 8) == 0x59u && vm_read32(me_mba + 12) != 0u && vm_read32(me_mba + 16) == 0u);
+    assert(sceNpMatching2ClearEventData(ctx, ev_key) == CELL_OK);
+
+    /* Verify pre-established game-packet gate blocks peer 16 until SIG_EV_Established fires */
+    const uint8_t peer16_ip[4] = { 198, 51, 100, 10 };
+    const uint8_t other_ip[4]  = { 198, 51, 100, 99 };
+    assert(s_mock_sig_pending_fn(peer16_ip, 3658u) == 1);
+    assert(s_mock_sig_pending_fn(peer16_ip, 3659u) == 0);
+    assert(s_mock_sig_pending_fn(other_ip, 3658u) == 0);
+
+    /* Not yet connected on RPCN SIGN v3 -> must stay pending across pump */
+    s_cb_opd = 0;
+    np_psnr_pump();
+    assert(s_cb_opd == 0u);
+    assert(s_mock_sig_pending_fn(peer16_ip, 3658u) == 1);
+
+    /* Connected immediately, before 25ms join-callback floor -> still pending */
+    s_mock_peer_connected = 1;
+    np_psnr_pump();
+    assert(s_cb_opd == 0u);
+
+    /* After 35ms (well below the 1000ms blackout!) -> fires SIG_EV_Established immediately */
+    usleep(35000);
+    np_psnr_pump();
+    assert(s_cb_opd == 0x5100u && s_cb_args[2] == 16u && s_cb_args[3] == 0x5102u);
+    assert(s_mock_sig_pending_fn(peer16_ip, 3658u) == 0);
+
+    /* Explicit PS3_NP_SIGNALING_DELAY_MS override must still be respected even when RPCN connected */
+    setenv("PS3_NP_SIGNALING_DELAY_MS", "500", 1);
+    w = r;
+    w = psnr_put64(w, 3ull);
+    w = psnr_put16(w, 44u); w = psnr_put32(w, 1003u);
+    memset(w, 0, 16); memcpy(w, "Nineball", 8); w += 16;
+    *w++ = 198u; *w++ = 51u; *w++ = 100u; *w++ = 20u; w = psnr_put16(w, 3659u); *w++ = 0u;
+    w = psnr_put16(w, 0u);
+    psnr_msg push = { PSNR_MEMBER_JOINED, 0, r, (u32)(w - r) };
+    assert(s_mock_push_fn != NULL);
+    s_mock_push_fn(&push);
+    assert(s_cb_opd == 0x1100u && s_cb_args[2] == 0x1101u);
+    const uint8_t peer44_ip[4] = { 198, 51, 100, 20 };
+    assert(s_mock_sig_pending_fn(peer44_ip, 3659u) == 1);
+    usleep(35000);
+    s_cb_opd = 0;
+    np_psnr_pump();
+    assert(s_cb_opd == 0u); /* 500ms override honored */
+    assert(s_mock_sig_pending_fn(peer44_ip, 3659u) == 1);
+
+    /* Termination clears pending signaling gate cleanly */
+    assert(sceNpMatching2Term2() == CELL_OK);
+    assert(s_mock_sig_pending_fn == NULL);
+    assert(sceNpTerm() == CELL_OK);
+    unsetenv("PS3_NP_SIGNALING_DELAY_MS");
+    s_mock_rpcn_ticket_mode = 0;
+    s_mock_peer_connected = 0;
+    printf("  [PASS] test_np_matching2_abi_and_signaling\n");
+}
+
 int main(void)
 {
     vm_base = (uint8_t*)calloc(1, 1u << 20);
@@ -704,6 +861,7 @@ int main(void)
     printf("Running Patch 0047 online/score/voice unit tests...\n");
     test_np_score();
     test_np_matching2_and_np();
+    test_np_matching2_abi_and_signaling();
     test_np_online_ticket();
     test_cell_voice_queues();
     free(vm_base);
