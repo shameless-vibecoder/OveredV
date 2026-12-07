@@ -174,8 +174,14 @@ static void (*s_mock_push_fn)(const psnr_msg*) = NULL;
 static void (*s_mock_tick_fn)(void) = NULL;
 int np_psnr_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port)
 { (void)member_id; (void)ip; (void)port; return 0; }
+int np_psnr_peer_endpoint_in_room(uint64_t room_id, uint16_t member_id, uint8_t ip[4], uint16_t* port)
+{ (void)room_id; return np_psnr_peer_endpoint(member_id, ip, port); }
+int np_psnr_freeze_peer_endpoint(uint64_t room_id, uint16_t member_id, uint8_t ip[4], uint16_t* port)
+{ (void)room_id; return np_psnr_peer_endpoint(member_id, ip, port); }
 int np_psnr_peer_connected(uint16_t member_id)
 { (void)member_id; return s_mock_peer_connected; }
+int np_psnr_peer_connected_in_room(uint64_t room_id, uint16_t member_id)
+{ (void)room_id; return np_psnr_peer_connected(member_id); }
 static uint32_t s_worlds[2] = { 65537u, 65538u };
 int np_psnr_world_list(uint32_t* out, int max_count)
 {
@@ -854,6 +860,122 @@ static void test_np_matching2_abi_and_signaling(void)
     printf("  [PASS] test_np_matching2_abi_and_signaling\n");
 }
 
+static void test_np_matching2_multiroom_and_search(void)
+{
+    s_mock_signed_in = 1;
+    s_mock_rpcn_ticket_mode = 1;
+    s_mock_peer_connected = 1;
+    unsetenv("PS3_NP_SIGNALING_DELAY_MS");
+
+    assert(sceNpInit(0x10000, NULL) == CELL_OK);
+    assert(sceNpMatching2Init2(0x10000, 1000, 0) == CELL_OK);
+
+    u32 comm_ea = 0x60000u, ctx_out = 0x60020u, opt_ea = 0x60040u;
+    memcpy(vm_base + comm_ea, "NPWR03050", 9);
+    vm_base[comm_ea + 9] = 0;
+    vm_base[comm_ea + 10] = 0;
+    assert(sceNpMatching2CreateContext(0, comm_ea, 0, ctx_out, 0) == CELL_OK);
+    u16 ctx = vm_read16(ctx_out);
+    assert(sceNpMatching2ContextStart(ctx) == CELL_OK);
+    vm_write32(opt_ea, 0x01C04444u);
+    vm_write32(opt_ea + 4, 0u);
+    assert(sceNpMatching2SetDefaultRequestOptParam(ctx, opt_ea) == CELL_OK);
+    assert(sceNpMatching2RegisterRoomEventCallback(ctx, 0x1100u, 0u) == CELL_OK);
+    assert(sceNpMatching2RegisterSignalingCallback(ctx, 0x5100u, 0u) == CELL_OK);
+
+    /* 1. Join Team Room 100 (world 65537) */
+    u32 jreq = 0x61000u, jtid = 0x61040u;
+    memset(vm_base + jreq, 0, 48);
+    vm_write64(jreq, 100ull);
+    assert(sceNpMatching2JoinRoom(ctx, jreq, 0u, jtid) == CELL_OK);
+    u8 r[256]; u8* w = r;
+    w = psnr_put64(w, 100ull);
+    w = psnr_put16(w, 2u); w = psnr_put16(w, 1u); *w++ = 20u; w = psnr_put32(w, 0u);
+    w = psnr_put16(w, 0u); w = psnr_put16(w, 0u); *w++ = 2u;
+    /* member 1 (Enkidu) */
+    w = psnr_put16(w, 1u); w = psnr_put32(w, 101u);
+    memset(w, 0, 16); memcpy(w, "Enkidu", 6); w += 16;
+    *w++ = 198u; *w++ = 51u; *w++ = 100u; *w++ = 11u; w = psnr_put16(w, 3658u); *w++ = 1u; w = psnr_put16(w, 0u);
+    /* member 2 (me) */
+    w = psnr_put16(w, 2u); w = psnr_put32(w, 102u);
+    memset(w, 0, 16); memcpy(w, "Gilgamesh", 9); w += 16;
+    *w++ = 198u; *w++ = 51u; *w++ = 100u; *w++ = 12u; w = psnr_put16(w, 3658u); *w++ = 0u; w = psnr_put16(w, 0u);
+    deliver_reply(PSNR_ROOM_JOINED, r, (u32)(w - r));
+
+    /* 2. Simultaneously join Sortie Room 200 (world 65538) WITHOUT leaving Room 100! */
+    vm_write64(jreq, 200ull);
+    assert(sceNpMatching2JoinRoom(ctx, jreq, 0u, jtid) == CELL_OK);
+    w = r;
+    w = psnr_put64(w, 200ull);
+    w = psnr_put16(w, 9u); w = psnr_put16(w, 8u); *w++ = 8u; w = psnr_put32(w, 0u);
+    w = psnr_put16(w, 0u); w = psnr_put16(w, 0u); *w++ = 2u;
+    /* member 8 (Humbaba) */
+    w = psnr_put16(w, 8u); w = psnr_put32(w, 103u);
+    memset(w, 0, 16); memcpy(w, "Humbaba", 7); w += 16;
+    *w++ = 198u; *w++ = 51u; *w++ = 100u; *w++ = 13u; w = psnr_put16(w, 3658u); *w++ = 1u; w = psnr_put16(w, 0u);
+    /* member 9 (me) */
+    w = psnr_put16(w, 9u); w = psnr_put32(w, 102u);
+    memset(w, 0, 16); memcpy(w, "Gilgamesh", 9); w += 16;
+    *w++ = 198u; *w++ = 51u; *w++ = 100u; *w++ = 12u; w = psnr_put16(w, 3658u); *w++ = 0u; w = psnr_put16(w, 0u);
+    deliver_reply(PSNR_ROOM_JOINED, r, (u32)(w - r));
+
+    /* Both rooms MUST report active signaling connection status concurrently! */
+    u32 st_ea = 0x62000u, ip_ea = 0x62004u, pt_ea = 0x62008u;
+    assert(sceNpMatching2SignalingGetConnectionStatus(ctx, 100ull, 1u, st_ea, ip_ea, pt_ea) == CELL_OK);
+    assert(vm_read32(st_ea) == 2u && vm_base[ip_ea + 3] == 11u && vm_read16(pt_ea) == 3658u);
+    assert(sceNpMatching2SignalingGetConnectionStatus(ctx, 200ull, 8u, st_ea, ip_ea, pt_ea) == CELL_OK);
+    assert(vm_read32(st_ea) == 2u && vm_base[ip_ea + 3] == 13u && vm_read16(pt_ea) == 3658u);
+
+    /* 3. Leave Sortie Room 200 -> Room 200 goes inactive, Team Room 100 MUST remain 100% active! */
+    u32 lreq = 0x61100u;
+    memset(vm_base + lreq, 0, 32);
+    vm_write64(lreq, 200ull);
+    assert(sceNpMatching2LeaveRoom(ctx, lreq, 0u, jtid) == CELL_OK);
+    deliver_reply(PSNR_OK, NULL, 0u);
+    assert(sceNpMatching2SignalingGetConnectionStatus(ctx, 200ull, 8u, st_ea, ip_ea, pt_ea) == CELL_OK);
+    assert(vm_read32(st_ea) == 0u);
+    assert(sceNpMatching2SignalingGetConnectionStatus(ctx, 100ull, 1u, st_ea, ip_ea, pt_ea) == CELL_OK);
+    assert(vm_read32(st_ea) == 2u && vm_base[ip_ea + 3] == 11u);
+
+    /* Leaving Team Room 100 afterwards MUST also succeed (never bogus ROOM_NOT_FOUND)! */
+    vm_write64(lreq, 100ull);
+    assert(sceNpMatching2LeaveRoom(ctx, lreq, 0u, jtid) == CELL_OK);
+    deliver_reply(PSNR_OK, NULL, 0u);
+
+    /* 4. SearchRoom: 32-byte zero-ext-attr room entry & NAT_TYPE_RESTRICTION (0x04000000) filter mask */
+    u32 sreq = 0x63000u, sbuf = 0x64000u;
+    memset(vm_base + sreq, 0, 56);
+    vm_write32(sreq + 4, 65537u);
+    vm_write32(sreq + 16, 1u);
+    vm_write32(sreq + 20, 20u);
+    vm_write32(sreq + 24, 0x04000000u); /* flagFilter: NAT_TYPE_RESTRICTION */
+    vm_write32(sreq + 28, 0x04000000u); /* flagAttr: NAT_TYPE_RESTRICTION */
+    assert(sceNpMatching2SearchRoom(ctx, sreq, 0u, jtid) == CELL_OK);
+    u8 slist[4 + 32];
+    w = slist;
+    w = psnr_put16(w, 1u); w = psnr_put16(w, 1u);
+    w = psnr_put64(w, 555ull);
+    memset(w, 0, 16); memcpy(w, "Enkidu", 6); w += 16;
+    *w++ = 1u; *w++ = 8u;
+    w = psnr_put32(w, 0u); /* room does NOT have NAT_TYPE_RESTRICTION set */
+    w = psnr_put16(w, 0u); /* 0-byte external attrs => exact 32-byte entry! */
+    assert((size_t)(w - slist) == 36u);
+    s_cb_opd = 0;
+    deliver_reply(PSNR_ROOM_LIST, slist, (u32)(w - slist));
+    assert(s_cb_opd == 0x01C04444u && s_cb_args[2] == 0x0106u);
+    u32 ev_key = (u32)s_cb_args[3];
+    assert(sceNpMatching2GetEventData(ctx, ev_key, sbuf, 4096u) > 0);
+    assert(vm_read32(sbuf + 4) == 1u && vm_read32(sbuf + 8) == 1u); /* total=1, size=1 */
+    u32 rde = vm_read32(sbuf + 12);
+    assert(rde != 0u && vm_read64(rde + 24) == 555ull);
+
+    assert(sceNpMatching2Term2() == CELL_OK);
+    assert(sceNpTerm() == CELL_OK);
+    s_mock_rpcn_ticket_mode = 0;
+    s_mock_peer_connected = 0;
+    printf("  [PASS] test_np_matching2_multiroom_and_search\n");
+}
+
 int main(void)
 {
     vm_base = (uint8_t*)calloc(1, 1u << 20);
@@ -862,6 +984,7 @@ int main(void)
     test_np_score();
     test_np_matching2_and_np();
     test_np_matching2_abi_and_signaling();
+    test_np_matching2_multiroom_and_search();
     test_np_online_ticket();
     test_cell_voice_queues();
     free(vm_base);

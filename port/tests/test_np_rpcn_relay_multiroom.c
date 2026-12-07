@@ -1,0 +1,504 @@
+/*
+ * Unit tests for Patch 0066:
+ *   - Multi-room peer scoping (Team Room + Sortie Room concurrently)
+ *   - Reconnect cooldown (no permanent s_tried lock)
+ *   - Virtual 198.18.x.y fallback & stable sig_ip/sig_port vs live ip/port translation
+ *   - OVRL v1 authenticated UDP P2P relay handshake, room binding, data wrap/unwrap,
+ *     spoof rejection, and automatic upgrade back to direct P2P
+ *   - RPCN_CMD_REQUEST_SIGNALING_INFOS refresh & SignalingHelper live endpoint update
+ */
+#include "ps3emu/ps3_tls.h"
+#include "rpcn/np_rpcn.c"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Offline stubs for ps3_tls */
+ps3_tls* ps3_tls_connect_ex(intptr_t sock, const char* name, int verify, int timeout_ms, char* why, size_t wcap)
+{
+    (void)sock; (void)name; (void)verify; (void)timeout_ms;
+    if (why && wcap) snprintf(why, wcap, "stub");
+    return NULL;
+}
+int ps3_tls_send_all(ps3_tls* t, const void* p, size_t n, int timeout_ms)
+{ (void)t; (void)p; (void)n; (void)timeout_ms; return -1; }
+int ps3_tls_recv(ps3_tls* t, void* p, size_t n, int timeout_ms)
+{ (void)t; (void)p; (void)n; (void)timeout_ms; return -1; }
+int ps3_tls_pending(ps3_tls* t) { (void)t; return 0; }
+void ps3_tls_close(ps3_tls* t) { (void)t; }
+
+/* Mock rpcn_client layer */
+static uint8_t  g_local_ip[4]  = { 192, 168, 8, 50 };
+static uint8_t  g_server_ip[4] = { 198, 51, 100, 10 };
+static int      g_dummy_cli    = 1;
+static int      g_login_calls  = 0;
+static uint64_t g_next_pkt_id  = 100;
+
+typedef struct {
+    uint64_t pkt_id;
+    uint16_t cmd;
+    uint8_t  body[256];
+    uint32_t len;
+} sent_rpcn_cmd;
+
+static sent_rpcn_cmd g_cmds[32];
+static int           g_cmd_count = 0;
+
+static rpcn_msg g_poll_q[16];
+static int      g_poll_head = 0;
+static int      g_poll_count = 0;
+static int      g_force_poll_err = 0;
+
+static void push_poll_msg(uint8_t pkt_type, uint16_t cmd, uint64_t pkt_id, uint8_t err,
+                          const void* data, uint32_t len)
+{
+    assert(g_poll_count < 16);
+    int idx = (g_poll_head + g_poll_count) % 16;
+    rpcn_msg* m = &g_poll_q[idx];
+    memset(m, 0, sizeof(*m));
+    m->pkt_type = pkt_type;
+    m->cmd = cmd;
+    m->pkt_id = pkt_id;
+    m->err = err;
+    if (len && data) {
+        m->data = (uint8_t*)malloc(len);
+        memcpy(m->data, data, len);
+        m->len = len;
+    }
+    g_poll_count++;
+}
+
+void rpcn_local_ipv4(const rpcn_client* c, uint8_t ip[4])
+{
+    if (c) memcpy(ip, g_local_ip, 4); else memset(ip, 0, 4);
+}
+void rpcn_server_ipv4(const rpcn_client* c, uint8_t ip[4])
+{
+    if (c) memcpy(ip, g_server_ip, 4); else memset(ip, 0, 4);
+}
+void rpcn_close(rpcn_client* c) { (void)c; }
+uint64_t rpcn_send(rpcn_client* c, uint16_t cmd, const void* body, uint32_t len)
+{
+    if (!c) return 0;
+    uint64_t id = g_next_pkt_id++;
+    if (g_cmd_count < 32) {
+        sent_rpcn_cmd* sc = &g_cmds[g_cmd_count++];
+        memset(sc, 0, sizeof(*sc));
+        sc->pkt_id = id;
+        sc->cmd = cmd;
+        sc->len = len > sizeof(sc->body) ? (uint32_t)sizeof(sc->body) : len;
+        if (body && sc->len) memcpy(sc->body, body, sc->len);
+    }
+    return id;
+}
+int rpcn_poll(rpcn_client* c, rpcn_msg* out)
+{
+    (void)c;
+    if (g_force_poll_err) { g_force_poll_err = 0; return -1; }
+    if (g_poll_count <= 0) return 0;
+    *out = g_poll_q[g_poll_head];
+    memset(&g_poll_q[g_poll_head], 0, sizeof(rpcn_msg));
+    g_poll_head = (g_poll_head + 1) % 16;
+    g_poll_count--;
+    return 1;
+}
+int rpcn_wait_reply(rpcn_client* c, uint64_t id, rpcn_msg* out, int ms)
+{ (void)c; (void)id; (void)out; (void)ms; return -1; }
+void rpcn_msg_free(rpcn_msg* m) { if (m) { free(m->data); m->data = NULL; m->len = 0; } }
+void psnr_msg_free(psnr_msg* m) { if (m) { free(m->data); m->data = NULL; m->len = 0; } }
+rpcn_client* rpcn_connect_login(const char* host, uint16_t port,
+                                const char* u, const char* p, const char* t,
+                                int insec, rpcn_login_info* out, char* err, size_t ecap)
+{
+    (void)host; (void)port; (void)u; (void)p; (void)t; (void)insec; (void)out;
+    g_login_calls++;
+    if (err && ecap) snprintf(err, ecap, "simulated offline");
+    return NULL;
+}
+void rpcn_probe_packet(const rpcn_client* c, uint8_t out[RPCN_UDP_PROBE_LEN])
+{ (void)c; memset(out, 0, RPCN_UDP_PROBE_LEN); out[0] = 0xAA; }
+
+void rpcn_build_sign_packet(uint8_t out[RPCN_SIGN_PKT_LEN], uint32_t cmd,
+                            uint64_t ts_sender, uint64_t ts_receiver,
+                            const uint8_t peer_ip[4], uint16_t peer_port,
+                            const char* self_npid)
+{
+    memset(out, 0, RPCN_SIGN_PKT_LEN);
+    out[0] = 0; out[1] = 0; out[2] = 1;
+    uint8_t* sp = out + 3;
+    memcpy(sp, "SIGN", 4);
+    rpcn_put32(sp + 4, 3u);
+    rpcn_put64(sp + 8, ts_sender);
+    rpcn_put64(sp + 16, ts_receiver);
+    rpcn_put32(sp + 24, cmd);
+    if (peer_ip) memcpy(sp + 28, peer_ip, 4);
+    rpcn_put16(sp + 32, peer_port);
+    if (self_npid) {
+        size_t n = strlen(self_npid);
+        if (n > 16) n = 16;
+        memcpy(sp + 34, self_npid, n);
+    }
+}
+int rpcn_parse_sign_packet(const uint8_t* pkt, size_t len,
+                           uint32_t* out_cmd, uint64_t* out_ts_sender, uint64_t* out_ts_receiver,
+                           uint8_t out_sent_ip[4], uint16_t* out_sent_port, char out_npid[17])
+{
+    if (!pkt || len != RPCN_SIGN_PKT_LEN) return 0;
+    if (pkt[0] != 0 || pkt[1] != 0 || pkt[2] != 1) return 0;
+    const uint8_t* sp = pkt + 3;
+    if (memcmp(sp, "SIGN", 4) != 0 || rpcn_get32(sp + 4) != 3u) return 0;
+    if (out_ts_sender)   *out_ts_sender   = rpcn_get64(sp + 8);
+    if (out_ts_receiver) *out_ts_receiver = rpcn_get64(sp + 16);
+    if (out_cmd)         *out_cmd         = rpcn_get32(sp + 24);
+    if (out_sent_ip)     memcpy(out_sent_ip, sp + 28, 4);
+    if (out_sent_port)   *out_sent_port   = rpcn_get16(sp + 32);
+    if (out_npid) { memcpy(out_npid, sp + 34, 16); out_npid[16] = '\0'; }
+    return 1;
+}
+
+/* Captured outbound UDP packets */
+typedef struct {
+    uint8_t  data[1600];
+    size_t   len;
+    uint8_t  ip[4];
+    uint16_t port;
+} sent_udp;
+
+static sent_udp g_udps[32];
+static int      g_udp_count = 0;
+
+static void mock_p2p_send(const void* data, size_t len, const uint8_t ip[4], uint16_t port)
+{
+    if (g_udp_count < 32) {
+        sent_udp* u = &g_udps[g_udp_count++];
+        u->len = len > sizeof(u->data) ? sizeof(u->data) : len;
+        memcpy(u->data, data, u->len);
+        memcpy(u->ip, ip, 4);
+        u->port = port;
+    }
+}
+
+static void reset_all(const char* self_name)
+{
+    while (g_poll_count > 0) {
+        rpcn_msg m;
+        rpcn_poll(NULL, &m);
+        rpcn_msg_free(&m);
+    }
+    np_rpcn_disconnect();
+    s_cli = (rpcn_client*)&g_dummy_cli;
+    snprintf(s_self_npid, sizeof(s_self_npid), "%s", self_name);
+    s_next_probe_ms = r_now_ms() + 60000ull; /* suppress unrelated 3657 probes during tests */
+    g_cmd_count = 0;
+    g_udp_count = 0;
+    g_login_calls = 0;
+    g_force_poll_err = 0;
+    unsetenv("RPCN_RELAY_PORT");
+}
+
+/* Build a minimal synthetic RPCN ticket reply matching ver_nibble=3, sec_len=tlen-8 */
+static void make_ticket_reply(uint8_t* out, uint32_t* out_len, uint32_t tlen)
+{
+    assert(tlen >= 16u && tlen <= 256u);
+    rpcn_put32(out, tlen);
+    uint8_t* tb = out + 4;
+    memset(tb, 0x55, tlen);
+    tb[0] = 0x31; tb[1] = 0; tb[2] = 0; tb[3] = 0;
+    psnr_put32(tb + 4, tlen - 8u);
+    *out_len = 4u + tlen;
+}
+
+static void test_ovrl_handshake_relay_and_direct_upgrade(void)
+{
+    reset_all("Gilgamesh");
+
+    /* 1. First pump kicks off async RPCN_CMD_REQUEST_TICKET for UP0700-BLUS30516_00 with 16B nonce */
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(s_ovrl_state == 1);
+    assert(g_cmd_count == 1 && g_cmds[0].cmd == RPCN_CMD_REQUEST_TICKET);
+    const char* svc = "UP0700-BLUS30516_00";
+    size_t slen = strlen(svc);
+    assert(g_cmds[0].len == slen + 21u);
+    assert(strcmp((const char*)g_cmds[0].body, svc) == 0);
+    assert(rpcn_get32(g_cmds[0].body + slen + 1u) == 16u);
+    assert(memcmp(g_cmds[0].body + slen + 5u, s_ovrl_nonce, 16) == 0);
+
+    /* 2. Deliver ticket reply -> pump sends OVRL_REG to server_ip:36100 */
+    uint8_t trep[128];
+    uint32_t trep_len = 0;
+    make_ticket_reply(trep, &trep_len, 48u);
+    push_poll_msg(RPCN_PKT_REPLY, RPCN_CMD_REQUEST_TICKET, g_cmds[0].pkt_id, RPCN_ERR_NO_ERROR, trep, trep_len);
+    g_udp_count = 0;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(s_ovrl_state == 2);
+    assert(g_udp_count == 0); /* REG goes out on next pump once state == 2 */
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(g_udp_count == 1);
+    assert(memcmp(g_udps[0].ip, g_server_ip, 4) == 0 && g_udps[0].port == OVRL_DEFAULT_PORT);
+    assert(g_udps[0].len == OVRL_REG_HDR_LEN + 48u);
+    assert(memcmp(g_udps[0].data, "OVRL", 4) == 0 && g_udps[0].data[4] == 1 && g_udps[0].data[5] == OVRL_TYPE_REG);
+    assert(memcmp(g_udps[0].data + 14, s_ovrl_nonce, 16) == 0);
+    assert(psnr_get16(g_udps[0].data + 30) == 48u);
+
+    /* 3. Spoofed REG_ACK (wrong source IP or wrong nonce) MUST be ignored */
+    uint8_t rack[OVRL_REG_ACK_LEN];
+    memcpy(rack, "OVRL", 4);
+    rack[4] = 1; rack[5] = OVRL_TYPE_REG_ACK;
+    psnr_put64(rack + 6, 0xCAFEBABE12345678ull);
+    memcpy(rack + 14, s_ovrl_nonce, 16);
+    uint8_t bad_ip[4] = { 203, 0, 113, 99 };
+    uint32_t rlen = sizeof(rack);
+    uint16_t rport = OVRL_DEFAULT_PORT;
+    assert(np_rpcn_p2p_filter_rw(rack, &rlen, bad_ip, &rport, mock_p2p_send) == 1);
+    assert(s_ovrl_state == 2 && s_ovrl_token == 0);
+
+    rack[14] ^= 0xFF; /* bad nonce */
+    uint8_t srv_ip[4]; memcpy(srv_ip, g_server_ip, 4);
+    assert(np_rpcn_p2p_filter_rw(rack, &rlen, srv_ip, &rport, mock_p2p_send) == 1);
+    assert(s_ovrl_state == 2 && s_ovrl_token == 0);
+
+    /* Valid REG_ACK transitions state -> 3 */
+    rack[14] ^= 0xFF;
+    memcpy(srv_ip, g_server_ip, 4);
+    assert(np_rpcn_p2p_filter_rw(rack, &rlen, srv_ip, &rport, mock_p2p_send) == 1);
+    assert(s_ovrl_state == 3 && s_ovrl_token == 0xCAFEBABE12345678ull);
+
+    /* 4. Add a room (100) with peer Enkidu who initially had 0.0.0.0:0 (virtual 198.18.x.y fallback!) */
+    RLOCK();
+    room_upsert_locked(100, 1, 1);
+    r_peer raw_peer;
+    memset(&raw_peer, 0, sizeof(raw_peer));
+    raw_peer.member_id = 2;
+    snprintf(raw_peer.npid, sizeof(raw_peer.npid), "Enkidu");
+    peer_init_entry_locked(&s_peers[0], &raw_peer, 100, 0, r_now_ms() - 1500ull);
+    s_peer_count = 1;
+    RUNLOCK();
+
+    uint8_t sig_ip[4] = {0}; uint16_t sig_port = 0;
+    assert(np_rpcn_freeze_peer_endpoint(100, 2, sig_ip, &sig_port) == 1);
+    assert(is_virtual_peer_ip(sig_ip) && sig_port == 3658);
+    assert(np_rpcn_peer_known(sig_ip) == 1);
+
+    /* Pump sends OVRL_BIND(JOIN, 100) AND RPCN_CMD_REQUEST_SIGNALING_INFOS("Enkidu") */
+    g_udp_count = 0;
+    g_cmd_count = 0;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(g_cmd_count == 1 && g_cmds[0].cmd == RPCN_CMD_REQUEST_SIGNALING_INFOS);
+    assert(strcmp((const char*)g_cmds[0].body, "Enkidu") == 0);
+    assert(g_udp_count >= 1);
+    assert(g_udps[0].len == OVRL_BIND_LEN && g_udps[0].data[5] == OVRL_TYPE_BIND);
+    assert(g_udps[0].data[14] == OVRL_BIND_JOIN && psnr_get64(g_udps[0].data + 15) == 100ull);
+
+    /* Deliver BIND_ACK(JOIN, 100) */
+    uint8_t back[OVRL_BIND_LEN];
+    memcpy(back, "OVRL", 4);
+    back[4] = 1; back[5] = OVRL_TYPE_BIND_ACK;
+    psnr_put64(back + 6, 0xCAFEBABE12345678ull);
+    back[14] = OVRL_BIND_JOIN;
+    psnr_put64(back + 15, 100ull);
+    uint32_t blen = sizeof(back);
+    memcpy(srv_ip, g_server_ip, 4); rport = OVRL_DEFAULT_PORT;
+    assert(np_rpcn_p2p_filter_rw(back, &blen, srv_ip, &rport, mock_p2p_send) == 1);
+    assert(s_rooms[0].relay_bound == 1);
+
+    /* Next pump sends relayed SIGN_CONNECT via OVRL_DATA to Enkidu in room 100 */
+    g_udp_count = 0;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(g_udp_count == 1);
+    assert(g_udps[0].len == OVRL_DATA_OUT_HDR_LEN + RPCN_SIGN_PKT_LEN);
+    assert(g_udps[0].data[5] == OVRL_TYPE_DATA);
+    assert(psnr_get64(g_udps[0].data + 14) == 100ull);
+    assert(strcmp((const char*)(g_udps[0].data + 22), "Enkidu") == 0);
+    uint32_t scmd = 0;
+    assert(rpcn_parse_sign_packet(g_udps[0].data + OVRL_DATA_OUT_HDR_LEN, RPCN_SIGN_PKT_LEN,
+                                  &scmd, NULL, NULL, NULL, NULL, NULL) == 1);
+    assert(scmd == RPCN_SIG_CONNECT);
+
+    /* 5. Receive relayed SIGN_CONNECT_ACK from Enkidu -> marks relay_connected + use_relay, replies CONFIRM */
+    uint8_t in_ovrl[OVRL_DATA_IN_HDR_LEN + RPCN_SIGN_PKT_LEN];
+    memcpy(in_ovrl, "OVRL", 4);
+    in_ovrl[4] = 1; in_ovrl[5] = OVRL_TYPE_DATA;
+    psnr_put64(in_ovrl + 6, 100ull);
+    memset(in_ovrl + 14, 0, 16);
+    memcpy(in_ovrl + 14, "Enkidu", 6);
+    rpcn_build_sign_packet(in_ovrl + OVRL_DATA_IN_HDR_LEN, RPCN_SIG_CONNECT_ACK,
+                           111ull, 222ull, g_server_ip, OVRL_DEFAULT_PORT, "Enkidu");
+    g_udp_count = 0;
+    uint32_t ilen = sizeof(in_ovrl);
+    memcpy(srv_ip, g_server_ip, 4); rport = OVRL_DEFAULT_PORT;
+    assert(np_rpcn_p2p_filter_rw(in_ovrl, &ilen, srv_ip, &rport, mock_p2p_send) == 1);
+    assert(np_rpcn_peer_connected_in_room(100, 2) == 1);
+    assert(s_peers[0].relay_connected == 1 && s_peers[0].use_relay == 1 && s_peers[0].direct_connected == 0);
+    assert(g_udp_count == 1 && g_udps[0].data[5] == OVRL_TYPE_DATA);
+    assert(rpcn_parse_sign_packet(g_udps[0].data + OVRL_DATA_OUT_HDR_LEN, RPCN_SIGN_PKT_LEN,
+                                  &scmd, NULL, NULL, NULL, NULL, NULL) == 1 && scmd == RPCN_SIG_CONFIRM);
+
+    /* 6. Outbound game packet to virtual sig_ip:sig_port wraps cleanly in OVRL_DATA */
+    const uint8_t game_tx[] = { 0x5D, 0x1B, 0x5D, 0x1B, 0x01, 0x00, 'H', 'I', '!' };
+    g_udp_count = 0;
+    assert(np_rpcn_p2p_route(game_tx, sizeof(game_tx), sig_ip, sig_port, mock_p2p_send) == 1);
+    assert(g_udp_count == 1);
+    assert(g_udps[0].len == OVRL_DATA_OUT_HDR_LEN + sizeof(game_tx));
+    assert(memcmp(g_udps[0].data + OVRL_DATA_OUT_HDR_LEN, game_tx, sizeof(game_tx)) == 0);
+
+    /* 7. Inbound relayed game packet unwraps in place and reports stable virtual sig_ip:sig_port */
+    uint8_t game_rx[128];
+    memcpy(game_rx, "OVRL", 4);
+    game_rx[4] = 1; game_rx[5] = OVRL_TYPE_DATA;
+    psnr_put64(game_rx + 6, 100ull);
+    memset(game_rx + 14, 0, 16);
+    memcpy(game_rx + 14, "Enkidu", 6);
+    memcpy(game_rx + OVRL_DATA_IN_HDR_LEN, game_tx, sizeof(game_tx));
+    uint32_t rxlen = OVRL_DATA_IN_HDR_LEN + (uint32_t)sizeof(game_tx);
+    memcpy(srv_ip, g_server_ip, 4); rport = OVRL_DEFAULT_PORT;
+    assert(np_rpcn_p2p_filter_rw(game_rx, &rxlen, srv_ip, &rport, mock_p2p_send) == 0);
+    assert(rxlen == sizeof(game_tx) && memcmp(game_rx, game_tx, sizeof(game_tx)) == 0);
+    assert(memcmp(srv_ip, sig_ip, 4) == 0 && rport == sig_port);
+
+    /* Spoofed OVRL_DATA for wrong room (999) MUST be dropped */
+    uint8_t spoof[128];
+    memcpy(spoof, "OVRL", 4);
+    spoof[4] = 1; spoof[5] = OVRL_TYPE_DATA;
+    psnr_put64(spoof + 6, 999ull);
+    memset(spoof + 14, 0, 16);
+    memcpy(spoof + 14, "Enkidu", 6);
+    memcpy(spoof + OVRL_DATA_IN_HDR_LEN, game_tx, sizeof(game_tx));
+    rxlen = OVRL_DATA_IN_HDR_LEN + (uint32_t)sizeof(game_tx);
+    memcpy(srv_ip, g_server_ip, 4); rport = OVRL_DEFAULT_PORT;
+    assert(np_rpcn_p2p_filter_rw(spoof, &rxlen, srv_ip, &rport, mock_p2p_send) == 1);
+
+    /* 8. Direct upgrade! Peer sends direct SIGN_CONNECT from 203.0.113.55:44556 ->
+     *    direct_connected=1, use_relay=0, outbound translates virtual->direct, inbound translates direct->virtual! */
+    uint8_t direct_ip[4] = { 203, 0, 113, 55 };
+    uint16_t direct_port = 44556;
+    uint8_t dsign[RPCN_SIGN_PKT_LEN];
+    rpcn_build_sign_packet(dsign, RPCN_SIG_CONNECT, 999ull, 0, g_local_ip, 3658, "Enkidu");
+    uint32_t dlen = sizeof(dsign);
+    uint8_t dip_mut[4]; memcpy(dip_mut, direct_ip, 4); uint16_t dport_mut = direct_port;
+    assert(np_rpcn_p2p_filter_rw(dsign, &dlen, dip_mut, &dport_mut, mock_p2p_send) == 1);
+    assert(s_peers[0].direct_connected == 1 && s_peers[0].use_relay == 0);
+
+    /* Outbound to frozen virtual sig_ip:sig_port now goes DIRECTLY to 203.0.113.55:44556! */
+    g_udp_count = 0;
+    assert(np_rpcn_p2p_route(game_tx, sizeof(game_tx), sig_ip, sig_port, mock_p2p_send) == 1);
+    assert(g_udp_count == 1);
+    assert(memcmp(g_udps[0].ip, direct_ip, 4) == 0 && g_udps[0].port == direct_port);
+    assert(g_udps[0].len == sizeof(game_tx) && memcmp(g_udps[0].data, game_tx, sizeof(game_tx)) == 0);
+
+    /* Inbound direct game packet from 203.0.113.55:44556 rewrites source back to frozen sig_ip:sig_port! */
+    uint8_t direct_rx[32];
+    memcpy(direct_rx, game_tx, sizeof(game_tx));
+    rxlen = sizeof(game_tx);
+    memcpy(dip_mut, direct_ip, 4); dport_mut = direct_port;
+    assert(np_rpcn_p2p_filter_rw(direct_rx, &rxlen, dip_mut, &dport_mut, mock_p2p_send) == 0);
+    assert(memcmp(dip_mut, sig_ip, 4) == 0 && dport_mut == sig_port);
+
+    printf("  [PASS] test_ovrl_handshake_relay_and_direct_upgrade\n");
+}
+
+static void test_multiroom_team_plus_sortie_isolation(void)
+{
+    reset_all("Gilgamesh");
+    s_ovrl_state = 3;
+    s_ovrl_token = 0x1122334455667788ull;
+
+    const uint8_t enkidu_ip[4]  = { 198, 51, 100, 41 };
+    const uint8_t humbaba_ip[4] = { 198, 51, 100, 42 };
+
+    /* Team Room 100: Gilgamesh(1) + Enkidu(2) */
+    RLOCK();
+    room_upsert_locked(100, 1, 1);
+    r_peer p1 = {0};
+    p1.member_id = 2; snprintf(p1.npid, sizeof(p1.npid), "Enkidu");
+    memcpy(p1.ip, enkidu_ip, 4); p1.port = 3658;
+    peer_init_entry_locked(&s_peers[0], &p1, 100, 0, r_now_ms());
+    s_peers[0].direct_connected = 1; s_peers[0].connected = 1;
+    s_peer_count = 1;
+    RUNLOCK();
+
+    uint8_t team_ip[4]; uint16_t team_port = 0;
+    assert(np_rpcn_freeze_peer_endpoint(100, 2, team_ip, &team_port) == 1);
+    assert(memcmp(team_ip, enkidu_ip, 4) == 0 && team_port == 3658);
+
+    /* Sortie Room 200 joins concurrently: Enkidu(10) + Humbaba(11) */
+    RLOCK();
+    room_upsert_locked(200, 9, 10);
+    r_peer p2 = {0}, p3 = {0};
+    p2.member_id = 10; snprintf(p2.npid, sizeof(p2.npid), "Enkidu");
+    memcpy(p2.ip, enkidu_ip, 4); p2.port = 3658;
+    peer_init_entry_locked(&s_peers[s_peer_count++], &p2, 200, 0, r_now_ms());
+    p3.member_id = 11; snprintf(p3.npid, sizeof(p3.npid), "Humbaba");
+    memcpy(p3.ip, humbaba_ip, 4); p3.port = 3658;
+    peer_init_entry_locked(&s_peers[s_peer_count++], &p3, 200, 0, r_now_ms());
+    RUNLOCK();
+
+    /* Enkidu inherited direct_connected + sig_ip from Team Room into Sortie Room! */
+    assert(np_rpcn_peer_connected_in_room(100, 2) == 1);
+    assert(np_rpcn_peer_connected_in_room(200, 10) == 1);
+    assert(np_rpcn_peer_connected_in_room(200, 11) == 0);
+
+    /* Destroy Sortie Room 200 -> Team Room 100 + Enkidu(2) MUST survive untouched, OVRL_BIND(LEAVE, 200) sent! */
+    uint8_t destroy_ntf[8];
+    rpcn_put64(destroy_ntf, 200ull);
+    rpcn_msg ntf = { RPCN_PKT_NOTIFICATION, RPCN_NTF_ROOM_DESTROYED, 0, 0, destroy_ntf, 8 };
+    g_udp_count = 0;
+    handle_notification(&ntf, NULL, NULL, mock_p2p_send);
+
+    assert(s_peer_count == 1 && s_peers[0].room_id == 100 && s_peers[0].member_id == 2);
+    assert(np_rpcn_peer_connected_in_room(100, 2) == 1);
+    assert(np_rpcn_peer_endpoint_in_room(200, 11, team_ip, &team_port) == 0);
+    assert(g_udp_count == 1 && g_udps[0].data[5] == OVRL_TYPE_BIND &&
+           g_udps[0].data[14] == OVRL_BIND_LEAVE && psnr_get64(g_udps[0].data + 15) == 200ull);
+
+    printf("  [PASS] test_multiroom_team_plus_sortie_isolation\n");
+}
+
+static void test_reconnect_cooldown_and_drop_recovery(void)
+{
+    reset_all("Gilgamesh");
+    np_rpcn_disconnect();
+
+    setenv("PS3_NET_ONLINE", "1", 1);
+    setenv("RPCN_SERVER", "198.51.100.10:31313", 1);
+    np_rpcn_set_credentials("Gilgamesh", "secret", "");
+
+    /* 1. First connect fails -> sets cooldown */
+    assert(np_rpcn_connect("NPWR03050_00") == -1);
+    assert(g_login_calls == 1);
+
+    /* 2. Immediate retry within 3s is rate-limited (no reconnect storm) */
+    assert(np_rpcn_connect("NPWR03050_00") == -1);
+    assert(g_login_calls == 1);
+
+    /* 3. After cooldown expires (>3s), reconnect is attempted again (NOT permanently locked!) */
+    s_last_connect_fail_ms = r_now_ms() - RPCN_RECONNECT_COOLDOWN_MS - 10ull;
+    assert(np_rpcn_connect("NPWR03050_00") == -1);
+    assert(g_login_calls == 2);
+
+    /* 4. Dropping an active connection via rpcn_poll() < 0 resets state & allows immediate reconnect */
+    s_cli = (rpcn_client*)&g_dummy_cli;
+    s_ovrl_state = 3;
+    s_ovrl_token = 0x9999ull;
+    s_last_connect_fail_ms = r_now_ms();
+    g_force_poll_err = 1;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(s_cli == NULL && s_ovrl_state == 0 && s_ovrl_token == 0 && s_last_connect_fail_ms == 0);
+    assert(np_rpcn_connect("NPWR03050_00") == -1);
+    assert(g_login_calls == 3);
+
+    unsetenv("RPCN_SERVER");
+    unsetenv("PS3_NET_ONLINE");
+    printf("  [PASS] test_reconnect_cooldown_and_drop_recovery\n");
+}
+
+int main(void)
+{
+    printf("Running RPCN multi-room, reconnect & OVRL v1 relay unit tests...\n");
+    test_ovrl_handshake_relay_and_direct_upgrade();
+    test_multiroom_team_plus_sortie_isolation();
+    test_reconnect_cooldown_and_drop_recovery();
+    printf("ALL RPCN MULTI-ROOM & OVRL RELAY TESTS PASSED!\n");
+    return 0;
+}

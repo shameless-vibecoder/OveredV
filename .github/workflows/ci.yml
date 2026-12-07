@@ -103,7 +103,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py
 
-      - name: Verify ps3recomp patch series (0001..0064) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0066) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -119,6 +119,8 @@ jobs:
           /tmp/test_acv_rpcn
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_np_rpcn_lan.c ps3recomp/libs/network/ps3_net.c -lpthread -o /tmp/test_np_rpcn_lan
           /tmp/test_np_rpcn_lan
+          clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_np_rpcn_relay_multiroom.c ps3recomp/libs/network/ps3_net.c -lpthread -o /tmp/test_np_rpcn_relay_multiroom
+          /tmp/test_np_rpcn_relay_multiroom
 
   windows-tests:
     name: Windows Unit Tests (MSVC + Win32 Headers)
