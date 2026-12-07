@@ -1,4 +1,5 @@
 #include "acv_menu.h"
+#include "acv_camera.h"
 #include "acv_config.h"
 #include "acv_discord.h"
 #include "acv_fps.h"
@@ -6,6 +7,7 @@
 #include "acv_menu_nav.h"
 #include "acv_osk_logic.h"
 #include "acv_overlay_d3d12.h"
+#include "acv_save_pvp.h"
 #include "acv_social.h"
 #include "acv_tactical_map.h"
 #include "acv_ui_mouse.h"
@@ -14,6 +16,7 @@
 #include "acv_welcome.h"
 #include "acv_world.h"
 #include "cellOskDialog.h"
+extern "C" void cellAudioSetHostMute(int mute);
 #include "ps3emu/ps3_knob.h"
 #include "rpcn/rpcn.h"
 #include "rpcn/np_rpcn.h"
@@ -52,7 +55,10 @@ namespace {
 
 /* Win32 message / VK constants (matches rsx_d3d12_backend.c on both Windows and Linux SDL). */
 enum : unsigned {
+    kMsgSetFocus    = 0x0007,
+    kMsgKillFocus   = 0x0008,
     kMsgClose       = 0x0010,
+    kMsgActivateApp = 0x001C,
     kMsgKeyDown     = 0x0100,
     kMsgKeyUp       = 0x0101,
     kMsgChar        = 0x0102,
@@ -64,6 +70,7 @@ enum : unsigned {
     kMsgMButtonDown = 0x0207,
     kMsgMButtonUp   = 0x0208,
     kMsgMouseWheel  = 0x020A,
+    kMsgXButtonDown = 0x020B,
 };
 
 enum : unsigned {
@@ -115,6 +122,7 @@ enum class ModalKind {
     None = 0,
     NewProfile,
     CloneProfile,
+    PvpProfile,
     DeleteConfirm,
     EditOnlineId,
     EditServerHost,
@@ -130,6 +138,7 @@ enum class ModalKind {
     EditRpcnToken,
     AddFriend,
     WorldSyncWarn,
+    RebindKey,
 };
 
 struct HitRect {
@@ -147,6 +156,7 @@ enum ActionId {
     ACT_USE_PROFILE,
     ACT_NEW_PROFILE,
     ACT_CLONE_PROFILE,
+    ACT_NEW_PVP_PROFILE,
     ACT_DELETE_PROFILE,
     ACT_SELECT_SERVER,
     ACT_EDIT_ONLINE_ID,
@@ -171,12 +181,15 @@ enum ActionId {
     ACT_RPCN_SEND_RESET,
     ACT_RPCN_RESET_PASS,
     ACT_CYCLE_SCALE,
+    ACT_CYCLE_ASPECT_MODE,
+    ACT_CYCLE_FOV_OFFSET,
     ACT_CYCLE_AA,
     ACT_CYCLE_OUTFILTER,
     ACT_CYCLE_ANISO,
     ACT_TOGGLE_60FPS,
     ACT_TOGGLE_BORDERLESS,
     ACT_CYCLE_AUDIO_LAG,
+    ACT_TOGGLE_MUTE_UNFOCUSED,
     ACT_TOGGLE_SPURS,
     ACT_TOGGLE_SKIP_MENU,
     ACT_TOGGLE_SKIP_BOOT_NAGS,
@@ -184,6 +197,7 @@ enum ActionId {
     ACT_CYCLE_SCAN_TINT,
     ACT_CYCLE_DISTORTION,
     ACT_TOGGLE_DISCORD_RPC,
+    ACT_COPY_BUG_REPORT,
     ACT_OPEN_GITHUB_ISSUES,
     ACT_OPEN_UPDATE_URL,
     ACT_TOGGLE_KBM,
@@ -199,8 +213,14 @@ enum ActionId {
     ACT_CYCLE_VIRTUAL_KEYBOARD,
     ACT_TOGGLE_MOUSE_MENUS,
     ACT_CYCLE_MOUSE_SENS,
+    ACT_CYCLE_ZOOM_SENS,
     ACT_CYCLE_MOUSE_Y_SCALE,
     ACT_TOGGLE_MOUSE_INVERT_Y,
+    ACT_CYCLE_GYRO_MODE,
+    ACT_CYCLE_GYRO_SENS,
+    ACT_TOGGLE_GYRO_INVERT_Y,
+    ACT_REBIND_KEY,
+    ACT_RESET_KEYBINDS,
     ACT_OVERLAY_PAGE,
     ACT_MODAL_OK,
     ACT_MODAL_WORLD_CLONE_LAUNCH,
@@ -276,6 +296,8 @@ struct MenuState {
     uint64_t              pad_release_guard_seq = 0;
     std::atomic<int>      reticle_color_fast{0};
     std::atomic<int>    reticle_opacity_fast{65};
+    std::atomic<int>    window_focused{1};
+    std::atomic<int>    mute_unfocused_fast{0};
     bool                launch_requested = false;
     bool                quit_requested = false;
     bool                restart_requested = false;
@@ -299,6 +321,7 @@ struct MenuState {
     std::vector<std::string>       social_friend_reqs_cache;
 
     ModalKind           modal = ModalKind::None;
+    int                 rebind_action_idx = -1;
     std::string         modal_input;
     std::string         modal_target_id;
     std::string         modal_err;
@@ -500,13 +523,22 @@ void apply_live_settings_locked()
     std::snprintf(buf, sizeof(buf), "%d", g_menu.cfg.spurs_boost);
     ps3_setenv("SPURS_BOOST_MULTI_SPUS", buf);
     if (!g_menu.cfg.user_pad_keys_override) {
-        ps3_setenv("PAD_KEYS", g_menu.cfg.kbm_enabled ? acv::kDefaultPadKeys : "");
+        const std::string eff_keys = g_menu.cfg.kbm_enabled
+            ? acv::build_effective_pad_keys(
+                  static_cast<acv::KbmPreset>(std::clamp(g_menu.cfg.kbm_preset, 0, 1)),
+                  g_menu.cfg.pad_keys_custom)
+            : std::string();
+        ps3_setenv("PAD_KEYS", eff_keys.c_str());
         ps3_setenv("ACV_LAUNCHER_PAD_KEYS", "1");
     }
     const bool en60 = acv::effective_60fps(g_menu.cfg);
     ps3_setenv("ACV_60FPS", en60 ? "1" : "0");
     ps3_setenv("ACV_SP_60FPS", en60 ? "1" : "0");
     acv::fps_set_60fps(en60);
+    acv::camera_set_config(
+        static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
+        g_menu.cfg.fov_offset,
+        g_menu.cfg.user_rsx_aspect_override);
     acv::welcome_set_skip_boot_nags(g_menu.cfg.skip_boot_nags);
     acv::visual_clarity_set_modes(
         static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2)),
@@ -516,6 +548,9 @@ void apply_live_settings_locked()
                                     std::memory_order_release);
     g_menu.reticle_opacity_fast.store(std::clamp(g_menu.cfg.reticle_opacity, 25, 100),
                                       std::memory_order_release);
+    g_menu.mute_unfocused_fast.store(g_menu.cfg.mute_unfocused ? 1 : 0, std::memory_order_release);
+    cellAudioSetHostMute((g_menu.cfg.mute_unfocused &&
+                          g_menu.window_focused.load(std::memory_order_acquire) == 0) ? 1 : 0);
     acv::input_apply_config(g_menu.cfg);
     rsx_d3d12_set_borderless(g_menu.cfg.borderless ? 1 : 0);
 }
@@ -798,7 +833,7 @@ void open_text_modal_locked(ModalKind mk, const std::string& initial)
 
 bool is_confirm_modal(ModalKind mk)
 {
-    return mk == ModalKind::DeleteConfirm || mk == ModalKind::WorldSyncWarn;
+    return mk == ModalKind::DeleteConfirm || mk == ModalKind::WorldSyncWarn || mk == ModalKind::RebindKey;
 }
 
 void push_modal_char_locked(unsigned ch)
@@ -959,6 +994,28 @@ void commit_modal_locked()
             g_menu.modal_err = err;
         }
         break;
+    case ModalKind::PvpProfile: {
+        acv::PvpUnlockSummary sum{};
+        if (acv::profile_create_pvp_ready(g_menu.cfg, g_menu.modal_target_id, g_menu.modal_input, {}, &sum, &err)) {
+            g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
+            save_config_locked();
+            std::string msg = "Created PvP-Ready profile '" + g_menu.cfg.active_profile +
+                              "' (99,999,999 Au, Team Lv 50";
+            if (sum.used_param_dir) {
+                msg += ", " + std::to_string(sum.parts_total) + " parts, " +
+                       std::to_string(sum.missions_cleared) + " missions";
+            } else {
+                msg += ", full Shop unlocked";
+            }
+            msg += " - source save untouched)";
+            set_status_locked(msg);
+            g_menu.modal = ModalKind::None;
+            g_menu.modal_err.clear();
+        } else {
+            g_menu.modal_err = err;
+        }
+        break;
+    }
     case ModalKind::DeleteConfirm:
         if (acv::profile_delete(g_menu.cfg, g_menu.modal_target_id, &err)) {
             g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
@@ -1159,6 +1216,20 @@ void commit_modal_locked()
         save_config_locked();
         g_menu.launch_requested = true;
         g_menu.cv.notify_all();
+        break;
+    case ModalKind::RebindKey:
+        /* Clicking "BIND LMB (MOUSE1)" inside the RebindKey modal binds mouse1 cleanly. */
+        if (g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount) {
+            const auto& desc = acv::kRemapActions[g_menu.rebind_action_idx];
+            g_menu.cfg.pad_keys_custom = acv::set_custom_pad_key(
+                g_menu.cfg.pad_keys_custom, desc.pad_target, "mouse1");
+            g_menu.cfg.kbm_enabled = true;
+            apply_live_settings_locked();
+            save_config_locked();
+            set_status_locked(std::string("Bound ") + desc.label + " -> MOUSE1 (applied live)");
+        }
+        g_menu.rebind_action_idx = -1;
+        close_modal_locked();
         break;
     case ModalKind::None:
         break;
@@ -1462,6 +1533,22 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             open_text_modal_locked(ModalKind::CloneProfile, init);
         }
         break;
+    case ACT_NEW_PVP_PROFILE:
+        if (g_menu.selected_profile_row >= 0 &&
+            g_menu.selected_profile_row < static_cast<int>(g_menu.cfg.profiles.size())) {
+            const auto& src = g_menu.cfg.profiles[static_cast<size_t>(g_menu.selected_profile_row)];
+            if (!src.has_save) {
+                set_status_locked("Selected profile has no GPROG.DAT yet - select a profile with a save first", true);
+                break;
+            }
+            g_menu.modal_target_id = src.id;
+            const std::string base = !src.pilot_name.empty()
+                ? src.pilot_name
+                : (src.is_default ? std::string("Pilot") : src.id);
+            std::string init = acv::make_unique_profile_name(g_menu.cfg, base, "_pvp");
+            open_text_modal_locked(ModalKind::PvpProfile, init);
+        }
+        break;
     case ACT_DELETE_PROFILE:
         if (g_menu.selected_profile_row >= 0 &&
             g_menu.selected_profile_row < static_cast<int>(g_menu.cfg.profiles.size())) {
@@ -1598,6 +1685,27 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                           " (applied live)");
         break;
     }
+    case ACT_CYCLE_ASPECT_MODE: {
+        const int dir = (param < 0) ? -1 : 1;
+        g_menu.cfg.aspect_mode = (g_menu.cfg.aspect_mode + 5 + dir) % 5;
+        apply_live_settings_locked();
+        save_config_locked();
+        const auto am = static_cast<acv::AspectMode>(g_menu.cfg.aspect_mode);
+        set_status_locked(std::string("Aspect Ratio: ") + acv::aspect_mode_label(am) +
+                          (g_menu.cfg.user_rsx_aspect_override
+                               ? " (RSX_ASPECT env override active)"
+                               : " (Hor+/Vert+, applied live)"));
+        break;
+    }
+    case ACT_CYCLE_FOV_OFFSET: {
+        static constexpr int kFovs[8] = { -10, -5, 0, 5, 10, 15, 20, 25 };
+        g_menu.cfg.fov_offset = acv::step_preset_int(g_menu.cfg.fov_offset, kFovs, 8, (param < 0) ? -1 : 1);
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(std::string("Field of View (3D): ") + acv::fov_offset_label(g_menu.cfg.fov_offset) +
+                          " (sniper zoom preserved, applied live)");
+        break;
+    }
     case ACT_CYCLE_AA: {
         const int dir = (param < 0) ? -1 : 1;
         g_menu.cfg.rsx_aa = (g_menu.cfg.rsx_aa + dir + 3) % 3;
@@ -1647,6 +1755,14 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         set_status_locked("Audio buffer lag: " + std::to_string(g_menu.cfg.audio_lag_blocks) + " blocks");
         break;
     }
+    case ACT_TOGGLE_MUTE_UNFOCUSED:
+        g_menu.cfg.mute_unfocused = !g_menu.cfg.mute_unfocused;
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(g_menu.cfg.mute_unfocused
+            ? "Mute Audio on Unfocus: ON (silences audio when Alt-Tabbed, applied live)"
+            : "Mute Audio on Unfocus: OFF (audio stays audible in background)");
+        break;
     case ACT_TOGGLE_SPURS:
         g_menu.cfg.spurs_boost = g_menu.cfg.spurs_boost > 0 ? 0 : 4;
         apply_live_settings_locked();
@@ -1704,6 +1820,20 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             ? "Discord Rich Presence enabled (optional; silently inactive if Discord is not running)"
             : "Discord Rich Presence disabled");
         break;
+    case ACT_COPY_BUG_REPORT: {
+        const std::string summary = acv::build_bug_report_summary(g_menu.cfg, OVEREDV_VERSION_STR);
+        bool copied = false;
+        {
+            ScopedMutexUnlock unlock(g_menu.mtx);
+            copied = acv::input_set_clipboard_text(summary.c_str());
+        }
+        if (copied) {
+            set_status_locked("Copied privacy-safe bug report summary to clipboard (paste in GitHub / Discord)");
+        } else {
+            set_status_locked("Clipboard unavailable on this system (install wl-copy or xclip)", true);
+        }
+        break;
+    }
     case ACT_OPEN_GITHUB_ISSUES:
         g_menu.pending_open_url = acv::kOveredvIssuesUrl;
         set_status_locked("Opened GitHub bug report page in your browser");
@@ -1716,14 +1846,24 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         set_status_locked("Opened OveredV release page in your browser");
         break;
     }
-    case ACT_TOGGLE_KBM:
-        g_menu.cfg.kbm_enabled = !g_menu.cfg.kbm_enabled;
+    case ACT_TOGGLE_KBM: {
+        /* Cycle cleanly: OFF -> Type-A (Classic) -> AC6 Modern -> OFF */
+        const int dir = (param < 0) ? -1 : 1;
+        int state = g_menu.cfg.kbm_enabled ? (g_menu.cfg.kbm_preset == 1 ? 2 : 1) : 0;
+        state = (state + 3 + dir) % 3;
+        g_menu.cfg.kbm_enabled = (state != 0);
+        if (state == 1) g_menu.cfg.kbm_preset = 0;
+        else if (state == 2) g_menu.cfg.kbm_preset = 1;
         apply_live_settings_locked();
         save_config_locked();
-        set_status_locked(g_menu.cfg.kbm_enabled
-            ? "Keyboard + Mouse preset enabled (ACV Type A)"
-            : "Keyboard + Mouse preset disabled (stock fallback)");
+        if (!g_menu.cfg.kbm_enabled) {
+            set_status_locked("KB+M Preset: OFF (gamepad-only / stock fallback)");
+        } else {
+            const auto pr = static_cast<acv::KbmPreset>(g_menu.cfg.kbm_preset);
+            set_status_locked(std::string("KB+M Preset: ") + acv::kbm_preset_label(pr) + " (applied live)");
+        }
         break;
+    }
     case ACT_TOGGLE_MOUSE_LOOK:
         g_menu.cfg.mouse_look = !g_menu.cfg.mouse_look;
         apply_live_settings_locked();
@@ -1799,6 +1939,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         g_menu.cfg.reticle_color     = acv::ReticleColor::Cyan;
         g_menu.cfg.reticle_opacity   = 65;
         g_menu.cfg.mouse_sensitivity = 100;
+        g_menu.cfg.zoom_sensitivity  = 100;
         g_menu.cfg.mouse_y_scale     = 100;
         g_menu.cfg.chase_elasticity  = 100;
         g_menu.cfg.mouse_deadzone    = 30;
@@ -1856,6 +1997,16 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         set_status_locked("Mouse sensitivity: " + std::to_string(g_menu.cfg.mouse_sensitivity) + "%");
         break;
     }
+    case ACT_CYCLE_ZOOM_SENS: {
+        static constexpr int kZSteps[9] = { 25, 40, 50, 60, 70, 80, 100, 125, 150 };
+        g_menu.cfg.zoom_sensitivity = acv::step_preset_int(
+            g_menu.cfg.zoom_sensitivity, kZSteps, 9, (param < 0) ? -1 : 1);
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked("Sniper / Zoom sensitivity: " + std::to_string(g_menu.cfg.zoom_sensitivity) +
+                          "% (scales mouse & gyro while zoomed)");
+        break;
+    }
     case ACT_CYCLE_MOUSE_Y_SCALE: {
         static constexpr int kYSteps[7] = { 50, 75, 100, 125, 150, 175, 200 };
         g_menu.cfg.mouse_y_scale = acv::step_preset_int(
@@ -1870,6 +2021,48 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         apply_live_settings_locked();
         save_config_locked();
         set_status_locked(g_menu.cfg.mouse_invert_y ? "Invert Mouse Y: ON" : "Invert Mouse Y: OFF");
+        break;
+    case ACT_CYCLE_GYRO_MODE: {
+        const int dir = (param < 0) ? -1 : 1;
+        g_menu.cfg.gyro_mode = (g_menu.cfg.gyro_mode + 4 + dir) % 4;
+        apply_live_settings_locked();
+        save_config_locked();
+        const auto gm = static_cast<acv::GyroAimMode>(g_menu.cfg.gyro_mode);
+        set_status_locked(std::string("IMU Gyro Aim (Steam Deck / DualSense): ") +
+                          acv::gyro_aim_mode_label(gm) + " (applied live)");
+        break;
+    }
+    case ACT_CYCLE_GYRO_SENS: {
+        static constexpr int kGSteps[8] = { 50, 75, 100, 125, 150, 200, 250, 300 };
+        g_menu.cfg.gyro_sensitivity = acv::step_preset_int(
+            g_menu.cfg.gyro_sensitivity, kGSteps, 8, (param < 0) ? -1 : 1);
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked("Gyro Aim sensitivity: " + std::to_string(g_menu.cfg.gyro_sensitivity) + "%");
+        break;
+    }
+    case ACT_TOGGLE_GYRO_INVERT_Y:
+        g_menu.cfg.gyro_invert_y = !g_menu.cfg.gyro_invert_y;
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(g_menu.cfg.gyro_invert_y ? "Gyro Invert Y: ON" : "Gyro Invert Y: OFF");
+        break;
+    case ACT_REBIND_KEY:
+        if (g_menu.cfg.user_pad_keys_override) {
+            set_status_locked("PAD_KEYS environment override is active; unset PAD_KEYS to remap in launcher", true);
+        } else if (param >= 0 && param < acv::kRemapActionCount) {
+            g_menu.rebind_action_idx = param;
+            g_menu.modal = ModalKind::RebindKey;
+            g_menu.modal_err.clear();
+        }
+        break;
+    case ACT_RESET_KEYBINDS:
+        g_menu.cfg.pad_keys_custom.clear();
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(std::string("Custom keybinds cleared - restored ") +
+                          acv::kbm_preset_label(static_cast<acv::KbmPreset>(std::clamp(g_menu.cfg.kbm_preset, 0, 1))) +
+                          " defaults");
         break;
     case ACT_MODAL_OK:
         commit_modal_locked();
@@ -2371,6 +2564,19 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
         return 1;
     }
 
+    /* Track window focus for Mute Audio on Unfocus (lock-free, never consumes the message). */
+    if (msg == kMsgSetFocus) {
+        g_menu.window_focused.store(1, std::memory_order_release);
+        cellAudioSetHostMute(0);
+    } else if (msg == kMsgKillFocus) {
+        g_menu.window_focused.store(0, std::memory_order_release);
+        cellAudioSetHostMute(g_menu.mute_unfocused_fast.load(std::memory_order_acquire) ? 1 : 0);
+    } else if (msg == kMsgActivateApp) {
+        const int focused = (wp != 0) ? 1 : 0;
+        g_menu.window_focused.store(focused, std::memory_order_release);
+        cellAudioSetHostMute((!focused && g_menu.mute_unfocused_fast.load(std::memory_order_acquire)) ? 1 : 0);
+    }
+
     if (msg == kMsgClose) {
         bool cancel_osk = false;
         uint64_t cancel_gen = 0;
@@ -2558,8 +2764,27 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 restart_savedata_dir = g_menu.cfg.default_savedata_dir;
                 restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
             }
-        } else if (msg == kMsgLButtonUp || msg == kMsgRButtonDown || msg == kMsgRButtonUp ||
-                   msg == kMsgMButtonDown || msg == kMsgMButtonUp) {
+        } else if (msg == kMsgRButtonDown || msg == kMsgMButtonDown || msg == kMsgXButtonDown) {
+            if (g_menu.modal == ModalKind::RebindKey &&
+                g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount) {
+                const std::string tok = acv::vk_or_mouse_to_pad_key_name(msg, wp);
+                if (!tok.empty()) {
+                    const auto& desc = acv::kRemapActions[g_menu.rebind_action_idx];
+                    g_menu.cfg.pad_keys_custom = acv::set_custom_pad_key(
+                        g_menu.cfg.pad_keys_custom, desc.pad_target, tok);
+                    g_menu.cfg.kbm_enabled = true;
+                    apply_live_settings_locked();
+                    save_config_locked();
+                    std::string up = tok;
+                    for (char& c : up) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+                    set_status_locked(std::string("Bound ") + desc.label + " -> " + up + " (applied live)");
+                    g_menu.rebind_action_idx = -1;
+                    close_modal_locked();
+                    clear_nav_targets_locked(false);
+                }
+            }
+            return 1;
+        } else if (msg == kMsgLButtonUp || msg == kMsgRButtonUp || msg == kMsgMButtonUp) {
             return 1;
         } else if (msg == kMsgMouseWheel) {
             int16_t delta = static_cast<int16_t>((wp >> 16) & 0xFFFF);
@@ -2603,6 +2828,30 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                     g_menu.osk.on_backspace();
                 } else if (wp == kVkDelete) {
                     g_menu.osk.on_clear();
+                }
+            } else if (g_menu.modal == ModalKind::RebindKey) {
+                if (wp == kVkEscape) {
+                    g_menu.rebind_action_idx = -1;
+                    execute_action_locked(ACT_MODAL_CANCEL, 0);
+                    clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+                } else if (g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount) {
+                    const std::string tok = acv::vk_or_mouse_to_pad_key_name(msg, wp);
+                    if (!tok.empty()) {
+                        const auto& desc = acv::kRemapActions[g_menu.rebind_action_idx];
+                        g_menu.cfg.pad_keys_custom = acv::set_custom_pad_key(
+                            g_menu.cfg.pad_keys_custom, desc.pad_target, tok);
+                        g_menu.cfg.kbm_enabled = true;
+                        apply_live_settings_locked();
+                        save_config_locked();
+                        std::string up = tok;
+                        for (char& c : up) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+                        set_status_locked(std::string("Bound ") + desc.label + " -> " + up + " (applied live)");
+                        g_menu.rebind_action_idx = -1;
+                        close_modal_locked();
+                        clear_nav_targets_locked(false);
+                    } else {
+                        g_menu.modal_err = "Key reserved (Esc/F1/F2) or unsupported - try another key";
+                    }
                 }
             } else if (g_menu.modal != ModalKind::None) {
                 if (is_paste_key && !is_confirm_modal(g_menu.modal)) {
@@ -3081,11 +3330,14 @@ struct DrawCtx {
         border(44, 74, 1192, 570, 2.0f, 0x26303BFFu);
         border(46, 76, 1188, 566, 1.0f, 0x586A7C55u);
 
-        /* Recessed Bottom Help / Status Strip (leaves right side clear for GitHub / Update pills) */
+        /* Recessed Bottom Help / Status Strip (leaves right side clear for Bug Info / GitHub / Update pills) */
         rect(44, 654, 1192, 40, kColInsetBg);
         border(44, 654, 1192, 40, 1.0f, 0x323C48FFu);
         const uint32_t fcol = footer_err ? kColDangerHover : (footer_ok ? kColCyan : kColTitleOrange);
-        text(62, 666, 1.0f, fcol, footer_msg, 760.0f);
+        const auto upd_hdr = acv::updater_get_status();
+        const bool has_upd_pill = (upd_hdr.state == acv::UpdateStatus::UpdateAvailable &&
+                                   !upd_hdr.latest_version.empty());
+        text(62, 666, 1.0f, fcol, footer_msg, has_upd_pill ? 600.0f : 792.0f);
     }
 };
 
@@ -3279,8 +3531,9 @@ void draw_aim_reticle_preview(const DrawCtx& d, float x, float y, float w, float
     std::snprintf(b2, sizeof(b2), "Deadzone:   %d%% (soft-axial)", cfg.mouse_deadzone);
     std::snprintf(b3, sizeof(b3), "Aim Curve:  %.2f (%s)",
                   static_cast<double>(cfg.mouse_gamma) / 100.0, acv::mouse_gamma_desc(cfg.mouse_gamma));
-    std::snprintf(b4, sizeof(b4), "Optics:     %s @ %d%% opacity",
-                  acv::reticle_color_label(cfg.reticle_color), cfg.reticle_opacity);
+    std::snprintf(b4, sizeof(b4), "Optics:     %s @ %d%% | Zoom %d%%",
+                  acv::reticle_color_label(cfg.reticle_color), cfg.reticle_opacity,
+                  std::clamp(cfg.zoom_sensitivity, 25, 200));
 
     const float ls = 22.0f;
     d.text(vx + 10.0f, ty0 + 30.0f + ls * 0, 0.86f, kColText,     b1, vw - 20.0f);
@@ -3314,19 +3567,22 @@ void draw_aim_reticle_rows(const DrawCtx& d, float x, float y, float w, float ro
     d.acv_setting_row(x, y + stride * 3, w, row_h, "Mouse Sensitivity",
                       (std::to_string(cfg.mouse_sensitivity) + "%").c_str(), ACT_CYCLE_MOUSE_SENS,
                       static_cast<float>(cfg.mouse_sensitivity - 50) / 250.0f);
-    d.acv_setting_row(x, y + stride * 4, w, row_h, "Mouse Vertical (Y) Scale",
+    d.acv_setting_row(x, y + stride * 4, w, row_h, "Sniper / Zoom Sens.",
+                      (std::to_string(std::clamp(cfg.zoom_sensitivity, 25, 200)) + "%").c_str(), ACT_CYCLE_ZOOM_SENS,
+                      static_cast<float>(std::clamp(cfg.zoom_sensitivity, 25, 150) - 25) / 125.0f);
+    d.acv_setting_row(x, y + stride * 5, w, row_h, "Mouse Vertical (Y) Scale",
                       (std::to_string(cfg.mouse_y_scale) + "%").c_str(), ACT_CYCLE_MOUSE_Y_SCALE,
                       static_cast<float>(cfg.mouse_y_scale - 50) / 150.0f);
-    d.acv_setting_row(x, y + stride * 5, w, row_h, "Chase Elasticity",
+    d.acv_setting_row(x, y + stride * 6, w, row_h, "Chase Elasticity",
                       (std::to_string(cfg.chase_elasticity) + "%").c_str(), ACT_CYCLE_CHASE_ELASTICITY,
                       static_cast<float>(cfg.chase_elasticity - 25) / 175.0f);
-    d.acv_setting_row(x, y + stride * 6, w, row_h, "Stick Deadzone Comp.",
+    d.acv_setting_row(x, y + stride * 7, w, row_h, "Stick Deadzone Comp.",
                       (std::to_string(cfg.mouse_deadzone) + "%").c_str(), ACT_CYCLE_MOUSE_DEADZONE,
                       static_cast<float>(cfg.mouse_deadzone - 15) / 30.0f);
-    d.acv_setting_row(x, y + stride * 7, w, row_h, "Aim Response Curve",
+    d.acv_setting_row(x, y + stride * 8, w, row_h, "Aim Response Curve",
                       gbuf, ACT_CYCLE_MOUSE_GAMMA,
                       static_cast<float>(cfg.mouse_gamma - 45) / 55.0f);
-    d.acv_setting_row(x, y + stride * 8, w, row_h, "Invert Mouse Y",
+    d.acv_setting_row(x, y + stride * 9, w, row_h, "Invert Mouse Y",
                       cfg.mouse_invert_y ? "ON" : "OFF", ACT_TOGGLE_MOUSE_INVERT_Y);
 }
 
@@ -3370,6 +3626,9 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     const auto active_ep = acv::active_server_endpoint(g_menu.cfg);
     std::string sstr = format_server_summary(g_menu.cfg);
     std::string dstr = std::string(acv::rsx_scale_label(g_menu.cfg.rsx_scale));
+    if (g_menu.cfg.aspect_mode >= 2 && g_menu.cfg.aspect_mode <= 4) {
+        dstr += std::string(" ") + acv::aspect_mode_short_label(static_cast<acv::AspectMode>(g_menu.cfg.aspect_mode));
+    }
     if (g_menu.cfg.rsx_aa > 0) dstr += std::string(" ") + acv::rsx_aa_label(g_menu.cfg.rsx_aa);
     if (acv::effective_60fps(g_menu.cfg)) dstr += " 60FPS";
     std::string istr = format_input_summary(g_menu.cfg, g_menu.nav.pad_focus_active());
@@ -3479,11 +3738,14 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
                    meta.c_str(), 386.0f);
         }
 
-        d.acv_button(rx,       570, 210, 48, "+ NEW PROFILE",  ACT_NEW_PROFILE, 0, 0, 1.0f, 10);
-        d.acv_button(rx + 226, 570, 210, 48, "CLONE SELECTED", ACT_CLONE_PROFILE, 0, 0, 1.0f, 10);
+        const bool has_src_save = (pidx >= 0 && g_menu.cfg.profiles[static_cast<size_t>(pidx)].has_save);
+        d.acv_button(rx,       570, 212, 48, "+ NEW PROFILE",     ACT_NEW_PROFILE,     0, 0, 0.96f, 10);
+        d.acv_button(rx + 227, 570, 212, 48, "CLONE SELECTED",    ACT_CLONE_PROFILE,   0, 0, 0.96f, 10);
+        d.acv_button(rx + 454, 570, 214, 48, "+ PVP-READY CLONE", ACT_NEW_PVP_PROFILE, 0,
+                     has_src_save ? 1 : 3, 0.94f, 10);
         bool can_del = (pidx >= 0 && !g_menu.cfg.profiles[static_cast<size_t>(pidx)].is_default);
-        d.acv_button(rx + 452, 570, 210, 48, "DELETE PROFILE", ACT_DELETE_PROFILE, 0,
-                     can_del ? 2 : 3, 1.0f, 10);
+        d.acv_button(rx + 683, 570, 211, 48, "DELETE PROFILE",    ACT_DELETE_PROFILE,  0,
+                     can_del ? 2 : 3, 0.96f, 10);
     } else if (g_menu.tab == Tab::Server) {
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
         d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
@@ -3914,118 +4176,142 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.text(rx + 14, 101, 1.05f, kColTitleOrange, "DISPLAY, FILTERS & AUDIO");
         d.text(rx + 290, 102, 0.90f, kColTextDim, "All rendering & audio knobs apply live in-game via ESC / L3+R3 (no restart)");
 
-        /* Group 1: Display, Post-Processing, Visual Clarity & Frame Rate (8 compact rows) */
-        d.acv_bracket_group(rx, 134, rw, 272);
-        d.acv_setting_row(rx + 14, 141, rw - 28, 31, "Internal Resolution",
-                          acv::rsx_scale_label(g_menu.cfg.rsx_scale), ACT_CYCLE_SCALE,
-                          scale_gauge_frac(g_menu.cfg.rsx_scale));
-        d.acv_setting_row(rx + 14, 174, rw - 28, 31, "Anti-Aliasing (3D Scene)",
-                          acv::rsx_aa_label(g_menu.cfg.rsx_aa), ACT_CYCLE_AA);
-        d.acv_setting_row(rx + 14, 207, rw - 28, 31, "Output Filter / Upscaler",
-                          acv::rsx_outfilter_label(g_menu.cfg.rsx_outfilter), ACT_CYCLE_OUTFILTER);
-        d.acv_setting_row(rx + 14, 240, rw - 28, 31, "Anisotropic Filtering",
-                          acv::rsx_aniso_label(g_menu.cfg.rsx_aniso), ACT_CYCLE_ANISO,
-                          aniso_gauge_frac(g_menu.cfg.rsx_aniso));
-        d.acv_setting_row(rx + 14, 273, rw - 28, 31, "Scan Mode Blue Tint",
-                          acv::scan_tint_mode_label(static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2))),
-                          ACT_CYCLE_SCAN_TINT);
-        d.acv_setting_row(rx + 14, 306, rw - 28, 31, "Boost Screen Distortion",
-                          acv::distortion_mode_label(static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2))),
-                          ACT_CYCLE_DISTORTION);
-        d.acv_setting_row(rx + 14, 339, rw - 28, 31, "Frame Rate",
-                          fps_mode_label(g_menu.cfg), ACT_TOGGLE_60FPS);
-        d.acv_setting_row(rx + 14, 372, rw - 28, 31, "Borderless Fullscreen (Alt+Enter)",
-                          (rsx_d3d12_borderless() != 0) ? "ON" : "OFF", ACT_TOGGLE_BORDERLESS);
-
-        /* Group 2: Audio & Runtime (6 compact rows) */
-        d.acv_bracket_group(rx, 412, rw, 212);
-        d.acv_setting_row(rx + 14, 419, rw - 28, 31, "Audio Buffer Lag (2 = zero-gap)",
-                          (std::to_string(g_menu.cfg.audio_lag_blocks) + " blocks").c_str(),
-                          ACT_CYCLE_AUDIO_LAG, static_cast<float>(g_menu.cfg.audio_lag_blocks) / 4.0f);
-        d.acv_setting_row(rx + 14, 452, rw - 28, 31, "SPU Multi-Core Boost (EdgeGeometry)",
-                          g_menu.cfg.spurs_boost > 0 ? "4 SPUs (ON)" : "1 SPU (OFF)", ACT_TOGGLE_SPURS);
-        d.acv_setting_row(rx + 14, 485, rw - 28, 31, "Skip Offline PSN Boot Pop-Ups",
-                          g_menu.cfg.skip_boot_nags ? "ON (Fast Boot)" : "OFF (Vanilla)", ACT_TOGGLE_SKIP_BOOT_NAGS);
-        d.acv_setting_row(rx + 14, 518, rw - 28, 31, "Check for Updates on Startup",
-                          g_menu.cfg.check_updates ? "ON (GitHub)" : "OFF", ACT_TOGGLE_CHECK_UPDATES);
-        d.acv_setting_row(rx + 14, 551, rw - 28, 31, "Discord Rich Presence (Optional)",
-                          g_menu.cfg.discord_rpc ? "ON (Auto)" : "OFF", ACT_TOGGLE_DISCORD_RPC);
-        d.acv_setting_row(rx + 14, 584, rw - 28, 31, "Skip Launcher Menu on Startup",
-                          g_menu.cfg.skip_menu_on_boot ? "YES (ESC / L3+R3 in-game)" : "NO", ACT_TOGGLE_SKIP_MENU);
-    } else if (g_menu.tab == Tab::Controls) {
-        d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
-        d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
-        d.text(rx + 14, 101, 1.05f, kColTitleOrange, "KEYBOARD & MOUSE CONTROLS");
-        d.text(rx + 318, 102, 0.90f, kColTextDim, "Click in 3D or press F2 for mouse-look  |  Drag LMB/MMB in Garage to orbit");
-
-        std::string kbm_val = g_menu.cfg.user_pad_keys_override ? "ENV PAD_KEYS"
-                            : (g_menu.cfg.kbm_enabled ? "ON (Type A)" : "OFF");
-
-        d.acv_bracket_group(rx, 134, rw, 154);
         const float cw = 426.0f;
         const float c1 = rx + 14.0f;
         const float c2 = rx + 454.0f;
-        d.acv_setting_row(c1, 148, cw, 38, "KB+M Preset",    kbm_val.c_str(), ACT_TOGGLE_KBM);
-        d.acv_setting_row(c2, 148, cw, 38, "Mouse-Look",     g_menu.cfg.mouse_look ? "ON (Click/F2)" : "OFF", ACT_TOGGLE_MOUSE_LOOK);
-        d.acv_setting_row(c1, 194, cw, 38, "Mouse Menus",    g_menu.cfg.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
-        d.acv_setting_row(c2, 194, cw, 38, "Button Glyphs",  glyph_mode_label(g_menu.cfg.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
-        d.acv_setting_row(c1, 240, cw, 36, "On-Screen Keyboard",
+        const auto cur_aspect = static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4));
+        const std::string fov_lbl = acv::fov_offset_label(g_menu.cfg.fov_offset);
+        const float fov_frac = static_cast<float>(acv::clamp_fov_offset(g_menu.cfg.fov_offset) + 10) / 35.0f;
+
+        /* Group 1: Display, Camera, Post-Processing & Visual Clarity (2-column grid, 5 rows) */
+        d.acv_bracket_group(rx, 134, rw, 256);
+        d.text(c1 + 2, 142, 0.88f, kColCyanSoft, "DISPLAY, CAMERA & FILTERS (LIVE)");
+        d.acv_setting_row(c1, 166, cw, 36, "Internal Resolution",
+                          acv::rsx_scale_label(g_menu.cfg.rsx_scale), ACT_CYCLE_SCALE,
+                          scale_gauge_frac(g_menu.cfg.rsx_scale));
+        d.acv_setting_row(c2, 166, cw, 36, "Aspect Ratio",
+                          acv::aspect_mode_label(cur_aspect), ACT_CYCLE_ASPECT_MODE);
+        d.acv_setting_row(c1, 210, cw, 36, "Anti-Aliasing (3D)",
+                          acv::rsx_aa_label(g_menu.cfg.rsx_aa), ACT_CYCLE_AA);
+        d.acv_setting_row(c2, 210, cw, 36, "Field of View (FOV)",
+                          fov_lbl.c_str(), ACT_CYCLE_FOV_OFFSET, fov_frac);
+        d.acv_setting_row(c1, 254, cw, 36, "Output Filter",
+                          acv::rsx_outfilter_label(g_menu.cfg.rsx_outfilter), ACT_CYCLE_OUTFILTER);
+        d.acv_setting_row(c2, 254, cw, 36, "Frame Rate",
+                          fps_mode_label(g_menu.cfg), ACT_TOGGLE_60FPS);
+        d.acv_setting_row(c1, 298, cw, 36, "Anisotropic Filter",
+                          acv::rsx_aniso_label(g_menu.cfg.rsx_aniso), ACT_CYCLE_ANISO,
+                          aniso_gauge_frac(g_menu.cfg.rsx_aniso));
+        d.acv_setting_row(c2, 298, cw, 36, "Borderless (Alt+Enter)",
+                          (rsx_d3d12_borderless() != 0) ? "ON" : "OFF", ACT_TOGGLE_BORDERLESS);
+        d.acv_setting_row(c1, 342, cw, 36, "Scan Mode Tint",
+                          acv::scan_tint_mode_label(static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2))),
+                          ACT_CYCLE_SCAN_TINT);
+        d.acv_setting_row(c2, 342, cw, 36, "Boost Distortion",
+                          acv::distortion_mode_label(static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2))),
+                          ACT_CYCLE_DISTORTION);
+
+        /* Group 2: Audio & Runtime (2-column grid, 4 rows) */
+        d.acv_bracket_group(rx, 400, rw, 226);
+        d.text(c1 + 2, 408, 0.88f, kColCyanSoft, "AUDIO, RUNTIME & SYSTEM");
+        d.acv_setting_row(c1, 432, cw, 36, "Audio Buffer Lag",
+                          (std::to_string(g_menu.cfg.audio_lag_blocks) + " blocks").c_str(),
+                          ACT_CYCLE_AUDIO_LAG, static_cast<float>(g_menu.cfg.audio_lag_blocks) / 4.0f);
+        d.acv_setting_row(c2, 432, cw, 36, "Mute When Unfocused",
+                          g_menu.cfg.mute_unfocused ? "ON" : "OFF", ACT_TOGGLE_MUTE_UNFOCUSED);
+        d.acv_setting_row(c1, 476, cw, 36, "SPU Multi-Core Boost",
+                          g_menu.cfg.spurs_boost > 0 ? "4 SPUs (ON)" : "1 SPU (OFF)", ACT_TOGGLE_SPURS);
+        d.acv_setting_row(c2, 476, cw, 36, "Skip PSN Boot Pop-Ups",
+                          g_menu.cfg.skip_boot_nags ? "ON (Fast)" : "OFF (Vanilla)", ACT_TOGGLE_SKIP_BOOT_NAGS);
+        d.acv_setting_row(c1, 520, cw, 36, "Check Updates",
+                          g_menu.cfg.check_updates ? "ON (GitHub)" : "OFF", ACT_TOGGLE_CHECK_UPDATES);
+        d.acv_setting_row(c2, 520, cw, 36, "Discord Rich Presence",
+                          g_menu.cfg.discord_rpc ? "ON (Auto)" : "OFF", ACT_TOGGLE_DISCORD_RPC);
+        d.acv_setting_row(c1, 564, cw, 36, "Skip Boot Menu",
+                          g_menu.cfg.skip_menu_on_boot ? "YES (ESC in-game)" : "NO", ACT_TOGGLE_SKIP_MENU);
+        d.acv_button(c2, 564, cw, 36, "COPY BUG REPORT SUMMARY",
+                     ACT_COPY_BUG_REPORT, 0, 0, 0.90f);
+        d.text(c1 + 2, 606, 0.80f, kColTextDim,
+               "Auto Aspect matches 16:9, Steam Deck 16:10 (Vert+), or 21:9/32:9 (Hor+) live.");
+    } else if (g_menu.tab == Tab::Controls) {
+        d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
+        d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
+        d.text(rx + 14, 101, 1.05f, kColTitleOrange, "CONTROLS, GYRO & KEYBINDS");
+        d.text(rx + 318, 102, 0.88f, kColTextDim, "Click in 3D or F2: Mouse-Look  |  Steam Deck / DualSense IMU Gyro  |  Click action to rebind");
+
+        const auto cur_preset = static_cast<acv::KbmPreset>(std::clamp(g_menu.cfg.kbm_preset, 0, 1));
+        std::string kbm_val = g_menu.cfg.user_pad_keys_override ? "ENV PAD_KEYS"
+                            : (g_menu.cfg.kbm_enabled
+                                   ? (std::string(acv::kbm_preset_label(cur_preset)) +
+                                      (g_menu.cfg.pad_keys_custom.empty() ? "" : "*"))
+                                   : "OFF");
+        const auto cur_gyro = static_cast<acv::GyroAimMode>(std::clamp(g_menu.cfg.gyro_mode, 0, 3));
+
+        d.acv_bracket_group(rx, 134, rw, 192);
+        const float cw = 426.0f;
+        const float c1 = rx + 14.0f;
+        const float c2 = rx + 454.0f;
+        d.acv_setting_row(c1, 146, cw, 36, "KB+M Preset",    kbm_val.c_str(), ACT_TOGGLE_KBM);
+        d.acv_setting_row(c2, 146, cw, 36, "Mouse-Look",     g_menu.cfg.mouse_look ? "ON (Click/F2)" : "OFF", ACT_TOGGLE_MOUSE_LOOK);
+        d.acv_setting_row(c1, 190, cw, 36, "Mouse Menus",    g_menu.cfg.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
+        d.acv_setting_row(c2, 190, cw, 36, "Button Glyphs",  glyph_mode_label(g_menu.cfg.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
+        d.acv_setting_row(c1, 234, cw, 36, "Gyro Aim (Deck/DS)", acv::gyro_aim_mode_label(cur_gyro), ACT_CYCLE_GYRO_MODE);
+        d.acv_setting_row(c2, 234, cw, 36, "Gyro Sensitivity",
+                          (std::to_string(std::clamp(g_menu.cfg.gyro_sensitivity, 25, 300)) + "%").c_str(),
+                          ACT_CYCLE_GYRO_SENS,
+                          static_cast<float>(std::clamp(g_menu.cfg.gyro_sensitivity, 50, 300) - 50) / 250.0f);
+        d.acv_setting_row(c1, 278, cw, 36, "On-Screen Keyboard",
                           acv::virtual_keyboard_mode_label(g_menu.cfg.virtual_keyboard), ACT_CYCLE_VIRTUAL_KEYBOARD);
-        d.acv_button(c2, 240, cw, 36, "AIM & RETICLE CALIBRATION ->",
-                     ACT_TAB, static_cast<int>(Tab::AimReticle), 0, 0.94f);
+        d.acv_setting_row(c2, 278, cw, 36, "Gyro Invert Y",
+                          g_menu.cfg.gyro_invert_y ? "ON" : "OFF", ACT_TOGGLE_GYRO_INVERT_Y);
 
-        /* Quick-reference bindings card */
-        d.rect(rx, 302, rw, 318, 0x090E14CCu);
-        d.acv_bracket_group(rx, 302, rw, 318);
-        d.text(rx + 16, 314, 0.94f, kColTitleOrange,
-               "QUICK REFERENCE (TYPE A)  --  CLICK / F2: LOCK MOUSE  |  ESC / L3+R3: OVERLAY");
-        d.rect(rx + 16, 336, rw - 32, 1, 0x3A4858AAu);
+        /* Interactive combat keybind remapper (2 columns x 5 clickable rows) */
+        d.rect(rx, 336, rw, 290, 0x090E14CCu);
+        d.acv_bracket_group(rx, 336, rw, 290);
+        d.text(rx + 16, 347, 0.90f, kColTitleOrange,
+               "COMBAT KEYBINDS (CLICK ANY ACTION TO REBIND LIVE)  --  WASD: Move | Tab: Pause | ESC: Overlay",
+               rw - 166.0f);
+        d.acv_button(rx + rw - 140.0f, 342.0f, 126.0f, 24.0f, "RESET BINDS",
+                     ACT_RESET_KEYBINDS, 0, g_menu.cfg.pad_keys_custom.empty() ? 3 : 0, 0.80f, 10);
+        d.rect(rx + 16, 370, rw - 32, 1, 0x3A4858AAu);
 
-        struct BindLine { const char* key; const char* desc; };
-        static const BindLine kLeftCol[10] = {
-            { "W A S D",      "Move AC / Menu Cursor" },
-            { "Mouse / IJKL", "Aim / Hold-Drag AC in Garage" },
-            { "LMB / 3",      "Right Arm Weapon / Menu OK" },
-            { "RMB / 2",      "Left Arm Weapon / Menu Back" },
-            { "Space / Ent",  "Jump / Wall Jump / OK (X)" },
-            { "LShift / F",   "High Boost / Kick (Sq)" },
-            { "Q / Mouse4",   "Boost On-Off / Tab L (L1)" },
-            { "E / MMB / M5", "Shoulder / Tab R (R1)" },
-            { "C / Bksp",     "Scan Mode / Back (O)" },
-            { "R / 1",        "Hold+Fire: Bay Switch (Tri)" },
-        };
-        static const BindLine kRightCol[10] = {
-            { "LCtrl / X",   "Glide Boost (L3)" },
-            { "V / G",       "Recon Unit (R3)" },
-            { "LAlt",        "Walk / Slow Movement" },
-            { "Wheel / Arr", "Menu Scroll / D-Pad" },
-            { "P / F4",      "Freeze Pause / Guide (START)" },
-            { "Tab",         "Mission Pause / View (SELECT)" },
-            { "Click / F2",  "Capture / Release Mouse" },
-            { "Esc / L3+R3", "In-Game Settings Overlay" },
-            { "F1",          "Settings Overlay (Alt)" },
-            { "Alt + Enter", "Borderless Fullscreen" },
-        };
-        for (int i = 0; i < 10; i++) {
-            const float by = 348.0f + static_cast<float>(i) * 26.0f;
-            d.text(rx + 16,  by, 0.94f, kColCyanSoft, kLeftCol[i].key, 134.0f);
-            d.text(rx + 156, by, 0.94f, kColText,     kLeftCol[i].desc, 276.0f);
-            d.text(rx + 462, by, 0.94f, kColCyanSoft, kRightCol[i].key, 128.0f);
-            d.text(rx + 596, by, 0.94f, kColText,     kRightCol[i].desc, 280.0f);
+        const std::string eff_pad_keys = acv::build_effective_pad_keys(cur_preset, g_menu.cfg.pad_keys_custom);
+        for (int i = 0; i < acv::kRemapActionCount; ++i) {
+            const int col = i / 5;
+            const int row = i % 5;
+            const float bx = (col == 0) ? c1 : c2;
+            const float by = 380.0f + static_cast<float>(row) * 46.0f;
+            std::string bind_tok = acv::extract_pad_key_binding(eff_pad_keys, acv::kRemapActions[i].pad_target);
+            for (char& c : bind_tok) {
+                if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+                else if (c == '|') c = '/';
+            }
+            if (bind_tok.empty()) bind_tok = "UNBOUND";
+            const bool is_custom = !acv::extract_pad_key_binding(g_menu.cfg.pad_keys_custom,
+                                                                 acv::kRemapActions[i].pad_target).empty();
+            bool pad_foc = false;
+            const bool hov = d.add_focus_hit(bx, by, cw, 38.0f, ACT_REBIND_KEY, i, 0, false, &pad_foc);
+            d.acv_gloss_bar(bx, by, cw, 38.0f, is_custom, hov, false);
+            if (pad_foc) d.draw_focus_frame(bx, by, cw, 38.0f);
+            d.text(bx + 14.0f, by + 11.0f, 0.92f, (is_custom || hov) ? 0xF8FDFFFFu : kColText,
+                   acv::kRemapActions[i].label, 236.0f);
+            const float vw = acv_ui_text_width(bind_tok.c_str(), 0.92f);
+            const float vx = bx + cw - 14.0f - std::min(vw, 154.0f);
+            d.text(vx, by + 11.0f, 0.92f, is_custom ? kColAccent : kColCyanSoft, bind_tok.c_str(), 154.0f);
         }
     } else {
         /* Dedicated AIM & RETICLE CALIBRATION page */
         d.grad(rx, 94, rw, 30, 0x1B3850CCu, 0x0B1926CCu);
         d.border(rx, 94, rw, 30, 1.0f, 0x4E82A6AAu);
         d.text(rx + 14, 101, 1.05f, kColTitleOrange, "AIM & RETICLE CALIBRATION");
-        d.text(rx + 312, 102, 0.90f, kColTextDim, "All optics, elasticity & micro-aim knobs apply live via ESC / L3+R3 in-game");
+        d.text(rx + 312, 102, 0.90f, kColTextDim, "All optics, zoom, elasticity & micro-aim knobs apply live via ESC / L3+R3");
 
         const float lw = 562.0f;
         const float pv_x = rx + lw + 14.0f;
         const float pv_w = rw - lw - 14.0f;
 
         d.acv_bracket_group(rx, 134, lw, 486);
-        draw_aim_reticle_rows(d, rx + 12.0f, 146.0f, lw - 24.0f, 38.0f, 46.5f, g_menu.cfg);
+        draw_aim_reticle_rows(d, rx + 12.0f, 144.0f, lw - 24.0f, 35.0f, 42.0f, g_menu.cfg);
         d.acv_button(rx + 12.0f, 570.0f, lw - 24.0f, 38.0f, "RESET AIM & RETICLE DEFAULTS",
                      ACT_RESET_AIM_DEFAULTS, 0, 0, 0.95f);
 
@@ -4037,14 +4323,15 @@ void draw_preboot_menu_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     d.acv_button(60, 508, 244, 58, "LAUNCH GAME", ACT_LAUNCH, 0, 1, 1.45f);
     d.acv_button(60, 578, 244, 44, "QUIT", ACT_QUIT, 0, 0, 1.0f);
 
-    /* Footer utility pills: Update Available notice + clickable GitHub Bug Report link */
+    /* Footer utility pills: Update Available notice + Copy Bug Info + clickable GitHub Bug Report link */
     d.focus_zone = acv::kNavZoneContent;
     {
         const auto upd = acv::updater_get_status();
         if (upd.state == acv::UpdateStatus::UpdateAvailable && !upd.latest_version.empty()) {
             std::string ulabel = "UPDATE: " + upd.latest_version;
-            d.acv_button(836, 660, 198, 28, ulabel.c_str(), ACT_OPEN_UPDATE_URL, 0, 1, 0.86f, 30);
+            d.acv_button(676, 660, 190, 28, ulabel.c_str(), ACT_OPEN_UPDATE_URL, 0, 1, 0.84f, 30);
         }
+        d.acv_button(874, 660, 160, 28, "COPY BUG INFO", ACT_COPY_BUG_REPORT, 0, 0, 0.84f, 30);
         d.acv_button(1042, 660, 184, 28, "REPORT BUG / GITHUB", ACT_OPEN_GITHUB_ISSUES, 0, 0, 0.84f, 30);
     }
 
@@ -4109,13 +4396,14 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 
     const bool is_del = (g_menu.modal == ModalKind::DeleteConfirm);
     const bool is_world_warn = (g_menu.modal == ModalKind::WorldSyncWarn);
+    const bool is_rebind = (g_menu.modal == ModalKind::RebindKey);
     const bool is_pw  = (g_menu.modal == ModalKind::EditRpcnPass || g_menu.modal == ModalKind::EditRpcnNewPass);
     const bool digits_only = (g_menu.modal == ModalKind::EditServerPort || g_menu.modal == ModalKind::EditP2PPort ||
                               g_menu.modal == ModalKind::EditWorldPort);
-    const bool show_vkb = (!is_del && !is_world_warn && g_menu.modal_vkb_open);
+    const bool show_vkb = (!is_del && !is_world_warn && !is_rebind && g_menu.modal_vkb_open);
 
-    const float mw = is_del ? 600.0f : (is_world_warn ? 660.0f : 680.0f);
-    const float mh = is_del ? 286.0f : (is_world_warn ? 296.0f : (show_vkb ? (digits_only ? 380.0f : 504.0f) : 238.0f));
+    const float mw = (is_del || is_rebind) ? 600.0f : (is_world_warn ? 660.0f : 680.0f);
+    const float mh = is_rebind ? 256.0f : (is_del ? 286.0f : (is_world_warn ? 296.0f : (show_vkb ? (digits_only ? 380.0f : 504.0f) : 238.0f)));
     const float mx = (1280.0f - mw) * 0.5f;
     const float my = (720.0f - mh) * 0.5f;
     d.grad(mx, my, mw, mh, 0x161E28F6u, 0x0A0E14F6u);
@@ -4124,8 +4412,10 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     const char* title = "INPUT";
     if (g_menu.modal == ModalKind::NewProfile)           title = "CREATE NEW SAVE PROFILE";
     else if (g_menu.modal == ModalKind::CloneProfile)    title = "CLONE SAVE PROFILE";
+    else if (g_menu.modal == ModalKind::PvpProfile)      title = "CREATE PVP-READY CLONE (99M AU + ALL PARTS)";
     else if (g_menu.modal == ModalKind::DeleteConfirm)   title = "CONFIRM PROFILE DELETION";
     else if (g_menu.modal == ModalKind::WorldSyncWarn)   title = "WORLD MODE SAVE CHECK";
+    else if (g_menu.modal == ModalKind::RebindKey)       title = "REBIND COMBAT ACTION";
     else if (g_menu.modal == ModalKind::EditOnlineId)    title = "EDIT CALLSIGN";
     else if (g_menu.modal == ModalKind::EditServerHost)  title = "EDIT SERVER HOSTNAME / IP";
     else if (g_menu.modal == ModalKind::EditServerPort)  title = "EDIT SERVER PORT";
@@ -4144,7 +4434,19 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     d.border(mx + 22, my + 16, mw - 44, 34, 1.0f, is_world_warn ? kColAccent : 0x62B8DCAAu);
     d.text(mx + 36, my + 24, 1.12f, kColTitleOrange, title, mw - 72.0f);
 
-    if (is_del) {
+    if (is_rebind) {
+        const char* act_lbl = (g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount)
+            ? acv::kRemapActions[g_menu.rebind_action_idx].label : "Action";
+        std::string l1 = std::string("Press any keyboard key or RMB / MMB / Mouse4 / Mouse5 for: ") + act_lbl;
+        d.text(mx + 28, my + 78, 0.94f, kColText, l1.c_str(), mw - 56.0f);
+        d.text(mx + 28, my + 112, 0.88f, kColCyanSoft,
+               "Esc, F1, and F2 stay reserved for Overlay and Mouse-Look capture.", mw - 56.0f);
+        if (!g_menu.modal_err.empty()) {
+            d.text(mx + 28, my + 144, 0.88f, kColDangerHover, g_menu.modal_err.c_str(), mw - 56.0f);
+        }
+        d.acv_button(mx + 28,  my + 186, 260, 46, "CANCEL (ESC)",     ACT_MODAL_CANCEL, 0, 0, 0.96f, 20);
+        d.acv_button(mx + 312, my + 186, 260, 46, "BIND LMB (MOUSE1)", ACT_MODAL_OK,     0, 1, 0.94f, 20);
+    } else if (is_del) {
         std::string q = "Permanently delete profile '" + g_menu.modal_target_id + "' and its saves?";
         d.text(mx + 28, my + 82, 1.0f, kColText, q.c_str(), mw - 56.0f);
         d.text(mx + 28, my + 114, 0.92f, kColTextDim, "This action cannot be undone. Default profile is untouched.");
@@ -4639,61 +4941,72 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         const float lx = px + 22.0f;
         const float rx = px + 22.0f + col_w + 20.0f;
 
-        /* Left Column: DISPLAY, FILTERS, FPS & AUDIO (8 compact rows) */
+        /* Left Column: DISPLAY, CAMERA, FILTERS, FPS & AUDIO (10 compact rows) */
         d.acv_bracket_group(lx, top_y, col_w, grp_h);
-        d.text(lx + 14, top_y + 8, 0.90f, kColTitleOrange, "DISPLAY, FILTERS, FPS & AUDIO (LIVE)");
-        const float r0 = top_y + 30.0f;
-        const float rs = 42.0f;
-        d.acv_setting_row(lx + 12, r0 + rs * 0, col_w - 24, 36, "Internal Resolution",
+        d.text(lx + 14, top_y + 7, 0.88f, kColTitleOrange, "DISPLAY, CAMERA, FILTERS & AUDIO (LIVE)");
+        const float r0 = top_y + 26.0f;
+        const float rs = 34.0f;
+        const auto ov_aspect = static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4));
+        const std::string ov_fov = acv::fov_offset_label(g_menu.cfg.fov_offset);
+        const float ov_fov_frac = static_cast<float>(acv::clamp_fov_offset(g_menu.cfg.fov_offset) + 10) / 35.0f;
+        d.acv_setting_row(lx + 12, r0 + rs * 0, col_w - 24, 30, "Internal Resolution",
                           acv::rsx_scale_label(g_menu.cfg.rsx_scale), ACT_CYCLE_SCALE,
                           scale_gauge_frac(g_menu.cfg.rsx_scale));
-        d.acv_setting_row(lx + 12, r0 + rs * 1, col_w - 24, 36, "Anti-Aliasing",
+        d.acv_setting_row(lx + 12, r0 + rs * 1, col_w - 24, 30, "Aspect Ratio",
+                          acv::aspect_mode_label(ov_aspect), ACT_CYCLE_ASPECT_MODE);
+        d.acv_setting_row(lx + 12, r0 + rs * 2, col_w - 24, 30, "Field of View (FOV)",
+                          ov_fov.c_str(), ACT_CYCLE_FOV_OFFSET, ov_fov_frac);
+        d.acv_setting_row(lx + 12, r0 + rs * 3, col_w - 24, 30, "Anti-Aliasing",
                           acv::rsx_aa_label(g_menu.cfg.rsx_aa), ACT_CYCLE_AA);
-        d.acv_setting_row(lx + 12, r0 + rs * 2, col_w - 24, 36, "Output Filter / Upscaler",
+        d.acv_setting_row(lx + 12, r0 + rs * 4, col_w - 24, 30, "Output Filter / Upscaler",
                           acv::rsx_outfilter_label(g_menu.cfg.rsx_outfilter), ACT_CYCLE_OUTFILTER);
-        d.acv_setting_row(lx + 12, r0 + rs * 3, col_w - 24, 36, "Anisotropic Filtering",
+        d.acv_setting_row(lx + 12, r0 + rs * 5, col_w - 24, 30, "Anisotropic Filtering",
                           acv::rsx_aniso_label(g_menu.cfg.rsx_aniso), ACT_CYCLE_ANISO,
                           aniso_gauge_frac(g_menu.cfg.rsx_aniso));
-        d.acv_setting_row(lx + 12, r0 + rs * 4, col_w - 24, 36, "Frame Rate",
+        d.acv_setting_row(lx + 12, r0 + rs * 6, col_w - 24, 30, "Frame Rate",
                           fps_mode_label(g_menu.cfg), ACT_TOGGLE_60FPS);
-        d.acv_setting_row(lx + 12, r0 + rs * 5, col_w - 24, 36, "Borderless Fullscreen",
+        d.acv_setting_row(lx + 12, r0 + rs * 7, col_w - 24, 30, "Borderless Fullscreen",
                           (rsx_d3d12_borderless() != 0) ? "ON" : "OFF", ACT_TOGGLE_BORDERLESS);
-        d.acv_setting_row(lx + 12, r0 + rs * 6, col_w - 24, 36, "Audio Buffer Lag",
+        d.acv_setting_row(lx + 12, r0 + rs * 8, col_w - 24, 30, "Audio Buffer Lag",
                           (std::to_string(g_menu.cfg.audio_lag_blocks) + " blocks").c_str(),
                           ACT_CYCLE_AUDIO_LAG, static_cast<float>(g_menu.cfg.audio_lag_blocks) / 4.0f);
-        d.acv_setting_row(lx + 12, r0 + rs * 7, col_w - 24, 36, "SPU Multi-Core Boost",
-                          g_menu.cfg.spurs_boost > 0 ? "4 SPUs (ON)" : "1 SPU (OFF)", ACT_TOGGLE_SPURS);
+        d.acv_setting_row(lx + 12, r0 + rs * 9, col_w - 24, 30, "Mute When Unfocused",
+                          g_menu.cfg.mute_unfocused ? "ON" : "OFF", ACT_TOGGLE_MUTE_UNFOCUSED);
 
-        /* Right Column: CONTROLS, GLYPHS & QUICK AIM SUMMARY (9 compact rows) */
+        /* Right Column: CONTROLS, GYRO & CLARITY (10 compact rows matching left column) */
         d.acv_bracket_group(rx, top_y, col_w, grp_h);
-        d.text(rx + 14, top_y + 8, 0.90f, kColTitleOrange, "CONTROLS, GLYPHS & AIM SUMMARY");
+        d.text(rx + 14, top_y + 7, 0.88f, kColTitleOrange, "CONTROLS, GYRO, CLARITY & AIM (LIVE)");
         std::string aim_val = (g_menu.cfg.mouse_aim_mode == acv::MouseAimMode::ChaseReticle)
                             ? "Chase Reticle" : "Direct Stick";
-        const float rr0 = top_y + 28.0f;
-        const float rrs = 37.5f;
-        d.acv_setting_row(rx + 12, rr0 + rrs * 0, col_w - 24, 32, "Mouse-Look Camera",
+        const auto ov_gyro = static_cast<acv::GyroAimMode>(std::clamp(g_menu.cfg.gyro_mode, 0, 3));
+        const float rr0 = top_y + 26.0f;
+        const float rrs = 34.0f;
+        d.acv_setting_row(rx + 12, rr0 + rrs * 0, col_w - 24, 30, "Mouse-Look Camera",
                           g_menu.cfg.mouse_look ? "ON (Click/F2)" : "OFF", ACT_TOGGLE_MOUSE_LOOK);
-        d.acv_setting_row(rx + 12, rr0 + rrs * 1, col_w - 24, 32, "Mouse Aim Mode",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 1, col_w - 24, 30, "Mouse Aim Mode",
                           aim_val.c_str(), ACT_TOGGLE_MOUSE_AIM_MODE);
-        d.acv_setting_row(rx + 12, rr0 + rrs * 2, col_w - 24, 32, "Mouse In-Game Menus",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 2, col_w - 24, 30, "Mouse In-Game Menus",
                           g_menu.cfg.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
-        d.acv_setting_row(rx + 12, rr0 + rrs * 3, col_w - 24, 32, "Button Glyphs",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 3, col_w - 24, 30, "Gyro Aim (Deck/DS)",
+                          acv::gyro_aim_mode_label(ov_gyro), ACT_CYCLE_GYRO_MODE);
+        d.acv_setting_row(rx + 12, rr0 + rrs * 4, col_w - 24, 30, "Gyro Sensitivity",
+                          (std::to_string(std::clamp(g_menu.cfg.gyro_sensitivity, 25, 300)) + "%").c_str(),
+                          ACT_CYCLE_GYRO_SENS,
+                          static_cast<float>(std::clamp(g_menu.cfg.gyro_sensitivity, 50, 300) - 50) / 250.0f);
+        d.acv_setting_row(rx + 12, rr0 + rrs * 5, col_w - 24, 30, "Button Glyphs",
                           glyph_mode_label(g_menu.cfg.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
-        d.acv_setting_row(rx + 12, rr0 + rrs * 4, col_w - 24, 32, "On-Screen Keyboard",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 6, col_w - 24, 30, "On-Screen Keyboard",
                           acv::virtual_keyboard_mode_label(g_menu.cfg.virtual_keyboard), ACT_CYCLE_VIRTUAL_KEYBOARD);
-        d.acv_setting_row(rx + 12, rr0 + rrs * 5, col_w - 24, 32, "Reticle Color",
-                          acv::reticle_color_label(g_menu.cfg.reticle_color), ACT_CYCLE_RETICLE_COLOR,
-                          -1.0f, reticle_base_rgb(g_menu.cfg.reticle_color) | 0xFFu);
-        d.acv_setting_row(rx + 12, rr0 + rrs * 6, col_w - 24, 32, "Scan Mode Blue Tint",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 7, col_w - 24, 30, "Scan Mode Blue Tint",
                           acv::scan_tint_mode_label(static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2))),
                           ACT_CYCLE_SCAN_TINT);
-        d.acv_setting_row(rx + 12, rr0 + rrs * 7, col_w - 24, 32, "Boost Screen Distortion",
+        d.acv_setting_row(rx + 12, rr0 + rrs * 8, col_w - 24, 30, "Boost Screen Distortion",
                           acv::distortion_mode_label(static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2))),
                           ACT_CYCLE_DISTORTION);
 
         /* Direct jump to Aim & Reticle Calibration page */
-        d.acv_button(rx + 12, rr0 + rrs * 8, col_w - 24, 34.0f, "OPEN AIM & RETICLE CALIBRATION ->",
-                     ACT_OVERLAY_PAGE, 1, 0, 0.94f);
+        d.acv_button(rx + 12, rr0 + rrs * 9, col_w - 24, 30.0f, "OPEN AIM & RETICLE CALIBRATION ->",
+                     ACT_OVERLAY_PAGE, 1, 0, 0.90f);
     } else if (g_menu.overlay_page == 1) {
         /* Page 1: DEDICATED AIM & RETICLE CALIBRATION (LIVE) */
         const float lw = 640.0f;
@@ -4702,8 +5015,8 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         const float pv_w = (px + pw - 22.0f) - pv_x;
 
         d.acv_bracket_group(lx, top_y, lw, grp_h);
-        d.text(lx + 14, top_y + 8, 0.90f, kColTitleOrange, "AIM, ELASTICITY & RETICLE OPTICS (APPLIES LIVE)");
-        draw_aim_reticle_rows(d, lx + 12.0f, top_y + 29.0f, lw - 24.0f, 33.0f, 37.5f, g_menu.cfg);
+        d.text(lx + 14, top_y + 7, 0.88f, kColTitleOrange, "AIM, ZOOM, ELASTICITY & RETICLE OPTICS (LIVE)");
+        draw_aim_reticle_rows(d, lx + 12.0f, top_y + 26.0f, lw - 24.0f, 30.0f, 34.0f, g_menu.cfg);
 
         draw_aim_reticle_preview(d, pv_x, top_y, pv_w, grp_h - 46.0f, g_menu.cfg);
         d.acv_button(pv_x, top_y + grp_h - 38.0f, pv_w, 38.0f, "RESET AIM & RETICLE DEFAULTS",
@@ -4745,13 +5058,15 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     const bool arm_restart = (now_ov <= g_menu.confirm_restart_until_ms);
     const bool arm_quit    = (now_ov <= g_menu.confirm_quit_until_ms);
     d.focus_zone = acv::kNavZoneBottomBar;
-    d.acv_button(px + 22,  py + 550, 396, 48, "RESUME GAME  (B / ESC / L3+R3)", ACT_INGAME_RESUME, 0, 1, 1.02f, 30);
-    d.acv_button(px + 434, py + 550, 420, 48,
+    d.acv_button(px + 22,  py + 550, 332, 48, "RESUME GAME  (B / ESC / L3+R3)", ACT_INGAME_RESUME, 0, 1, 0.96f, 30);
+    d.acv_button(px + 366, py + 550, 340, 48,
                  arm_restart ? "CONFIRM RESTART TO LAUNCHER?" : "LAUNCHER MENU / SWITCH PROFILE",
-                 ACT_INGAME_RESTART_MENU, 0, arm_restart ? 2 : 0, 0.94f, 30);
-    d.acv_button(px + 870, py + 550, 236, 48,
+                 ACT_INGAME_RESTART_MENU, 0, arm_restart ? 2 : 0, 0.90f, 30);
+    d.acv_button(px + 718, py + 550, 196, 48, "COPY BUG INFO",
+                 ACT_COPY_BUG_REPORT, 0, 0, 0.92f, 30);
+    d.acv_button(px + 926, py + 550, 180, 48,
                  arm_quit ? "CONFIRM QUIT?" : "QUIT GAME",
-                 ACT_QUIT, 0, 2, 1.0f, 30);
+                 ACT_QUIT, 0, 2, 0.98f, 30);
 
     draw_modal_dialog_locked(d, win_w, win_h);
 }
@@ -4898,6 +5213,7 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
                    unsigned width, unsigned height)
 {
     if (!back_buffer || !width || !height) return;
+    acv::camera_update_window_size(width, height);
 
     /* Clicking both analog sticks (L3 + R3) toggles the in-game overlay on the window thread. */
     if (acv::input_poll_stick_chord_toggle()) {
@@ -5268,8 +5584,14 @@ extern "C" void acv_launcher_prework(void)
             std::lock_guard<std::mutex> lk(g_menu.mtx);
             g_menu.mode = Mode::InGameHidden;
             g_menu.visible_fast.store(0, std::memory_order_release);
+            g_menu.mute_unfocused_fast.store(g_menu.cfg.mute_unfocused ? 1 : 0, std::memory_order_release);
+            cellAudioSetHostMute(0);
             apply_runtime_env_and_creds_locked(g_menu.cfg);
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+            acv::camera_set_config(
+                static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
+                g_menu.cfg.fov_offset,
+                g_menu.cfg.user_rsx_aspect_override);
             acv::input_apply_config(g_menu.cfg);
             acv::input_set_overlay_visible(false, nullptr);
             if (g_menu.cfg.borderless) rsx_d3d12_set_borderless(1);
@@ -5293,6 +5615,12 @@ extern "C" void acv_launcher_prework(void)
         g_menu.nav.focus_target(ACT_TAB, static_cast<int>(g_menu.tab), acv::kNavZoneLeftRail);
         g_menu.pad_repeater.arm_suppress_on_next_poll();
         g_menu.visible_fast.store(1, std::memory_order_release);
+        g_menu.mute_unfocused_fast.store(g_menu.cfg.mute_unfocused ? 1 : 0, std::memory_order_release);
+        cellAudioSetHostMute(0);
+        acv::camera_set_config(
+            static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
+            g_menu.cfg.fov_offset,
+            g_menu.cfg.user_rsx_aspect_override);
         acv::input_set_overlay_visible(true, nullptr);
         if (g_menu.cfg.borderless) rsx_d3d12_set_borderless(1);
     }
@@ -5326,6 +5654,10 @@ extern "C" void acv_launcher_prework(void)
             restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
             apply_runtime_env_and_creds_locked(g_menu.cfg);
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+            acv::camera_set_config(
+                static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
+                g_menu.cfg.fov_offset,
+                g_menu.cfg.user_rsx_aspect_override);
             acv::input_apply_config(g_menu.cfg);
             g_menu.mode = Mode::InGameHidden;
             g_menu.hits.clear();

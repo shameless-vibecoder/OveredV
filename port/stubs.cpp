@@ -15,6 +15,7 @@
 
 #include "ps3emu/ps3types.h"
 #include "ps3emu/error_codes.h"
+#include "acv_camera.h"
 #include "acv_fps.h"
 #include "acv_menu.h"
 #include "acv_mo_sync.h"
@@ -112,6 +113,7 @@ __thread unsigned g_ds_stk[8192];
 void ps3_title_options_init(void)
 {
     acv_launcher_options_init();
+    acv::camera_install_hooks();
     acv::fps_install_hooks();
     acv::mo_sync_install_hooks();
     acv::ui_mouse_install_hooks();

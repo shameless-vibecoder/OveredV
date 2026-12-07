@@ -1940,7 +1940,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 68, 0.85f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
 #ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.2.3-beta"
+#  define OVEREDV_VERSION_STR "v0.2.4-beta"
 #endif
     font.draw(kWinW - 156, 46, 0.95f, kColCyan, OVEREDV_VERSION_STR);
 
@@ -2246,7 +2246,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         app.error_scroll = std::clamp(app.error_scroll, 0, app.error_max_scroll);
 
         if (total_lines > vis_lines) {
-            char sc_buf[32];
+            char sc_buf[64];
             std::snprintf(sc_buf, sizeof(sc_buf), "%d-%d/%d",
                           app.error_scroll + 1, std::min(total_lines, app.error_scroll + vis_lines), total_lines);
             const float scw = font.measure(sc_buf, 0.80f);

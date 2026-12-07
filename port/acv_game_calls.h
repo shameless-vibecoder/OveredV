@@ -43,6 +43,7 @@
     X(00986250) /* Boot message task Start */ \
     X(009890A8) /* SetupJob builder (World Mode S+0x98 gate) */ \
     X(00CF16D0) /* CLockSightManager::Update */ \
+    X(00DC3BF8) /* CamDesc::GetViewMatrix (camera aspect & FOV hook) */ \
     X(00FCF1E8) /* AcvServerInterface::Initialize */ \
     X(0117ABE0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \
     X(0117AE68) /* DLDefaultFlipController_Ps3Gcm::SetFlipMode */ \
@@ -95,6 +96,7 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00986250 acv_game_calls::f_00986250
 #define func_009890A8 acv_game_calls::f_009890A8
 #define func_00CF16D0 acv_game_calls::f_00CF16D0
+#define func_00DC3BF8 acv_game_calls::f_00DC3BF8
 #define func_00FCF1E8 acv_game_calls::f_00FCF1E8
 #define func_0117ABE0 acv_game_calls::f_0117ABE0
 #define func_0117AE68 acv_game_calls::f_0117AE68

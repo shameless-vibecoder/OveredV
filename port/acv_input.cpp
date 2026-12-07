@@ -3,6 +3,9 @@
 #include "acv_glyphs.h"
 #include "acv_menu_nav.h"
 #include "acv_ui_mouse.h"
+#ifndef ACV_INPUT_UNIT_TEST
+#  include "acv_camera.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -208,6 +211,106 @@ StickBytePair compute_chase_stick(float aim_x, float aim_y, const MouseLookConfi
     return map_vector_to_stick(aim_x / r * norm, aim_y / r * norm, norm, cfg.deadzone, cfg.gamma);
 }
 
+std::string vk_or_mouse_to_pad_key_name(unsigned msg, unsigned long long wp)
+{
+    /* Mouse button messages */
+    if (msg == 0x0201u /* WM_LBUTTONDOWN */) return "mouse1";
+    if (msg == 0x0204u /* WM_RBUTTONDOWN */) return "mouse2";
+    if (msg == 0x0207u /* WM_MBUTTONDOWN */) return "mouse3";
+    if (msg == 0x020Bu /* WM_XBUTTONDOWN */) {
+        const unsigned xbtn = static_cast<unsigned>((wp >> 16) & 0xFFFFu);
+        if (xbtn == 1u) return "mouse4";
+        if (xbtn == 2u) return "mouse5";
+        return {};
+    }
+    if (msg != 0x0100u /* WM_KEYDOWN */) return {};
+
+    /* Reject reserved overlay & capture toggle hotkeys (Esc, F1, F2). */
+    const unsigned vk = static_cast<unsigned>(wp & 0xFFFFu);
+    if (vk == 0x1Bu || vk == 0x70u || vk == 0x71u) return {};
+
+    if (vk >= 'A' && vk <= 'Z') {
+        return std::string(1, static_cast<char>(vk - 'A' + 'a'));
+    }
+    if (vk >= '0' && vk <= '9') {
+        return std::string(1, static_cast<char>(vk));
+    }
+    if (vk >= 0x72u && vk <= 0x7Bu) { /* F3..F12 */
+        return "f" + std::to_string(static_cast<int>(vk - 0x70u + 1u));
+    }
+    switch (vk) {
+    case 0x08u: return "backspace";
+    case 0x09u: return "tab";
+    case 0x0Du: return "enter";
+    case 0x10u: return "lshift";
+    case 0x11u: return "lctrl";
+    case 0x12u: return "lalt";
+    case 0x14u: return "capslock";
+    case 0x20u: return "space";
+    case 0x21u: return "pageup";
+    case 0x22u: return "pagedown";
+    case 0x23u: return "end";
+    case 0x24u: return "home";
+    case 0x25u: return "left";
+    case 0x26u: return "up";
+    case 0x27u: return "right";
+    case 0x28u: return "down";
+    case 0x2Du: return "insert";
+    case 0x2Eu: return "delete";
+    case 0xA0u: return "lshift";
+    case 0xA1u: return "rshift";
+    case 0xA2u: return "lctrl";
+    case 0xA3u: return "rctrl";
+    case 0xA4u: return "lalt";
+    case 0xA5u: return "ralt";
+    default:    return {};
+    }
+}
+
+float compute_zoom_sens_scale(const CameraSightSample& cam, const MouseLookConfig& cfg)
+{
+    const int zs = std::clamp(cfg.zoom_sensitivity, 25, 200);
+    if (zs == 100 || !cam.active) return 1.0f;
+    float t_fov = 0.0f;
+    if (cam.camera_fov_deg > 1.0f && cam.camera_fov_deg < 32.0f) {
+        t_fov = std::clamp((32.0f - cam.camera_fov_deg) / 12.0f, 0.0f, 1.0f);
+    }
+    float t_ppd = 0.0f;
+    if (cam.px_per_deg > 20.0f) {
+        t_ppd = std::clamp((cam.px_per_deg - 20.0f) / 16.0f, 0.0f, 1.0f);
+    }
+    const float zt = std::max(t_fov, t_ppd);
+    const float target = static_cast<float>(zs) / 100.0f;
+    return 1.0f + zt * (target - 1.0f);
+}
+
+StickBytePair compute_gyro_stick(float pitch_rad_s, float yaw_rad_s,
+                                 float zoom_scale, const MouseLookConfig& cfg)
+{
+    StickBytePair out{};
+    if (cfg.gyro_mode == GyroAimMode::Off) return out;
+    if (!std::isfinite(pitch_rad_s) || !std::isfinite(yaw_rad_s)) return out;
+
+    /* SDL_SENSOR_GYRO convention (Steam Deck, DualSense, Switch Pro):
+     *   pitch_rad_s > 0 => tilt up (screen Y negative)
+     *   yaw_rad_s   > 0 => turn left (screen X negative) */
+    const float mag = std::hypot(pitch_rad_s, yaw_rad_s);
+    constexpr float kGyroDeadbandRadS = 0.018f; /* ~1.0 deg/s filters stationary IMU noise */
+    if (mag <= kGyroDeadbandRadS) return out;
+
+    const float eff_mag = mag - kGyroDeadbandRadS;
+    const float scale_d = eff_mag / mag;
+    const float sens    = (std::clamp(cfg.gyro_sensitivity, 25, 300) / 100.0f) *
+                          std::clamp(zoom_scale, 0.25f, 2.0f);
+    /* ~2.2 rad/s (~126 deg/s) wrist flick saturates full stick at 100% gyro sensitivity. */
+    constexpr float kFullRadS = 2.2f;
+    const float gx = (-yaw_rad_s * scale_d) * (sens / kFullRadS);
+    const float gy = (-pitch_rad_s * scale_d) * (sens / kFullRadS) * (cfg.gyro_invert_y ? -1.0f : 1.0f);
+    const float norm = std::min(1.0f, std::hypot(gx, gy));
+    if (norm < 1e-4f) return out;
+    return map_vector_to_stick(gx, gy, norm, cfg.deadzone, cfg.gamma);
+}
+
 InputController::InputController(const InputHostOps& ops) : ops_(ops) {}
 
 void InputController::set_config(const MouseLookConfig& cfg)
@@ -215,10 +318,22 @@ void InputController::set_config(const MouseLookConfig& cfg)
     const bool mode_changed = (cfg_.chase_reticle != cfg.chase_reticle);
     cfg_ = cfg;
     cfg_.sensitivity      = std::clamp(cfg_.sensitivity, 25, 300);
+    cfg_.zoom_sensitivity = std::clamp(cfg_.zoom_sensitivity, 25, 200);
     cfg_.y_scale          = std::clamp(cfg_.y_scale, 50, 200);
     cfg_.chase_elasticity = std::clamp(cfg_.chase_elasticity, 25, 200);
+    cfg_.gyro_sensitivity = std::clamp(cfg_.gyro_sensitivity, 25, 300);
     cfg_.deadzone         = std::clamp(cfg_.deadzone, 0.0f, 0.50f);
     cfg_.gamma            = std::clamp(cfg_.gamma, 0.35f, 1.50f);
+    if (cfg_.gyro_mode == GyroAimMode::Off) {
+        if (ops_.query_gyro) {
+            float dummy[3] = {};
+            ops_.query_gyro(dummy, false);
+        }
+        if (gyro_stick_active_) {
+            gyro_stick_active_ = false;
+            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        }
+    }
     if (mode_changed) {
         aim_x_ = 0.0f;
         aim_y_ = 0.0f;
@@ -535,7 +650,7 @@ AimReticleState InputController::aim_reticle() const
 
 void InputController::apply_chase_delta(int dx, int dy)
 {
-    const float sens = std::clamp(cfg_.sensitivity, 25, 300) / 100.0f;
+    const float sens = (std::clamp(cfg_.sensitivity, 25, 300) / 100.0f) * zoom_scale_;
     const float ymul = std::clamp(cfg_.y_scale, 50, 200) / 100.0f;
     float vx = static_cast<float>(dx) * cfg_.chase_gain_vpx * sens;
     float vy = static_cast<float>(dy) * cfg_.chase_gain_vpx * sens * ymul * (cfg_.invert_y ? -1.0f : 1.0f);
@@ -1117,12 +1232,79 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
     }
 }
 
+void InputController::poll_gyro_aim(const CameraSightSample& cam, bool in_3d_active)
+{
+    if (!ops_.query_gyro) return;
+    const bool want_sensor = (cfg_.gyro_mode != GyroAimMode::Off);
+    float rad_s[3] = { 0.0f, 0.0f, 0.0f };
+    if (!want_sensor) {
+        if (gyro_stick_active_) {
+            gyro_stick_active_ = false;
+            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        }
+        return;
+    }
+
+    const bool got = ops_.query_gyro(rad_s, true);
+    bool active_now = false;
+    if (got && in_3d_active) {
+        switch (cfg_.gyro_mode) {
+        case GyroAimMode::AlwaysOn:
+            active_now = true;
+            break;
+        case GyroAimMode::AimL2: {
+            const unsigned trig = ops_.pad_triggers_held ? ops_.pad_triggers_held() : 0u;
+            active_now = ((trig & 2u) != 0u);
+            break;
+        }
+        case GyroAimMode::ScanMode:
+            active_now = cam.scan_mode || (cam.active && cam.camera_fov_deg < 32.0f);
+            break;
+        case GyroAimMode::Off:
+        default:
+            active_now = false;
+            break;
+        }
+    }
+
+    if (active_now) {
+        const StickBytePair st = compute_gyro_stick(rad_s[0], rad_s[1], zoom_scale_, cfg_);
+        if (st.active) {
+            if (ops_.set_stick) ops_.set_stick(1, st.x, st.y, 2);
+            gyro_stick_active_ = true;
+            return;
+        }
+    }
+
+    if (gyro_stick_active_) {
+        gyro_stick_active_ = false;
+        if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+    }
+}
+
 unsigned InputController::poll_pad_hook()
 {
-    if (overlay_visible_ || !cfg_.enabled) {
+    if (overlay_visible_) {
+        if (gyro_stick_active_) {
+            gyro_stick_active_ = false;
+            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        }
+        return 0u;
+    }
+    if (!cfg_.enabled && cfg_.gyro_mode == GyroAimMode::Off) {
         return 0u;
     }
     if (ops_.no_user_input && ops_.no_user_input()) {
+        return 0u;
+    }
+
+    /* Gamepad-only + Gyro Aim path (e.g. Steam Deck where KB+M is disabled by default). */
+    if (!cfg_.enabled) {
+        const bool in_menu = (ops_.ui_menu_active && ops_.ui_menu_active());
+        CameraSightSample cam{};
+        const bool in_3d = !in_menu && is_3d_gameplay_active(&cam);
+        zoom_scale_ = in_3d ? compute_zoom_sens_scale(cam, cfg_) : 1.0f;
+        poll_gyro_aim(cam, in_3d);
         return 0u;
     }
 
@@ -1166,6 +1348,7 @@ unsigned InputController::poll_pad_hook()
             mouse_mask_ = 0;
             if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
         }
+        poll_gyro_aim(CameraSightSample{}, false);
         step_orbit_if_needed();
         return ops_.ui_menu_poll_pad ? ops_.ui_menu_poll_pad() : 0u;
     }
@@ -1195,13 +1378,16 @@ unsigned InputController::poll_pad_hook()
             stick_active_ = false;
             if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
         }
+        poll_gyro_aim(cam, false);
         step_orbit_if_needed();
         return 0u;
     }
 
+    zoom_scale_ = compute_zoom_sens_scale(cam, cfg_);
     const unsigned combat_btn_bits = keys_out_combat_buttons();
 
     if (!captured_ || !cfg_.mouse_look) {
+        poll_gyro_aim(cam, true);
         return combat_btn_bits;
     }
 
@@ -1381,6 +1567,9 @@ unsigned InputController::poll_pad_hook()
                 stick_active_ = false;
                 if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
             }
+            if (cfg_.gyro_mode != GyroAimMode::Off) {
+                poll_gyro_aim(cam, true);
+            }
         }
         return combat_btn_bits;
     }
@@ -1412,7 +1601,7 @@ unsigned InputController::poll_pad_hook()
             if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
         }
     } else {
-        const float sens = std::clamp(cfg_.sensitivity, 25, 300) / 100.0f;
+        const float sens = (std::clamp(cfg_.sensitivity, 25, 300) / 100.0f) * zoom_scale_;
         const float ymul = std::clamp(cfg_.y_scale, 50, 200) / 100.0f;
         const float sx = vel_x_ * sens * cfg_.base_gain;
         const float sy = vel_y_ * sens * cfg_.base_gain * ymul * (cfg_.invert_y ? -1.0f : 1.0f);
@@ -1424,6 +1613,11 @@ unsigned InputController::poll_pad_hook()
             stick_active_ = false;
             if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
         }
+    }
+    if (stick_active_) {
+        gyro_stick_active_ = false;
+    } else if (cfg_.gyro_mode != GyroAimMode::Off) {
+        poll_gyro_aim(cam, true);
     }
     return combat_btn_bits;
 }
@@ -1856,9 +2050,13 @@ MouseLookConfig make_mouselook_cfg(const LauncherConfig& cfg)
     mc.chase_reticle    = (cfg.mouse_aim_mode == MouseAimMode::ChaseReticle);
     mc.mouse_menus      = cfg.mouse_menus;
     mc.sensitivity      = cfg.mouse_sensitivity;
+    mc.zoom_sensitivity = cfg.zoom_sensitivity;
     mc.y_scale          = cfg.mouse_y_scale;
     mc.chase_elasticity = cfg.chase_elasticity;
     mc.invert_y         = cfg.mouse_invert_y;
+    mc.gyro_mode        = static_cast<GyroAimMode>(std::clamp(cfg.gyro_mode, 0, 3));
+    mc.gyro_sensitivity = cfg.gyro_sensitivity;
+    mc.gyro_invert_y    = cfg.gyro_invert_y;
     mc.deadzone         = std::clamp(cfg.mouse_deadzone, 15, 45) / 100.0f;
     mc.gamma            = std::clamp(cfg.mouse_gamma, 40, 100) / 100.0f;
     return mc;
@@ -1868,15 +2066,61 @@ bool host_query_lock_sight(CameraSightSample* out)
 {
     if (!out) return false;
     const LockSightState ls = ui_get_lock_sight_state();
-    out->active     = ls.active;
-    out->scan_mode  = ls.scan_mode;
-    out->screen_x   = ls.screen_x;
-    out->screen_y   = ls.screen_y;
-    out->px_per_deg = ls.px_per_deg;
-    out->pitch_deg  = ls.pitch_deg;
-    out->yaw_deg    = ls.yaw_deg;
-    out->seq        = ls.seq;
+    out->active         = ls.active;
+    out->scan_mode      = ls.scan_mode;
+    out->screen_x       = ls.screen_x;
+    out->screen_y       = ls.screen_y;
+    out->px_per_deg     = ls.px_per_deg;
+    out->camera_fov_deg = camera_get_last_orig_fov_deg();
+    out->pitch_deg      = ls.pitch_deg;
+    out->yaw_deg        = ls.yaw_deg;
+    out->seq            = ls.seq;
     return ls.active;
+}
+
+bool host_query_gyro(float out_rad_s[3], bool want_enabled)
+{
+    if (!out_rad_s || host_no_user_input()) return false;
+    out_rad_s[0] = out_rad_s[1] = out_rad_s[2] = 0.0f;
+#ifndef _WIN32
+#  if defined(SDL_VERSION_ATLEAST)
+#    if SDL_VERSION_ATLEAST(2, 0, 14)
+#      define ACV_HAS_SDL_GYRO 1
+#    endif
+#  endif
+#endif
+#ifdef ACV_HAS_SDL_GYRO
+    if (!(SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER)) {
+        return false;
+    }
+    SDL_LockJoysticks();
+    bool got = false;
+    const int njoy = SDL_NumJoysticks();
+    for (int i = 0; i < njoy; ++i) {
+        if (!SDL_IsGameController(i)) continue;
+        const SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(i);
+        if (jid < 0) continue;
+        SDL_GameController* gc = SDL_GameControllerFromInstanceID(jid);
+        if (!gc) continue;
+        if (!SDL_GameControllerHasSensor(gc, SDL_SENSOR_GYRO)) continue;
+        const SDL_bool cur_en = SDL_GameControllerIsSensorEnabled(gc, SDL_SENSOR_GYRO);
+        if (want_enabled && !cur_en) {
+            SDL_GameControllerSetSensorEnabled(gc, SDL_SENSOR_GYRO, SDL_TRUE);
+        } else if (!want_enabled && cur_en) {
+            SDL_GameControllerSetSensorEnabled(gc, SDL_SENSOR_GYRO, SDL_FALSE);
+            continue;
+        }
+        if (want_enabled && SDL_GameControllerGetSensorData(gc, SDL_SENSOR_GYRO, out_rad_s, 3) == 0) {
+            got = true;
+            break;
+        }
+    }
+    SDL_UnlockJoysticks();
+    return got;
+#else
+    (void)want_enabled;
+    return false;
+#endif
 }
 
 unsigned host_pad_triggers_held()
@@ -1957,6 +2201,7 @@ void ensure_input_locked()
         ops.ui_menu_reset_pulses = ui_mouse_reset_pulses;
         ops.query_window_size    = host_query_window_size;
         ops.query_lock_sight     = host_query_lock_sight;
+        ops.query_gyro           = host_query_gyro;
         g_input = new InputController(ops);
         g_pad_title_hook = acv_pad_title_hook_cb;
     }

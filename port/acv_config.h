@@ -123,9 +123,12 @@ struct LauncherConfig {
     int         rsx_aa = 0;              // 0=OFF, 1=FXAA, 2=SMAA
     int         rsx_outfilter = 0;       // 0=Bilinear, 1=Sharp (Bicubic), 2=FSR 1.0, 3=CAS
     int         rsx_aniso = 0;           // 0=Auto, 4=4x, 8=8x, 16=16x
+    int         aspect_mode = 0;         // 0=Auto(Window), 1=16:9, 2=16:10(Deck), 3=21:9, 4=32:9
+    int         fov_offset = 0;          // -10..+25 degrees (step 5, 0=Vanilla)
     bool        borderless = false;
     bool        fps_60 = false;          // 60 FPS gameplay mode (Offline & Online; default native 30 FPS)
     int         audio_lag_blocks = 2;    // 1..4
+    bool        mute_unfocused = false;  // Mute audio when game window loses focus
     int         spurs_boost = 4;         // 0 or 4
     bool        skip_menu_on_boot = false;
     bool        skip_boot_nags = true;   // skip 3 offline PSN boot pop-ups straight to FromSoft logo
@@ -135,9 +138,12 @@ struct LauncherConfig {
     bool        discord_rpc = true;      // optional local Discord IPC Rich Presence (silent no-op if absent)
     bool        share_map_region = true; // opt-in coarse regional dot on live server tactical map
     bool        online_without_psnr = false; // runtime-only: preserve PS3_NET_ONLINE=1 without PSNR_SERVER
+    bool        user_rsx_aspect_override = false; // runtime-only: preserve explicit RSX_ASPECT env var
 
-    // Keyboard & mouse controls (persisted in acv_launcher.ini)
-    bool         kbm_enabled = true;      // apply ACV Type-A PAD_KEYS preset (unless user passed PAD_KEYS)
+    // Keyboard, mouse & gyro controls (persisted in acv_launcher.ini)
+    bool         kbm_enabled = true;      // apply ACV KB+M PAD_KEYS preset (unless user passed PAD_KEYS)
+    int          kbm_preset = 0;          // 0=Type-A (Classic), 1=AC6 Modern
+    std::string  pad_keys_custom;         // optional user target=key overrides (comma-separated)
     bool         mouse_look = true;       // relative mouse -> right analog stick (click or F2 to capture)
     MouseAimMode mouse_aim_mode = MouseAimMode::ChaseReticle;
     ReticleColor reticle_color = ReticleColor::Cyan;
@@ -147,8 +153,12 @@ struct LauncherConfig {
     int          mouse_gamma = 62;        // 40..100 (0.40..1.00) aim response curve exponent
     bool         mouse_menus = true;      // Tier-1 hover/click/scroll navigation for ACV in-game menus
     int          mouse_sensitivity = 100; // 25..300 percent
+    int          zoom_sensitivity = 100;  // 25..200 percent Sniper/Zoom sensitivity multiplier (100 = match normal)
     int          mouse_y_scale = 100;     // 50..200 percent vertical sensitivity scale
     bool         mouse_invert_y = false;
+    int          gyro_mode = 0;           // 0=Off, 1=Aim (L2), 2=Scan/Zoom, 3=Always On
+    int          gyro_sensitivity = 100;  // 25..300 percent IMU gyro aim sensitivity
+    bool         gyro_invert_y = false;
     ButtonGlyphMode     button_glyphs = ButtonGlyphMode::Auto;
     VirtualKeyboardMode virtual_keyboard = VirtualKeyboardMode::Auto;
     bool                user_pad_keys_override = false; // runtime-only: preserve explicit PAD_KEYS env var
@@ -243,6 +253,12 @@ bool config_save(const LauncherConfig& cfg, std::string* err = nullptr);
 
 // Export active profile, server, and runtime knobs into process environment via ps3_setenv.
 void config_apply_env(const LauncherConfig& cfg);
+
+// Build a sanitized, privacy-safe, pure-ASCII diagnostic summary for GitHub/Discord bug reports.
+// Never includes IPs, hostnames, credentials, Online IDs, pilot names, or local filesystem paths.
+std::string build_bug_report_summary(const LauncherConfig& cfg,
+                                     const char* version_str,
+                                     const char* platform_override = nullptr);
 
 // Helper: should the pre-boot launcher menu be skipped automatically?
 // True if ACV_SKIP_MENU=1, PAD_FILE is non-empty, or cfg.skip_menu_on_boot (unless ACV_SKIP_MENU=0).

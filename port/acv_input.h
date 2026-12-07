@@ -16,15 +16,196 @@ inline constexpr const char* kDefaultPadKeys =
     "l1=q|mouse4,r1=e|mouse3|mouse5,l2=mouse2|2,r2=mouse1|3,"
     "l3=lctrl|x,r3=v|g,start=p|f4,select=tab";
 
+/* AC6 Modern KB+M preset for ACV: LShift Quick/Hi-Boost, Q/LCtrl Assault/Glide Boost,
+ * V Scan Mode, E/M5 Shoulder, C/M4 Boost On-Off, X/MMB Recon, R Bay Switch. */
+inline constexpr const char* kAc6ModernPadKeys =
+    "ls_up=w,ls_down=s,ls_left=a,ls_right=d,walk=lalt,"
+    "rs_up=i,rs_down=k,rs_left=j,rs_right=l,"
+    "up=up,down=down,left=left,right=right,"
+    "cross=space|enter,circle=v|backspace,square=lshift|f,triangle=r|1,"
+    "l1=c|mouse4,r1=e|mouse5,l2=mouse2|2,r2=mouse1|3,"
+    "l3=lctrl|q,r3=x|mouse3,start=p|f4,select=tab";
+
+enum class KbmPreset : int {
+    TypeA     = 0,
+    Ac6Modern = 1,
+};
+
+enum class GyroAimMode : int {
+    Off      = 0,
+    AimL2    = 1, /* Active while holding L2 (Left Arm / Sniper Aim) */
+    ScanMode = 2, /* Active in Scan Mode or when camera is zoomed */
+    AlwaysOn = 3, /* Always active during 3D gameplay (auto-disabled in menus/overlay) */
+};
+
+struct RemapActionDesc {
+    const char* pad_target;
+    const char* label;
+};
+
+inline constexpr int kRemapActionCount = 10;
+inline constexpr RemapActionDesc kRemapActions[kRemapActionCount] = {
+    { "r2",       "Right Arm (R2)"      },
+    { "l2",       "Left Arm (L2)"       },
+    { "cross",    "Jump / OK (X)"       },
+    { "square",   "Hi-Boost / Kick (Sq)"},
+    { "l1",       "Boost On/Off (L1)"   },
+    { "r1",       "Shoulder Unit (R1)"  },
+    { "circle",   "Scan / Back (O)"     },
+    { "triangle", "Bay Switch (Tri)"    },
+    { "l3",       "Glide Boost (L3)"    },
+    { "r3",       "Recon Unit (R3)"     },
+};
+
+inline const char* kbm_preset_pad_keys(KbmPreset preset)
+{
+    return (preset == KbmPreset::Ac6Modern) ? kAc6ModernPadKeys : kDefaultPadKeys;
+}
+
+inline const char* kbm_preset_label(KbmPreset preset)
+{
+    return (preset == KbmPreset::Ac6Modern) ? "AC6 Modern" : "Type-A (Classic)";
+}
+
+inline const char* gyro_aim_mode_label(GyroAimMode mode)
+{
+    switch (mode) {
+    case GyroAimMode::AimL2:    return "Aim (Hold L2)";
+    case GyroAimMode::ScanMode: return "Scan / Zoom";
+    case GyroAimMode::AlwaysOn: return "Always ON (3D)";
+    case GyroAimMode::Off:
+    default:                    return "OFF";
+    }
+}
+
+inline bool is_valid_pad_key_token(const std::string& tok)
+{
+    if (tok.empty() || tok.size() > 16) return false;
+    for (char c : tok) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '|';
+        if (!ok) return false;
+    }
+    return tok.front() != '|' && tok.back() != '|' && tok.find("||") == std::string::npos;
+}
+
+inline bool is_valid_pad_target_name(const std::string& t)
+{
+    for (int i = 0; i < kRemapActionCount; ++i) {
+        if (t == kRemapActions[i].pad_target) return true;
+    }
+    return t == "ls_up" || t == "ls_down" || t == "ls_left" || t == "ls_right" ||
+           t == "rs_up" || t == "rs_down" || t == "rs_left" || t == "rs_right" ||
+           t == "up" || t == "down" || t == "left" || t == "right" ||
+           t == "walk" || t == "start" || t == "select";
+}
+
+inline std::string sanitize_pad_keys_custom(const std::string& raw)
+{
+    std::string out;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t comma = raw.find(',', pos);
+        if (comma == std::string::npos) comma = raw.size();
+        const std::string item = raw.substr(pos, comma - pos);
+        const size_t eq = item.find('=');
+        if (eq != std::string::npos && eq > 0 && eq + 1 < item.size()) {
+            std::string k = item.substr(0, eq);
+            std::string v = item.substr(eq + 1);
+            for (char& c : k) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            for (char& c : v) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (is_valid_pad_target_name(k) && is_valid_pad_key_token(v)) {
+                if (!out.empty()) out.push_back(',');
+                out += k + "=" + v;
+            }
+        }
+        pos = (comma < raw.size()) ? (comma + 1) : raw.size();
+    }
+    return out;
+}
+
+inline std::string extract_pad_key_binding(const std::string& pad_keys, const char* target)
+{
+    if (!target || !*target) return {};
+    const std::string want(target);
+    std::string found;
+    size_t pos = 0;
+    while (pos < pad_keys.size()) {
+        size_t comma = pad_keys.find(',', pos);
+        if (comma == std::string::npos) comma = pad_keys.size();
+        const size_t eq = pad_keys.find('=', pos);
+        if (eq != std::string::npos && eq < comma) {
+            if (pad_keys.compare(pos, eq - pos, want) == 0) {
+                found = pad_keys.substr(eq + 1, comma - (eq + 1));
+            }
+        }
+        pos = (comma < pad_keys.size()) ? (comma + 1) : pad_keys.size();
+    }
+    return found;
+}
+
+inline std::string set_custom_pad_key(const std::string& existing_custom,
+                                      const char* target,
+                                      const std::string& new_bind)
+{
+    if (!target || !is_valid_pad_target_name(target) || !is_valid_pad_key_token(new_bind)) {
+        return sanitize_pad_keys_custom(existing_custom);
+    }
+    const std::string clean = sanitize_pad_keys_custom(existing_custom);
+    const std::string want(target);
+    std::string out;
+    bool replaced = false;
+    size_t pos = 0;
+    while (pos < clean.size()) {
+        size_t comma = clean.find(',', pos);
+        if (comma == std::string::npos) comma = clean.size();
+        const size_t eq = clean.find('=', pos);
+        if (eq != std::string::npos && eq < comma) {
+            const std::string k = clean.substr(pos, eq - pos);
+            const std::string v = clean.substr(eq + 1, comma - (eq + 1));
+            if (!out.empty()) out.push_back(',');
+            if (k == want) {
+                out += k + "=" + new_bind;
+                replaced = true;
+            } else {
+                out += k + "=" + v;
+            }
+        }
+        pos = (comma < clean.size()) ? (comma + 1) : clean.size();
+    }
+    if (!replaced) {
+        if (!out.empty()) out.push_back(',');
+        out += want + "=" + new_bind;
+    }
+    return out;
+}
+
+inline std::string build_effective_pad_keys(KbmPreset preset, const std::string& custom_overrides)
+{
+    std::string base = kbm_preset_pad_keys(preset);
+    const std::string clean = sanitize_pad_keys_custom(custom_overrides);
+    if (clean.empty()) return base;
+    /* cellPad's pad_parse_keys replaces target bindings in order, so appending validated
+     * target=bind pairs overrides only the customized targets cleanly. */
+    return base + "," + clean;
+}
+
+/* Convert a Win32/SDL overlay key/mouse message into a cellPad PAD_KEYS token name,
+ * or empty string if unsupported or reserved (Esc / F1 / F2). */
+std::string vk_or_mouse_to_pad_key_name(unsigned msg, unsigned long long wp);
+
 struct MouseLookConfig {
     bool  enabled        = true;
     bool  mouse_look     = true;
     bool  chase_reticle  = true;      /* true = turn-target pull cursor, false = fixed direct stick */
     bool  mouse_menus    = true;      /* true = Tier-1 in-game DRB menu hover/click/scroll */
     int   sensitivity    = 100;       /* 25..300 percent (100 = 1.0x) */
+    int   zoom_sensitivity = 100;     /* 25..200 percent Sniper/Zoom sensitivity multiplier (100 = match normal) */
     int   y_scale        = 100;       /* 50..200 percent independent vertical aim scale */
     int   chase_elasticity = 100;     /* 25..200 percent Chase Reticle pull band & leash */
     bool  invert_y       = false;
+    GyroAimMode gyro_mode = GyroAimMode::Off;
+    int   gyro_sensitivity = 100;     /* 25..300 percent IMU gyro aim sensitivity */
+    bool  gyro_invert_y  = false;
     float deadzone       = 0.30f;     /* ACV right-stick inner deadzone compensation (0.15..0.45) */
     float base_gain      = 0.00115f;  /* counts/sec -> normalized deflection at 100% (direct mode) */
     float gamma          = 0.62f;     /* sub-linear curve (0.40..1.00) for crisp fine aim + turns */
@@ -60,15 +241,24 @@ struct AimReticleState {
 
 /* Live 3D camera & targeting-reticle telemetry passed through InputHostOps. */
 struct CameraSightSample {
-    bool     active     = false;
-    bool     scan_mode  = false;
-    float    screen_x   = 640.0f;
-    float    screen_y   = 360.0f;
-    float    px_per_deg = 12.62f;
-    float    pitch_deg  = 0.0f;
-    float    yaw_deg    = 0.0f;
-    uint64_t seq        = 0;
+    bool     active         = false;
+    bool     scan_mode      = false;
+    float    screen_x       = 640.0f;
+    float    screen_y       = 360.0f;
+    float    px_per_deg     = 12.62f;
+    float    camera_fov_deg = 45.0f;
+    float    pitch_deg      = 0.0f;
+    float    yaw_deg        = 0.0f;
+    uint64_t seq            = 0;
 };
+
+/* Pure math: smooth Sniper/Zoom sensitivity multiplier based on live FOV & px_per_deg. */
+float compute_zoom_sens_scale(const CameraSightSample& cam, const MouseLookConfig& cfg);
+
+/* Pure math (SDL2 IMU Gyro Aim): convert gyro angular rate (rad/s: pitch, yaw) into
+ * deadzone-compensated PS3 right-stick coordinates (returns active=false within deadband). */
+StickBytePair compute_gyro_stick(float pitch_rad_s, float yaw_rad_s,
+                                 float zoom_scale, const MouseLookConfig& cfg);
 
 /* Pure math (Direct Stick mode): convert velocity (dx, dy) over dt_sec into
  * deadzone-compensated PS3 right-stick byte coordinates (0..255, 128 = center). */
@@ -109,6 +299,7 @@ struct InputHostOps {
     void     (*ui_menu_reset_pulses)(void) = nullptr;
     bool     (*query_window_size)(void* hwnd, unsigned* out_w, unsigned* out_h) = nullptr;
     bool     (*query_lock_sight)(CameraSightSample* out) = nullptr;
+    bool     (*query_gyro)(float out_rad_s[3], bool want_enabled) = nullptr;
 };
 
 /* Core controller state machine (owned as a singleton by OveredV, or instantiated in tests). */
@@ -148,6 +339,7 @@ private:
     void apply_chase_delta(int dx, int dy);
     bool is_3d_gameplay_active(CameraSightSample* out_cam = nullptr) const;
     void poll_orbit_drag(float dt);
+    void poll_gyro_aim(const CameraSightSample& cam, bool in_3d_active);
     void sync_menu_handoff(void* hwnd, bool menu_active, bool in_3d);
     void record_mouse_motion(bool has_xy, int x, int y);
     bool keys_out_pointer_active(bool has_xy = false, int x = 0, int y = 0) const;
@@ -197,6 +389,8 @@ private:
     int             accum_dy_                   = 0;
     float           vel_x_                      = 0.0f;
     float           vel_y_                      = 0.0f;
+    float           zoom_scale_                 = 1.0f;
+    bool            gyro_stick_active_          = false;
 
     uint64_t        last_poll_us_               = 0;
     int             wheel_rem_                  = 0;

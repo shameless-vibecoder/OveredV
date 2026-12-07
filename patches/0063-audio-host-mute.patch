@@ -1,0 +1,54 @@
+diff --git a/libs/audio/cellAudio.h b/libs/audio/cellAudio.h
+--- a/libs/audio/cellAudio.h
++++ b/libs/audio/cellAudio.h
+@@ -121,6 +121,11 @@
+ /* NID: 0x28BC1409 */
+ s32 cellAudioUnsetPersonalDevice(s32 iPersonalStream);
+ 
++/* Host-side lock-free mute (e.g., mute-audio-on-unfocus). Feeds silence at the
++ * normal audio pacing rate without disturbing the mixer clock or AUDIO_MUTE. */
++void cellAudioSetHostMute(int mute);
++int  cellAudioGetHostMute(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -180,6 +180,17 @@
+ #endif
+ static mutex_t       s_audio_mutex;
+ 
++/* Host-side lock-free mute flag (e.g. Mute Audio on Window Unfocus). */
++#ifdef _WIN32
++static volatile LONG s_audio_host_mute = 0;
++void cellAudioSetHostMute(int mute) { InterlockedExchange(&s_audio_host_mute, mute ? 1L : 0L); }
++int  cellAudioGetHostMute(void)     { return InterlockedCompareExchange(&s_audio_host_mute, 0L, 0L) != 0 ? 1 : 0; }
++#else
++static volatile int  s_audio_host_mute = 0;
++void cellAudioSetHostMute(int mute) { __atomic_store_n(&s_audio_host_mute, mute ? 1 : 0, __ATOMIC_RELEASE); }
++int  cellAudioGetHostMute(void)     { return __atomic_load_n(&s_audio_host_mute, __ATOMIC_ACQUIRE) != 0 ? 1 : 0; }
++#endif
++
+ /* AUDIO_WAKE=1 (diagnostic): how soon the title writes each block we publish.
+  * The mixer stamps each slot it publishes and the time; a watcher thread looks
+  * at the slots still pending every 0.25 ms and notes when each one's samples
+@@ -274,7 +285,7 @@
+      * backend does, so the audio clock and the game's pacing are unchanged. */
+     static int mute = -1;
+     PS3_KNOB(mute, getenv("AUDIO_MUTE") && getenv("AUDIO_MUTE")[0] != '0' ? 1 : 0);
+-    if (mute) {
++    if (mute || cellAudioGetHostMute()) {
+         static const float silence[256 * 2];
+         for (u32 left = num_samples; left; ) {
+             const u32 n = left < 256 ? left : 256;
+@@ -658,7 +669,7 @@
+          * (PS3_NO_AUDIO, by contrast, takes the title's no-audio path). */
+         static int mute = -1;
+         PS3_KNOB(mute, getenv("AUDIO_MUTE") && getenv("AUDIO_MUTE")[0] != '0' ? 1 : 0);
+-        if (mute) memset(buf, 0, num_samples * 2 * sizeof(float));
++        if (mute || cellAudioGetHostMute()) memset(buf, 0, num_samples * 2 * sizeof(float));
+         else      memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
+         s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, 0);
+     } else if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {

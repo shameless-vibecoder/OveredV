@@ -1,0 +1,73 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace acv {
+
+enum class AspectMode : int {
+    Auto       = 0, // Match window aspect automatically (16:9 on 16:9, 16:10 on Steam Deck, 21:9/32:9 on ultrawide)
+    Native16x9 = 1, // Force vanilla 16:9 (letterbox/pillarbox in non-16:9 windows)
+    Deck16x10  = 2, // Native 16:10 Vert+ (fills Steam Deck 1280x800 with zero cropping)
+    Ultra21x9  = 3, // Native 21:9 Hor+ ultrawide
+    Super32x9  = 4, // Native 32:9 Hor+ superwide
+};
+
+struct CameraProjectionResult {
+    float aspect    = 16.0f / 9.0f;
+    float fov_y_deg = 45.0f;
+    bool  modified  = false;
+};
+
+/* Small fixed-size cache preventing double-application when ACV reuses a persistent
+ * cam_desc or render_ctx across frames without rewriting its float fields. */
+struct CameraFloatCache {
+    static constexpr int kCapacity = 64;
+    struct Entry {
+        uint32_t addr         = 0;
+        uint32_t written_bits = 0;
+        float    orig_val     = 0.0f;
+        bool     used         = false;
+    };
+    Entry entries[kCapacity]{};
+    int   next_evict = 0;
+
+    /* Returns the underlying game-authored float for `addr`.
+     * If `cur_bits` matches our last write to `addr`, returns the cached original value;
+     * otherwise updates the cached original to `cur_val`. */
+    float resolve_original(uint32_t addr, uint32_t cur_bits, float cur_val);
+
+    /* Records what bit pattern we just wrote to `addr` alongside the original value. */
+    void record_write(uint32_t addr, uint32_t written_bits, float orig_val);
+
+    void clear();
+};
+
+/* Pure helpers (safe for unit tests without ps3recomp runtime). */
+const char* aspect_mode_label(AspectMode mode);
+const char* aspect_mode_short_label(AspectMode mode);
+const char* aspect_mode_to_ini(AspectMode mode);
+AspectMode  aspect_mode_from_ini(const char* s);
+std::string fov_offset_label(int fov_offset_deg);
+int         clamp_fov_offset(int fov_offset_deg);
+
+/* Resolve target display aspect ratio and RSX_ASPECT env spec ("" means native 16:9). */
+float camera_resolve_target_aspect(AspectMode mode, unsigned win_w, unsigned win_h,
+                                   std::string* out_rsx_aspect_spec = nullptr);
+
+/* Compute adjusted 3D perspective aspect and vertical FOV (degrees).
+ * - Non-widescreen auxiliary cameras (e.g. 1:1 shadow/env maps) pass through untouched.
+ * - Target >= orig uses Hor+ (widens horizontal FOV while keeping vertical FOV constant).
+ * - Target <  orig (e.g. 16:10 Steam Deck) uses Vert+ (preserves full 16:9 horizontal FOV).
+ * - Custom FOV offset smoothly tapers down below 35 deg so Sniper/Scope zooms keep exact magnification. */
+CameraProjectionResult camera_compute_projection(float orig_aspect, float orig_fov_deg,
+                                                 float target_aspect, int fov_offset_deg);
+
+/* Runtime hooks & live controls (no-op in ACV_CAMERA_UNIT_TEST builds). */
+void  camera_install_hooks();
+void  camera_set_config(AspectMode mode, int fov_offset_deg, bool user_rsx_aspect_override);
+void  camera_update_window_size(unsigned win_w, unsigned win_h);
+float camera_get_effective_aspect();
+float camera_get_last_orig_fov_deg();
+
+} // namespace acv

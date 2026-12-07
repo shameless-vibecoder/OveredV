@@ -1037,8 +1037,7 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     const char* pk = std::getenv("PAD_KEYS");
     const char* pk_owned = std::getenv("ACV_LAUNCHER_PAD_KEYS");
     const bool launcher_owned_pk =
-        (pk_owned && std::strcmp(pk_owned, "1") == 0 && pk != nullptr &&
-         (std::strcmp(pk, kDefaultPadKeys) == 0 || pk[0] == '\0'));
+        (pk_owned && std::strcmp(pk_owned, "1") == 0 && pk != nullptr);
     if (pk != nullptr && !launcher_owned_pk) {
         cfg.user_pad_keys_override = true;
     }
@@ -1047,6 +1046,12 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     const bool launcher_owned_ws = (ws_owned && std::strcmp(ws_owned, "1") == 0);
     if (ws_env && ws_env[0] && !launcher_owned_ws) {
         cfg.user_world_override = true;
+    }
+    const char* ar_env = std::getenv("RSX_ASPECT");
+    const char* ar_owned = std::getenv("ACV_LAUNCHER_ASPECT");
+    const bool launcher_owned_ar = (ar_owned && std::strcmp(ar_owned, "1") == 0);
+    if (ar_env && ar_env[0] && !launcher_owned_ar) {
+        cfg.user_rsx_aspect_override = true;
     }
 
     init_default_servers(cfg);
@@ -1488,6 +1493,16 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "rsx_aniso") {
             int an = std::atoi(val.c_str());
             if (an == 0 || an == 4 || an == 8 || an == 16) cfg.rsx_aniso = an;
+        } else if (key == "aspect_mode") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "16:9" || lv == "16x9" || lv == "native" || lv == "1") cfg.aspect_mode = 1;
+            else if (lv == "16:10" || lv == "16x10" || lv == "deck" || lv == "2") cfg.aspect_mode = 2;
+            else if (lv == "21:9" || lv == "21x9" || lv == "ultra" || lv == "3") cfg.aspect_mode = 3;
+            else if (lv == "32:9" || lv == "32x9" || lv == "super" || lv == "4") cfg.aspect_mode = 4;
+            else cfg.aspect_mode = 0;
+        } else if (key == "fov_offset") {
+            int fv = std::atoi(val.c_str());
+            if (fv >= -10 && fv <= 25) cfg.fov_offset = fv;
         } else if (key == "borderless") {
             cfg.borderless = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "fps_60" || key == "sp_60fps_test") {
@@ -1495,6 +1510,8 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "audio_lag_blocks") {
             int a = std::atoi(val.c_str());
             if (a >= 1 && a <= 4) cfg.audio_lag_blocks = a;
+        } else if (key == "mute_unfocused") {
+            cfg.mute_unfocused = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "spurs_boost") {
             int b = std::atoi(val.c_str());
             cfg.spurs_boost = (b > 0) ? 4 : 0;
@@ -1520,6 +1537,12 @@ bool config_load(LauncherConfig& cfg)
             cfg.share_map_region = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "kbm_enabled") {
             cfg.kbm_enabled = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "kbm_preset") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "ac6" || lv == "ac6_modern" || lv == "1") cfg.kbm_preset = 1;
+            else cfg.kbm_preset = 0;
+        } else if (key == "pad_keys_custom") {
+            cfg.pad_keys_custom = sanitize_pad_keys_custom(val);
         } else if (key == "mouse_look") {
             cfg.mouse_look = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "mouse_aim_mode") {
@@ -1562,11 +1585,25 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "mouse_sensitivity") {
             int ms = std::atoi(val.c_str());
             if (ms >= 25 && ms <= 300) cfg.mouse_sensitivity = ms;
+        } else if (key == "zoom_sensitivity") {
+            int zs = std::atoi(val.c_str());
+            if (zs >= 25 && zs <= 200) cfg.zoom_sensitivity = zs;
         } else if (key == "mouse_y_scale") {
             int mys = std::atoi(val.c_str());
             if (mys >= 50 && mys <= 200) cfg.mouse_y_scale = mys;
         } else if (key == "mouse_invert_y") {
             cfg.mouse_invert_y = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "gyro_mode") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "aim" || lv == "l2" || lv == "1") cfg.gyro_mode = 1;
+            else if (lv == "scan" || lv == "zoom" || lv == "2") cfg.gyro_mode = 2;
+            else if (lv == "always" || lv == "on" || lv == "3") cfg.gyro_mode = 3;
+            else cfg.gyro_mode = 0;
+        } else if (key == "gyro_sensitivity") {
+            int gs = std::atoi(val.c_str());
+            if (gs >= 25 && gs <= 300) cfg.gyro_sensitivity = gs;
+        } else if (key == "gyro_invert_y") {
+            cfg.gyro_invert_y = (val == "1" || to_lower_ascii(val) == "true");
         }
     }
     // Seamless migration of legacy v0.2.x net_mode=local into the unified CUSTOM / LAN mode.
@@ -1615,9 +1652,17 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "rsx_aa=" << cfg.rsx_aa << "\n";
     oss << "rsx_outfilter=" << cfg.rsx_outfilter << "\n";
     oss << "rsx_aniso=" << cfg.rsx_aniso << "\n";
+    const char* ar_str = "auto";
+    if (cfg.aspect_mode == 1) ar_str = "16:9";
+    else if (cfg.aspect_mode == 2) ar_str = "16:10";
+    else if (cfg.aspect_mode == 3) ar_str = "21:9";
+    else if (cfg.aspect_mode == 4) ar_str = "32:9";
+    oss << "aspect_mode=" << ar_str << "\n";
+    oss << "fov_offset=" << std::clamp(cfg.fov_offset, -10, 25) << "\n";
     oss << "borderless=" << (cfg.borderless ? 1 : 0) << "\n";
     oss << "fps_60=" << (cfg.fps_60 ? 1 : 0) << "\n";
     oss << "audio_lag_blocks=" << cfg.audio_lag_blocks << "\n";
+    oss << "mute_unfocused=" << (cfg.mute_unfocused ? 1 : 0) << "\n";
     oss << "spurs_boost=" << cfg.spurs_boost << "\n";
     oss << "skip_menu_on_boot=" << (cfg.skip_menu_on_boot ? 1 : 0) << "\n";
     oss << "skip_boot_nags=" << (cfg.skip_boot_nags ? 1 : 0) << "\n";
@@ -1629,6 +1674,10 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "discord_rpc=" << (cfg.discord_rpc ? 1 : 0) << "\n";
     oss << "share_map_region=" << (cfg.share_map_region ? 1 : 0) << "\n";
     oss << "kbm_enabled=" << (cfg.kbm_enabled ? 1 : 0) << "\n";
+    oss << "kbm_preset=" << (cfg.kbm_preset == 1 ? "ac6" : "type_a") << "\n";
+    if (!cfg.pad_keys_custom.empty()) {
+        oss << "pad_keys_custom=" << sanitize_pad_keys_custom(cfg.pad_keys_custom) << "\n";
+    }
     oss << "mouse_look=" << (cfg.mouse_look ? 1 : 0) << "\n";
     oss << "mouse_aim_mode=" << (cfg.mouse_aim_mode == MouseAimMode::DirectStick ? "direct" : "chase") << "\n";
     const char* rcol_str = "cyan";
@@ -1653,8 +1702,16 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "virtual_keyboard=" << vkb_str << "\n";
     oss << "mouse_menus=" << (cfg.mouse_menus ? 1 : 0) << "\n";
     oss << "mouse_sensitivity=" << cfg.mouse_sensitivity << "\n";
+    oss << "zoom_sensitivity=" << std::clamp(cfg.zoom_sensitivity, 25, 200) << "\n";
     oss << "mouse_y_scale=" << cfg.mouse_y_scale << "\n";
     oss << "mouse_invert_y=" << (cfg.mouse_invert_y ? 1 : 0) << "\n";
+    const char* gyro_str = "off";
+    if (cfg.gyro_mode == 1) gyro_str = "aim";
+    else if (cfg.gyro_mode == 2) gyro_str = "scan";
+    else if (cfg.gyro_mode == 3) gyro_str = "always";
+    oss << "gyro_mode=" << gyro_str << "\n";
+    oss << "gyro_sensitivity=" << std::clamp(cfg.gyro_sensitivity, 25, 300) << "\n";
+    oss << "gyro_invert_y=" << (cfg.gyro_invert_y ? 1 : 0) << "\n";
     if (!write_file_atomic(cfg.ini_path, oss.str(), err)) return false;
     return save_rpcn_account_file(cfg, err);
 }
@@ -1759,6 +1816,16 @@ void config_apply_env(const LauncherConfig& cfg)
     std::snprintf(num, sizeof(num), "%d", cfg.rsx_aniso);
     ps3_setenv("RSX_ANISO", num);
 
+    if (!cfg.user_rsx_aspect_override) {
+        const char* rsx_ar = "";
+        if (cfg.aspect_mode == 2) rsx_ar = "16:10";
+        else if (cfg.aspect_mode == 3) rsx_ar = "21:9";
+        else if (cfg.aspect_mode == 4) rsx_ar = "32:9";
+        else if (cfg.aspect_mode == 0 && is_steam_deck_env()) rsx_ar = "16:10";
+        ps3_setenv("RSX_ASPECT", rsx_ar);
+        ps3_setenv("ACV_LAUNCHER_ASPECT", "1");
+    }
+
     const char* fps_val = effective_60fps(cfg) ? "1" : "0";
     ps3_setenv("ACV_60FPS", fps_val);
     ps3_setenv("ACV_SP_60FPS", fps_val);
@@ -1811,7 +1878,11 @@ void config_apply_env(const LauncherConfig& cfg)
     }
 
     if (!cfg.user_pad_keys_override) {
-        ps3_setenv("PAD_KEYS", cfg.kbm_enabled ? kDefaultPadKeys : "");
+        const std::string eff_keys = cfg.kbm_enabled
+            ? build_effective_pad_keys(static_cast<KbmPreset>(std::clamp(cfg.kbm_preset, 0, 1)),
+                                       cfg.pad_keys_custom)
+            : std::string();
+        ps3_setenv("PAD_KEYS", eff_keys.c_str());
         ps3_setenv("ACV_LAUNCHER_PAD_KEYS", "1");
     }
 
@@ -1825,6 +1896,98 @@ void config_apply_env(const LauncherConfig& cfg)
             ps3_setenv("PAD_KEYBOARD_WITH_PAD", "1");
         }
     }
+}
+
+std::string build_bug_report_summary(const LauncherConfig& cfg,
+                                     const char* version_str,
+                                     const char* platform_override)
+{
+    auto sanitize_ascii = [](const char* s, const char* fallback) -> std::string {
+        if (!s || !*s) return fallback;
+        std::string out;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+            if (*p >= 0x20u && *p <= 0x7Eu) out.push_back(static_cast<char>(*p));
+        }
+        return out.empty() ? std::string(fallback) : out;
+    };
+
+    std::string plat;
+    if (platform_override && *platform_override) {
+        plat = sanitize_ascii(platform_override, "Unknown");
+    } else {
+#if defined(_WIN32)
+        const char* os_name = "Windows";
+#elif defined(__APPLE__)
+        const char* os_name = "macOS";
+#elif defined(__linux__)
+        const char* os_name = "Linux";
+#else
+        const char* os_name = "Other";
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+        const char* arch_name = "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        const char* arch_name = "arm64";
+#else
+        const char* arch_name = "unknown-arch";
+#endif
+        plat = std::string(os_name) + " " + arch_name +
+               (is_steam_deck_env() ? " (Steam Deck / SteamOS)" : " (Desktop)");
+    }
+
+    const ActiveServerEndpoint ep = active_server_endpoint(cfg);
+    const char* scan_lbl = (cfg.scan_tint == 1) ? "Subtle" : (cfg.scan_tint == 2 ? "Clean" : "Vanilla");
+    const char* dist_lbl = (cfg.screen_distortion == 1) ? "Reduced" : (cfg.screen_distortion == 2 ? "Off" : "Vanilla");
+    const char* glyph_lbl = "Auto";
+    if (cfg.button_glyphs == ButtonGlyphMode::Kbm) glyph_lbl = "KB+M";
+    else if (cfg.button_glyphs == ButtonGlyphMode::PlayStation) glyph_lbl = "PlayStation";
+    else if (cfg.button_glyphs == ButtonGlyphMode::Xbox360) glyph_lbl = "Xbox360";
+    else if (cfg.button_glyphs == ButtonGlyphMode::SteamDeck) glyph_lbl = "SteamDeck";
+
+    const char* save_tag = "EMPTY";
+    const int pidx = active_profile_index(cfg);
+    if (pidx >= 0 && pidx < static_cast<int>(cfg.profiles.size())) {
+        const auto& prof = cfg.profiles[static_cast<size_t>(pidx)];
+        if (prof.has_save) save_tag = prof.world_synced ? "WORLD" : "INDEP";
+    }
+    const bool world_armed = cfg.world_mode && (ep.mode == NetMode::Overed || ep.mode == NetMode::Custom);
+
+    const char* ar_lbl = "Auto";
+    if (cfg.aspect_mode == 1) ar_lbl = "16:9";
+    else if (cfg.aspect_mode == 2) ar_lbl = "16:10";
+    else if (cfg.aspect_mode == 3) ar_lbl = "21:9";
+    else if (cfg.aspect_mode == 4) ar_lbl = "32:9";
+
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << "OveredV: " << sanitize_ascii(version_str, "unknown") << "\n";
+    oss << "Platform: " << plat << "\n";
+    oss << "Display: " << rsx_scale_label(cfg.rsx_scale)
+        << " | Aspect=" << ar_lbl
+        << " | FOV=" << (cfg.fov_offset >= 0 ? "+" : "") << std::clamp(cfg.fov_offset, -10, 25) << "deg"
+        << " | AA=" << rsx_aa_label(cfg.rsx_aa)
+        << " | Filter=" << rsx_outfilter_label(cfg.rsx_outfilter)
+        << " | AF=" << rsx_aniso_label(cfg.rsx_aniso)
+        << " | FPS=" << (effective_60fps(cfg) ? "60" : "30")
+        << " | Borderless=" << (cfg.borderless ? "ON" : "OFF") << "\n";
+    oss << "Visuals: ScanTint=" << scan_lbl
+        << " | Distortion=" << dist_lbl
+        << " | AudioLag=" << cfg.audio_lag_blocks
+        << " | MuteUnfocused=" << (cfg.mute_unfocused ? "ON" : "OFF")
+        << " | SPURS=" << cfg.spurs_boost << "\n";
+    const char* preset_lbl = (cfg.kbm_preset == 1) ? "AC6" : "Type-A";
+    const char* gyro_lbl = gyro_aim_mode_label(static_cast<GyroAimMode>(std::clamp(cfg.gyro_mode, 0, 3)));
+    oss << "Controls: KB+M=" << (cfg.user_pad_keys_override ? "ENV" : (cfg.kbm_enabled ? preset_lbl : "OFF"))
+        << " | MouseLook=" << (cfg.mouse_look ? "ON" : "OFF")
+        << " (" << (cfg.mouse_aim_mode == MouseAimMode::DirectStick ? "Direct" : "Chase")
+        << ", Zoom=" << std::clamp(cfg.zoom_sensitivity, 25, 200) << "%)"
+        << " | Gyro=" << gyro_lbl
+        << " | Menus=" << (cfg.mouse_menus ? "ON" : "OFF")
+        << " | Glyphs=" << glyph_lbl << "\n";
+    oss << "Online: Mode=" << ep.mode_tag
+        << " | WorldMode=" << (world_armed ? "ON" : "OFF")
+        << " | SaveSlot=" << save_tag << "\n";
+    return oss.str();
 }
 
 bool should_skip_boot_menu(const LauncherConfig& cfg)

@@ -1098,6 +1098,114 @@ void test_steam_deck_keys_out_mouse()
     std::printf("  [PASS] test_steam_deck_keys_out_mouse\n");
 }
 
+static void test_kbm_presets_remapping_zoom_and_gyro()
+{
+    /* 1. AC6 Modern preset & custom keybind overrides */
+    const std::string ac6 = acv::build_effective_pad_keys(acv::KbmPreset::Ac6Modern, "");
+    assert(acv::extract_pad_key_binding(ac6, "circle") == "v|backspace");
+    assert(acv::extract_pad_key_binding(ac6, "l3") == "lctrl|q");
+    assert(acv::extract_pad_key_binding(ac6, "l1") == "c|mouse4");
+
+    /* Custom override replaces only the targeted action and strips invalid tokens */
+    std::string cust = acv::set_custom_pad_key("", "l1", "q");
+    cust = acv::set_custom_pad_key(cust, "r1", "mouse5");
+    assert(cust == "l1=q,r1=mouse5");
+    cust = acv::set_custom_pad_key(cust, "l1", "f");
+    assert(cust == "l1=f,r1=mouse5");
+    assert(acv::sanitize_pad_keys_custom("l1=q,bad;key=1,r2=mouse1") == "l1=q,r2=mouse1");
+    const std::string eff = acv::build_effective_pad_keys(acv::KbmPreset::Ac6Modern, cust);
+    assert(acv::extract_pad_key_binding(eff, "l1") == "f");
+    assert(acv::extract_pad_key_binding(eff, "r1") == "mouse5");
+
+    /* Reserved hotkeys (Esc, F1, F2) are rejected by vk_or_mouse_to_pad_key_name */
+    assert(acv::vk_or_mouse_to_pad_key_name(0x0100u, 0x1Bu).empty()); /* ESC */
+    assert(acv::vk_or_mouse_to_pad_key_name(0x0100u, 0x70u).empty()); /* F1 */
+    assert(acv::vk_or_mouse_to_pad_key_name(0x0100u, 0x71u).empty()); /* F2 */
+    assert(acv::vk_or_mouse_to_pad_key_name(0x0100u, 'Q') == "q");
+    assert(acv::vk_or_mouse_to_pad_key_name(0x0100u, 0x20u) == "space");
+    assert(acv::vk_or_mouse_to_pad_key_name(0x0201u, 0) == "mouse1");
+    assert(acv::vk_or_mouse_to_pad_key_name(0x0204u, 0) == "mouse2");
+    assert(acv::vk_or_mouse_to_pad_key_name(0x0207u, 0) == "mouse3");
+    assert(acv::vk_or_mouse_to_pad_key_name(0x020Bu, 1u << 16) == "mouse4");
+    assert(acv::vk_or_mouse_to_pad_key_name(0x020Bu, 2u << 16) == "mouse5");
+
+    /* 2. Sniper / Zoom sensitivity smooth scaling */
+    acv::MouseLookConfig zcfg{};
+    zcfg.zoom_sensitivity = 50;
+    acv::CameraSightSample cam{};
+    cam.active = true;
+    cam.camera_fov_deg = 45.0f;
+    cam.px_per_deg = 12.6f;
+    assert(std::fabs(acv::compute_zoom_sens_scale(cam, zcfg) - 1.0f) < 1e-4f);
+    cam.camera_fov_deg = 14.0f; /* Sniper zoom! */
+    assert(std::fabs(acv::compute_zoom_sens_scale(cam, zcfg) - 0.50f) < 1e-4f);
+    cam.camera_fov_deg = 45.0f;
+    cam.px_per_deg = 40.0f;     /* High magnification via px_per_deg */
+    assert(std::fabs(acv::compute_zoom_sens_scale(cam, zcfg) - 0.50f) < 1e-4f);
+
+    /* 3. IMU Gyro Aim pure math (deadband + polarity + invert Y) */
+    acv::MouseLookConfig gcfg{};
+    gcfg.gyro_mode = acv::GyroAimMode::AlwaysOn;
+    gcfg.gyro_sensitivity = 100;
+    gcfg.gyro_invert_y = false;
+    assert(!acv::compute_gyro_stick(0.005f, 0.005f, 1.0f, gcfg).active); /* within IMU noise deadband */
+    const auto g_right = acv::compute_gyro_stick(0.0f, -1.0f, 1.0f, gcfg); /* yaw < 0 -> turn right */
+    assert(g_right.active && g_right.x > 160 && std::abs(int(g_right.y) - 128) <= 2);
+    const auto g_up = acv::compute_gyro_stick(1.0f, 0.0f, 1.0f, gcfg); /* pitch > 0 -> tilt up (stick Y < 128) */
+    assert(g_up.active && g_up.y < 100);
+    gcfg.gyro_invert_y = true;
+    const auto g_up_inv = acv::compute_gyro_stick(1.0f, 0.0f, 1.0f, gcfg);
+    assert(g_up_inv.active && g_up_inv.y > 156);
+
+    /* 4. Full InputController Steam Deck (KB+M disabled) + Gyro Aim lifecycle */
+    static float s_gyro[3] = { 0.0f, -1.2f, 0.0f };
+    static bool  s_gyro_sensor_enabled = false;
+    g_mock = MockHost{};
+    g_mock.clock_us = 2000000;
+    g_mock.wire_lock_sight = true;
+    g_mock.cam.active = true;
+    g_mock.cam.camera_fov_deg = 45.0f;
+    acv::InputHostOps ops = make_ops();
+    ops.query_gyro = [](float out[3], bool want_en) -> bool {
+        s_gyro_sensor_enabled = want_en;
+        if (!want_en) return false;
+        out[0] = s_gyro[0];
+        out[1] = s_gyro[1];
+        out[2] = s_gyro[2];
+        return true;
+    };
+    acv::InputController ic(ops);
+    acv::MouseLookConfig deck_cfg{};
+    deck_cfg.enabled = false; /* Steam Deck gamepad-only! */
+    deck_cfg.gyro_mode = acv::GyroAimMode::AimL2;
+    deck_cfg.gyro_sensitivity = 100;
+    ic.set_config(deck_cfg);
+
+    /* L2 not held -> gyro does not deflect stick */
+    g_mock.pad_triggers_held = 0u;
+    ic.poll_pad_hook();
+    assert(s_gyro_sensor_enabled);
+    assert(g_mock.stick_calls == 0);
+
+    /* Hold L2 -> gyro deflects right stick cleanly */
+    g_mock.pad_triggers_held = 2u;
+    ic.poll_pad_hook();
+    assert(g_mock.stick_calls == 1 && g_mock.last_sx > 160);
+
+    /* Open menu -> gyro centers and stops deflecting */
+    g_mock.ui_active = true;
+    ic.poll_pad_hook();
+    assert(g_mock.last_sx == 128 && g_mock.last_sy == 128);
+    g_mock.ui_active = false;
+
+    /* Turning gyro OFF disables hardware sensor to save battery */
+    deck_cfg.gyro_mode = acv::GyroAimMode::Off;
+    ic.set_config(deck_cfg);
+    assert(!s_gyro_sensor_enabled);
+
+    std::printf("  [PASS] test_kbm_presets_remapping_zoom_and_gyro\n");
+}
+
 } // namespace
 
 int main()
@@ -1115,6 +1223,7 @@ int main()
     test_default_pad_keys_format();
     test_stick_chord_detector();
     test_steam_deck_keys_out_mouse();
+    test_kbm_presets_remapping_zoom_and_gyro();
     std::printf("ALL acv_input TESTS PASSED\n");
     return 0;
 }

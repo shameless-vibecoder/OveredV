@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.2.3
+    VERSION 0.2.4
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -209,6 +209,7 @@ add_executable(${PROJECT_NAME}
     ${PRX_SOURCES}
     "${PS3RECOMP_DIR}/runtime/ppu/tests/boot_main.cpp"   # the instrumented harness, not the template main.cpp
     stubs.cpp
+    acv_camera.cpp
     acv_config.cpp
     acv_fps.cpp
     acv_mo_sync.cpp
@@ -223,6 +224,7 @@ add_executable(${PROJECT_NAME}
     acv_tactical_map.cpp
     acv_social.cpp
     acv_menu.cpp
+    acv_save_pvp.cpp
     acv_overlay_d3d12.c
     ${ACV_SPLIT_HOST_SOURCES}
     ${ACV_SPU_HOOK_SOURCES}

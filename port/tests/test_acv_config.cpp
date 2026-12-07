@@ -57,6 +57,11 @@ static void clear_net_env()
     unsetenv("PS3_NET_P2P_PORT");
     unsetenv("ACV_DEFAULT_SAVEDATA_ROOT");
     unsetenv("RSX_SCALE");
+    unsetenv("RSX_AA");
+    unsetenv("RSX_OUTFILTER");
+    unsetenv("RSX_ANISO");
+    unsetenv("RSX_ASPECT");
+    unsetenv("ACV_LAUNCHER_ASPECT");
     unsetenv("ACV_60FPS");
     unsetenv("ACV_SP_60FPS");
     unsetenv("AUDIO_LAG_BLOCKS");
@@ -448,6 +453,8 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
     unsetenv("RSX_AA");
     unsetenv("RSX_OUTFILTER");
     unsetenv("RSX_ANISO");
+    unsetenv("RSX_ASPECT");
+    unsetenv("ACV_LAUNCHER_ASPECT");
     unsetenv("ACV_60FPS");
     unsetenv("ACV_SP_60FPS");
 
@@ -1073,6 +1080,107 @@ static void test_pilot_names_world_sync_and_ascii_ui(const fs::path& base)
     std::printf("  [PASS] test_pilot_names_world_sync_and_ascii_ui\n");
 }
 
+static void test_mute_unfocused_and_bug_report_summary(const fs::path& base)
+{
+    clear_net_env();
+    fs::path gd = base / "m3_test";
+    fs::path save_dir = gd / "savedata";
+    fs::create_directories(save_dir);
+    write_synthetic_gprog(save_dir, "SecretPilotName", 123456u, 500.0f);
+
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, save_dir.string().c_str());
+    assert(!cfg.mute_unfocused);
+
+    cfg.mute_unfocused = true;
+    cfg.aspect_mode = 3; // 21:9
+    cfg.fov_offset = 15;
+    cfg.kbm_preset = 1; // AC6 Modern
+    cfg.pad_keys_custom = "l1=f,r1=mouse5";
+    cfg.zoom_sensitivity = 60;
+    cfg.gyro_mode = 1; // Aim (Hold L2)
+    cfg.gyro_sensitivity = 150;
+    cfg.gyro_invert_y = true;
+    cfg.rsx_scale = 200;
+    cfg.rsx_aa = 2;
+    cfg.rsx_outfilter = 2;
+    cfg.rsx_aniso = 16;
+    cfg.fps_60 = true;
+    cfg.borderless = true;
+    cfg.scan_tint = 1;
+    cfg.screen_distortion = 2;
+    cfg.active_server_idx = static_cast<int>(acv::NetMode::Custom);
+    cfg.custom_server_host = "secret-lan.home.internal";
+    cfg.custom_server_port = 31313;
+    cfg.custom_server_proto = acv::ServerProtocol::Rpcn;
+    cfg.world_mode = true;
+    cfg.world_server_host = "10.20.30.40";
+    cfg.world_pubkey_path = "/home/privateuser/keys/publickey.pem";
+    cfg.online_id = "PrivateOnlineID";
+    cfg.rpcn_username = "PrivateRpcnUser";
+    cfg.rpcn_password = "SuperSecretPassword!";
+    cfg.rpcn_email = "private@example.org";
+    cfg.rpcn_token = "tok_secret_999";
+
+    std::string err;
+    assert(acv::config_save(cfg, &err));
+
+    acv::LauncherConfig reloaded;
+    acv::config_init(reloaded, save_dir.string().c_str());
+    assert(reloaded.mute_unfocused);
+    assert(reloaded.aspect_mode == 3);
+    assert(reloaded.fov_offset == 15);
+    assert(reloaded.kbm_preset == 1);
+    assert(reloaded.pad_keys_custom == "l1=f,r1=mouse5");
+    assert(reloaded.zoom_sensitivity == 60);
+    assert(reloaded.gyro_mode == 1);
+    assert(reloaded.gyro_sensitivity == 150);
+    assert(reloaded.gyro_invert_y);
+    g_set_env.clear();
+    acv::config_apply_env(reloaded);
+    assert(g_set_env["RSX_ASPECT"] == "21:9");
+    assert(g_set_env["ACV_LAUNCHER_ASPECT"] == "1");
+    assert(g_set_env["PAD_KEYS"].find("circle=v|backspace") != std::string::npos);
+    assert(g_set_env["PAD_KEYS"].find(",l1=f,r1=mouse5") != std::string::npos);
+
+    const std::string summary = acv::build_bug_report_summary(
+        reloaded, "v0.2.4-beta", "Linux x86_64 (Desktop)");
+    assert(!summary.empty());
+    /* Must be pure printable ASCII + newlines */
+    for (unsigned char c : summary) {
+        assert(c == '\n' || (c >= 0x20u && c <= 0x7Eu));
+    }
+    /* Must include non-PII diagnostic fields */
+    assert(summary.find("OveredV: v0.2.4-beta") != std::string::npos);
+    assert(summary.find("Platform: Linux x86_64 (Desktop)") != std::string::npos);
+    assert(summary.find("1440p") != std::string::npos);
+    assert(summary.find("Aspect=21:9") != std::string::npos);
+    assert(summary.find("FOV=+15deg") != std::string::npos);
+    assert(summary.find("AA=SMAA") != std::string::npos);
+    assert(summary.find("Filter=FSR 1.0") != std::string::npos);
+    assert(summary.find("AF=16x") != std::string::npos);
+    assert(summary.find("FPS=60") != std::string::npos);
+    assert(summary.find("MuteUnfocused=ON") != std::string::npos);
+    assert(summary.find("Mode=CUSTOM") != std::string::npos);
+    assert(summary.find("WorldMode=ON") != std::string::npos);
+    assert(summary.find("SaveSlot=INDEP") != std::string::npos);
+
+    /* PRIVACY INVARIANT: must NEVER leak hostnames, IPs, credentials, Online IDs, pilot names, or paths */
+    assert(summary.find("secret-lan") == std::string::npos);
+    assert(summary.find("10.20.30.40") == std::string::npos);
+    assert(summary.find("privateuser") == std::string::npos);
+    assert(summary.find("publickey.pem") == std::string::npos);
+    assert(summary.find("PrivateOnlineID") == std::string::npos);
+    assert(summary.find("PrivateRpcnUser") == std::string::npos);
+    assert(summary.find("SuperSecretPassword") == std::string::npos);
+    assert(summary.find("private@example.org") == std::string::npos);
+    assert(summary.find("tok_secret_999") == std::string::npos);
+    assert(summary.find("SecretPilotName") == std::string::npos);
+    assert(summary.find(save_dir.string()) == std::string::npos);
+
+    std::printf("  [PASS] test_mute_unfocused_and_bug_report_summary\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
@@ -1088,6 +1196,7 @@ int main()
     test_virtual_keyboard_setting(tmp);
     test_world_mode_config(tmp);
     test_pilot_names_world_sync_and_ascii_ui(tmp);
+    test_mute_unfocused_and_bug_report_summary(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

@@ -3,6 +3,33 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.2.4-beta] - 2026-12-07
+
+### Native 16:10 (Steam Deck) & Ultrawide Hor+ Aspect Ratio + Custom FOV
+- **Live 3D Camera Projection Hook (`port/acv_camera.{h,cpp}`, `port/acv_game_calls.h`, `port/acv_menu.cpp`):**
+  - Added live **Aspect Ratio** modes (`Auto (Window)`, `16:9 (Native)`, `16:10 (Steam Deck)`, `21:9 (Ultrawide)`, `32:9 (Superwide)`) paired with `RSX_ASPECT`.
+  - Uses **Vert+** on taller-than-16:9 displays (`16:10` Steam Deck `1280x800` fills the screen with zero black bars and zero horizontal cropping) and **Hor+** on ultrawide displays (`21:9` / `32:9`), while leaving 1:1 shadow/env maps untouched and keeping `CLockSightManager` lock-on boxes 1:1 aligned.
+  - Added a live **Field of View (FOV)** offset (`-10 deg` to `+25 deg`) with automatic smooth zoom taper below 35 deg so Sniper Rifles and Sniper Cannons preserve their exact magnification.
+
+### One-Click PvP-Ready Profile, AC6 KB+M Preset, Keybind Remapping & SDL2 IMU Gyro Aim
+- **In-Launcher `+ PVP-READY CLONE` (`port/acv_save_pvp.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Clean-room C++ port of `scripts/acv_save_edit.py --mp-ready` inside **Save Profiles**. Clones the selected pilot into a brand-new isolated `[INDEP]` profile (never touching your default save or `[WORLD]` slot) with `99,999,999 Au`, Team Level 50, all 338 Shop parts + 5 playable Overed Weapons, cleared Story/Order missions (from your local mounted `param/` files), and all emblems & workshop items unlocked.
+- **KB+M Presets, Interactive Keybind Remapper & Sniper Zoom Sensitivity (`port/acv_input.{h,cpp}`, `port/acv_config.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Added **AC6 Modern** KB+M preset alongside **Type-A (Classic)** and clickable live **Combat Keybinds** remapping (supporting keyboard + RMB/MMB/Mouse4/Mouse5 + explicit `BIND LMB`, protecting `Esc`/`F1`/`F2`).
+  - Added independent **Sniper / Zoom Sensitivity** (`25%..200%`, default `100%`) in **Aim & Reticle** scaling both mouse and gyro smoothly while zoomed.
+- **Native SDL2 IMU Gyro Aim (`port/acv_input.{h,cpp}`):**
+  - Native Steam Deck & DualSense gyroscope aiming via `SDL_SENSOR_GYRO` (`OFF`, `Aim (Hold L2)`, `Scan / Zoom`, `Always ON (3D)`) with sensitivity, invert Y, deadband filtering, automatic disable in menus/overlay, and sensor power-off when `OFF`.
+
+### Quality of Life & RPCS3 Crossplay Documentation
+- **Mute Audio on Window Unfocus (`patches/0063-audio-host-mute.patch`, `port/acv_menu.cpp`):**
+  - Lock-free host mute silences SDL2/WASAPI audio cleanly when Alt-Tabbed while keeping ACV's mixer clock intact.
+- **One-Click `COPY BUG INFO` (`port/acv_config.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Copies a privacy-safe, pure-ASCII diagnostic summary (version, platform, display/aspect/FOV, controls/gyro, online mode) with zero IPs, hostnames, credentials, Online IDs, pilot names, or local file paths.
+- **RPCS3 Crossplay & World Mode Docs (`docs/setup-guide.md` + `OveredLink` `/api/world/rpcs3-patch`):**
+  - Documented exact RPCS3 0.0.43 configuration for **OVERED** crossplay, optional World Mode patch download, and why **INDEPENDENT** is OveredV-only.
+
+---
+
 ## [v0.2.3-beta] - 2026-12-07
 
 ### World Mode Team Session Fix & Offline-to-Online Save Parity
