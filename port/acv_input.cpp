@@ -2239,13 +2239,36 @@ GlyphMode to_glyph_mode(ButtonGlyphMode m)
     return GlyphMode::Auto;
 }
 
+static void sync_glyphs_from_config(const LauncherConfig& cfg)
+{
+    glyphs_set_kbm_enabled(cfg.kbm_enabled);
+    glyphs_set_mode(to_glyph_mode(cfg.button_glyphs));
+    std::string keys = effective_pad_keys_for_config(cfg);
+    if (cfg.user_pad_keys_override) {
+        if (const char* env_keys = std::getenv("PAD_KEYS"); env_keys && env_keys[0]) {
+            /* Match cellPad.c s_pad_keys_default for any omitted targets in partial env overrides. */
+            static constexpr const char* kCellPadNativeDefaults =
+                "select=tab,start=enter,up=up,right=right,down=down,left=left,"
+                "l2=1,r2=2,l1=q,r1=w,triangle=s,circle=x,cross=z,square=a,"
+                "l3=-,r3=-,ls_up=up,ls_down=down,ls_left=left,ls_right=right";
+            keys = std::string(kCellPadNativeDefaults) + "," + env_keys;
+        }
+    }
+    std::string map = effective_pad_map_for_config(cfg);
+    if (cfg.user_pad_map_override) {
+        if (const char* env_map = std::getenv("PAD_MAP"); env_map && env_map[0]) {
+            map = env_map;
+        }
+    }
+    glyphs_set_bindings(keys.c_str(), map.c_str(), cfg.kbm_enabled && cfg.mouse_look);
+}
+
 void input_init(const LauncherConfig& cfg)
 {
     std::lock_guard<std::mutex> lk(g_input_mtx);
     ensure_input_locked();
     ui_mouse_set_enabled(cfg.kbm_enabled && cfg.mouse_menus);
-    glyphs_set_kbm_enabled(cfg.kbm_enabled);
-    glyphs_set_mode(to_glyph_mode(cfg.button_glyphs));
+    sync_glyphs_from_config(cfg);
     g_input->set_config(make_mouselook_cfg(cfg));
 }
 
@@ -2254,8 +2277,7 @@ void input_apply_config(const LauncherConfig& cfg)
     std::lock_guard<std::mutex> lk(g_input_mtx);
     ensure_input_locked();
     ui_mouse_set_enabled(cfg.kbm_enabled && cfg.mouse_menus);
-    glyphs_set_kbm_enabled(cfg.kbm_enabled);
-    glyphs_set_mode(to_glyph_mode(cfg.button_glyphs));
+    sync_glyphs_from_config(cfg);
     g_input->set_config(make_mouselook_cfg(cfg));
 }
 

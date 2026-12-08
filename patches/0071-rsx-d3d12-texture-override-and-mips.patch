@@ -1,0 +1,417 @@
+diff --git a/libs/video/rsx_d3d12_backend.h b/libs/video/rsx_d3d12_backend.h
+--- a/libs/video/rsx_d3d12_backend.h
++++ b/libs/video/rsx_d3d12_backend.h
+@@ -247,6 +247,37 @@
+ typedef void (*rsx_d3d12_draw_cb)(void* user, rsx_d3d12_draw_info* info);
+ void rsx_d3d12_set_draw_cb(rsx_d3d12_draw_cb cb, void* user);
+ 
++/* Optional host GPU-side texture override callback (called from vp_upload_tex_slot
++ * on the render thread when a guest 2D texture is checked or uploaded). Zero
++ * overhead when unset. Never mutates guest memory; returns an uncompressed RGBA8
++ * replacement (optionally higher resolution and with host-generated alpha-weighted
++ * mipmaps).
++ *
++ * Phase 1 (want_pixels == 0): probe guest metadata/bytes; return nonzero to
++ *   override and fill width, height, mip_levels (1..12), trilinear, generation (!= 0).
++ * Phase 2 (want_pixels != 0): called on miss or generation change; fill rgba8
++ *   (width * height * 4 tightly-packed R,G,B,A bytes) and optional release().
++ * Return 0 to leave the guest texture untouched (or revert a previously overridden slot). */
++typedef struct rsx_d3d12_tex_override {
++    u32       width;
++    u32       height;
++    u32       mip_levels;      /* 1..12; 0 or 1 = mip 0 only */
++    u32       trilinear;       /* nonzero -> sample override with LINEAR_MIPMAP_LINEAR */
++    u64       generation;      /* nonzero content token; bump to force re-upload */
++    const u8* rgba8;           /* filled when want_pixels != 0; width * height * 4 bytes */
++    void      (*release)(void* ctx, const u8* rgba8); /* optional cleanup after staging copy */
++    void*     release_ctx;
++} rsx_d3d12_tex_override;
++
++typedef int (*rsx_d3d12_tex_override_cb)(
++    void* user,
++    u32 guest_ea, u32 guest_w, u32 guest_h, u32 guest_fmt,
++    const u8* guest_bytes, u32 guest_byte_count,
++    int want_pixels,
++    rsx_d3d12_tex_override* out);
++
++void rsx_d3d12_set_tex_override_cb(rsx_d3d12_tex_override_cb cb, void* user);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -305,6 +305,7 @@
+     int   rt_mrt_slot[3]; /* pre-pass OffRT slots for rt_mrt[0..2] */
+     int   z_slot;       /* pre-pass ZetaRT slot for zeta (-1 = shared/none) */
+     int   srv_win;      /* pre-pass SRV window index in DRAW_SRV_BASE (-1 = direct draw index) */
++    u16   ov_trilinear_mask; /* units holding a mipped host texture override requiring trilinear */
+ } D3D12DrawRecord;
+ 
+ /* Offscreen render target (render-to-texture). Persistent across frames --
+@@ -390,6 +391,11 @@
+                          * shift it, so keying on off never matches the raw offset
+                          * a later draw arrives with, and every draw re-uploads. */
+     int used;           /* referenced this frame */
++    int ov_active;      /* 1 = slot holds host RGBA8 override instead of guest pixels */
++    u32 ov_w, ov_h;     /* override resource dims (0 when !ov_active) */
++    u32 ov_mips;        /* override mip levels (1..12) */
++    int ov_trilinear;   /* 1 = sample override with trilinear filtering */
++    u64 ov_gen;         /* generation token last uploaded */
+ } VPTexSlot;
+ /* Distinct textures uploadable per frame. Four was enough for a UI/atlas-style
+  * frame but not for a scene: this title binds ~20 distinct textures per frame,
+@@ -880,9 +886,12 @@
+ static volatile long     s_overlay_on;
+ static volatile long     s_overlay_repaint;   /* rsx_d3d12_overlay_repaint */
+ static volatile long     s_overlay_wake;      /* rsx_d3d12_overlay_wake */
+-static rsx_d3d12_draw_cb s_draw_cb;
+-static void*             s_draw_cb_user;
+-static volatile long     s_draw_cb_on;
++static rsx_d3d12_draw_cb         s_draw_cb;
++static void*                     s_draw_cb_user;
++static volatile long             s_draw_cb_on;
++static rsx_d3d12_tex_override_cb s_tex_ov_cb;
++static void*                     s_tex_ov_user;
++static volatile long             s_tex_ov_on;
+ 
+ /* The window's client size as of its last WM_SIZE, (w << 16) | h, written by
+  * the window thread; the render thread resizes the swap chain to it between
+@@ -7703,10 +7712,65 @@
+  * that is replaced was not used this frame. */
+ static void tex_res_release(VPTexSlot* t)
+ {
+-    if (!t->res) return;
+-    t->res->lpVtbl->Release(t->res); t->res = NULL;
+-    if (t->blk_heap) tex_pool_put(t->blk_class, t->blk_heap, t->blk_off);
+-    t->blk_heap = NULL; t->blk_class = -1;
++    if (t->res) {
++        t->res->lpVtbl->Release(t->res); t->res = NULL;
++        if (t->blk_heap) tex_pool_put(t->blk_class, t->blk_heap, t->blk_off);
++        t->blk_heap = NULL; t->blk_class = -1;
++    }
++    t->ov_active = 0; t->ov_w = 0; t->ov_h = 0;
++    t->ov_mips = 0; t->ov_trilinear = 0; t->ov_gen = 0;
++}
++
++static u32 tex_ov_clamp_mips(u32 w, u32 h, u32 req)
++{
++    if (req <= 1u) return 1u;
++    u32 max_m = 1u;
++    for (u32 mw = w, mh = h; mw > 1u || mh > 1u; ) {
++        if (mw > 1u) mw >>= 1;
++        if (mh > 1u) mh >>= 1;
++        max_m++;
++    }
++    if (req > max_m) req = max_m;
++    if (req > 12u) req = 12u;
++    return req;
++}
++
++static void tex_ov_build_mip_rgba8(u8* dst, u32 dp, u32 dw, u32 dh,
++                                   const u8* src, u32 sp, u32 sw, u32 sh)
++{
++    for (u32 y = 0; y < dh; y++) {
++        const u32 sy0 = y * 2u;
++        const u32 sy1 = (sy0 + 1u < sh) ? (sy0 + 1u) : sy0;
++        const u8* r0 = src + (u64)sy0 * sp;
++        const u8* r1 = src + (u64)sy1 * sp;
++        u8* dr = dst + (u64)y * dp;
++        for (u32 x = 0; x < dw; x++) {
++            const u32 sx0 = x * 2u;
++            const u32 sx1 = (sx0 + 1u < sw) ? (sx0 + 1u) : sx0;
++            const u8* p[4] = {
++                r0 + sx0 * 4u, r0 + sx1 * 4u,
++                r1 + sx0 * 4u, r1 + sx1 * 4u
++            };
++            u32 sa = 0, wr = 0, wg = 0, wb = 0;
++            for (int k = 0; k < 4; k++) {
++                const u32 a = p[k][3];
++                sa += a;
++                wr += (u32)p[k][0] * a;
++                wg += (u32)p[k][1] * a;
++                wb += (u32)p[k][2] * a;
++            }
++            if (sa > 0u) {
++                dr[x * 4u + 0] = (u8)((wr + (sa >> 1)) / sa);
++                dr[x * 4u + 1] = (u8)((wg + (sa >> 1)) / sa);
++                dr[x * 4u + 2] = (u8)((wb + (sa >> 1)) / sa);
++            } else {
++                dr[x * 4u + 0] = 0;
++                dr[x * 4u + 1] = 0;
++                dr[x * 4u + 2] = 0;
++            }
++            dr[x * 4u + 3] = (u8)((sa + 2u) >> 2);
++        }
++    }
+ }
+ 
+ /* Opt-in texture evidence. Render-thread only; retain actual upload rows so
+@@ -7864,7 +7928,30 @@
+                       slot = i; break;
+                   }
+               } }
+-            if (cs == c->csum) { c->used = 1; tcj_order_add(i); return i; }
++            if (cs == c->csum) {
++                rsx_d3d12_tex_override_cb ov_cb =
++                    (!cube && InterlockedCompareExchange(&s_tex_ov_on, 0, 0)) ? s_tex_ov_cb : NULL;
++                if (ov_cb) {
++                    rsx_d3d12_tex_override ov = {0};
++                    int want = ov_cb(s_tex_ov_user, c->off, w, h, fmt,
++                                     vm_base + c->off, nb, 0, &ov);
++                    if (want) {
++                        u32 om = tex_ov_clamp_mips(ov.width, ov.height, ov.mip_levels);
++                        if (c->ov_active && ov.generation != 0 &&
++                            c->ov_gen == ov.generation &&
++                            c->ov_w == ov.width && c->ov_h == ov.height &&
++                            c->ov_mips == om &&
++                            c->ov_trilinear == (ov.trilinear ? 1 : 0)) {
++                            c->used = 1; tcj_order_add(i); return i;
++                        }
++                        slot = i; break; /* override activated or generation changed */
++                    }
++                    if (c->ov_active) { slot = i; break; } /* override deactivated: revert to guest */
++                } else if (c->ov_active) {
++                    slot = i; break; /* callback removed: revert to guest */
++                }
++                c->used = 1; tcj_order_add(i); return i;
++            }
+             slot = i; break;                      /* stale: fall through and redo */
+         }
+     }
+@@ -7975,17 +8062,133 @@
+                   start_delta, w * h * bpp, 10); } } }
+     if (slot < 0) slot = freeslot;
+     VPTexSlot* t = &s_d3d.vp_tex[slot];
++    {
++        rsx_d3d12_tex_override_cb ov_cb =
++            (!cube && InterlockedCompareExchange(&s_tex_ov_on, 0, 0)) ? s_tex_ov_cb : NULL;
++        if (ov_cb) {
++            const u32 nb_ov = dxt ? (blkrow * blkrows) : (w * h * bpp);
++            rsx_d3d12_tex_override ov = {0};
++            if (ov_cb(s_tex_ov_user, off, w, h, fmt, vm_base + off, nb_ov, 1, &ov)) {
++                if (ov.rgba8 && ov.width >= 1u && ov.height >= 1u &&
++                    ov.width <= 4096u && ov.height <= 4096u && ov.generation != 0) {
++                    const u32 ov_mips = tex_ov_clamp_mips(ov.width, ov.height, ov.mip_levels);
++                    int ov_fresh = 0;
++                    if (t->res && (!t->ov_active || t->ov_w != ov.width || t->ov_h != ov.height ||
++                                   t->ov_mips != ov_mips || t->cube != 0))
++                        tex_res_release(t);
++                    if (!t->res) {
++                        D3D12_RESOURCE_DESC td = {0};
++                        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++                        td.Width = ov.width; td.Height = ov.height;
++                        td.DepthOrArraySize = 1;
++                        td.MipLevels = (UINT16)ov_mips;
++                        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++                        td.SampleDesc.Count = 1;
++                        td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++                        if (FAILED(tex_res_create(t, &td))) {
++                            if (ov.release) ov.release(ov.release_ctx, ov.rgba8);
++                            return -1;
++                        }
++                        ov_fresh = 1;
++                    }
++                    u32 mip_w[12], mip_h[12], mip_pitch[12];
++                    u64 mip_off[12], total_stage = 0;
++                    for (u32 m = 0; m < ov_mips; m++) {
++                        u32 mw = ov.width >> m;  if (!mw) mw = 1u;
++                        u32 mh = ov.height >> m; if (!mh) mh = 1u;
++                        u32 mp = (mw * 4u + 255u) & ~255u;
++                        total_stage = (total_stage + 511ull) & ~511ull;
++                        mip_w[m] = mw; mip_h[m] = mh; mip_pitch[m] = mp; mip_off[m] = total_stage;
++                        total_stage += (u64)mp * mh;
++                    }
++                    ID3D12Resource* up_ov = NULL; u64 up_ov_at = 0;
++                    u8* stage = tex_stage_alloc(total_stage, &up_ov, &up_ov_at);
++                    if (!stage) {
++                        if (ov.release) ov.release(ov.release_ctx, ov.rgba8);
++                        if (ov_fresh) tex_res_release(t);
++                        return -1;
++                    }
++                    for (u32 y = 0; y < ov.height; y++) {
++                        memcpy(stage + mip_off[0] + (u64)y * mip_pitch[0],
++                               ov.rgba8 + (size_t)y * ov.width * 4u,
++                               (size_t)ov.width * 4u);
++                    }
++                    if (ov.release) { ov.release(ov.release_ctx, ov.rgba8); ov.rgba8 = NULL; }
++                    for (u32 m = 1; m < ov_mips; m++) {
++                        tex_ov_build_mip_rgba8(
++                            stage + mip_off[m], mip_pitch[m], mip_w[m], mip_h[m],
++                            stage + mip_off[m - 1], mip_pitch[m - 1], mip_w[m - 1], mip_h[m - 1]);
++                    }
++                    if (!ov_fresh) {
++                        D3D12_RESOURCE_BARRIER b = {0};
++                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++                        b.Transition.pResource = t->res;
++                        b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++                        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
++                        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++                        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
++                    }
++                    for (u32 m = 0; m < ov_mips; m++) {
++                        D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
++                        dst.pResource = t->res;
++                        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++                        dst.SubresourceIndex = m;
++                        src.pResource = up_ov;
++                        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++                        src.PlacedFootprint.Offset             = up_ov_at + mip_off[m];
++                        src.PlacedFootprint.Footprint.Format   = DXGI_FORMAT_R8G8B8A8_UNORM;
++                        src.PlacedFootprint.Footprint.Width    = mip_w[m];
++                        src.PlacedFootprint.Footprint.Height   = mip_h[m];
++                        src.PlacedFootprint.Footprint.Depth    = 1;
++                        src.PlacedFootprint.Footprint.RowPitch = mip_pitch[m];
++                        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
++                    }
++                    {
++                        D3D12_RESOURCE_BARRIER b = {0};
++                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++                        b.Transition.pResource = t->res;
++                        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++                        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++                        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++                        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
++                    }
++                    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
++                    sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++                    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++                    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++                    sv.Texture2D.MipLevels = ov_mips;
++                    D3D12_CPU_DESCRIPTOR_HANDLE sh;
++                    s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &sh);
++                    sh.ptr += (u64)(VP_TEX_SRV_BASE + slot) * s_d3d.srv_inc;
++                    s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, t->res, &sv, sh);
++
++                    if (t->key != key_off || t->w != w || t->h != h || t->fmt != fmt || t->cube != 0)
++                        s_vp_tex_index_dirty = 1;
++                    t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
++                    t->cube = 0; t->used = 1; t->face_bytes = nb_ov;
++                    t->ov_active = 1; t->ov_w = ov.width; t->ov_h = ov.height;
++                    t->ov_mips = ov_mips; t->ov_trilinear = ov.trilinear ? 1 : 0;
++                    t->ov_gen = ov.generation;
++                    tcj_order_add(slot);
++                    t->csum = tex_csum(vm_base + off, nb_ov);
++                    t->fsum = ps3_env_int("TEX_VERIFY", 0) ? tex_csum_full(vm_base + off, nb_ov) : 0;
++                    return slot;
++                }
++                if (ov.release && ov.rgba8) ov.release(ov.release_ctx, ov.rgba8);
++            }
++        }
++    }
+     /* The upload buffer's rows hold the DECODED image, so they are sized from
+      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
+      * format rsx_texture_decode unpacks. */
+     u32 pitch = (tl.dst_row_bytes + 255) & ~255u;
+     int fresh = 0;
+ 
+-    /* Also recreate when the CUBE-ness changes: a slot holding a 2D texture of
+-     * the same dimensions would otherwise be reused with 1 array slice while the
+-     * cube path copies 6 subresources and writes a 6x upload buffer -- which
+-     * crashes. */
+-    if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube))
++    /* Also recreate when the CUBE-ness or override state changes: a slot holding
++     * a 2D texture of the same dimensions would otherwise be reused with 1 array
++     * slice while the cube path copies 6 subresources and writes a 6x upload
++     * buffer -- which crashes. */
++    if (t->res && (t->ov_active || t->w != w || t->h != h || t->fmt != fmt || t->cube != cube))
+         tex_res_release(t);
+     if (!t->res) {
+         D3D12_RESOURCE_DESC td = {0};
+@@ -8391,6 +8594,8 @@
+         s_vp_tex_index_dirty = 1;
+     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
+     t->cube = cube; t->used = 1; t->face_bytes = _face_bytes;
++    t->ov_active = 0; t->ov_w = 0; t->ov_h = 0;
++    t->ov_mips = 0; t->ov_trilinear = 0; t->ov_gen = 0;
+     tcj_order_add(slot);
+     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
+       t->csum = TEX_CSUM(vm_base + off, nb);
+@@ -9118,8 +9323,14 @@
+     u32 k[RSX_FP_UNITS * SAMP_KEY_W];
+     for (int u = 0; u < RSX_FP_UNITS; u++) {
+         const int set = dr && dr->tex[u].set;
++        u32 filt = set ? dr->tex[u].filt : 0u;
++        if (set && (dr->ov_trilinear_mask & (1u << u))) {
++            /* Override min filter -> LINEAR_MIPMAP_LINEAR (6), mag -> LINEAR (2)
++             * so host-generated override mipmaps sample smoothly with trilinear filtering. */
++            filt = (filt & ~0x07070000u) | (6u << 16) | (2u << 24);
++        }
+         k[u * SAMP_KEY_W]     = set ? dr->tex[u].addr : (u ? 0x10101u : 0x30303u);
+-        k[u * SAMP_KEY_W + 1] = set ? tex_filter_key(dr->tex[u].filt, dr_unit_shadow(dr, u))
++        k[u * SAMP_KEY_W + 1] = set ? tex_filter_key(filt, dr_unit_shadow(dr, u))
+                                     : (u ? 0x02060001u : 0x01010001u);
+         k[u * SAMP_KEY_W + 2] = set && addr_has_border(dr->tex[u].addr) ? dr->tex[u].border : 0;
+     }
+@@ -10388,7 +10599,7 @@
+     sv.Format = fmt;
+     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+     sv.Shader4ComponentMapping = mapping;
+-    sv.Texture2D.MipLevels = 1;
++    sv.Texture2D.MipLevels = res ? (UINT)-1 : 1u;
+     if (cube) {   /* must match the TextureCube declaration in the HLSL */
+         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+         sv.TextureCube.MipLevels = 1;
+@@ -13255,6 +13466,7 @@
+          * texture, or a null SRV. */
+         double _sv0 = perf_on() ? perf_now() : 0.0;
+         dr->d2c_mask = 0;
++        dr->ov_trilinear_mask = 0;
+         /* Once per draw: it walks all sixteen units, and the unit loop below
+          * and the PSO lookup after it each wanted it. */
+         const u32 _cmask = dr_cube_mask(dr);
+@@ -13469,11 +13681,18 @@
+                          * ones are viewed as stored, like an offscreen RT. */
+                         const int _x8 = _tl.fmt == RSX_TEXFMT_R8G8B8A8 ||
+                                         _tl.fmt == RSX_TEXFMT_R8G8 || _tl.compressed;
+-                        SET_UNIT_SRV(_u, s_d3d.vp_tex[ts].res, rsx_texfmt_dxgi(_tl.fmt),
+-                                     (_bf == 0x81) ? 0x1000
+-                                     : _x8 ? rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf)
+-                                           : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+-                                     _cube);
++                        if (s_d3d.vp_tex[ts].ov_active) {
++                            if (s_d3d.vp_tex[ts].ov_trilinear && s_d3d.vp_tex[ts].ov_mips > 1u)
++                                dr->ov_trilinear_mask |= (u16)(1u << _u);
++                            SET_UNIT_SRV(_u, s_d3d.vp_tex[ts].res, DXGI_FORMAT_R8G8B8A8_UNORM,
++                                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
++                        } else {
++                            SET_UNIT_SRV(_u, s_d3d.vp_tex[ts].res, rsx_texfmt_dxgi(_tl.fmt),
++                                         (_bf == 0x81) ? 0x1000
++                                         : _x8 ? rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf)
++                                               : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                                         _cube);
++                        }
+                         continue;
+                     }
+                 }
+@@ -18488,6 +18707,7 @@
+     pso_index_flush();
+     if (InterlockedExchange(&s_overlay_on, 0) && s_overlay.release)
+         s_overlay.release(s_overlay.user);
++    InterlockedExchange(&s_tex_ov_on, 0);
+ 
+     /* Release D3D12 resources */
+     if (s_wbg.buf)  { s_wbg.buf->lpVtbl->Release(s_wbg.buf);   s_wbg.buf = NULL; }
+@@ -18826,6 +19046,13 @@
+     s_draw_cb_user = user;
+     if (cb) InterlockedExchange(&s_draw_cb_on, 1);
+ }
++void rsx_d3d12_set_tex_override_cb(rsx_d3d12_tex_override_cb cb, void* user)
++{
++    InterlockedExchange(&s_tex_ov_on, 0);
++    s_tex_ov_cb = cb;
++    s_tex_ov_user = user;
++    if (cb) InterlockedExchange(&s_tex_ov_on, 1);
++}
+ void rsx_d3d12_set_borderless(int on)
+ {
+ #ifdef _WIN32
+@@ -19112,6 +19339,7 @@
+ void rsx_d3d12_backend_present(void) {}
+ void rsx_d3d12_set_overlay(const rsx_d3d12_overlay* overlay) { (void)overlay; }
+ void rsx_d3d12_set_draw_cb(rsx_d3d12_draw_cb cb, void* user) { (void)cb; (void)user; }
++void rsx_d3d12_set_tex_override_cb(rsx_d3d12_tex_override_cb cb, void* user) { (void)cb; (void)user; }
+ void rsx_d3d12_overlay_repaint(int on) { (void)on; }
+ void rsx_d3d12_overlay_wake(void) {}
+ void rsx_d3d12_overlay_tick(void) {}
