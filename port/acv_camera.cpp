@@ -10,10 +10,13 @@
 #include <mutex>
 
 #ifndef ACV_CAMERA_UNIT_TEST
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
 #  include "ps3emu/ppu_lift.h"
+#  include "vm.h"
 #  include "acv_game_calls.h"
 extern "C" {
-extern uint8_t* vm_base;
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 void ps3_setenv(const char* name, const char* value);
 }
@@ -78,6 +81,49 @@ void CameraFloatCache::record_write(uint32_t addr, uint32_t written_bits, float 
 }
 
 void CameraFloatCache::clear()
+{
+    for (int i = 0; i < kCapacity; ++i) entries[i] = Entry{};
+    next_evict = 0;
+}
+
+float RenderCtxFovCache::resolve_from_render_ctx(uint32_t render_ctx, float cur_fov_deg) const
+{
+    if (!std::isfinite(cur_fov_deg)) return cur_fov_deg;
+    for (int i = 0; i < kCapacity; ++i) {
+        if (entries[i].used && entries[i].render_ctx == render_ctx) {
+            /* func_0019A738 writes fov_deg * (pi/180) into [render_ctx + 0x440], and
+             * func_00196E40 converts it back via *(180/pi). Allow 0.05 deg tolerance for
+             * IEEE-754 round-trip error (typically < 1e-4 deg). */
+            if (std::fabs(cur_fov_deg - entries[i].written_fov_deg) <= 0.05f) {
+                return entries[i].orig_fov_deg;
+            }
+            return cur_fov_deg;
+        }
+    }
+    return cur_fov_deg;
+}
+
+void RenderCtxFovCache::record(uint32_t render_ctx, float written_fov_deg, float orig_fov_deg)
+{
+    for (int i = 0; i < kCapacity; ++i) {
+        if (entries[i].used && entries[i].render_ctx == render_ctx) {
+            entries[i].written_fov_deg = written_fov_deg;
+            entries[i].orig_fov_deg    = orig_fov_deg;
+            return;
+        }
+    }
+    for (int i = 0; i < kCapacity; ++i) {
+        if (!entries[i].used) {
+            entries[i] = Entry{ render_ctx, written_fov_deg, orig_fov_deg, true };
+            return;
+        }
+    }
+    const int slot = next_evict % kCapacity;
+    next_evict = (slot + 1) % kCapacity;
+    entries[slot] = Entry{ render_ctx, written_fov_deg, orig_fov_deg, true };
+}
+
+void RenderCtxFovCache::clear()
 {
     for (int i = 0; i < kCapacity; ++i) entries[i] = Entry{};
     next_evict = 0;
@@ -247,7 +293,11 @@ CameraProjectionResult camera_compute_projection(float orig_aspect, float orig_f
 
 namespace {
 
-constexpr uint32_t kAddrCamDescGetView = 0x00DC3BF8u;
+constexpr uint32_t kAddrCamDescGetView  = 0x00DC3BF8u;
+constexpr uint32_t kLrSetNearFarCaller  = 0x0019AD90u; /* func_0019AD40 -> func_00196E40 -> func_0019A738 */
+constexpr uint32_t kCamScratchOffset    = 0x70000u;    /* unused 4 KB page under VM_HLE_INJECT_BASE */
+constexpr uint32_t kCamScratchSlotCount = 32u;
+constexpr uint32_t kCamScratchSlotBytes = 128u;        /* 32 * 128 = 4096 bytes */
 
 std::mutex g_cam_cfg_mtx;
 AspectMode g_mode                = AspectMode::Auto;
@@ -261,10 +311,27 @@ std::atomic<float> g_target_aspect{kNativeAspect};
 std::atomic<int>   g_fov_offset{0};
 std::atomic<float> g_last_orig_fov_deg{45.0f};
 
-/* Accessed on ACV's main render PPU thread (protected by mutex just in case multiple PPU threads render). */
-std::mutex       g_cache_mtx;
-CameraFloatCache g_aspect_cache{};
-CameraFloatCache g_fov_cache{};
+/* Accessed on ACV's main and render PPU threads (protected by mutex). */
+std::mutex        g_cache_mtx;
+CameraFloatCache  g_aspect_cache{};
+RenderCtxFovCache g_rctx_fov_cache{};
+
+std::once_flag        g_scratch_once;
+uint32_t              g_scratch_base = 0u;
+std::atomic<uint32_t> g_scratch_slot{0u};
+
+uint32_t ensure_cam_scratch_base()
+{
+    std::call_once(g_scratch_once, []() {
+        const uint32_t ea = VM_HLE_INJECT_BASE + kCamScratchOffset;
+        const uint32_t sz = kCamScratchSlotCount * kCamScratchSlotBytes;
+        if (vm_commit(ea, sz) == CELL_OK) {
+            std::memset(vm_base + ea, 0, sz);
+            g_scratch_base = ea;
+        }
+    });
+    return g_scratch_base;
+}
 
 inline bool valid_guest_ptr(uint32_t ea)
 {
@@ -333,78 +400,126 @@ void hook_cam_desc_get_view(ppu_context* ctx)
      *   r20 == render_ctx, r21 == (r20 + 0x400) & 0xFFFFFFFF
      *   r3  == (r1 + 0x130) & 0xFFFFFFFF
      * Works identically in monolithic and OVEREDV_SPLIT (DS_NO_SHADOW_STACK) builds. */
-    const uint32_t cam_desc   = static_cast<uint32_t>(ctx->gpr[4]);
-    const uint32_t r31        = static_cast<uint32_t>(ctx->gpr[31]);
-    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[20]);
-    const uint32_t r21        = static_cast<uint32_t>(ctx->gpr[21]);
-    const uint32_t r3         = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t cam_desc    = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t r31         = static_cast<uint32_t>(ctx->gpr[31]);
+    const uint32_t render_ctx  = static_cast<uint32_t>(ctx->gpr[20]);
+    const uint32_t r21         = static_cast<uint32_t>(ctx->gpr[21]);
+    const uint32_t r3          = static_cast<uint32_t>(ctx->gpr[3]);
     const uint32_t expected_r3 = static_cast<uint32_t>(ctx->gpr[1] + 0x130u);
+    const bool from_set_camera =
+        (cam_desc == r31 &&
+         r3 == expected_r3 &&
+         valid_guest_ptr(cam_desc) &&
+         valid_guest_ptr(render_ctx) &&
+         r21 == static_cast<uint32_t>(render_ctx + 0x400u));
+    const uint32_t caller_lr = from_set_camera
+        ? static_cast<uint32_t>(vm_read64(ctx->gpr[1] + 0x540u))
+        : 0u;
 
-    if (cam_desc == r31 &&
-        r3 == expected_r3 &&
-        valid_guest_ptr(cam_desc) &&
-        valid_guest_ptr(render_ctx) &&
-        r21 == static_cast<uint32_t>(render_ctx + 0x400u)) {
-        const uint32_t is_ortho = vm_read32(cam_desc + 0x48u);
-        if (is_ortho == 0u) {
-            const uint32_t aspect_ea   = render_ctx + 0x4C0u;
-            const uint32_t fov_ea      = cam_desc + 0x40u;
-            const uint32_t cur_ar_bits = vm_read32(aspect_ea);
-            const uint32_t cur_fv_bits = vm_read32(fov_ea);
-            const float    cur_ar      = bits_to_float(cur_ar_bits);
-            const float    cur_fv      = bits_to_float(cur_fv_bits);
+    /* Run the real view-matrix builder on the untouched guest CamDesc first. */
+    func_00DC3BF8(ctx);
 
-            float orig_ar = cur_ar;
-            float orig_fv = cur_fv;
-            {
-                std::lock_guard<std::mutex> lk(g_cache_mtx);
-                orig_ar = g_aspect_cache.resolve_original(aspect_ea, cur_ar_bits, cur_ar);
-                orig_fv = g_fov_cache.resolve_original(fov_ea, cur_fv_bits, cur_fv);
-            }
+    if (!from_set_camera) return;
 
-            if (orig_ar >= 1.55f && orig_ar <= 1.95f && orig_fv >= 3.0f && orig_fv <= 140.0f) {
-                g_last_orig_fov_deg.store(orig_fv, std::memory_order_release);
-            }
+    const uint32_t is_ortho    = vm_read32(cam_desc + 0x48u);
+    const uint32_t cur_fv_bits = vm_read32(cam_desc + 0x40u);
+    const float    cur_fv      = bits_to_float(cur_fv_bits);
 
-            const float target_ar = g_target_aspect.load(std::memory_order_acquire);
-            const int   fov_off   = g_fov_offset.load(std::memory_order_acquire);
-            const auto  res       = camera_compute_projection(orig_ar, orig_fv, target_ar, fov_off);
+    if (is_ortho != 0u) {
+        /* func_0019A738 still writes [cam_desc + 0x40] * deg2rad into [render_ctx + 0x440]
+         * on the ortho path; refresh render_ctx state so stale perspective data never lingers. */
+        std::lock_guard<std::mutex> lk(g_cache_mtx);
+        g_rctx_fov_cache.record(render_ctx, cur_fv, cur_fv);
+        return;
+    }
 
-            const uint32_t new_ar_bits = float_to_bits(res.aspect);
-            const uint32_t new_fv_bits = float_to_bits(res.fov_y_deg);
-            if (new_ar_bits != cur_ar_bits) {
-                vm_write32(aspect_ea, new_ar_bits);
-            }
-            if (new_fv_bits != cur_fv_bits) {
-                vm_write32(fov_ea, new_fv_bits);
-            }
-            if (res.modified || new_ar_bits != cur_ar_bits || new_fv_bits != cur_fv_bits) {
-                /* Skip caching short-lived stack temporaries (sp..sp+0x4000) so persistent
-                 * heap cameras never get evicted from the 64-entry restore table. */
-                const uint32_t sp32 = static_cast<uint32_t>(ctx->gpr[1]);
-                const bool cam_on_stack = (cam_desc >= sp32 && (cam_desc - sp32) < 0x4000u);
-                std::lock_guard<std::mutex> lk(g_cache_mtx);
-                g_aspect_cache.record_write(aspect_ea, new_ar_bits, orig_ar);
-                if (!cam_on_stack) {
-                    g_fov_cache.record_write(fov_ea, new_fv_bits, orig_fv);
-                }
-            }
+    const uint32_t aspect_ea   = render_ctx + 0x4C0u;
+    const uint32_t cur_ar_bits = vm_read32(aspect_ea);
+    const float    cur_ar      = bits_to_float(cur_ar_bits);
 
-            if (camera_trace_enabled()) {
-                static int s_log_count = 0;
-                if (s_log_count < 16) {
-                    s_log_count++;
-                    std::printf("[ACV-Camera] ar %.4f->%.4f fov %.2f->%.2f (target=%.4f off=%+d)\n",
-                                static_cast<double>(orig_ar), static_cast<double>(res.aspect),
-                                static_cast<double>(orig_fv), static_cast<double>(res.fov_y_deg),
-                                static_cast<double>(target_ar), fov_off);
-                    std::fflush(stdout);
-                }
-            }
+    float orig_ar = cur_ar;
+    float orig_fv = cur_fv;
+    {
+        std::lock_guard<std::mutex> lk(g_cache_mtx);
+        orig_ar = g_aspect_cache.resolve_original(aspect_ea, cur_ar_bits, cur_ar);
+        if (caller_lr == kLrSetNearFarCaller) {
+            /* func_0019AD40 (SetNearFar) populated stack cam_desc + 0x40 via func_00196E40
+             * from [render_ctx + 0x440], which already carries our previous effective FOV. */
+            orig_fv = g_rctx_fov_cache.resolve_from_render_ctx(render_ctx, cur_fv);
         }
     }
 
-    func_00DC3BF8(ctx);
+    if (orig_ar >= 1.55f && orig_ar <= 1.95f && orig_fv >= 3.0f && orig_fv <= 140.0f) {
+        g_last_orig_fov_deg.store(orig_fv, std::memory_order_release);
+    }
+
+    const float target_ar = g_target_aspect.load(std::memory_order_acquire);
+    const int   fov_off   = g_fov_offset.load(std::memory_order_acquire);
+    const auto  res       = camera_compute_projection(orig_ar, orig_fv, target_ar, fov_off);
+
+    const uint32_t new_ar_bits = float_to_bits(res.aspect);
+    const uint32_t new_fv_bits = float_to_bits(res.fov_y_deg);
+    if (new_ar_bits != cur_ar_bits) {
+        vm_write32(aspect_ea, new_ar_bits);
+    }
+
+    /* Never mutate the caller's guest CamDesc in place: other render passes (Workshop,
+     * post-FX, UI 3D) copy persistent heap CamDescs via func_00DC3FA8/func_00DC3B08.
+     * Instead, redirect func_0019A738's callee-saved r31 (used only for +0x48 and +0x40
+     * before func_0019A738 restores caller r31) to a scratch copy in HLE inject space. */
+    float recorded_written_fv = cur_fv;
+    if (new_fv_bits != cur_fv_bits) {
+        const uint32_t scratch_base = ensure_cam_scratch_base();
+        if (scratch_base != 0u) {
+            const uint32_t slot = g_scratch_slot.fetch_add(1u, std::memory_order_relaxed) &
+                                  (kCamScratchSlotCount - 1u);
+            const uint32_t scratch_ea = scratch_base + slot * kCamScratchSlotBytes;
+            vm_write32(scratch_ea + 0x40u, new_fv_bits);
+            vm_write32(scratch_ea + 0x48u, 0u);
+            ctx->gpr[31] = scratch_ea;
+            recorded_written_fv = res.fov_y_deg;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_cache_mtx);
+        g_rctx_fov_cache.record(render_ctx, recorded_written_fv, orig_fv);
+        if (res.modified || new_ar_bits != cur_ar_bits) {
+            g_aspect_cache.record_write(aspect_ea, new_ar_bits, orig_ar);
+        }
+    }
+
+    if (camera_trace_enabled()) {
+        static std::mutex s_trace_mtx;
+        static int s_log_count = 0;
+        static uint32_t s_seen_lrs[32]{};
+        static int s_seen_cnt[32]{};
+        static int s_num_lrs = 0;
+        std::lock_guard<std::mutex> tlk(s_trace_mtx);
+        int slot = -1;
+        for (int i = 0; i < s_num_lrs; ++i) {
+            if (s_seen_lrs[i] == caller_lr) { slot = i; break; }
+        }
+        if (slot < 0 && s_num_lrs < 32) {
+            slot = s_num_lrs++;
+            s_seen_lrs[slot] = caller_lr;
+            s_seen_cnt[slot] = 0;
+        }
+        const bool print_it = (slot >= 0 && s_seen_cnt[slot] < 6) || (s_log_count % 1000 == 0);
+        if (slot >= 0) s_seen_cnt[slot]++;
+        if (print_it) {
+            const float near_z = bits_to_float(vm_read32(render_ctx + 0x444u));
+            const float far_z  = bits_to_float(vm_read32(render_ctx + 0x448u));
+            std::printf("[ACV-Camera] #%06d lr=0x%08X rctx=0x%08X ar=%.4f->%.4f cur_fv=%.2f orig_fv=%.2f->%.2f z=[%.2f,%.1f] off=%+d\n",
+                        s_log_count, caller_lr, render_ctx,
+                        static_cast<double>(orig_ar), static_cast<double>(res.aspect),
+                        static_cast<double>(cur_fv), static_cast<double>(orig_fv),
+                        static_cast<double>(recorded_written_fv),
+                        static_cast<double>(near_z), static_cast<double>(far_z), fov_off);
+            std::fflush(stdout);
+        }
+        s_log_count++;
+    }
 }
 
 } // namespace

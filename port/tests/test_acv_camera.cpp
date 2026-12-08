@@ -192,6 +192,75 @@ static void test_persistent_cache_stability()
     std::printf("  [PASS] test_persistent_cache_stability\n");
 }
 
+static void test_render_ctx_multipass_no_compounding()
+{
+    constexpr float k16x9    = 16.0f / 9.0f;
+    constexpr float kDeg2Rad = 3.14159265358979323846f / 180.0f;
+    constexpr float kRad2Deg = 180.0f / 3.14159265358979323846f;
+
+    acv::RenderCtxFovCache cache;
+    const uint32_t rctx_a = 0x40585EB0u;
+    const uint32_t rctx_b = 0x40584090u;
+
+    /* Simulate ACV's double-buffered render passes with max +25 deg FOV offset:
+     *   1. Main SetCamera (orig=45.0) -> 70.0, written to [rctx + 0x440] as radians
+     *   2. func_0019AD40 #1 (far/backdrop pass): reads [rctx+0x440] * (180/pi) -> MUST stay 70.0 (not 95.0!)
+     *   3. func_0019AD40 #2 (near/far restore): reads [rctx+0x440] * (180/pi) -> MUST stay 70.0 (not 110.0!)
+     *   4. func_0019AD40 #3 (auxiliary pass): MUST stay 70.0! */
+    float rctx_a_440_rad = 0.0f;
+    float rctx_b_440_rad = 0.0f;
+
+    for (int frame = 0; frame < 30; ++frame) {
+        const uint32_t rctx = (frame & 1) ? rctx_b : rctx_a;
+        float& ctx440_rad   = (frame & 1) ? rctx_b_440_rad : rctx_a_440_rad;
+
+        /* Pass 1: primary SetCamera with pristine game-authored 45.0 deg */
+        const float orig1 = 45.0f;
+        const auto res1   = acv::camera_compute_projection(k16x9, orig1, k16x9, 25);
+        assert(nearf(res1.fov_y_deg, 70.0f));
+        ctx440_rad = res1.fov_y_deg * kDeg2Rad;
+        cache.record(rctx, res1.fov_y_deg, orig1);
+
+        /* Passes 2, 3, 4: repeated func_0019AD40 SetNearFar calls round-tripping through [rctx + 0x440] */
+        for (int pass = 0; pass < 3; ++pass) {
+            const float cur_deg = ctx440_rad * kRad2Deg;
+            const float resolved_orig = cache.resolve_from_render_ctx(rctx, cur_deg);
+            assert(nearf(resolved_orig, 45.0f, 1e-3f));
+            const auto res_nf = acv::camera_compute_projection(k16x9, resolved_orig, k16x9, 25);
+            assert(nearf(res_nf.fov_y_deg, 70.0f, 1e-3f)); /* NEVER 95 or 110! */
+            ctx440_rad = res_nf.fov_y_deg * kDeg2Rad;
+            cache.record(rctx, res_nf.fov_y_deg, resolved_orig);
+        }
+    }
+
+    /* Live FOV slider change mid-frame (+25 -> +10 -> 0) before func_0019AD40 runs */
+    {
+        const float cur_deg = rctx_a_440_rad * kRad2Deg; /* still 70.0 from previous +25 frame */
+        const float orig    = cache.resolve_from_render_ctx(rctx_a, cur_deg);
+        assert(nearf(orig, 45.0f, 1e-3f));
+        const auto res10 = acv::camera_compute_projection(k16x9, orig, k16x9, 10);
+        assert(nearf(res10.fov_y_deg, 55.0f, 1e-3f));
+        rctx_a_440_rad = res10.fov_y_deg * kDeg2Rad;
+        cache.record(rctx_a, res10.fov_y_deg, orig);
+
+        const float orig_zero = cache.resolve_from_render_ctx(rctx_a, rctx_a_440_rad * kRad2Deg);
+        assert(nearf(orig_zero, 45.0f, 1e-3f));
+        const auto res0 = acv::camera_compute_projection(k16x9, orig_zero, k16x9, 0);
+        assert(!res0.modified);
+        assert(nearf(res0.fov_y_deg, 45.0f, 1e-3f));
+        cache.record(rctx_a, res0.fov_y_deg, orig_zero);
+    }
+
+    /* Switching to an unmodified letterbox/cutscene camera (20.5 deg) clears stale 45->70 mapping */
+    {
+        cache.record(rctx_a, 20.5f, 20.5f);
+        const float orig = cache.resolve_from_render_ctx(rctx_a, 20.5f);
+        assert(nearf(orig, 20.5f, 1e-3f));
+    }
+
+    std::printf("  [PASS] test_render_ctx_multipass_no_compounding\n");
+}
+
 int main()
 {
     std::printf("Running ACV camera aspect & FOV unit tests...\n");
@@ -199,6 +268,7 @@ int main()
     test_resolve_target_aspect();
     test_projection_math();
     test_persistent_cache_stability();
+    test_render_ctx_multipass_no_compounding();
     std::printf("ALL ACV CAMERA TESTS PASSED!\n");
     return 0;
 }

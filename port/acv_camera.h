@@ -43,6 +43,31 @@ struct CameraFloatCache {
     void clear();
 };
 
+/* Tracks the last game-authored vs effective vertical FOV (degrees) per persistent
+ * RenderCtx so func_0019AD40 (SetNearFar -> func_00196E40 -> func_0019A738), which
+ * rebuilds a stack CamDesc from [render_ctx + 0x440] (radians), recovers the original
+ * authored FOV instead of compounding fov_offset across render passes. */
+struct RenderCtxFovCache {
+    static constexpr int kCapacity = 16;
+    struct Entry {
+        uint32_t render_ctx      = 0;
+        float    written_fov_deg = 0.0f;
+        float    orig_fov_deg    = 0.0f;
+        bool     used            = false;
+    };
+    Entry entries[kCapacity]{};
+    int   next_evict = 0;
+
+    /* Resolves the original game-authored FOV when `cur_fov_deg` came back from
+     * [render_ctx + 0x440] via rad->deg conversion (tolerates float round-trip jitter). */
+    float resolve_from_render_ctx(uint32_t render_ctx, float cur_fov_deg) const;
+
+    /* Records the latest effective written FOV and original authored FOV for `render_ctx`. */
+    void record(uint32_t render_ctx, float written_fov_deg, float orig_fov_deg);
+
+    void clear();
+};
+
 /* Pure helpers (safe for unit tests without ps3recomp runtime). */
 const char* aspect_mode_label(AspectMode mode);
 const char* aspect_mode_short_label(AspectMode mode);
