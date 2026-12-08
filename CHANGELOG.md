@@ -3,6 +3,26 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.2.6-beta] - 2026-12-08
+
+### Networking, Multi-Room RPCN, OVRL v1 Relay & Host Migration
+- **Authenticated OVRL v1 UDP P2P Relay & Concurrent Multi-Room Isolation (`patches/0066-rpcn-multiroom-and-ovrl-relay.patch`, `port/tests/test_np_rpcn_relay_multiroom.c`):**
+  - Added automatic authenticated **OVRL v1** UDP P2P relay fallback (`v.overed.link:36100`, verified via ECDSA-signed RPCN tickets) when direct UDP hole-punching is blocked by strict/symmetric NAT, VPNs, or routers without NAT hairpinning — with automatic upgrade back to direct P2P whenever direct traffic succeeds.
+  - Scoped room & peer state per `room_id` so World Mode **Team Sessions** and **Sortie / Mission Rooms** run concurrently without leaving a sortie tearing down the team room.
+  - Fast-fallback same-WAN (hairpin) peers to OVRL at `200 ms`, inherit relay state across concurrent rooms, route outbound packets by connection priority (`direct > relay_connected > relay_bound`), avoid gating live packets for peers already established in another room, and recover seamlessly from dropped `OVRL_BIND_ACK` packets or transient RPCN disconnects.
+- **Team Room Host Migration (`patches/0066-rpcn-multiroom-and-ovrl-relay.patch`, `ps3recomp/libs/network/tests/test_np_matching2.c`):**
+  - Emits `ROOM_EV_RoomOwnerChanged` (`0x1105`, 32-byte PS3 SDK `SceNpMatching2RoomOwnerUpdateInfo`) when a room owner leaves an `OWNER_AUTO_GRANT` / RPCN room and selects the lowest remaining `member_id` (matching RPCN's `BTreeMap`), preventing remaining teammates from timing out and dropping out of the Team Room when the host disconnects.
+- **Cross-Subnet LAN & Double-NAT P2P Support (`patches/0065-rpcn-cross-subnet-lan-p2p.patch`, `port/tests/test_np_rpcn_lan.c`):**
+  - Allows cross-subnet RFC 1918 LAN peers and double-NAT / hairpinned `SIGN v3` handshakes to connect cleanly without false private-IP rejection.
+
+### Audio & Graphics Fixes
+- **Eliminated Sortie Audio Hitching (`scripts/build_spu_jobs.py`, `scripts/spu_table.json`, `spu_schema` `2 -> 3`):**
+  - Lifted the missing FMOD SFXReverb SPU DSP overlay (`fmod_dsp_sfxreverb`, `spu_0022`), eliminating `10-27 ms` SPU interpreter stalls per `5.33 ms` audio block during sorties. Existing installs will run a quick incremental Setup Wizard update on first launch to rebuild `overedv_game` with the newly lifted overlay.
+- **Fixed World Menu Marquee Clipping (`patches/0067-rsx-d3d12-vp-scissor.patch`):**
+  - Recorded `NV4097_SET_SCISSOR_HORIZONTAL/VERTICAL` per VP draw in `rsx_d3d12_backend.c` (with draw-merge scissor guards) and intersected the guest scissor rect with the viewport before `RSX_SCALE` scaling, keeping scrolling UI marquees clipped inside their boxes.
+
+---
+
 ## [v0.2.5-beta] - 2026-12-07
 
 ### Cross-Play Rendezvous & NAT Compatibility Fix (OveredV <-> RPCS3)

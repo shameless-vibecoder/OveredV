@@ -15,7 +15,7 @@ You need your own copy of the **US PlayStation 3 version (`BLUS30516`)** — the
 
 ## Status
 
-**v0.2.5-beta** — Campaign, Order Missions, Bosses, Workshop, Assembly, Paint, Emblem Editor, Shop, Overed Weapons, FMV cinematics, **native 16:10 / 21:9 / 32:9 aspect ratio & custom FOV**, **live 60 FPS online & offline gameplay**, **live Online Multiplayer (OveredV ↔ RPCS3 crossplay with non-intrusive 1-click invite join)**, and opt-in **World Mode (Beta)** are playable. Expect beta rough edges.
+**v0.2.6-beta** — Campaign, Order Missions, Bosses, Workshop, Assembly, Paint, Emblem Editor, Shop, Overed Weapons, FMV cinematics, **native 16:10 / 21:9 / 32:9 aspect ratio & custom FOV**, **live 60 FPS online & offline gameplay**, **live Online Multiplayer (OveredV ↔ RPCS3 crossplay with non-intrusive 1-click invite join & automatic OVRL P2P relay fallback)**, and opt-in **World Mode (Beta)** are playable. Expect beta rough edges.
 
 - **Supported release:** US **`BLUS30516` v01.03** only (`BLES01440` Europe and `BLJM60378` Japan are not supported).
 

@@ -1144,14 +1144,14 @@ static void test_mute_unfocused_and_bug_report_summary(const fs::path& base)
     assert(g_set_env["PAD_KEYS"].find(",l1=f,r1=mouse5") != std::string::npos);
 
     const std::string summary = acv::build_bug_report_summary(
-        reloaded, "v0.2.5-beta", "Linux x86_64 (Desktop)");
+        reloaded, "v0.2.6-beta", "Linux x86_64 (Desktop)");
     assert(!summary.empty());
     /* Must be pure printable ASCII + newlines */
     for (unsigned char c : summary) {
         assert(c == '\n' || (c >= 0x20u && c <= 0x7Eu));
     }
     /* Must include non-PII diagnostic fields */
-    assert(summary.find("OveredV: v0.2.5-beta") != std::string::npos);
+    assert(summary.find("OveredV: v0.2.6-beta") != std::string::npos);
     assert(summary.find("Platform: Linux x86_64 (Desktop)") != std::string::npos);
     assert(summary.find("1440p") != std::string::npos);
     assert(summary.find("Aspect=21:9") != std::string::npos);
