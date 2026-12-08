@@ -405,6 +405,8 @@ struct MenuState {
 
     /* Render-thread-only D3D12 drawer */
     AcvUiDraw*          ui = nullptr;
+    acv::ActivePathsInfo cached_paths;
+    bool                cached_paths_valid = false;
 };
 
 MenuState g_menu;
@@ -1531,7 +1533,10 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                     break;
                 }
             if (next == 2)
+            {
                 acv::tactical_map_clear();
+                acv::updater_cancel_install();
+            }
             save_config_locked();
         }
         if (g_menu.remembered_action[next])
@@ -1995,6 +2000,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         const auto paths = acv::resolve_active_paths(g_menu.cfg);
         std::string err;
         const bool ok = acv::set_portable_mode_sentinel(paths.app_dir, !paths.portable_txt_present, &err);
+        g_menu.cached_paths_valid = false;
         set_status_locked(
             ok ? "Portable Mode changed - restart required. Saves stay in their current location." : err,
             !ok);
@@ -2032,8 +2038,10 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         {
             if (st.can_self_update)
                 acv::updater_start_install(acv::resolve_active_paths(g_menu.cfg).data_dir);
-            else
+            else if (!st.release_url.empty())
                 g_menu.pending_open_url = st.release_url;
+            else
+                g_menu.pending_open_url = "https://github.com/shameless-vibecoder/OveredV/releases";
         }
         else
             acv::updater_start_check(OVEREDV_VERSION_STR, g_menu.launch_blade != 2);
@@ -2648,7 +2656,8 @@ void apply_menu_nav_locked(uint32_t triggered, int *osk_finish_req = nullptr,
     case acv::MenuNavCmdKind::None:
         break;
     case acv::MenuNavCmdKind::FocusChanged:
-        if (g_menu.mode == Mode::PrebootMenu && g_menu.modal == ModalKind::None && cmd.action == ACT_BLADE)
+        if (g_menu.mode == Mode::PrebootMenu && g_menu.modal == ModalKind::None &&
+            cmd.action == ACT_BLADE && g_menu.nav.focused_zone() == acv::kNavZoneBlades)
         {
             execute_action_locked(ACT_BLADE, g_menu.blade < 2 && cmd.param >= 2 &&
                                                      (triggered & (acv::kMenuPadLeft | acv::kMenuPadRight))
@@ -2657,7 +2666,7 @@ void apply_menu_nav_locked(uint32_t triggered, int *osk_finish_req = nullptr,
             break;
         }
         if (g_menu.mode == Mode::PrebootMenu && g_menu.modal == ModalKind::None &&
-            cmd.action == ACT_SETTINGS_TAB)
+            cmd.action == ACT_SETTINGS_TAB && g_menu.nav.focused_zone() == acv::kNavZoneTopTabs)
         {
             execute_action_locked(ACT_SETTINGS_TAB, cmd.param);
             break;
@@ -3216,7 +3225,7 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                                        : (wp == kVkRight) ? acv::kMenuPadRight
                                        : (wp == kVkUp) ? acv::kMenuPadUp : acv::kMenuPadDown;
                     apply_menu_nav_locked(dir, nullptr, nullptr, &resume_overlay_req);
-                } else if (wp == kVkReturn) {
+                } else if (wp == kVkReturn && (lp & (1u << 30)) == 0) {
                     if (is_confirm_modal(g_menu.modal) && g_menu.nav.pad_focus_active()) {
                         apply_menu_nav_locked(acv::kMenuPadAccept, nullptr, nullptr, &resume_overlay_req);
                     } else if (g_menu.modal == ModalKind::WorldSyncWarn) {
@@ -3255,7 +3264,7 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                     apply_menu_nav_locked(wp == 0x21 ? acv::kMenuPadPrevTab : acv::kMenuPadNextTab, nullptr,
                                           nullptr, &resume_overlay_req);
                 }
-                else if (wp == kVkReturn)
+                else if (wp == kVkReturn && (lp & (1u << 30)) == 0)
                 {
                     if (g_menu.nav.pad_focus_active()) {
                         apply_menu_nav_locked(acv::kMenuPadAccept, nullptr, nullptr, &resume_overlay_req);
@@ -4178,7 +4187,12 @@ void draw_blade_settings(const DrawCtx &d)
     }
     else
     {
-        const auto paths = acv::resolve_active_paths(c);
+        if (!g_menu.cached_paths_valid)
+        {
+            g_menu.cached_paths = acv::resolve_active_paths(c);
+            g_menu.cached_paths_valid = true;
+        }
+        const auto &paths = g_menu.cached_paths;
         row(0, "Portable Mode", paths.portable_mode + (paths.portable_txt_present ? " (sentinel ON)" : ""),
             ACT_TOGGLE_PORTABLE);
         d.acv_setting_row(28, 128, 310, 30, "Skip Launcher", c.skip_menu_on_boot ? "ON" : "OFF",
@@ -4318,6 +4332,11 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
         }
         c.rect(1, 1, b.w - 2, 31, kOlTabOff);
         c.rect(1, 32, b.w - 2, 1, kOlLineSub);
+        if (active || glow > .01f)
+        {
+            c.rect(1, 1, b.w - 2, 2,
+                   (accents[i] & 0xffffff00u) | static_cast<uint32_t>(active ? 255.f : 128.f * glow));
+        }
         const std::string hdr = "0" + std::to_string(i + 1) + "  " + titles[i];
         c.text(16, 9, .85f, kOlMuted, hdr.c_str(), b.w - 32);
         const auto snap = acv::tactical_map_snapshot();
@@ -4367,7 +4386,11 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
             c.grad(1, 33, 686, 195, kOlScrimHi, kOlScrimLo);
             c.rect(1, 228, 686, 379, kOlScrimLo);
             draw_v_chevron(c, 344, 50, 4);
-            c.text(184, 206, .85f, kOlFg, "ARMORED CORE V // WORLD NETWORK");
+            {
+                const char *tag = "ARMORED CORE V // WORLD NETWORK";
+                const float tw = acv_ui_text_width(tag, .85f);
+                c.text(344.f - tw * 0.5f, 206, .85f, kOlFg, tag);
+            }
             c.rect(94, 232, 500, 212, kOlPanel);
             c.border(94, 232, 500, 212, 1, kOlLineHi);
             auto field = [&](float x, float y, float w, const char *name, const std::string &v, int action,
@@ -4606,11 +4629,11 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         }
         else if (overwrite)
         {
-            title = "WORLD DATA ALREADY ON SERVER";
-            l1 = g.active_account + " has World data on overed.link.";
-            l2 = "Found save data on server: local World progress will be replaced.";
+            title = "WORLD DATA MAY EXIST ON SERVER";
+            l1 = "If " + g.active_account + " already played World Mode on another device,";
+            l2 = "ACV will show \"Found save data on server\" and replace local progress.";
             l3 = g.active_profile_has_save ? "Clone as [INDEP] first to keep this PC's progress."
-                                           : "No local progress to lose. Proceed to sync.";
+                                           : "No local save to lose. Proceed to sync with server.";
         }
         else
         {

@@ -2424,25 +2424,39 @@ bool win_game_ready(const std::filesystem::path& data_dir,
     return true;
 }
 
+enum class WinUpdateResult { NoOp, Applied, FailedPreserved, FailedCorrupt };
+
 // Setup owns replacement because the game host has already exited. Keep a
 // rollback copy of every existing binary until the entire copy phase commits.
-bool win_apply_pending_update(const std::filesystem::path &data_dir, const std::filesystem::path &exe_dir)
+WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, const std::filesystem::path &exe_dir)
 {
     namespace fs = std::filesystem;
     const fs::path stage = data_dir / L"update_stage", pending = stage / L"update.pending";
     // Image renames must stay on the installation volume, even when data is
     // stored on a different drive (e.g. LOCALAPPDATA versus a games drive).
-    const fs::path backup=exe_dir/L"OveredV.update.rollback";
-    auto reparse = [](const fs::path &p)
+    const fs::path backup = exe_dir / L"OveredV.update.rollback";
+    const fs::path old_exe = exe_dir / L"OveredV.exe.old";
+    auto is_name_surrogate_reparse = [](const fs::path &p) -> bool
     {
         const DWORD a = GetFileAttributesW(p.c_str());
-        return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT))
+            return false;
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW(p.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE)
+            return true;
+        FindClose(h);
+        // Only treat name-surrogate reparse tags (symlinks/junctions/mount points) as links;
+        // ignore benign cloud-sync tags (e.g. OneDrive Files On-Demand).
+        return (fd.dwReserved0 & 0x20000000u) != 0 ||
+               fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+               fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT;
     };
     auto safe_ancestors = [&](fs::path p)
     {
         while (!p.empty())
         {
-            if (reparse(p))
+            if (is_name_surrogate_reparse(p))
                 return false;
             const auto parent = p.parent_path();
             if (parent == p)
@@ -2451,42 +2465,67 @@ bool win_apply_pending_update(const std::filesystem::path &data_dir, const std::
         }
         return true;
     };
-    // Never follow a stage or executable directory junction, even during cleanup.
-    if (!safe_ancestors(stage) || !safe_ancestors(exe_dir) || !safe_ancestors(backup))
-    {
-        MessageBoxW(nullptr,
-                    L"Update refused: a directory is a reparse point. Existing binaries were preserved.",
-                    L"OveredV Update", MB_OK | MB_ICONERROR);
-        return false;
-    }
     std::error_code ec;
-    const fs::path old_exe = exe_dir / L"OveredV.exe.old";
-    if (!reparse(old_exe) &&
-        (!fs::exists(backup, ec) || fs::exists(backup / L"update.applied", ec)))
-        fs::remove(old_exe, ec);
-    auto cleanup_committed_backup=[&]() {
+    auto cleanup_committed_backup = [&]() {
         std::error_code cleanup_ec;
-        if(!fs::is_regular_file(backup/L"update.applied",cleanup_ec) || reparse(backup/L"update.applied")) return;
-        bool complete=true;
-        for(fs::directory_iterator it(backup,cleanup_ec), end;!cleanup_ec && it!=end;it.increment(cleanup_ec)) {
-            if(it->path().filename()==L"update.applied") continue;
-            std::error_code remove_ec;fs::remove_all(it->path(),remove_ec);
-            if(remove_ec) complete=false;
+        if (!fs::is_regular_file(backup / L"update.applied", cleanup_ec) ||
+            is_name_surrogate_reparse(backup / L"update.applied"))
+            return;
+        bool complete = true;
+        for (fs::directory_iterator it(backup, cleanup_ec), end; !cleanup_ec && it != end; it.increment(cleanup_ec)) {
+            if (it->path().filename() == L"update.applied") continue;
+            std::error_code remove_ec;
+            fs::remove_all(it->path(), remove_ec);
+            if (remove_ec) complete = false;
         }
-        // A mapped old DLL may be locked until this setup instance exits.
-        // Keep the commit marker so the next startup can retry cleanup safely.
-        if(complete && !cleanup_ec) {
-            fs::remove(backup/L"update.applied",cleanup_ec);
-            if(!cleanup_ec) fs::remove(backup,cleanup_ec);
+        if (complete && !cleanup_ec) {
+            fs::remove(backup / L"update.applied", cleanup_ec);
+            if (!cleanup_ec) fs::remove(backup, cleanup_ec);
         }
     };
+    // Self-heal an interrupted prior apply before deciding whether any update is pending.
+    if (!is_name_surrogate_reparse(backup) && fs::is_directory(backup, ec) &&
+        !fs::exists(backup / L"update.applied", ec))
+    {
+        std::error_code rec_ec;
+        for (fs::recursive_directory_iterator it(backup, rec_ec), end; !rec_ec && it != end; it.increment(rec_ec)) {
+            if (it->is_regular_file(rec_ec)) {
+                const fs::path rel = it->path().lexically_relative(backup);
+                const fs::path dst = exe_dir / rel;
+                fs::create_directories(dst.parent_path(), rec_ec);
+                fs::remove(dst, rec_ec);
+                fs::rename(it->path(), dst, rec_ec);
+            }
+        }
+        if (!is_name_surrogate_reparse(old_exe) && fs::is_regular_file(old_exe, rec_ec) &&
+            !fs::exists(exe_dir / L"OveredV.exe", rec_ec))
+        {
+            fs::rename(old_exe, exe_dir / L"OveredV.exe", rec_ec);
+        }
+        fs::remove_all(backup, rec_ec);
+    }
     cleanup_committed_backup();
+    if (!is_name_surrogate_reparse(old_exe) &&
+        (!fs::exists(backup, ec) || fs::exists(backup / L"update.applied", ec)))
+        fs::remove(old_exe, ec);
+
     ec.clear();
-    if(!fs::exists(pending,ec)) return !ec;
-    bool rollback_ok=true, own_backup=false;
-    std::vector<fs::path> installed,backed;
-    const fs::path unpacked=stage/L"unpacked";
-    auto fail = [&](const wchar_t *why)
+    if (!fs::exists(pending, ec))
+        return WinUpdateResult::NoOp;
+
+    // Never follow a symlink/junction during update application.
+    if (!safe_ancestors(stage) || !safe_ancestors(exe_dir) || !safe_ancestors(backup))
+    {
+        fs::remove(pending, ec);
+        MessageBoxW(nullptr,
+                    L"Update skipped: a directory in the install or data path is a symlink or junction. Existing binaries were preserved.",
+                    L"OveredV Update", MB_OK | MB_ICONWARNING);
+        return WinUpdateResult::FailedPreserved;
+    }
+    bool rollback_ok = true, own_backup = false;
+    std::vector<fs::path> installed, backed;
+    const fs::path unpacked = stage / L"unpacked";
+    auto fail = [&](const wchar_t *why) -> WinUpdateResult
     {
         for (auto it = installed.rbegin(); it != installed.rend(); ++it)
         {
@@ -2503,26 +2542,24 @@ bool win_apply_pending_update(const std::filesystem::path &data_dir, const std::
             if (ec)
                 rollback_ok = false;
         }
-        // Bad staging must not be retried automatically. Retain backups if a
-        // filesystem failure prevents rollback, for manual recovery.
         ec.clear();
         fs::remove(pending, ec);
         if (rollback_ok)
         {
             ec.clear();
             fs::remove_all(stage, ec);
-            if(own_backup) { ec.clear();fs::remove_all(backup,ec); }
+            if (own_backup) { ec.clear(); fs::remove_all(backup, ec); }
         }
         std::wstring msg = why;
         msg += rollback_ok ? L"\n\nExisting binaries were preserved. Download the release again."
                            : L"\n\nRollback was incomplete. Recovery files remain beside the installation in "
                              L"OveredV.update.rollback and OveredV.exe.old.";
         MessageBoxW(nullptr, msg.c_str(), L"OveredV Update Failed", MB_OK | MB_ICONERROR);
-        return false;
+        return rollback_ok ? WinUpdateResult::FailedPreserved : WinUpdateResult::FailedCorrupt;
     };
     try
     {
-        if (reparse(pending) || !fs::is_regular_file(fs::symlink_status(pending)) ||
+        if (is_name_surrogate_reparse(pending) || !fs::is_regular_file(fs::symlink_status(pending)) ||
             fs::file_size(pending) > 1024)
             return fail(L"Invalid update.pending metadata.");
         std::ifstream f(pending, std::ios::binary);
@@ -2543,7 +2580,7 @@ bool win_apply_pending_update(const std::filesystem::path &data_dir, const std::
                          [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
             return fail(L"Invalid update tag, checksum, or ZIP name.");
         const fs::path zip = stage / L"OveredV-win64.zip";
-        if (reparse(zip) || !fs::is_regular_file(fs::symlink_status(zip)))
+        if (is_name_surrogate_reparse(zip) || !fs::is_regular_file(fs::symlink_status(zip)))
             return fail(L"Update ZIP is not a regular file.");
         uint64_t size = 0;
         std::string actual;
@@ -2551,9 +2588,13 @@ bool win_apply_pending_update(const std::filesystem::path &data_dir, const std::
             return fail(L"Update ZIP SHA-256 verification failed.");
         if (!acv::update_archive_preflight(path_u8(zip)))
             return fail(L"Update ZIP contains unsafe or unsupported archive entries.");
-        // Fresh extraction/backup directories cannot contain stale junctions.
-        if (fs::exists(unpacked) || fs::exists(backup))
-            return fail(L"Stale update extraction or rollback directory.");
+        if (fs::exists(unpacked, ec)) {
+            if (is_name_surrogate_reparse(unpacked))
+                return fail(L"Update extraction directory is a reparse point.");
+            fs::remove_all(unpacked, ec);
+        }
+        if (fs::exists(backup, ec))
+            return fail(L"Stale rollback directory could not be cleared.");
         fs::create_directory(unpacked);
         auto win_sys32_tool = [](const wchar_t *name)
         {
@@ -2596,7 +2637,7 @@ bool win_apply_pending_update(const std::filesystem::path &data_dir, const std::
             const bool dir = item.is_directory();
             if (dir)
                 name += '/';
-            if (reparse(item.path()) || !acv::update_archive_path_allowed(name) ||
+            if (is_name_surrogate_reparse(item.path()) || !acv::update_archive_path_allowed(name) ||
                 (!dir && !item.is_regular_file()))
                 return fail(L"Unsafe path in extracted update.");
             if (!dir)
@@ -2639,8 +2680,8 @@ bool win_apply_pending_update(const std::filesystem::path &data_dir, const std::
         backed.clear();
         std::ofstream(backup / L"update.applied") << "applied\n";
         cleanup_committed_backup();
-        ec.clear();fs::remove_all(stage,ec);
-        return true;
+        ec.clear(); fs::remove_all(stage, ec);
+        return WinUpdateResult::Applied;
     }
     catch (const std::exception &)
     {
@@ -2859,7 +2900,8 @@ int win_launch_host(const std::filesystem::path& host_exe,
     if (ec_host == 43)
     {
         const auto exe_dir = host_exe.parent_path().parent_path();
-        if (!win_apply_pending_update(data_dir, exe_dir))
+        const auto res = win_apply_pending_update(data_dir, exe_dir);
+        if (res == WinUpdateResult::FailedCorrupt)
             return 1;
         return win_relaunch_updated_setup(exe_dir, false, extra_args) ? 0 : 1;
     }
@@ -2984,8 +3026,13 @@ int main(int argc, char** argv)
     setup_export("OVEREDV_PORTABLE_FALLBACK", resolved.portable_fallback ? "1" : "0");
 
 #ifdef _WIN32
-    if (!win_apply_pending_update(u8_path(app.data_dir), u8_path(exe_dir)))
-        return 1;
+    {
+        const auto upd_res = win_apply_pending_update(u8_path(app.data_dir), u8_path(exe_dir));
+        if (upd_res == WinUpdateResult::FailedCorrupt)
+            return 1;
+        if (upd_res == WinUpdateResult::Applied)
+            return win_relaunch_updated_setup(u8_path(exe_dir), false, game_args) ? 0 : 1;
+    }
     std::error_code win_ec;
     const std::filesystem::path win_host_exe = std::filesystem::path(utf8_to_wide(exe_dir)) / "bin" / "OveredV-Host.exe";
     const bool has_win_host = std::filesystem::is_regular_file(win_host_exe, win_ec);

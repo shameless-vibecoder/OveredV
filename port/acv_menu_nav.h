@@ -592,6 +592,14 @@ private:
                 }
                 else
                 {
+                    if (cur.zone == kNavZoneTopTabs && has_zone(kNavZoneContent, items))
+                    {
+                        n = find_best_in_dir(cur_idx, dir, items, kNavZoneContent, true);
+                        if (n < 0)
+                            n = find_best_in_dir(cur_idx, dir, items, kNavZoneContent, false);
+                        if (n >= 0)
+                            return n;
+                    }
                     n = find_best_in_dir(cur_idx, dir, items, kNavZoneBlades, true);
                     if (n < 0)
                         n = find_best_in_dir(cur_idx, dir, items, kNavZoneBottomBar, false);

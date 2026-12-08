@@ -420,6 +420,8 @@ void test_blade_zone_transitions()
     nav.sync_items(items);
     EXPECT_EQ(nav.handle_input(kMenuPadUp, items).action, 400);
     EXPECT_EQ(nav.handle_input(kMenuPadDown, items).action, 300);
+    // Down from folder tabs must enter the blade's content, not jump straight to the bottom bar.
+    EXPECT_EQ(nav.handle_input(kMenuPadDown, items).action, 200);
     nav.focus_target(201, 0, kNavZoneContent);
     nav.sync_items(items);
     EXPECT_EQ(nav.handle_input(kMenuPadDown, items).action, 500);
