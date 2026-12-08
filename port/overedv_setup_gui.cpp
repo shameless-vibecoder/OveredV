@@ -58,6 +58,7 @@
 
 #include "acv_font.h"
 #include "acv_config.h"
+#include "acv_update_archive.h"
 
 #include <algorithm>
 #include <array>
@@ -2423,6 +2424,268 @@ bool win_game_ready(const std::filesystem::path& data_dir,
     return true;
 }
 
+// Setup owns replacement because the game host has already exited. Keep a
+// rollback copy of every existing binary until the entire copy phase commits.
+bool win_apply_pending_update(const std::filesystem::path &data_dir, const std::filesystem::path &exe_dir)
+{
+    namespace fs = std::filesystem;
+    const fs::path stage = data_dir / L"update_stage", pending = stage / L"update.pending";
+    // Image renames must stay on the installation volume, even when data is
+    // stored on a different drive (e.g. LOCALAPPDATA versus a games drive).
+    const fs::path backup=exe_dir/L"OveredV.update.rollback";
+    auto reparse = [](const fs::path &p)
+    {
+        const DWORD a = GetFileAttributesW(p.c_str());
+        return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    };
+    auto safe_ancestors = [&](fs::path p)
+    {
+        while (!p.empty())
+        {
+            if (reparse(p))
+                return false;
+            const auto parent = p.parent_path();
+            if (parent == p)
+                break;
+            p = parent;
+        }
+        return true;
+    };
+    // Never follow a stage or executable directory junction, even during cleanup.
+    if (!safe_ancestors(stage) || !safe_ancestors(exe_dir) || !safe_ancestors(backup))
+    {
+        MessageBoxW(nullptr,
+                    L"Update refused: a directory is a reparse point. Existing binaries were preserved.",
+                    L"OveredV Update", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    std::error_code ec;
+    const fs::path old_exe = exe_dir / L"OveredV.exe.old";
+    if (!reparse(old_exe) &&
+        (!fs::exists(backup, ec) || fs::exists(backup / L"update.applied", ec)))
+        fs::remove(old_exe, ec);
+    auto cleanup_committed_backup=[&]() {
+        std::error_code cleanup_ec;
+        if(!fs::is_regular_file(backup/L"update.applied",cleanup_ec) || reparse(backup/L"update.applied")) return;
+        bool complete=true;
+        for(fs::directory_iterator it(backup,cleanup_ec), end;!cleanup_ec && it!=end;it.increment(cleanup_ec)) {
+            if(it->path().filename()==L"update.applied") continue;
+            std::error_code remove_ec;fs::remove_all(it->path(),remove_ec);
+            if(remove_ec) complete=false;
+        }
+        // A mapped old DLL may be locked until this setup instance exits.
+        // Keep the commit marker so the next startup can retry cleanup safely.
+        if(complete && !cleanup_ec) {
+            fs::remove(backup/L"update.applied",cleanup_ec);
+            if(!cleanup_ec) fs::remove(backup,cleanup_ec);
+        }
+    };
+    cleanup_committed_backup();
+    ec.clear();
+    if(!fs::exists(pending,ec)) return !ec;
+    bool rollback_ok=true, own_backup=false;
+    std::vector<fs::path> installed,backed;
+    const fs::path unpacked=stage/L"unpacked";
+    auto fail = [&](const wchar_t *why)
+    {
+        for (auto it = installed.rbegin(); it != installed.rend(); ++it)
+        {
+            ec.clear();
+            fs::remove(exe_dir / *it, ec);
+            if (ec)
+                rollback_ok = false;
+        }
+        for (auto it = backed.rbegin(); it != backed.rend(); ++it)
+        {
+            ec.clear();
+            const fs::path from = _wcsicmp(it->c_str(), L"OveredV.exe") == 0 ? old_exe : backup / *it;
+            fs::rename(from, exe_dir / *it, ec);
+            if (ec)
+                rollback_ok = false;
+        }
+        // Bad staging must not be retried automatically. Retain backups if a
+        // filesystem failure prevents rollback, for manual recovery.
+        ec.clear();
+        fs::remove(pending, ec);
+        if (rollback_ok)
+        {
+            ec.clear();
+            fs::remove_all(stage, ec);
+            if(own_backup) { ec.clear();fs::remove_all(backup,ec); }
+        }
+        std::wstring msg = why;
+        msg += rollback_ok ? L"\n\nExisting binaries were preserved. Download the release again."
+                           : L"\n\nRollback was incomplete. Recovery files remain beside the installation in "
+                             L"OveredV.update.rollback and OveredV.exe.old.";
+        MessageBoxW(nullptr, msg.c_str(), L"OveredV Update Failed", MB_OK | MB_ICONERROR);
+        return false;
+    };
+    try
+    {
+        if (reparse(pending) || !fs::is_regular_file(fs::symlink_status(pending)) ||
+            fs::file_size(pending) > 1024)
+            return fail(L"Invalid update.pending metadata.");
+        std::ifstream f(pending, std::ios::binary);
+        std::map<std::string, std::string> fields;
+        std::string line;
+        while (std::getline(f, line))
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos || !fields.emplace(line.substr(0, eq), line.substr(eq + 1)).second)
+                return fail(L"Malformed update metadata.");
+        }
+        const std::string sha = fields["sha256"];
+        if (!f.eof() || fields.size() != 3 || fields["tag"].empty() || fields["zip"] != "OveredV-win64.zip" ||
+            sha.size() != 64 ||
+            !std::all_of(sha.begin(), sha.end(),
+                         [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
+            return fail(L"Invalid update tag, checksum, or ZIP name.");
+        const fs::path zip = stage / L"OveredV-win64.zip";
+        if (reparse(zip) || !fs::is_regular_file(fs::symlink_status(zip)))
+            return fail(L"Update ZIP is not a regular file.");
+        uint64_t size = 0;
+        std::string actual;
+        if (!SetupApp::sha256_file_info(zip, size, actual) || actual != sha)
+            return fail(L"Update ZIP SHA-256 verification failed.");
+        if (!acv::update_archive_preflight(path_u8(zip)))
+            return fail(L"Update ZIP contains unsafe or unsupported archive entries.");
+        // Fresh extraction/backup directories cannot contain stale junctions.
+        if (fs::exists(unpacked) || fs::exists(backup))
+            return fail(L"Stale update extraction or rollback directory.");
+        fs::create_directory(unpacked);
+        auto win_sys32_tool = [](const wchar_t *name)
+        {
+            wchar_t system[MAX_PATH];
+            const UINT n = GetSystemDirectoryW(system, MAX_PATH);
+            return n && n < MAX_PATH ? fs::path(system) / name : fs::path();
+        };
+        const fs::path tar = win_sys32_tool(L"tar.exe");
+        if (tar.empty())
+            return fail(L"Windows tar.exe was not found.");
+        std::wstring cmd = quote_win_arg_w(tar.wstring()) + L" -xf " + quote_win_arg_w(zip.wstring()) +
+                           L" -C " + quote_win_arg_w(unpacked.wstring());
+        std::vector<wchar_t> args(cmd.begin(), cmd.end());
+        args.push_back(0);
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(tar.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                            nullptr, &si, &pi))
+            return fail(L"Could not start Windows tar.exe.");
+        const DWORD waited = WaitForSingleObject(pi.hProcess, 60000);
+        DWORD result = 1;
+        if (waited == WAIT_OBJECT_0)
+            GetExitCodeProcess(pi.hProcess, &result);
+        else
+        {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (result)
+            return fail(L"ZIP extraction failed or timed out.");
+        std::vector<fs::path> files;
+        for (const auto &item : fs::recursive_directory_iterator(unpacked))
+        {
+            const fs::path rel = item.path().lexically_relative(unpacked);
+            const auto u = rel.generic_u8string();
+            std::string name(u.begin(), u.end());
+            const bool dir = item.is_directory();
+            if (dir)
+                name += '/';
+            if (reparse(item.path()) || !acv::update_archive_path_allowed(name) ||
+                (!dir && !item.is_regular_file()))
+                return fail(L"Unsafe path in extracted update.");
+            if (!dir)
+            {
+                const fs::path target = exe_dir / rel;
+                if (!safe_ancestors(target))
+                    return fail(L"An installation destination is a reparse point.");
+                if (fs::exists(target) && !fs::is_regular_file(target))
+                    return fail(L"Installation destination is not a regular file.");
+                files.push_back(rel);
+            }
+        }
+        if (files.empty() || !fs::is_regular_file(unpacked / L"OveredV.exe"))
+            return fail(L"Update is missing OveredV.exe.");
+        // Move installed files to rollback storage, including mapped DLLs.
+        // Windows permits image renames while those images are still mapped.
+        own_backup=fs::create_directory(backup);
+        if(!own_backup) return fail(L"Could not reserve rollback directory.");
+        for (const auto &rel : files)
+        {
+            const fs::path target = exe_dir / rel;
+            fs::create_directories(target.parent_path());
+            if (fs::exists(target))
+            {
+                if (_wcsicmp(rel.c_str(), L"OveredV.exe") == 0)
+                    fs::rename(target, old_exe);
+                else
+                {
+                    fs::create_directories((backup / rel).parent_path());
+                    fs::rename(target, backup / rel);
+                }
+                backed.push_back(rel);
+            }
+            installed.push_back(rel);
+            fs::copy_file(unpacked / rel, target);
+        }
+        // Commit before cleanup: mapped old DLLs may survive until setup exits.
+        fs::remove(pending);
+        installed.clear();
+        backed.clear();
+        std::ofstream(backup / L"update.applied") << "applied\n";
+        cleanup_committed_backup();
+        ec.clear();fs::remove_all(stage,ec);
+        return true;
+    }
+    catch (const std::exception &)
+    {
+        return fail(L"Update could not be applied (file access or disk error).");
+    }
+}
+
+bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_menu,
+                                const std::vector<std::string> &extra_args)
+{
+    const auto exe = exe_dir / L"OveredV.exe";
+    std::wstring cmd = quote_win_arg_w(exe.wstring());
+    for (const auto &arg : extra_args)
+        cmd += L" " + quote_win_arg_w(utf8_to_wide(arg));
+    std::vector<wchar_t> args(cmd.begin(), cmd.end());
+    args.push_back(0);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    for (const wchar_t *key : {L"ACV_SKIP_MENU",    L"PAD_FILE",
+                               L"ACV_AUTOPAD",      L"RPCN_PASSWORD",
+                               L"RPCN_TOKEN",       L"RPCN_SERVER",
+                               L"RPCN_USERNAME",    L"RPCN_INSECURE_TLS",
+                               L"PSNR_SERVER",      L"PS3_NET_ONLINE",
+                               L"PS3_NP_ONLINE_ID", L"ACV_NET_MODE",
+                               L"ACV_SERVER_PROTO", L"ACV_SERVER_HOST",
+                               L"ACV_SERVER_PORT",  L"RSX_SCALE",
+                               L"RSX_AA",           L"RSX_OUTFILTER",
+                               L"RSX_ANISO",        L"ACV_60FPS",
+                               L"ACV_SP_60FPS",     L"ACV_LAUNCHER_PAD_KEYS"})
+        SetEnvironmentVariableW(key, nullptr);
+    SetEnvironmentVariableW(L"ACV_SKIP_MENU", skip_menu ? L"1" : L"0");
+    SetEnvironmentVariableW(L"ACV_INTERNAL_REEXEC", L"1");
+    if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, FALSE, 0, nullptr, exe_dir.c_str(), &si,
+                        &pi))
+    {
+        MessageBoxW(nullptr, L"Could not restart OveredV. Please start OveredV.exe manually.",
+                    L"OveredV Update", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 int win_launch_host(const std::filesystem::path& host_exe,
                     const std::filesystem::path& data_dir,
                     const std::filesystem::path& src_root,
@@ -2587,6 +2850,19 @@ int win_launch_host(const std::filesystem::path& host_exe,
     GetExitCodeProcess(pi.hProcess, &ec_host);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (ec_host == 44 || ec_host == 45)
+    {
+        return win_relaunch_updated_setup(host_exe.parent_path().parent_path(), ec_host == 45, extra_args)
+                   ? 0
+                   : 1;
+    }
+    if (ec_host == 43)
+    {
+        const auto exe_dir = host_exe.parent_path().parent_path();
+        if (!win_apply_pending_update(data_dir, exe_dir))
+            return 1;
+        return win_relaunch_updated_setup(exe_dir, false, extra_args) ? 0 : 1;
+    }
     if (ec_host != 0 && GetConsoleWindow() == nullptr) {
         std::string tail;
         std::ifstream lf(log_path, std::ios::binary);
@@ -2691,7 +2967,7 @@ int main(int argc, char** argv)
     if (!paths.portable_cli && !paths.portable_txt && !paths.appimage_home_dir.empty()) {
         fs::path home_dir = u8_path(paths.appimage_home_dir);
         if (!fs::is_directory(home_dir, path_ec)) home_dir = home_dir.parent_path();
-        paths.portable_target_writable = paths.portable_target_writable && setup_writable_probe(path_u8(home_dir));
+        paths.portable_target_writable = setup_writable_probe(path_u8(home_dir));
     }
     auto resolved = acv::resolve_data_dir_precedence(paths);
     // AppRun already exported its final selection; preserve its mode/fallback.
@@ -2708,6 +2984,8 @@ int main(int argc, char** argv)
     setup_export("OVEREDV_PORTABLE_FALLBACK", resolved.portable_fallback ? "1" : "0");
 
 #ifdef _WIN32
+    if (!win_apply_pending_update(u8_path(app.data_dir), u8_path(exe_dir)))
+        return 1;
     std::error_code win_ec;
     const std::filesystem::path win_host_exe = std::filesystem::path(utf8_to_wide(exe_dir)) / "bin" / "OveredV-Host.exe";
     const bool has_win_host = std::filesystem::is_regular_file(win_host_exe, win_ec);

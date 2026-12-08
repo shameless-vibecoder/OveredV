@@ -518,12 +518,23 @@ void write_world_synced_marker(const std::filesystem::path& root)
     std::string account, host;
     read_world_marker_fields(marker, account, host);
     const char* raw_account = std::getenv("ACV_WORLD_ACCOUNT");
-    if (raw_account && marker_account_valid(raw_account)) account = raw_account;
+    if (raw_account && marker_account_valid(raw_account)) {
+        // Never silently overwrite an existing marker bound to a different account.
+        if (!account.empty() && marker_lower(account) != marker_lower(raw_account)) {
+            return;
+        }
+        account = raw_account;
+    }
     std::string runtime_host;
     uint16_t port = 0;
     if (!parse_world_server_endpoint(std::getenv("ACV_WORLD_SERVER"), runtime_host, port))
         runtime_host = world_config().gate_host;
-    if (marker_host_valid(runtime_host)) host = marker_lower(runtime_host);
+    if (marker_host_valid(runtime_host)) {
+        if (!host.empty() && marker_lower(host) != marker_lower(runtime_host)) {
+            return;
+        }
+        host = marker_lower(runtime_host);
+    }
     std::string data = "world_synced=1\n";
     if (!account.empty()) data += "world_account=" + account + "\n";
     if (!host.empty()) data += "world_host=" + host + "\n";

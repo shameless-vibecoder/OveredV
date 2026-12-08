@@ -4,6 +4,8 @@
 #include <vector>
 
 namespace acv {
+// Strict Steam Gaming Mode gate; launches the host keyboard without waiting for it.
+bool open_steamos_virtual_keyboard();
 enum class OpenFolderResult { Opened, CopiedForGameMode, InvalidPath, Failed };
 OpenFolderResult open_folder_external(const std::string& dir_path, bool is_gamescope_or_steam_gamemode);
 struct LastRunCrashInfo {

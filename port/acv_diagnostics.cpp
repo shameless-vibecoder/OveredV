@@ -26,6 +26,7 @@
 #else
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -56,15 +57,53 @@ bool alive(unsigned long pid) {
     if (!pid || pid > 0x7ffffffful) return false;
 #ifdef _WIN32
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
-    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;
+    if (!h) return false;
     DWORD code = 0;
     bool result = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
     CloseHandle(h);
     return result;
 #else
-    return kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+    return kill(static_cast<pid_t>(pid), 0) == 0;
 #endif
 }
+#ifdef _WIN32
+HANDLE g_session_lock = INVALID_HANDLE_VALUE;
+bool try_acquire_session_lock(const fs::path& dir) {
+    if (g_session_lock != INVALID_HANDLE_VALUE) { CloseHandle(g_session_lock); g_session_lock = INVALID_HANDLE_VALUE; }
+    const fs::path p = dir / "session_active.lock";
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return true; // Fail open on read-only/unusual fs
+    OVERLAPPED ov{};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+        CloseHandle(h);
+        return false;
+    }
+    g_session_lock = h;
+    return true;
+}
+void release_session_lock() {
+    if (g_session_lock != INVALID_HANDLE_VALUE) { CloseHandle(g_session_lock); g_session_lock = INVALID_HANDLE_VALUE; }
+}
+#else
+int g_session_lock_fd = -1;
+bool try_acquire_session_lock(const fs::path& dir) {
+    if (g_session_lock_fd >= 0) { close(g_session_lock_fd); g_session_lock_fd = -1; }
+    const fs::path p = dir / "session_active.lock";
+    int fd = open(p.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return true; // Fail open on read-only/unusual fs
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int e = errno;
+        close(fd);
+        return !(e == EWOULDBLOCK || e == EAGAIN);
+    }
+    g_session_lock_fd = fd;
+    return true;
+}
+void release_session_lock() {
+    if (g_session_lock_fd >= 0) { close(g_session_lock_fd); g_session_lock_fd = -1; }
+}
+#endif
 // All diagnostics reads are bounded, regular-file-only, and never follow a final symlink.
 std::string read_tail(const fs::path& p, std::size_t cap) {
     std::string out(cap, '\0');
@@ -171,24 +210,32 @@ std::string scrub_diagnostic_text(const std::string& text, const std::vector<std
         }
     }
     const auto replace = [&](const char* pattern, const char* replacement) {
-        s = std::regex_replace(s, std::regex(pattern, std::regex::icase), replacement);
+        try {
+            s = std::regex_replace(s, std::regex(pattern, std::regex::icase), replacement);
+        } catch (const std::regex_error&) {
+        }
     };
-    replace(R"((/home/|/Users/)[^/\r\n]+/)", "<HOME>/");
-    replace(R"([A-Z]:[\\/]Users[\\/][^\\/\r\n]+[\\/])", "<HOME>/");
-    replace(R"(((?:password|token|rpcn_password|rpcn_token|ps3_rif_key|cookie)\s*=\s*|Authorization\s*:\s*)[^\r\n]*)", "$1<REDACTED>");
+    replace("(/home/|/Users/|/run" "/media/|/media/)[^/\\s\\r\\n\"']+([/])", "<HOME>/");
+    replace("(/home/|/Users/|/run" "/media/|/media/)[^/\\s\\r\\n\"']+(?=$|[\\s\"'`])", "<HOME>");
+    replace(R"([A-Z]:[\\/]Users[\\/][^\\/\s\r\n"']+([\\/]))", "<HOME>/");
+    replace(R"([A-Z]:[\\/]Users[\\/][^\\/\s\r\n"']+(?=$|[\s"'`]))", "<HOME>");
+    replace(R"(((?:password|token|rpcn_password|rpcn_token|ps3_rif_key|cookie|set-cookie)\s*[:=]\s*|"[^"]*(?:password|token|cookie)[^"]*"\s*:\s*"?|--(?:password|token)\s+|Authorization\s*:\s*)[^\r\n",}]*)", "$1<REDACTED>");
     replace(R"([A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})", "<EMAIL>");
     replace(R"(\?[^\s<>"']*)", "?<REDACTED>");
     // IPv4 tokens, preserving the two diagnostic local addresses.
-    const std::regex ipv4(R"(\b[0-9]{1,3}(?:\.[0-9]{1,3}){3}\b)");
-    std::string ipout;
-    std::size_t cursor = 0;
-    for (std::sregex_iterator i(s.begin(), s.end(), ipv4), end; i != end; ++i) {
-        ipout.append(s, cursor, static_cast<std::size_t>(i->position()) - cursor);
-        const std::string ip = i->str();
-        ipout += (ip == "127.0.0.1" || ip == "0.0.0.0") ? ip : "<IP>";
-        cursor = static_cast<std::size_t>(i->position() + i->length());
+    try {
+        const std::regex ipv4(R"(\b[0-9]{1,3}(?:\.[0-9]{1,3}){3}\b)");
+        std::string ipout;
+        std::size_t cursor = 0;
+        for (std::sregex_iterator i(s.begin(), s.end(), ipv4), end; i != end; ++i) {
+            ipout.append(s, cursor, static_cast<std::size_t>(i->position()) - cursor);
+            const std::string ip = i->str();
+            ipout += (ip == "127.0.0.1" || ip == "0.0.0.0") ? ip : "<IP>";
+            cursor = static_cast<std::size_t>(i->position() + i->length());
+        }
+        ipout.append(s, cursor, std::string::npos); s.swap(ipout);
+    } catch (const std::regex_error&) {
     }
-    ipout.append(s, cursor, std::string::npos); s.swap(ipout);
     // Redact bracketed IPv6, compressed (::) IPv6, and full (>=4 colon) IPv6 literals,
     // without corrupting HH:MM:SS timestamps or C++ scope identifiers like std::runtime_error.
     replace(R"(\[[0-9a-f:]+(?:%[a-z0-9._-]+)?\])", "<IP>");
@@ -215,47 +262,60 @@ std::string build_github_bug_report_url(const std::string& version, const std::s
     return url;
 }
 
-OpenFolderResult open_folder_external(const std::string& dir, bool game_mode) try {
-    if (dir.empty() || dir.size() > 4096 || dir.find_first_of(std::string("\0\r\n", 3)) != std::string::npos) return OpenFolderResult::InvalidPath;
-    std::string lower = dir;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")) return OpenFolderResult::InvalidPath;
-    std::error_code ec;
-    fs::path absolute = fs::absolute(path(dir), ec);
-    if (ec || !fs::is_directory(absolute, ec) || ec) return OpenFolderResult::InvalidPath;
-    const char* steam = std::getenv("SteamGamepadUI");
-    if (game_mode || (steam && std::strcmp(steam, "1") == 0) || std::getenv("GAMESCOPE_WAYLAND_DISPLAY")) return OpenFolderResult::CopiedForGameMode;
-#ifdef _WIN32
-    return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", absolute.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32 ? OpenFolderResult::Opened : OpenFolderResult::Failed;
-#else
+#ifndef _WIN32
+namespace
+{
+bool detached_open(const std::string &raw_target)
+{
     // Prepare everything before fork; child only uses async-signal-safe operations.
     std::vector<std::string> entries;
     const char* marker = std::getenv("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH");
     const char* original = std::getenv("OVEREDV_ORIG_LD_LIBRARY_PATH");
+    const char* orig_home = std::getenv("APPIMAGE_ORIGINAL_HOME");
     for (char** e = environ; *e; ++e) {
-        if (marker && std::strncmp(*e, "LD_LIBRARY_PATH=", 16) == 0) continue;
+        if ((marker || std::getenv("APPIMAGE") || std::getenv("APPDIR")) &&
+            std::strncmp(*e, "LD_LIBRARY_PATH=", 16) == 0)
+            continue;
+        if (std::strncmp(*e, "APPIMAGE=", 9) == 0 || std::strncmp(*e, "APPDIR=", 7) == 0 ||
+            std::strncmp(*e, "ARGV0=", 6) == 0 || std::strncmp(*e, "OVEREDV_", 8) == 0 ||
+            std::strncmp(*e, "PS3_RIF_KEY=", 12) == 0)
+            continue;
+        if (orig_home && *orig_home && std::strncmp(*e, "HOME=", 5) == 0)
+            continue;
         if (std::strncmp(*e, "RPCN_PASSWORD=", 14) == 0 || std::strncmp(*e, "RPCN_TOKEN=", 11) == 0) continue;
         entries.emplace_back(*e);
     }
+    if (orig_home && *orig_home) entries.emplace_back(std::string("HOME=") + orig_home);
     if (marker && std::strcmp(marker, "1") == 0 && original) entries.emplace_back(std::string("LD_LIBRARY_PATH=") + original);
     std::vector<char*> env;
     for (auto& e : entries) env.push_back(e.data());
     env.push_back(nullptr);
-    std::string target = absolute.string();
+    std::string target = raw_target;
     long fd_limit = sysconf(_SC_OPEN_MAX);
     if (fd_limit < 0 || fd_limit > 4096) fd_limit = 4096;
     int errors[2];
-    if (pipe2(errors, O_CLOEXEC) != 0) return OpenFolderResult::Failed;
+    if (pipe2(errors, O_CLOEXEC) != 0)
+        return false;
     // Ensure the error channel survives even when the caller closed standard fds.
     for (int& fd : errors) {
         if (fd < 3) {
             int replacement = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-            if (replacement < 0) { close(errors[0]); close(errors[1]); return OpenFolderResult::Failed; }
+            if (replacement < 0)
+            {
+                close(errors[0]);
+                close(errors[1]);
+                return false;
+            }
             close(fd); fd = replacement;
         }
     }
     int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
-    if (null_fd < 0) { close(errors[0]); close(errors[1]); return OpenFolderResult::Failed; }
+    if (null_fd < 0)
+    {
+        close(errors[0]);
+        close(errors[1]);
+        return false;
+    }
     pid_t pid = fork();
     if (pid == 0) {
         close(errors[0]);
@@ -290,16 +350,62 @@ OpenFolderResult open_folder_external(const std::string& dir, bool game_mode) tr
         _exit(127);
     }
     close(errors[1]); close(null_fd);
-    if (pid < 0) { close(errors[0]); return OpenFolderResult::Failed; }
+    if (pid < 0)
+    {
+        close(errors[0]);
+        return false;
+    }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     char failure = 0;
     ssize_t count;
     do { count = read(errors[0], &failure, 1); } while (count < 0 && errno == EINTR);
     close(errors[0]);
-    return count == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? OpenFolderResult::Opened : OpenFolderResult::Failed;
+    return count == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+} // namespace
 #endif
-} catch (const fs::filesystem_error&) {
+
+bool open_steamos_virtual_keyboard()
+{
+#ifdef _WIN32
+    return false;
+#else
+    const char *steam = std::getenv("SteamGamepadUI");
+    if (!steam || std::strcmp(steam, "1") != 0)
+        return false;
+    return detached_open("steam://open/keyboard");
+#endif
+}
+
+OpenFolderResult open_folder_external(const std::string &dir, bool game_mode)
+try
+{
+    if (dir.empty() || dir.size() > 4096 || dir.find_first_of(std::string("\0\r\n", 3)) != std::string::npos)
+        return OpenFolderResult::InvalidPath;
+    std::string lower = dir;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://"))
+        return OpenFolderResult::InvalidPath;
+    std::error_code ec;
+    fs::path absolute = fs::absolute(path(dir), ec);
+    if (ec || !fs::is_directory(absolute, ec) || ec)
+        return OpenFolderResult::InvalidPath;
+    const char *steam = std::getenv("SteamGamepadUI");
+    if (game_mode || (steam && std::strcmp(steam, "1") == 0) || std::getenv("GAMESCOPE_WAYLAND_DISPLAY"))
+        return OpenFolderResult::CopiedForGameMode;
+#ifdef _WIN32
+    return reinterpret_cast<INT_PTR>(
+               ShellExecuteW(nullptr, L"explore", absolute.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32
+               ? OpenFolderResult::Opened
+               : OpenFolderResult::Failed;
+#else
+    return detached_open(absolute.string()) ? OpenFolderResult::Opened : OpenFolderResult::Failed;
+#endif
+}
+catch (const fs::filesystem_error &)
+{
     return OpenFolderResult::InvalidPath;
 }
 
@@ -316,19 +422,29 @@ LastRunCrashInfo diagnostics_begin_session(const std::string& data_dir, const st
         unsetenv("ACV_INTERNAL_REEXEC");
 #endif
     }
+    if (!try_acquire_session_lock(dir)) {
+        std::lock_guard<std::mutex> lk(last_run_crash_mtx);
+        last_run_crash = result;
+        return result;
+    }
     std::error_code ec;
     if (!intentional && fs::symlink_status(marker, ec).type() != fs::file_type::not_found && !ec) {
         std::istringstream input(read_tail(marker, 4096));
         unsigned long pid = 0;
+        long long start_epoch = 0;
         std::string line;
         while (std::getline(input, line)) {
             if (line.starts_with("pid=")) {
                 try { std::size_t n = 0; auto value = line.substr(4); pid = std::stoul(value, &n); if (n != value.size()) pid = 0; } catch (...) { pid = 0; }
             }
+            if (line.starts_with("start=")) {
+                try { std::size_t n = 0; auto value = line.substr(6); start_epoch = std::stoll(value, &n); if (n != value.size()) start_epoch = 0; } catch (...) { start_epoch = 0; }
+            }
             if (line.starts_with("version=")) result.prev_version = scrub_diagnostic_text(line.substr(8), {}, 100);
         }
         // A live sibling owns the shared marker. Leave it intact, including on clean exit.
         if (pid != process_id() && alive(pid)) {
+            release_session_lock();
             std::lock_guard<std::mutex> lk(last_run_crash_mtx);
             last_run_crash = result;
             return result;
@@ -336,19 +452,37 @@ LastRunCrashInfo diagnostics_begin_session(const std::string& data_dir, const st
         result.crashed = true;
         fs::path log = dir / "overedv.prev.log";
         if (fs::symlink_status(log, ec).type() == fs::file_type::not_found) log = dir / "overedv.log";
+        bool log_fresh = true;
+        if (start_epoch > 60) {
+            std::error_code mt_ec;
+            const auto wt = fs::last_write_time(log, mt_ec);
+            if (!mt_ec) {
+                const auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                    wt - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+                const auto mtime_epoch = static_cast<long long>(std::chrono::system_clock::to_time_t(sctp));
+                if (mtime_epoch + 5 < start_epoch) log_fresh = false;
+            }
+        }
         result.log_path = utf8(log);
-        std::string tail = read_tail(log, 16384);
-        std::istringstream lines(tail);
-        std::vector<std::string> all;
-        while (std::getline(lines, line)) all.push_back(line);
-        std::string summary;
-        const std::regex error("signal|fatal|error|panic|assert|exception|exit", std::regex::icase);
-        // Preserve the recent tail first so earlier errors cannot crowd it out.
-        for (std::size_t i = 0; i < all.size(); ++i)
-            if (i + 20 >= all.size()) summary += all[i] + "\n";
-        for (std::size_t i = 0; i + 20 < all.size(); ++i)
-            if (std::regex_search(all[i], error)) summary += all[i] + "\n";
-        result.scrubbed_summary = scrub_diagnostic_text(summary);
+        if (log_fresh) {
+            std::string tail = read_tail(log, 16384);
+            std::istringstream lines(tail);
+            std::vector<std::string> all;
+            while (std::getline(lines, line)) all.push_back(line);
+            std::string summary;
+            try {
+                const std::regex error("signal|fatal|error|panic|assert|exception|exit", std::regex::icase);
+                // Preserve the recent tail first so earlier errors cannot crowd it out.
+                for (std::size_t i = 0; i < all.size(); ++i)
+                    if (i + 20 >= all.size()) summary += all[i] + "\n";
+                for (std::size_t i = 0; i + 20 < all.size(); ++i)
+                    if (std::regex_search(all[i], error)) summary += all[i] + "\n";
+            } catch (const std::regex_error&) {
+                for (std::size_t i = (all.size() > 20 ? all.size() - 20 : 0); i < all.size(); ++i)
+                    summary += all[i] + "\n";
+            }
+            result.scrubbed_summary = scrub_diagnostic_text(summary);
+        }
     }
     std::string safe_version = version.substr(0, 100);
     for (char& c : safe_version) if (c == '\n' || c == '\r') c = ' ';
@@ -372,8 +506,10 @@ void diagnostics_end_session_clean(const std::string& data_dir) {
     if (data_dir.empty()) return;
     const fs::path marker = path(data_dir) / "session_active.marker";
     const std::string contents = read_tail(marker, 4096);
-    if (!contents.starts_with("pid=" + std::to_string(process_id()) + "\n")) return;
-    std::error_code ec;
-    fs::remove(marker, ec);
+    if (contents.starts_with("pid=" + std::to_string(process_id()) + "\n")) {
+        std::error_code ec;
+        fs::remove(marker, ec);
+    }
+    release_session_lock();
 }
 } // namespace acv

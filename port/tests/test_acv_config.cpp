@@ -1303,6 +1303,14 @@ static void test_world_account_saves(const fs::path& base)
     assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
     assert(acv::find_world_profile_for_account(cfg, "RAVEN", "other.host") == -1);
     assert(acv::find_world_profile_for_account(cfg, "RAVEN", "V.OVERED.LINK") == 0);
+    // Same account on a different World host must trigger ForeignWorldSave (never silent Allow).
+    cfg.active_server_idx = 3;
+    cfg.custom_server_proto = acv::ServerProtocol::Rpcn;
+    cfg.world_mode = true;
+    cfg.rpcn_username = "Raven";
+    cfg.world_server_host = "other.host";
+    cfg.active_profile = "default";
+    assert(guard().kind == K::ForeignWorldSave);
     cfg.profiles[0].world_host.clear();
     assert(acv::find_world_profile_for_account(cfg, "RAVEN", "other.host") == 0);
     std::printf("  [PASS] test_world_account_saves\n");

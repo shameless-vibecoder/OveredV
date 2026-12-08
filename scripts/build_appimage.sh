@@ -601,22 +601,24 @@ else
 fi
 if [ -z "${OVEREDV_DATA_DIR:-}" ] && [ "$PORTABLE_MODE" != standard ]; then
     # mktemp uses exclusive creation, never a predictable symlink-following probe.
-    _probe="$(mktemp "$HOST_DIR/.overedv-probe.XXXXXXXX" 2>/dev/null)" || _probe=""
-    if [ -z "$_probe" ] || ! rm -f -- "$_probe"; then
-        [ -z "$_probe" ] || rm -f -- "$_probe"
-        DATA_BASE="$STANDARD_DATA"; PORTABLE_MODE=standard
-        export OVEREDV_PORTABLE_FALLBACK=1
-    elif [ "$PORTABLE_MODE" = appimage_home ]; then
+    if [ "$PORTABLE_MODE" = appimage_home ]; then
         _probe_dir="$APPIMAGE_HOME"
         [ ! -d "$DATA_BASE" ] || _probe_dir="$DATA_BASE"
         _probe="$(mktemp "$_probe_dir/.overedv-probe.XXXXXXXX" 2>/dev/null)" || _probe=""
-        if [ -z "$_probe" ]; then
+        if [ -z "$_probe" ] || ! rm -f -- "$_probe"; then
+            [ -z "$_probe" ] || rm -f -- "$_probe"
             DATA_BASE="$STANDARD_DATA"; PORTABLE_MODE=standard
             export OVEREDV_PORTABLE_FALLBACK=1
         else
-            rm -f -- "$_probe"
             export APPIMAGE_ORIGINAL_HOME="${APPIMAGE_ORIGINAL_HOME:-$HOME}"
             export HOME="$APPIMAGE_HOME"
+        fi
+    else
+        _probe="$(mktemp "$HOST_DIR/.overedv-probe.XXXXXXXX" 2>/dev/null)" || _probe=""
+        if [ -z "$_probe" ] || ! rm -f -- "$_probe"; then
+            [ -z "$_probe" ] || rm -f -- "$_probe"
+            DATA_BASE="$STANDARD_DATA"; PORTABLE_MODE=standard
+            export OVEREDV_PORTABLE_FALLBACK=1
         fi
     fi
 fi
@@ -867,18 +869,30 @@ if [ -n "$PS3_SHADER_CACHE" ] && [ "$PS3_SHADER_CACHE" != "0" ]; then
 fi
 # Capture session output to overedv.log when launched from a desktop icon,
 # file manager, or Steam (non-TTY stdout). Set OVEREDV_STDOUT=1 to keep stdout.
+# Best-effort only: never abort launch if disk is full or log cannot rotate.
 if [ ! -t 1 ] && [ -z "${OVEREDV_STDOUT:-}" ]; then
-    if [ -L "$OVEREDV_LOG_PATH" ]; then echo "ERROR: Refusing symlink log" >&2; exit 1; fi
-    if [ "${ACV_INTERNAL_REEXEC:-0}" = 1 ]; then
-        exec >>"$OVEREDV_LOG_PATH" 2>&1
-    else
-        if [ -f "$OVEREDV_LOG_PATH" ] && [ ! -L "$OVEREDV_LOG_PATH" ]; then
-            _log_tmp="$(mktemp "$DATA_BASE/.overedv-log.XXXXXXXX")" || exit 1
-            if tail -c 8388608 -- "$OVEREDV_LOG_PATH" >"$_log_tmp" && mv -f -- "$_log_tmp" "$OVEREDV_PREV_LOG_PATH"; then
-                rm -f -- "$OVEREDV_LOG_PATH"
-            else rm -f -- "$_log_tmp"; exit 1; fi
+    if [ ! -L "$OVEREDV_LOG_PATH" ] && [ ! -L "$OVEREDV_PREV_LOG_PATH" ]; then
+        if [ "${ACV_INTERNAL_REEXEC:-0}" = 1 ]; then
+            exec >>"$OVEREDV_LOG_PATH" 2>&1 || true
+        else
+            if [ -f "$OVEREDV_LOG_PATH" ]; then
+                mv -f -- "$OVEREDV_LOG_PATH" "$OVEREDV_PREV_LOG_PATH" 2>/dev/null || true
+                if [ -f "$OVEREDV_PREV_LOG_PATH" ]; then
+                    _psz="$(wc -c <"$OVEREDV_PREV_LOG_PATH" 2>/dev/null || echo 0)"
+                    if [ "${_psz:-0}" -gt 8388608 ] 2>/dev/null; then
+                        _log_tmp="$(mktemp "$DATA_BASE/.overedv-log.XXXXXXXX" 2>/dev/null)" || _log_tmp=""
+                        if [ -n "$_log_tmp" ]; then
+                            if tail -c 8388608 -- "$OVEREDV_PREV_LOG_PATH" >"$_log_tmp" 2>/dev/null; then
+                                mv -f -- "$_log_tmp" "$OVEREDV_PREV_LOG_PATH" 2>/dev/null || rm -f -- "$_log_tmp"
+                            else
+                                rm -f -- "$_log_tmp"
+                            fi
+                        fi
+                    fi
+                fi
+            fi
+            exec >"$OVEREDV_LOG_PATH" 2>&1 || true
         fi
-        exec >"$OVEREDV_LOG_PATH" 2>&1
     fi
 fi
 exec "$HERE/usr/bin/OveredV" "$EBOOT" "${GAME_ARGS[@]}"

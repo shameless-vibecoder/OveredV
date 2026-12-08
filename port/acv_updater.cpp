@@ -481,12 +481,19 @@ struct HostEnvironment {
     HostEnvironment() {
         const char* marker = std::getenv("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH");
         const char* original = std::getenv("OVEREDV_ORIG_LD_LIBRARY_PATH");
+        const char* orig_home = std::getenv("APPIMAGE_ORIGINAL_HOME");
         for (char** e = environ; *e; ++e) {
             std::string_view sv(*e);
             if (marker && sv.starts_with("LD_LIBRARY_PATH=")) continue;
-            if (sv.starts_with("RPCN_PASSWORD=") || sv.starts_with("RPCN_TOKEN=")) continue;
+            if (sv.starts_with("RPCN_PASSWORD=") || sv.starts_with("RPCN_TOKEN=") ||
+                sv.starts_with("PS3_RIF_KEY=") || sv.starts_with("OVEREDV_") ||
+                sv.starts_with("APPIMAGE=") || sv.starts_with("APPDIR=") ||
+                sv.starts_with("ARGV0=")) continue;
+            if (orig_home && *orig_home && sv.starts_with("HOME=")) continue;
             entries.emplace_back(*e);
         }
+        if (orig_home && *orig_home)
+            entries.emplace_back(std::string("HOME=") + orig_home);
         if (marker && std::strcmp(marker, "1") == 0 && original && *original)
             entries.emplace_back(std::string("LD_LIBRARY_PATH=") + original);
         for (auto& entry : entries) pointers.push_back(entry.data());
@@ -539,8 +546,10 @@ bool fetch(std::string& body, const std::atomic<bool>& stop) {
             _exit(127);
         if (fds[1] > STDERR_FILENO) close(fds[1]);
         if (null_fd > STDERR_FILENO) close(null_fd);
+        for (int fd = 3; fd < 1024; ++fd) close(fd);
         environ = environment.pointers.data();
-        const char* args[] = {"curl", "-fsS", "--connect-timeout", "3", "--max-time", "4",
+        const char* args[] = {"curl", "-q", "-fsS", "--proto", "=https", "--tlsv1.2",
+            "--connect-timeout", "3", "--max-time", "4",
             "-A", "OveredV-Updater", "-H", "Accept: application/vnd.github+json", api_url, nullptr};
         execvp(args[0], const_cast<char* const*>(args));
         _exit(127);
@@ -596,11 +605,13 @@ struct Updater {
     std::atomic<bool> stop{false};
     bool started = false;
     std::atomic<bool> installer_active{false};
+    std::atomic<bool> install_stop{false};
     std::thread worker;
     std::thread installer;
     void shutdown() {
         std::lock_guard lock(lifecycle);
         stop.store(true);
+        install_stop.store(true);
         if (worker.joinable())
             worker.join();
         if (installer.joinable())
@@ -848,11 +859,16 @@ bool updater_validate_zip_entry_path(const std::string& path) {
         for (char& c : lower)
             if (c >= 'A' && c <= 'Z')
                 c = static_cast<char>(c - 'A' + 'a');
-        for (auto denied : {"overedv_game.dll", "overedv_game.so", "gamedata", "work", "tools",
-                            "shader_cache", "portable.txt", "acv_launcher.ini", "rpcn_account.ini",
-                            "overedv.log", "overedv.prev.log"})
+        for (auto denied : {"overedv_game.dll", "overedv_game.so", "gamedata", "portable.txt",
+                            "acv_launcher.ini", "rpcn_account.ini", "overedv.log",
+                            "overedv.prev.log"})
             if (lower == denied)
                 return false;
+        if (start == 0) {
+            for (auto top_denied : {"work", "tools", "shader_cache"})
+                if (lower == top_denied)
+                    return false;
+        }
         auto base = lower.substr(0, lower.find('.'));
         if (base == "con" || base == "prn" || base == "aux" || base == "nul" ||
             (base.size() == 4 && (base.starts_with("com") || base.starts_with("lpt")) &&
@@ -1115,6 +1131,7 @@ bool download(std::string url, const std::string& path, uint64_t cap, int second
         const std::string header_path = "/proc/self/fd/" + std::to_string(header);
         const std::string limit = std::to_string(cap), timeout = std::to_string(seconds);
         std::vector<const char*> args = {"curl",
+                                         "-q",
                                          "-sS",
                                          "--proto",
                                          "=https",
@@ -1162,6 +1179,9 @@ bool download(std::string url, const std::string& path, uint64_t cap, int second
                 _exit(127);
             close(fds[1]);
             close(nullfd);
+            for (int fd = 3; fd < 1024; ++fd)
+                if (fd != header)
+                    close(fd);
             environ = environment.pointers.data();
             execvp(args[0], const_cast<char* const*>(args.data()));
             _exit(127);
@@ -1343,6 +1363,7 @@ bool updater_start_install(const std::string& data_dir) {
         state.status.total_bytes = 0;
         state.status.status_detail = "Downloading SHA256SUMS.txt";
     }
+    state.install_stop.store(false);
     state.installer_active.store(true);
     try {
         state.installer = std::thread([&state, snapshot, data_dir] {
@@ -1371,9 +1392,15 @@ bool updater_start_install(const std::string& data_dir) {
                     throw std::runtime_error("Unsafe staging directory");
                 stage = dir / "OveredV-win64.zip";
                 sums = dir / "SHA256SUMS.txt";
-                if (fs::exists(stage) || fs::exists(sums) || fs::exists(dir / "update.pending"))
+                if (updater_has_pending_windows_update(data_dir))
                     throw std::runtime_error(
-                        "An update is already staged; restart or clear update_stage");
+                        "An update is already staged; restart OveredV to apply");
+                // Clean up stale leftovers from an interrupted prior download.
+                std::error_code rm_ec;
+                fs::remove(stage, rm_ec);
+                fs::remove(sums, rm_ec);
+                fs::remove(dir / "update.pending", rm_ec);
+                fs::remove(dir / "update.pending.tmp", rm_ec);
 #else
                 (void)data_dir;
                 stage = snapshot.relaunch_path + "." + std::to_string(getpid()) + ".update.tmp";
@@ -1404,7 +1431,7 @@ bool updater_start_install(const std::string& data_dir) {
                 }
 #endif
                 std::string error, expected;
-                if (!download(snapshot.sha256sums_url, path_utf8(sums), 65536, 15, state.stop,
+                if (!download(snapshot.sha256sums_url, path_utf8(sums), 65536, 15, state.install_stop,
                               progress, error))
                     throw std::runtime_error(error);
                 std::ifstream input(sums, std::ios::binary);
@@ -1417,7 +1444,7 @@ bool updater_start_install(const std::string& data_dir) {
                 publish(UpdateStatus::Downloading, "Downloading " + snapshot.asset_name);
                 progress(0, 0);
                 if (!download(snapshot.asset_url, path_utf8(stage), 256ULL * 1024 * 1024, 300,
-                              state.stop, progress, error))
+                              state.install_stop, progress, error))
                     throw std::runtime_error(error);
                 publish(UpdateStatus::Verifying, "Verifying SHA-256");
                 std::string actual;
@@ -1427,7 +1454,7 @@ bool updater_start_install(const std::string& data_dir) {
                     stage.clear();
                     throw std::runtime_error("SHA-256 verification failed — update aborted");
                 }
-                if (state.stop.load())
+                if (state.install_stop.load())
                     throw std::runtime_error("Update cancelled");
                 publish(UpdateStatus::Applying, "Applying verified update");
 #ifdef _WIN32
@@ -1488,6 +1515,15 @@ bool updater_start_install(const std::string& data_dir) {
         state.status.status_detail = "Cannot start update worker";
         return false;
     }
+    return true;
+}
+bool updater_cancel_install()
+{
+    auto &state = updater();
+    std::lock_guard lock(state.status_mutex);
+    if (state.status.state != UpdateStatus::Downloading || !state.installer_active.load())
+        return false;
+    state.install_stop.store(true);
     return true;
 }
 bool updater_has_pending_windows_update(const std::string& dir, std::string* tag) {
@@ -1639,6 +1675,8 @@ bool open_url_external(const char* url) {
                 if (redirect_fd(null_fd, STDIN_FILENO) && redirect_fd(null_fd, STDOUT_FILENO) &&
                     redirect_fd(null_fd, STDERR_FILENO)) {
                     if (null_fd > STDERR_FILENO) close(null_fd);
+                    for (int fd = 3; fd < 1024; ++fd)
+                        if (fd != error_pipe[1]) close(fd);
                     environ = environment.pointers.data();
                     const char* args[] = {"xdg-open", url, nullptr};
                     execvp(args[0], const_cast<char* const*>(args));

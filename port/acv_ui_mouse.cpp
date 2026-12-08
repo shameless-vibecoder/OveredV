@@ -2181,7 +2181,6 @@ bool ui_mouse_on_lclick(float wx, float wy)
 {
     if (!ui_mouse_is_active()) return false;
     const float ar = parse_rsx_aspect(std::getenv("RSX_ASPECT"));
-    bool open_github_issues = false;
     {
         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
         float vx = 0.0f, vy = 0.0f;
@@ -2192,15 +2191,10 @@ bool ui_mouse_on_lclick(float wx, float wy)
         g_ui_mouse.mouse_vy    = vy;
         g_ui_mouse.mouse_valid = true;
 
-        /* Welcome Screen special-case: hit-test the clickable GitHub pill first, then
-         * let any other click on the Welcome Screen enqueue a single Cross (0x4000) pulse. */
+        /* Click anywhere on Welcome enqueues a debounced Cross pulse. */
         if (acv::welcome_is_active_now() &&
             hit_test_ui_widgets(g_ui_mouse.cached_widgets.data(),
                                 static_cast<int>(g_ui_mouse.cached_widgets.size()), vx, vy) < 0) {
-            if (vx >= kWelcomeGithubBtnRect.left && vx <= kWelcomeGithubBtnRect.right &&
-                vy >= kWelcomeGithubBtnRect.top  && vy <= kWelcomeGithubBtnRect.bottom) {
-                open_github_issues = true;
-            } else {
                 const auto wsnap = acv::welcome_get_snapshot();
                 static uint64_t s_last_wgen = 0;
                 static uint32_t s_last_wpage = UINT32_MAX;
@@ -2214,7 +2208,6 @@ bool ui_mouse_on_lclick(float wx, float wy)
                     g_ui_mouse.pulses.enqueue(0x4000u, 2, 2);
                 }
                 return true;
-            }
         } else {
             /* Only claim the click when it lands on an actual focusable widget; clicks on empty
              * viewport areas (e.g. the 3D AC preview in Workshop/Shop) return false so drag-to-rotate
@@ -2229,10 +2222,6 @@ bool ui_mouse_on_lclick(float wx, float wy)
             g_ui_mouse.lclick_seq++;
             return true;
         }
-    }
-    if (open_github_issues) {
-        acv::open_url_external(kOveredvIssuesUrl);
-        return true;
     }
     return false;
 }

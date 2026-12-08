@@ -393,10 +393,49 @@ void test_hidden_focus_and_list_shrink_safety()
               static_cast<int>(acv::MenuNavCmdKind::None));
 }
 
+void test_blade_zone_transitions()
+{
+    using namespace acv;
+    std::vector<MenuFocusItem> items{{16, 56, 272, 608, 100, 0, 0, false, kNavZoneBlades, false},
+                                     {296, 160, 300, 32, 200, 0, 0, false, kNavZoneContent, false},
+                                     {296, 210, 300, 32, 201, 0, 0, false, kNavZoneContent, false},
+                                     {992, 56, 272, 300, 102, 0, 0, false, kNavZoneBlades, false},
+                                     {992, 364, 272, 300, 103, 0, 0, false, kNavZoneBlades, false},
+                                     {296, 100, 300, 34, 300, 0, 0, false, kNavZoneTopTabs, true},
+                                     {724, 12, 96, 24, 400, 0, 0, false, kNavZoneTopBar, false},
+                                     {756, 680, 216, 32, 500, 0, 30, false, kNavZoneBottomBar, false}};
+    MenuNavState nav;
+    nav.reset(true);
+    nav.focus_target(200, 0, kNavZoneContent);
+    nav.sync_items(items);
+    EXPECT_EQ(nav.handle_input(kMenuPadLeft, items).action, 100);
+    EXPECT_EQ(nav.handle_input(kMenuPadRight, items).action, 201);
+    // Direction repeats remain inside the expanded blade.
+    EXPECT_EQ(static_cast<int>(nav.handle_input(kMenuPadRight, items, false).kind),
+              static_cast<int>(MenuNavCmdKind::None));
+    EXPECT_EQ(nav.handle_input(kMenuPadRight, items, true).action, 102);
+    EXPECT_EQ(nav.handle_input(kMenuPadDown, items).action, 103);
+    EXPECT_EQ(nav.handle_input(kMenuPadUp, items).action, 102);
+    nav.focus_target(300, 0, kNavZoneTopTabs);
+    nav.sync_items(items);
+    EXPECT_EQ(nav.handle_input(kMenuPadUp, items).action, 400);
+    EXPECT_EQ(nav.handle_input(kMenuPadDown, items).action, 300);
+    nav.focus_target(201, 0, kNavZoneContent);
+    nav.sync_items(items);
+    EXPECT_EQ(nav.handle_input(kMenuPadDown, items).action, 500);
+    EXPECT_EQ(nav.handle_input(kMenuPadUp, items).action, 201);
+    MenuPadRepeater repeat;
+    repeat.poll(kMenuPadRight, 1000000);
+    EXPECT_EQ(repeat.fresh_directions(), static_cast<uint32_t>(kMenuPadRight));
+    repeat.poll(kMenuPadRight, 1400000);
+    EXPECT_EQ(repeat.fresh_directions(), 0u);
+}
+
 } // namespace
 
 int main()
 {
+    test_blade_zone_transitions();
     test_stick_conversion();
     test_repeater_edges_and_auto_repeat();
     test_repeater_opening_hold_suppression();

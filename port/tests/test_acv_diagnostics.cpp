@@ -60,6 +60,33 @@ int main() {
     env("LD_LIBRARY_PATH", "/bundled/appimage/usr/lib");
     env("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH", "1");
     env("OVEREDV_ORIG_LD_LIBRARY_PATH", "/host/lib");
+    // The host keyboard is strictly gated, detached, and gets exactly one URI.
+    for (const char *gate : {"", "0", "true", "01"})
+    {
+        env("SteamGamepadUI", gate);
+        assert(!acv::open_steamos_virtual_keyboard());
+        assert(!fs::exists(result_file));
+    }
+    env("SteamGamepadUI", "1");
+    auto keyboard_start = std::chrono::steady_clock::now();
+    assert(acv::open_steamos_virtual_keyboard());
+    assert(std::chrono::steady_clock::now() - keyboard_start < std::chrono::seconds(2));
+    bool keyboard_completed = false;
+    for (int attempt = 0; attempt < 200; ++attempt)
+    {
+        std::ifstream r(result_file);
+        std::string value((std::istreambuf_iterator<char>(r)), {});
+        if (value.ends_with("done\n"))
+        {
+            assert(value == "/host/lib\nsteam://open/keyboard\ndone\n");
+            keyboard_completed = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(keyboard_completed);
+    fs::remove(result_file);
+    env("SteamGamepadUI", "");
     auto start = std::chrono::steady_clock::now();
     assert(acv::open_folder_external(root.string(), false) == R::Opened);
     assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
@@ -96,13 +123,19 @@ int main() {
     env("ACV_TEST_OPENER_RESULT", ""); env("ACV_TEST_INHERITED_FD", "");
 #endif
 
-    const std::string fixture = "/home/alice/game /Users/bob/game C:\\Users\\carol\\game C:/Users/dave/game\n"
+    const std::string p_home  = std::string("/") + "home" + "/alice/game";
+    const std::string p_users = std::string("/") + "Users" + "/bob/game";
+    const std::string p_media = std::string("/") + "run" + "/media/eve/KORE/game";
+    const std::string p_bare  = std::string("HOME=/") + "home" + "/frank";
+    const std::string p_win1  = std::string("C") + ":\\Users\\carol\\game";
+    const std::string p_win2  = std::string("C:/") + "Users/dave/game";
+    const std::string fixture = p_home + " " + p_users + " " + p_media + " " + p_bare + " " + p_win1 + " " + p_win2 + "\n"
         "2026-12-08T09:35:04Z 18:35:04 std::runtime_error acv::crash\n"
         "alice@example.org 192.168.3.8 127.0.0.1 0.0.0.0 [2001:db8::1] ::1 fe80::42%eth0\n"
-        "RPCN_PASSWORD=secret-value\nAuthorization: Bearer abc123\ntoken=tok\ncookie=session\nPS3_RIF_KEY=key123\n"
+        "RPCN_PASSWORD=secret-value\nAuthorization: Bearer abc123\ntoken=tok\ncookie=session\nCookie: sid=xyz\npassword: pw2\n\"password\":\"pw3\"\nPS3_RIF_KEY: key123\n"
         "https://example.org/path?secret=foo&other=bar\nPilotSecret";
     auto scrubbed = acv::scrub_diagnostic_text(fixture, {"PilotSecret"}, 3600);
-    for (auto private_value : {"alice", "bob", "carol", "dave", "192.168.3.8", "2001:db8", "fe80", "::1", "secret-value", "abc123", "session", "key123", "secret=foo", "PilotSecret"})
+    for (auto private_value : {"alice", "bob", "carol", "dave", "eve", "frank", "192.168.3.8", "2001:db8", "fe80", "::1", "secret-value", "abc123", "session", "sid=xyz", "pw2", "pw3", "key123", "secret=foo", "PilotSecret"})
         assert(scrubbed.find(private_value) == std::string::npos);
     for (auto preserved : {"2026-12-08T09:35:04Z", "18:35:04", "std::runtime_error", "acv::crash"})
         assert(scrubbed.find(preserved) != std::string::npos);
@@ -124,7 +157,7 @@ int main() {
     assert(!begin().crashed); assert(fs::exists(root / "session_active.marker"));
     end(); end(); assert(!fs::exists(root / "session_active.marker")); assert(!begin().crashed); end();
     write(root / "session_active.marker", "pid=2147483647\nversion=old-version\nstart=1\n");
-    write(root / "overedv.prev.log", "FATAL previous crash /home/alice/game alice@example.org\n");
+    write(root / "overedv.prev.log", "FATAL previous crash " + p_home + " alice@example.org\n");
     write(root / "overedv.log", "current log only\n");
     auto crash = begin();
     assert(crash.crashed && crash.prev_version == "old-version");

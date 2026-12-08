@@ -653,7 +653,9 @@ WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg)
         }
     };
     if (p.world_synced && !p.world_account.empty() &&
-        (r.active_account.empty() || to_lower_ascii(p.world_account) != to_lower_ascii(r.active_account))) {
+        (r.active_account.empty() || to_lower_ascii(p.world_account) != to_lower_ascii(r.active_account) ||
+         (!p.world_host.empty() && !r.active_world_host.empty() &&
+          to_lower_ascii(p.world_host) != to_lower_ascii(r.active_world_host)))) {
         r.kind = WorldSaveGuardKind::ForeignWorldSave;
         set_existing();
     } else if (p.world_synced && !p.world_account.empty() &&
@@ -1280,7 +1282,7 @@ ActivePathsInfo resolve_active_paths(const LauncherConfig& cfg)
     if (!in.portable_cli && !in.portable_txt && !in.appimage_home_dir.empty()) {
         fs::path home = u8_to_path(in.appimage_home_dir);
         if (!fs::is_directory(home, ec)) home = home.parent_path();
-        in.portable_target_writable = app_writable && is_directory_writable_probe(path_to_u8(home));
+        in.portable_target_writable = is_directory_writable_probe(path_to_u8(home));
     }
     ActivePathsInfo out = resolve_data_dir_precedence(in);
     out.portable_dir_writable = app_writable;

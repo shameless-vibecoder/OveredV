@@ -92,6 +92,7 @@ public:
 
     uint32_t poll(uint32_t raw_mask, uint64_t now_us)
     {
+        fresh_directions_ = 0;
         if (arm_suppress_) {
             arm_suppress_   = false;
             suppress_       = raw_mask;
@@ -107,6 +108,7 @@ public:
         const uint32_t edges = eff & ~held_;
         held_ = eff;
 
+        fresh_directions_ = edges & kMenuPadDirMask;
         uint32_t out = edges;
         const uint32_t dir_edges = edges & kMenuPadDirMask;
         if (dir_edges != 0u) {
@@ -139,14 +141,16 @@ public:
         return out;
     }
 
+    uint32_t fresh_directions() const { return fresh_directions_; }
     uint32_t held() const { return held_; }
 
 private:
-    uint32_t held_           = 0u;
-    uint32_t suppress_       = 0u;
-    uint32_t repeat_dir_     = 0u;
-    uint64_t next_repeat_us_ = 0u;
-    bool     arm_suppress_   = false;
+  uint32_t fresh_directions_ = 0u;
+  uint32_t held_ = 0u;
+  uint32_t suppress_ = 0u;
+  uint32_t repeat_dir_ = 0u;
+  uint64_t next_repeat_us_ = 0u;
+  bool arm_suppress_ = false;
 };
 
 /* Spatial layout zone for zone-aware 2D D-pad navigation. */
@@ -155,6 +159,8 @@ enum MenuNavZone : uint8_t {
     kNavZoneLeftRail  = 1, /* Pre-boot left rail (5 section tabs + LAUNCH + QUIT) */
     kNavZoneContent   = 2, /* Main content area (Pre-boot right pane, Overlay body) */
     kNavZoneTopTabs   = 3, /* In-Game Overlay top page tabs */
+    kNavZoneBlades = 5,
+    kNavZoneTopBar = 6,
     kNavZoneBottomBar = 4, /* In-Game Overlay bottom action buttons */
 };
 
@@ -262,6 +268,15 @@ public:
                 }
             }
         }
+        // A newly expanded blade registers its content only after the fade
+        // threshold. Preserve its requested focus during that short gap.
+        if (has_target_ && has_zone_target_ && has_zone(kNavZoneBlades, items) &&
+            (focused_zone_ == kNavZoneContent || focused_zone_ == kNavZoneTopTabs) &&
+            !has_zone(focused_zone_, items))
+        {
+            focus_idx_ = -1;
+            return;
+        }
         if (focus_idx_ < 0) {
             focus_idx_ = 0;
         } else if (focus_idx_ >= static_cast<int>(items.size())) {
@@ -294,7 +309,8 @@ public:
     }
 
     /* Process one frame's triggered MenuPadBits and return the resulting command. */
-    MenuNavCommand handle_input(uint32_t triggered_bits, const std::vector<MenuFocusItem>& items)
+    MenuNavCommand handle_input(uint32_t triggered_bits, const std::vector<MenuFocusItem> &items,
+                                bool allow_blade_transition = true)
     {
         if (triggered_bits == kMenuPadNone) {
             return {};
@@ -324,9 +340,10 @@ public:
         }
 
         sync_items(items);
-        if (focus_idx_ < 0 || focus_idx_ >= static_cast<int>(items.size())) {
+        if (focus_idx_ < 0)
+            return {};
+        if (focus_idx_ >= static_cast<int>(items.size()))
             focus_idx_ = 0;
-        }
         const MenuFocusItem& cur = items[static_cast<size_t>(focus_idx_)];
 
         /* When focus was hidden, pressing A/X or a direction with no known target
@@ -363,6 +380,8 @@ public:
         }
 
         const int next = find_next_index(focus_idx_, dir, items);
+        if (next >= 0 && !allow_blade_transition && items[static_cast<size_t>(next)].zone == kNavZoneBlades)
+            return {};
         if (next >= 0 && next != focus_idx_) {
             select_index(next, items);
             const auto& dst = items[static_cast<size_t>(focus_idx_)];
@@ -522,6 +541,64 @@ private:
     {
         const MenuFocusItem& cur = items[static_cast<size_t>(cur_idx)];
 
+        const bool blades = has_zone(kNavZoneBlades, items);
+        if (cur.zone == kNavZoneBlades || cur.zone == kNavZoneTopBar)
+        {
+            if (cur.zone == kNavZoneBlades && (dir == kMenuPadLeft || dir == kMenuPadRight))
+                return find_best_in_dir(cur_idx, dir, items, -1, true);
+            int n = find_best_in_dir(cur_idx, dir, items, cur.zone, false);
+            if (n >= 0)
+                return n;
+            if (cur.zone == kNavZoneBlades)
+            {
+                n = find_best_in_dir(cur_idx, dir, items, kNavZoneContent, false);
+                if (n < 0)
+                    n = find_best_in_dir(cur_idx, dir, items, kNavZoneTopTabs, false);
+                if (n >= 0)
+                    return n;
+            }
+            if (dir == kMenuPadUp)
+                return find_best_in_dir(cur_idx, dir, items, kNavZoneTopBar, false);
+            if (dir == kMenuPadDown)
+            {
+                n = find_best_in_dir(cur_idx, dir, items, kNavZoneTopTabs, false);
+                if (n < 0)
+                    n = find_best_in_dir(cur_idx, dir, items, kNavZoneContent, false);
+                if (n < 0)
+                    n = find_best_in_dir(cur_idx, dir, items, kNavZoneBottomBar, false);
+                return n;
+            }
+            return -1;
+        }
+        if (blades && (cur.zone == kNavZoneContent || cur.zone == kNavZoneTopTabs))
+        {
+            int n = find_best_in_dir(cur_idx, dir, items, cur.zone, true);
+            if (n < 0)
+            {
+                if (dir == kMenuPadLeft || dir == kMenuPadRight)
+                {
+                    n = find_best_in_dir(cur_idx, dir, items, kNavZoneBlades, false);
+                    if (n >= 0)
+                        return n;
+                }
+                else if (dir == kMenuPadUp)
+                {
+                    if (cur.zone == kNavZoneContent && has_zone(kNavZoneTopTabs, items))
+                        return find_active_tab(kNavZoneTopTabs, items);
+                    n = find_best_in_dir(cur_idx, dir, items, kNavZoneBlades, true);
+                    if (n < 0)
+                        n = find_best_in_dir(cur_idx, dir, items, kNavZoneTopBar, false);
+                    return n;
+                }
+                else
+                {
+                    n = find_best_in_dir(cur_idx, dir, items, kNavZoneBlades, true);
+                    if (n < 0)
+                        n = find_best_in_dir(cur_idx, dir, items, kNavZoneBottomBar, false);
+                    return n;
+                }
+            }
+        }
         if (cur.zone == kNavZoneLeftRail) {
             if (dir == kMenuPadUp || dir == kMenuPadDown) {
                 int n = find_best_in_dir(cur_idx, dir, items, kNavZoneLeftRail, false);

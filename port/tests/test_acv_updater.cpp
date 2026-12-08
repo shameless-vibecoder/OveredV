@@ -1,4 +1,5 @@
 #include "acv_updater.h"
+#include "acv_update_archive.h"
 
 #include <array>
 #include <chrono>
@@ -380,6 +381,7 @@ void rejection_tests() {
     for (const auto& url : unsafe) require(!acv::open_url_external(url.c_str()), "unsafe URL rejected");
 }
 void disabled_tests() {
+    require(!acv::updater_cancel_install(), "idle cancellation is a no-op");
     acv::updater_start_check("v0.1.9-alpha", false);
     acv::updater_start_check(nullptr, false);
     const auto status = acv::updater_get_status();
@@ -417,6 +419,7 @@ int fake_tool(int argc, char** argv, bool curl) {
     if (mode.starts_with("install-") && argc > 1 &&
         std::string_view(argv[argc - 1]).find("api.github.com") == std::string_view::npos) {
         std::string header;
+        bool quiet_rc = (argc > 1 && std::string_view(argv[1]) == "-q");
         bool proto = false, tls = false, redirects = false, cap = false;
         for (int i = 1; i < argc - 1; ++i) {
             if (std::string_view(argv[i]) == "-D")
@@ -430,7 +433,7 @@ int fake_tool(int argc, char** argv, bool curl) {
             if (std::string_view(argv[i]) == "--max-filesize")
                 cap = true;
         }
-        if (header.empty() || !proto || !tls || !redirects || !cap)
+        if (header.empty() || !quiet_rc || !proto || !tls || !redirects || !cap)
             return 97;
         std::string url = argv[argc - 1];
         std::ofstream headers(header);
@@ -467,9 +470,13 @@ int fake_tool(int argc, char** argv, bool curl) {
         std::cout << body;
         return 0;
     }
-    const std::array<std::string_view, 11> args = {
+    const std::array<std::string_view, 15> args = {
         "curl",
+        "-q",
         "-fsS",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
         "--connect-timeout",
         "3",
         "--max-time",
@@ -480,7 +487,7 @@ int fake_tool(int argc, char** argv, bool curl) {
         "Accept: application/vnd.github+json",
         "https://api.github.com/repos/shameless-vibecoder/OveredV/"
         "releases?per_page=5"};
-    if (argc != 11)
+    if (argc != 15)
         return 95;
     for (int i = 0; i < argc; ++i)
         if (std::string_view(argv[i]) != args[static_cast<std::size_t>(i)])
@@ -609,9 +616,27 @@ int scenario(const std::string& mode, const char* directory) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     auto cancel = std::chrono::steady_clock::now();
-                    acv::updater_shutdown();
-                    require(std::chrono::steady_clock::now() - cancel < std::chrono::seconds(2),
-                            "install shutdown prompt");
+                    require(acv::updater_cancel_install(), "download cancellation accepted");
+                    while (acv::updater_get_status().state != acv::UpdateStatus::Failed &&
+                           std::chrono::steady_clock::now() - cancel < std::chrono::seconds(2))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    require(acv::updater_get_status().state == acv::UpdateStatus::Failed,
+                            "cancel worker completes promptly");
+                    require(!acv::updater_cancel_install(), "completed cancellation is a no-op");
+                    require(setenv("ACV_UPDATER_TEST_MODE", "install-good", 1) == 0, "select retry fixture");
+                    const auto retry_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+                    bool retry_started=false;
+                    do {
+                        retry_started=acv::updater_start_install(directory);
+                        if(!retry_started) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    } while(!retry_started && std::chrono::steady_clock::now()<retry_deadline);
+                    require(retry_started,"cancelled download can retry without restarting checker");
+                    const auto retried = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    while (acv::updater_get_status().state != acv::UpdateStatus::ReadyToRestart &&
+                           std::chrono::steady_clock::now() < retried)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    require(acv::updater_get_status().state == acv::UpdateStatus::ReadyToRestart,
+                            "retry succeeds");
                 } else {
                     auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                     for (;;) {
@@ -625,7 +650,7 @@ int scenario(const std::string& mode, const char* directory) {
                 }
                 acv::updater_shutdown();
                 auto installed = acv::updater_get_status();
-                bool good = mode == "install-good" || mode == "install-redirect";
+                bool good = mode == "install-good" || mode == "install-redirect" || mode == "install-cancel";
                 if (installed.state !=
                     (good ? acv::UpdateStatus::ReadyToRestart : acv::UpdateStatus::Failed))
                     std::cerr << mode << ": " << installed.status_detail << '\n';
@@ -750,6 +775,36 @@ void runtime_tests(const char* executable) {
 } // namespace
 
 int main(int argc, char** argv) {
+    for (const char *path : {"OveredV.exe", "SDL2.dll", "README.txt", "LICENSE", "THIRD_PARTY_NOTICES.md",
+                             "bin/", "bin/OveredV-Host.exe", "scripts/setup.py", "port/a.cpp",
+                             "ps3recomp/include/a.h", "ps3recomp/tools/ppu_lifter.py",
+                             "licenses/SDL2/LICENSE.txt"})
+        require(acv::update_archive_path_allowed(path), "setup archive path allowed");
+    require(acv::updater_validate_zip_entry_path("ps3recomp/tools/ppu_lifter.py"),
+            "updater zip allowlist permits ps3recomp/tools");
+    for (const char *path : {"../OveredV.exe",
+                             "/OveredV.exe",
+                             "bin/../work/a",
+                             "bin/con.txt",
+                             "bin/COM1",
+                             "bin/a:stream",
+                             "bin/a.",
+                             "bin/a ",
+                             "bin//a",
+                             "bin/overedv_game.dll",
+                             "bin/gamedata/a",
+                             "portable.txt",
+                             "acv_launcher.ini",
+                             "rpcn_account.ini",
+                             "overedv.log",
+                             "tools/a",
+                             "shader_cache/a",
+                             "work/a",
+                             "bin\\a",
+                             "bin/"
+                             "\x01"})
+        require(!acv::update_archive_path_allowed(path), "setup archive path rejected");
+
 #ifndef _WIN32
     const std::string name = std::filesystem::path(argv[0]).filename().string();
     if (name == "curl" || name == "xdg-open")

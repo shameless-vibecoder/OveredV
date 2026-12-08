@@ -45,6 +45,8 @@ bool updater_apply_linux_appimage_staged(const std::string& staged_tmp,
                                          const std::string& expected_sha256,
                                          std::string* err = nullptr);
 bool updater_start_install(const std::string& data_dir);
+// Cancels only an active download; the release checker remains usable for retry.
+bool updater_cancel_install();
 bool updater_has_pending_windows_update(const std::string& data_dir,
                                         std::string* out_tag = nullptr);
 // Integration hook: pending ZIP extraction must use the entry allowlist. The
