@@ -5596,6 +5596,39 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     /* Compact quick-reference / live status strip (adapts to Gamepad vs KB+M) */
     d.rect(px + 22, py + 484, pw - 44, 52, kColInsetBg);
     d.border(px + 22, py + 484, pw - 44, 52, 1.0f, 0x323E4BFFu);
+    std::string ov_kbm_line1;
+    std::string ov_kbm_line2;
+    if (g_menu.overlay_page != 2 && g_menu.cfg.kbm_enabled) {
+        const std::string pk = acv::effective_pad_keys_for_config(g_menu.cfg);
+        auto kprim = [&](const char* tgt, const char* fb) -> std::string {
+            std::string v = acv::extract_pad_key_binding(pk, tgt);
+            if (v.empty()) v = fb;
+            const size_t bar = v.find('|');
+            if (bar != std::string::npos) v.resize(bar);
+            if (v == "mouse1") return "LMB";
+            if (v == "mouse2") return "RMB";
+            if (v == "mouse3") return "MMB";
+            if (v == "mouse4") return "M4";
+            if (v == "mouse5") return "M5";
+            if (v == "space")  return "Space";
+            if (v == "lshift") return "LShift";
+            if (v == "rshift") return "RShift";
+            if (v == "lctrl")  return "LCtrl";
+            if (v == "rctrl")  return "RCtrl";
+            if (v == "tab")    return "Tab";
+            for (char& c : v) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            return v;
+        };
+        const std::string mv = kprim("ls_up", "w") + kprim("ls_left", "a") +
+                               kprim("ls_down", "s") + kprim("ls_right", "d");
+        ov_kbm_line1 = mv + ":Move  Mouse(Click/F2):Aim  " + kprim("r2", "mouse1") + "/" + kprim("l2", "mouse2") +
+                       ":Arms  Hold-Drag(Garage):Orbit  " + kprim("l1", "q") + "/" + kprim("r1", "e") +
+                       ":Boost/Shldr  " + kprim("cross", "space") + ":Jump/OK";
+        ov_kbm_line2 = kprim("square", "lshift") + ":HiBoost  " + kprim("circle", "c") + ":Scan/Back  " +
+                       kprim("triangle", "r") + ":Bay  " + kprim("l3", "lctrl") + ":Glide  " +
+                       kprim("r3", "v") + ":Recon  " + kprim("select", "tab") + ":View  " +
+                       kprim("start", "p") + ":Guide  Alt+Enter:Borderless";
+    }
     if (!g_menu.status_msg.empty()) {
         d.text(px + 36, py + 492, 0.92f, g_menu.status_is_err ? kColDangerHover : kColCyan,
                g_menu.status_msg.c_str(), pw - 72.0f);
@@ -5603,8 +5636,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         d.text(px + 36, py + 492, 0.90f, kColCyanSoft,
                "Invites and friend requests never pause gameplay - manage or JOIN rooms here anytime.", pw - 72.0f);
     } else if (g_menu.cfg.kbm_enabled) {
-        d.text(px + 36, py + 492, 0.90f, kColCyanSoft,
-               "WASD:Move  Mouse(Click/F2):Aim  LMB/RMB:Arms/Menu  Hold-Drag(Garage):Orbit  Q/E:Boost/Shldr  Space:Jump/OK", pw - 72.0f);
+        d.text(px + 36, py + 492, 0.90f, kColCyanSoft, ov_kbm_line1.c_str(), pw - 72.0f);
     } else {
         d.text(px + 36, py + 492, 0.90f, kColCyanSoft,
                "Gamepad Mode active - press L3+R3 anytime to toggle Live Settings, Aim & Reticle, or Online & Friends.", pw - 72.0f);
@@ -5613,8 +5645,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         d.text(px + 36, py + 513, 0.88f, kColTextDim,
                "B / ESC / L3+R3 closes overlay  |  LB/RB switches Live Settings pages", pw - 72.0f);
     } else if (g_menu.cfg.kbm_enabled) {
-        d.text(px + 36, py + 513, 0.88f, kColTextDim,
-               "LShift:HiBoost  C/Bksp:Scan/Back  R:Bay  Ctrl:Glide  V:Recon  Tab:Pause/View  P:Guide  Alt+Enter:Borderless", pw - 72.0f);
+        d.text(px + 36, py + 513, 0.88f, kColTextDim, ov_kbm_line2.c_str(), pw - 72.0f);
     } else {
         d.text(px + 36, py + 513, 0.88f, kColTextDim,
                "Press ESC or L3+R3 to close overlay  |  Toggle KB+M controls in Launcher -> Controls", pw - 72.0f);
