@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #ifndef OVEREDV_VERSION_STR
-#define OVEREDV_VERSION_STR "v0.2.6-beta"
+#define OVEREDV_VERSION_STR "v0.2.7-beta"
 #endif
 
 namespace acv {

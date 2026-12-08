@@ -121,7 +121,7 @@ def compose_release_notes(tag: str, changelog_text: str, repo_dir: Path | None =
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Generate GitHub Release notes from CHANGELOG.md")
-    ap.add_argument("--tag", required=True, help="Release tag (e.g. v0.2.6-beta)")
+    ap.add_argument("--tag", required=True, help="Release tag (e.g. v0.2.7-beta)")
     ap.add_argument("--changelog", default="CHANGELOG.md", help="Path to CHANGELOG.md")
     ap.add_argument("--repo", default=".", help="Git repository root for fallback log")
     ap.add_argument("--out", default="-", help="Output markdown file path (or '-' for stdout)")

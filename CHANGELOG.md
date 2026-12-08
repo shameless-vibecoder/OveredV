@@ -3,6 +3,42 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.2.7-beta] - 2026-12-08
+
+### High-FOV World Geometry Fix
+- **Eliminated Multi-Pass FOV Compounding & Edge Culling Breakage (`port/acv_camera.{h,cpp}`, `port/tests/test_acv_camera.cpp`):**
+  - Fixed high custom FOV offsets (`+15 deg`..`+25 deg`) breaking world geometry, popping out walls/bridges/buildings at screen edges, shrinking the HUD reticle, and desyncing the distant backdrop from foreground terrain.
+  - **Root causes fixed:**
+    1. `func_0019AD40` (`SetNearFar`, called every frame by distant/backdrop and restore render passes) reconstructed a stack `CamDesc` from `[render_ctx + 0x440]` (already offset by `+fov_offset`), compounding `+fov_offset` 2x–3x per frame (`45 -> 70 -> 95 -> 110 deg`) while frustum culling (`func_00212EE0`) ran at `70 deg`. Added `RenderCtxFovCache` per persistent `RenderCtx` to recover the exact game-authored FOV on `SetNearFar` round-trips.
+    2. In-place writes to persistent heap `CamDesc` structs caused subsequent render passes copying them (`func_00DC3FA8`/`func_00DC3B08` in Workshop and menus) to double-apply `+fov_offset` (`40 -> 65 -> 90 deg`). Switched to a non-mutating 32-slot scratch `CamDesc` redirect via `func_0019A738`'s callee-saved `r31` in `VM_HLE_INJECT_BASE`.
+
+### Expanding-Blade Launcher, Folder-Tabbed Overlay & SteamOS UX
+- **Pre-Boot Launcher Redesign (`port/acv_menu.cpp`, `port/acv_tactical_map.{h,cpp}`):**
+  - Replaced the flat vertical menu with an expanding 3-column blade layout (`OVERED` with live `v.overed.link` tactical map backdrop, `INDEPENDENT`, and stacked `OFFLINE` / `SETTINGS` tiles) that smoothly animates focus (`dt`-clamped) with full mouse hover/click and controller/keyboard navigation.
+  - Added clickable **World Mode** toggle inside the `OVERED` blade, calm Signed-In pilot card, and an always-visible `v0.2.7-beta` / update badge.
+- **Folder-Tabbed In-Game Overlay (`F1` / `Home`, `port/acv_menu.cpp`):**
+  - Reorganized the in-game overlay into compact manila-folder tabs (`GENERAL`, `DISPLAY`, `CONTROLS`, `ONLINE`, `ABOUT`) with `LB`/`RB` (or `Q`/`E`) switching, slider bars with hover/drag, and live **Field of View** / **Aspect Ratio** controls.
+- **SteamOS / Steam Deck On-Screen Keyboard (`port/acv_menu.cpp`):**
+  - Automatically triggers SteamOS's native GamepadUI floating virtual keyboard (`steam://open/keyboard`) when focusing text inputs in Gaming Mode, with a manual `Keyboard` toggle and `virtual_keyboard` setting (`auto` / `on` / `off`).
+
+### 1-World-Save-Per-Account, Auto-Updater, Portable Mode & Diagnostics
+- **1-World-Save-Per-Account Rework (`port/acv_config.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Scoped `[WORLD]` save tracking per account (`world_account=<online_id>` in `world_synced.marker`), preventing accidental cross-account overwrite and guiding pilots cleanly when switching World accounts or cloning Independent saves.
+- **Phase 2 SHA-256 Verified 1-Click Auto-Updater (`port/acv_updater.{h,cpp}`, `port/tests/test_acv_updater.cpp`):**
+  - Downloads releases directly from GitHub (`OveredV-x86_64.AppImage` on Linux, `OveredV-win64.zip` on Windows), verifies `SHA256SUMS.txt` cryptographically before staging, and applies atomically with automatic rollback and clean re-exec (`Linux`) / helper swap (`Windows`).
+- **Official Portable Mode, Rotating Logs, Crash Detector & Unified Bug Report (`port/acv_diagnostics.{h,cpp}`, `port/acv_menu.cpp`, `.github/ISSUE_TEMPLATE/`):**
+  - Added official Portable Mode detection (`.home` / `portable.txt` / sibling `gamedata/`), one-click **Open Folder**, 5-file rotating `overedv.log`, previous-session unclean-exit detection (with PID/lock verification), and a unified **Report a Bug** button that copies privacy-scrubbed diagnostics and opens the pre-filled GitHub issue template.
+
+### Cross-Play & Networking Hardening (`Patches 0068–0070`)
+- **Unified RPCS3 PBKDF2-HMAC-SHA3-256 Wire Password (`Patch 0070`, `port/acv_config.cpp`):**
+  - Derives RPCS3's `PBKDF2-HMAC-SHA3-256` wire password automatically on login with transparent legacy fallback so the same OveredLink account works seamlessly across OveredV, RPCS3, and the web portal.
+- **Retail PS3/RPCS3 Main-Thread Stack Parity (`Patch 0069`):**
+  - Allocates `main_thread`'s 512 KB stack first at `0xD0001000..0xD0080FFF` matching retail PS3/RPCS3, eliminating `0x00F58880` / `0x00E4354C` `FixedString` pointer crashes during simultaneous OveredV <-> RPCS3 cross-play sessions.
+- **Domain-Separated OVRL v1 Relay Cookies (`Patch 0068`):**
+  - Prefixes OVRL v1 relay HMAC ticket tokens with `OVRL1` domain separation matching `OveredLink`.
+
+---
+
 ## [v0.2.6-beta] - 2026-12-08
 
 ### Networking, Multi-Room RPCN, OVRL v1 Relay & Host Migration
