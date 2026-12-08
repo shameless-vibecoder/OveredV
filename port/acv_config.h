@@ -63,6 +63,8 @@ struct SaveProfileInfo {
     std::string path;          // Full path passed to PS3_SAVEDATA_ROOT
     bool        is_default = false;
     bool        has_save = false;
+    std::string world_account; // Validated bound callsign; empty for legacy markers.
+    std::string world_host;    // Lowercase bound World host; empty for legacy markers.
     bool        world_synced = false; // True if profile has joined World Mode (marker or world_backups/)
     uint32_t    money_au = 0;         // In-game Au from GPROG.DAT (0x27768)
     float       playtime_sec = 0.0f;  // In-game playtime seconds from GPROG.DAT (0x27770)
@@ -165,6 +167,39 @@ struct LauncherConfig {
     std::vector<SaveProfileInfo> profiles;
     std::vector<ServerPreset>    servers;
 };
+
+enum class WorldSaveGuardKind : int {
+    Allow = 0,
+    SwitchToExistingWorldSave = 1,
+    ForeignWorldSave = 2,
+    NewMachineServerOverwrite = 3,
+    FirstBindFromIndep = 4,
+};
+
+struct WorldSaveGuardResult {
+    WorldSaveGuardKind kind = WorldSaveGuardKind::Allow;
+    std::string active_account;
+    std::string active_world_host;
+    std::string save_bound_account;
+    std::string existing_world_profile_id;
+    std::string existing_world_profile_name;
+    bool active_profile_has_save = false;
+};
+
+// Display-only badge and atomic, validated marker persistence (empty fields preserve bindings).
+std::string format_profile_save_badge(const SaveProfileInfo& prof);
+bool write_profile_world_marker(const std::string& profile_dir, const std::string& account,
+                                const std::string& host);
+// Resolve validated World identity and host independently of the World opt-in switch.
+std::string active_world_account(const LauncherConfig& cfg);
+std::string active_world_host(const LauncherConfig& cfg);
+// Case-insensitive identity/host lookup; an empty host on either side matches legacy saves.
+int find_world_profile_for_account(const LauncherConfig& cfg, const std::string& account,
+                                   const std::string& host = "");
+// Only switches profiles while World Mode is armed in OVERED or Custom.
+bool auto_select_world_profile_for_account(LauncherConfig& cfg);
+// Pure launch decision: foreign, bound, duplicate, legacy, server overwrite, first bind.
+WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg);
 
 // Strict validation for custom profile names:
 // 1..32 chars, [A-Za-z0-9_-], cannot start with '-' or '_', cannot be "default"

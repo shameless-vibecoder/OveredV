@@ -18,6 +18,7 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #else
 #ifndef NOMINMAX
 #  define NOMINMAX
@@ -142,10 +143,61 @@ std::time_t file_time_to_time_t(fs::file_time_type ft)
     return system_clock::to_time_t(sctp);
 }
 
+
+// Marker reads are bounded and never follow a final symlink.
+void read_world_marker_fields(const fs::path& marker, std::string& account, std::string& host)
+{
+    char buf[4096];
+    size_t count = 0;
+#ifndef _WIN32
+    int fd = open(marker.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
+    while (count < sizeof(buf)) {
+        ssize_t n = read(fd, buf + count, sizeof(buf) - count);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        count += static_cast<size_t>(n);
+    }
+    close(fd);
+#else
+    HANDLE h = CreateFileW(marker.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    BY_HANDLE_FILE_INFORMATION info{};
+    DWORD n = 0;
+    if (GetFileInformationByHandle(h, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+        ReadFile(h, buf, sizeof(buf), &n, nullptr)) count = n;
+    CloseHandle(h);
+#endif
+    std::string data(buf, count);
+    size_t start = 0;
+    while (start < data.size()) {
+        size_t end = data.find('\n', start);
+        if (end == std::string::npos) {
+            if (count == sizeof(buf)) break; // Ignore a potentially truncated final field.
+            end = data.size();
+        }
+        std::string line = data.substr(start, end - start);
+        size_t eq = line.find('=');
+        if (eq != std::string::npos) {
+            std::string key = trim_ascii(line.substr(0, eq));
+            std::string val = trim_ascii(line.substr(eq + 1));
+            if (key == "world_account" && validate_online_id(val)) account = val;
+            if (key == "world_host" && validate_server_host(val)) host = to_lower_ascii(val);
+        }
+        start = end + 1;
+    }
+}
+
 void inspect_profile_dir(SaveProfileInfo& info)
 {
     info.has_save = false;
     info.world_synced = false;
+    info.world_account.clear();
+    info.world_host.clear();
     info.pilot_name.clear();
     info.money_au = 0;
     info.playtime_sec = 0.0f;
@@ -168,6 +220,7 @@ void inspect_profile_dir(SaveProfileInfo& info)
         const auto mk_st = fs::symlink_status(info_path / "world_synced.marker", mk_ec);
         if (!mk_ec && fs::exists(mk_st) && !fs::is_symlink(mk_st) && fs::is_regular_file(mk_st)) {
             info.world_synced = true;
+            read_world_marker_fields(info_path / "world_synced.marker", info.world_account, info.world_host);
         }
     }
     // Also detect prior World Mode sessions via non-empty world_backups/ directory.
@@ -506,6 +559,117 @@ bool is_explicit_steam_deck_env()
 }
 
 } // namespace
+
+std::string format_profile_save_badge(const SaveProfileInfo& prof)
+{
+    if (prof.world_synced)
+        return prof.world_account.empty() ? "WORLD" : "WORLD: " + prof.world_account;
+    return prof.has_save ? "INDEP" : "";
+}
+
+bool write_profile_world_marker(const std::string& profile_dir, const std::string& account,
+                                const std::string& host)
+{
+    if ((!account.empty() && !validate_online_id(account)) ||
+        (!host.empty() && !validate_server_host(host))) return false;
+    std::error_code ec;
+    const fs::path root = u8_to_path(profile_dir);
+    const auto rst = fs::symlink_status(root, ec);
+    if (ec || fs::is_symlink(rst) || !fs::is_directory(rst)) return false;
+    const fs::path marker = root / "world_synced.marker";
+    const auto st = fs::symlink_status(marker, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) return false;
+    if (!ec && fs::exists(st) && (fs::is_symlink(st) || !fs::is_regular_file(st))) return false;
+    std::string a, h;
+    read_world_marker_fields(marker, a, h);
+    if (!account.empty()) a = account;
+    if (!host.empty()) h = to_lower_ascii(host);
+    std::string data = "world_synced=1\n";
+    if (!a.empty()) data += "world_account=" + a + "\n";
+    if (!h.empty()) data += "world_host=" + h + "\n";
+    return write_file_atomic(path_to_u8(marker), data, nullptr);
+}
+
+std::string active_world_account(const LauncherConfig& cfg)
+{
+    const auto ep = active_server_endpoint(cfg);
+    std::string account;
+    if (ep.mode == NetMode::Overed || (ep.mode == NetMode::Custom && ep.protocol == ServerProtocol::Rpcn))
+        account = cfg.rpcn_username;
+    else if (ep.mode == NetMode::Custom && ep.protocol == ServerProtocol::Psnr)
+        account = cfg.online_id;
+    return validate_online_id(account) ? account : "";
+}
+
+std::string active_world_host(const LauncherConfig& cfg)
+{
+    const auto mode = active_server_endpoint(cfg).mode;
+    if (mode == NetMode::Overed) return "v.overed.link";
+    return mode == NetMode::Custom ? to_lower_ascii(cfg.world_server_host) : "";
+}
+
+int find_world_profile_for_account(const LauncherConfig& cfg, const std::string& account,
+                                   const std::string& host)
+{
+    if (account.empty()) return -1;
+    for (size_t i = 0; i < cfg.profiles.size(); ++i) {
+        const auto& p = cfg.profiles[i];
+        if (p.world_synced && to_lower_ascii(p.world_account) == to_lower_ascii(account) &&
+            (host.empty() || p.world_host.empty() || to_lower_ascii(p.world_host) == to_lower_ascii(host)))
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+bool auto_select_world_profile_for_account(LauncherConfig& cfg)
+{
+    if (!cfg.world_mode) return false;
+    int idx = find_world_profile_for_account(cfg, active_world_account(cfg), active_world_host(cfg));
+    if (idx < 0 || cfg.active_profile == cfg.profiles[static_cast<size_t>(idx)].id) return false;
+    cfg.active_profile = cfg.profiles[static_cast<size_t>(idx)].id;
+    return true;
+}
+
+WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg)
+{
+    WorldSaveGuardResult r;
+    const auto mode = active_server_endpoint(cfg).mode;
+    if (!cfg.world_mode || mode == NetMode::Offline || mode == NetMode::Independent) return r;
+    r.active_account = active_world_account(cfg);
+    r.active_world_host = active_world_host(cfg);
+    const int idx = active_profile_index(cfg);
+    const SaveProfileInfo empty;
+    const auto& p = idx >= 0 ? cfg.profiles[static_cast<size_t>(idx)] : empty;
+    r.active_profile_has_save = p.has_save;
+    r.save_bound_account = p.world_account;
+    const int existing = find_world_profile_for_account(cfg, r.active_account, r.active_world_host);
+    auto set_existing = [&]() {
+        if (existing >= 0) {
+            r.existing_world_profile_id = cfg.profiles[static_cast<size_t>(existing)].id;
+            r.existing_world_profile_name = cfg.profiles[static_cast<size_t>(existing)].display_name;
+        }
+    };
+    if (p.world_synced && !p.world_account.empty() &&
+        (r.active_account.empty() || to_lower_ascii(p.world_account) != to_lower_ascii(r.active_account))) {
+        r.kind = WorldSaveGuardKind::ForeignWorldSave;
+        set_existing();
+    } else if (p.world_synced && !p.world_account.empty() &&
+               to_lower_ascii(p.world_account) == to_lower_ascii(r.active_account) &&
+               (p.world_host.empty() || r.active_world_host.empty() ||
+                to_lower_ascii(p.world_host) == to_lower_ascii(r.active_world_host))) {
+        return r;
+    } else if (existing >= 0 && existing != idx) {
+        r.kind = WorldSaveGuardKind::SwitchToExistingWorldSave;
+        set_existing();
+    } else if (p.world_synced && p.world_account.empty()) {
+        return r;
+    } else if (mode == NetMode::Overed && cfg.rpcn_verified && !r.active_account.empty()) {
+        r.kind = WorldSaveGuardKind::NewMachineServerOverwrite;
+    } else if (p.has_save && !p.world_synced) {
+        r.kind = WorldSaveGuardKind::FirstBindFromIndep;
+    }
+    return r;
+}
 
 bool is_steam_deck_env()
 {
@@ -1842,6 +2006,9 @@ void config_apply_env(const LauncherConfig& cfg)
     if (std::getenv("PS3_MAIN_STACK_SIZE") == nullptr) {
         ps3_setenv("PS3_MAIN_STACK_SIZE", "0x80000");
     }
+
+    const std::string world_account = cfg.world_mode ? active_world_account(cfg) : "";
+    ps3_setenv("ACV_WORLD_ACCOUNT", world_account.c_str());
 
     if (!cfg.user_world_override) {
         if (cfg.world_mode && ep.mode == NetMode::Overed) {

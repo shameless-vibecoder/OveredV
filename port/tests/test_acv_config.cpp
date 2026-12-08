@@ -46,6 +46,7 @@ extern "C" void ps3_setenv(const char* name, const char* value)
 
 static void clear_net_env()
 {
+    unsetenv("ACV_WORLD_ACCOUNT");
     unsetenv("PS3_NET_ONLINE");
     unsetenv("PSNR_SERVER");
     unsetenv("RPCN_SERVER");
@@ -1181,12 +1182,139 @@ static void test_mute_unfocused_and_bug_report_summary(const fs::path& base)
     std::printf("  [PASS] test_mute_unfocused_and_bug_report_summary\n");
 }
 
+static void test_world_account_saves(const fs::path& base)
+{
+    clear_net_env();
+    const fs::path root = base / "account_saves" / "savedata";
+    fs::create_directories(root);
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, root.string().c_str());
+    auto scan = [&]() { acv::profiles_refresh(cfg); return cfg.profiles[0]; };
+    auto marker = root / "world_synced.marker";
+    { std::ofstream f(marker); }
+    assert(scan().world_synced && scan().world_account.empty());
+    { std::ofstream f(marker); f << "world_synced=1\n world_account = Raven \r\nworld_host= V.OVERED.LINK \r\n"; }
+    auto p = scan();
+    assert(p.world_account == "Raven" && p.world_host == "v.overed.link");
+    assert(acv::format_profile_save_badge(p) == "WORLD: Raven");
+    assert(acv::write_profile_world_marker(root.string(), "", ""));
+    assert(scan().world_account == "Raven" && scan().world_host == "v.overed.link");
+    assert(!acv::write_profile_world_marker(root.string(), "bad\nname", ""));
+    assert(!acv::write_profile_world_marker(root.string(), "", "bad/host"));
+    { std::ofstream f(marker); f << "world_account=bad/name\nworld_host=bad/host\n"; }
+    assert(scan().world_account.empty() && scan().world_host.empty());
+    { std::ofstream f(marker); f << std::string(4096, 'x') << "\nworld_account=Hidden\n"; }
+    assert(scan().world_account.empty());
+#ifndef _WIN32
+    fs::remove(marker);
+    fs::create_symlink(root / "absent", marker);
+    assert(!acv::write_profile_world_marker(root.string(), "Raven", "v.overed.link"));
+    assert(!scan().world_synced);
+    fs::remove(marker);
+    const auto link = root.parent_path() / "link";
+    fs::create_directory_symlink(root, link);
+    assert(!acv::write_profile_world_marker(link.string(), "Raven", ""));
+#endif
+    fs::remove(marker);
+    fs::create_directories(root / "world_backups");
+    { std::ofstream f(root / "world_backups" / "old.dat"); f << "backup"; }
+    assert(scan().world_synced && scan().world_account.empty());
+    assert(acv::write_profile_world_marker(root.string(), "Raven", "V.OVERED.LINK"));
+    write_synthetic_gprog(root, "Pilot", 1, 1.0f);
+    acv::profiles_refresh(cfg);
+    assert(acv::profile_clone(cfg, "default", "Clean"));
+    const auto& clone = cfg.profiles[1];
+    assert(clone.has_save && !clone.world_synced && clone.world_account.empty() && clone.world_host.empty());
+    assert(!fs::exists(fs::path(clone.path) / "world_backups"));
+    assert(!fs::exists(fs::path(clone.path) / "world_synced.marker"));
+    assert(acv::format_profile_save_badge(clone) == "INDEP");
+    acv::SaveProfileInfo empty;
+    assert(acv::format_profile_save_badge(empty).empty());
+    empty.world_synced = true;
+    assert(acv::format_profile_save_badge(empty) == "WORLD");
+
+    using K = acv::WorldSaveGuardKind;
+    cfg.active_server_idx = 1;
+    cfg.world_mode = true;
+    cfg.rpcn_username = "rAvEn";
+    cfg.active_profile = "Clean";
+    auto guard = [&]() { return acv::evaluate_world_save_launch_guard(cfg); };
+    assert(guard().kind == K::SwitchToExistingWorldSave);
+    assert(guard().existing_world_profile_id == "default");
+    assert(!guard().existing_world_profile_name.empty());
+    cfg.profiles[1].world_synced = true; // Legacy cannot bypass duplicate enforcement.
+    assert(guard().kind == K::SwitchToExistingWorldSave);
+    cfg.profiles[1].world_account = "OtherPilot";
+    assert(guard().kind == K::ForeignWorldSave);
+    assert(guard().existing_world_profile_id == "default");
+    {
+        std::string saved_user = cfg.rpcn_username;
+        cfg.rpcn_username.clear();
+        assert(guard().kind == K::ForeignWorldSave);
+        cfg.rpcn_username = saved_user;
+    }
+    assert(acv::auto_select_world_profile_for_account(cfg));
+    assert(!acv::auto_select_world_profile_for_account(cfg));
+    assert(guard().kind == K::Allow);
+    assert(guard().active_account == "rAvEn" && guard().save_bound_account == "Raven");
+    assert(guard().active_world_host == "v.overed.link" && guard().active_profile_has_save);
+    const auto summary = acv::build_bug_report_summary(cfg, "test");
+    assert(summary.find("SaveSlot=WORLD") != std::string::npos);
+    assert(summary.find("Raven") == std::string::npos && summary.find("rAvEn") == std::string::npos);
+    cfg.rpcn_username = "NewPilot";
+    cfg.rpcn_verified = true;
+    cfg.active_profile = "Clean";
+    cfg.profiles[1].world_synced = false;
+    cfg.profiles[1].world_account.clear();
+    assert(guard().kind == K::NewMachineServerOverwrite && guard().active_profile_has_save);
+    cfg.profiles[1].has_save = false;
+    assert(guard().kind == K::NewMachineServerOverwrite && !guard().active_profile_has_save);
+    cfg.rpcn_verified = false;
+    assert(guard().kind == K::Allow);
+    cfg.profiles[1].has_save = true;
+    assert(guard().kind == K::FirstBindFromIndep);
+    cfg.profiles[1].world_synced = true;
+    assert(guard().kind == K::Allow);
+    cfg.active_profile = "default";
+    cfg.world_mode = false;
+    assert(guard().kind == K::Allow && !acv::auto_select_world_profile_for_account(cfg));
+    acv::config_apply_env(cfg);
+    assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
+    cfg.world_mode = true;
+    for (int mode : {0, 2}) {
+        cfg.active_server_idx = mode;
+        assert(guard().kind == K::Allow && !acv::auto_select_world_profile_for_account(cfg));
+        acv::config_apply_env(cfg);
+        assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
+    }
+    cfg.active_server_idx = 3;
+    cfg.world_server_host = "CUSTOM.EXAMPLE";
+    cfg.custom_server_proto = acv::ServerProtocol::Psnr;
+    cfg.online_id = "PsnPilot";
+    assert(acv::active_world_account(cfg) == "PsnPilot");
+    assert(acv::active_world_host(cfg) == "custom.example");
+    acv::config_apply_env(cfg);
+    assert(g_set_env["ACV_WORLD_ACCOUNT"] == "PsnPilot");
+    cfg.custom_server_proto = acv::ServerProtocol::Rpcn;
+    acv::config_apply_env(cfg);
+    assert(g_set_env["ACV_WORLD_ACCOUNT"] == "NewPilot");
+    cfg.rpcn_username = "invalid/name";
+    acv::config_apply_env(cfg);
+    assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
+    assert(acv::find_world_profile_for_account(cfg, "RAVEN", "other.host") == -1);
+    assert(acv::find_world_profile_for_account(cfg, "RAVEN", "V.OVERED.LINK") == 0);
+    cfg.profiles[0].world_host.clear();
+    assert(acv::find_world_profile_for_account(cfg, "RAVEN", "other.host") == 0);
+    std::printf("  [PASS] test_world_account_saves\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
     fs::remove_all(tmp);
     fs::create_directories(tmp);
     std::printf("Running ACV launcher config unit tests...\n");
+    test_world_account_saves(tmp);
     test_validators();
     test_profiles_and_ini_roundtrip(tmp);
     test_steam_deck_gaming_mode_env(tmp);

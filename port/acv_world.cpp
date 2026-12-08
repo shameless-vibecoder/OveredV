@@ -419,6 +419,87 @@ bool write_backup_atomic_nofollow(const std::filesystem::path& dst,
 #endif
 }
 
+
+bool marker_account_valid(const std::string& s)
+{
+    auto alpha = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
+    if (s.size() < 3 || s.size() > 16 || !alpha(s[0])) return false;
+    for (char c : s)
+        if (!alpha(c) && !(c >= '0' && c <= '9') && c != '_' && c != '-') return false;
+    return true;
+}
+
+bool marker_host_valid(const std::string& s)
+{
+    if (s.empty() || s.size() > 128 || s.front() == '-' || s.back() == '-' ||
+        s.front() == '.' || s.back() == '.' || s.find("..") != std::string::npos) return false;
+    for (char c : s)
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && c != '.' && c != '-') return false;
+    return true;
+}
+
+std::string marker_lower(std::string s)
+{
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+
+std::string marker_trim(const std::string& s)
+{
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+// Marker reads are bounded and never follow a final symlink.
+void read_world_marker_fields(const std::filesystem::path& marker, std::string& account, std::string& host)
+{
+    char buf[4096];
+    size_t count = 0;
+#ifndef _WIN32
+    int fd = open(marker.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
+    while (count < sizeof(buf)) {
+        ssize_t n = read(fd, buf + count, sizeof(buf) - count);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        count += static_cast<size_t>(n);
+    }
+    close(fd);
+#else
+    HANDLE h = CreateFileW(marker.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    BY_HANDLE_FILE_INFORMATION info{};
+    DWORD n = 0;
+    if (GetFileInformationByHandle(h, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+        ReadFile(h, buf, sizeof(buf), &n, nullptr)) count = n;
+    CloseHandle(h);
+#endif
+    std::string data(buf, count);
+    size_t start = 0;
+    while (start < data.size()) {
+        size_t end = data.find('\n', start);
+        if (end == std::string::npos) {
+            if (count == sizeof(buf)) break; // Ignore a potentially truncated final field.
+            end = data.size();
+        }
+        std::string line = data.substr(start, end - start);
+        size_t eq = line.find('=');
+        if (eq != std::string::npos) {
+            std::string key = marker_trim(line.substr(0, eq));
+            std::string val = marker_trim(line.substr(eq + 1));
+            if (key == "world_account" && marker_account_valid(val)) account = val;
+            if (key == "world_host" && marker_host_valid(val)) host = marker_lower(val);
+        }
+        start = end + 1;
+    }
+}
+
 void write_world_synced_marker(const std::filesystem::path& root)
 {
     std::error_code ec;
@@ -433,7 +514,20 @@ void write_world_synced_marker(const std::filesystem::path& root)
         (std::filesystem::is_symlink(mst) || !std::filesystem::is_regular_file(mst))) {
         return;
     }
-    (void)write_backup_atomic_nofollow(marker, root, "world_synced=1\n");
+    if (ec && ec != std::errc::no_such_file_or_directory) return;
+    std::string account, host;
+    read_world_marker_fields(marker, account, host);
+    const char* raw_account = std::getenv("ACV_WORLD_ACCOUNT");
+    if (raw_account && marker_account_valid(raw_account)) account = raw_account;
+    std::string runtime_host;
+    uint16_t port = 0;
+    if (!parse_world_server_endpoint(std::getenv("ACV_WORLD_SERVER"), runtime_host, port))
+        runtime_host = world_config().gate_host;
+    if (marker_host_valid(runtime_host)) host = marker_lower(runtime_host);
+    std::string data = "world_synced=1\n";
+    if (!account.empty()) data += "world_account=" + account + "\n";
+    if (!host.empty()) data += "world_host=" + host + "\n";
+    (void)write_backup_atomic_nofollow(marker, root, data);
 }
 
 } // namespace

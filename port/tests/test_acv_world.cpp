@@ -220,6 +220,9 @@ static void test_save_backup()
     assert(!acv::backup_world_savedata(base.string(), &out_path));
     assert(out_path.empty());
 
+    set_env_var("ACV_WORLD_ACCOUNT", "Raven");
+    set_env_var("ACV_WORLD_SERVER", "V.OVERED.LINK:50017");
+
     /* Create GPROG.DAT -> first backup succeeds */
     const fs::path gprog = save_dir / "GPROG.DAT";
     { std::ofstream f(gprog, std::ios::binary); f << "SAVE_VERSION_1"; }
@@ -228,10 +231,36 @@ static void test_save_backup()
     assert(!bak1.empty() && fs::is_regular_file(bak1));
     assert(fs::is_regular_file(base / "world_synced.marker"));
 
+    auto read_marker = [&]() {
+        std::ifstream f(base / "world_synced.marker");
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    };
+    const std::string expected = "world_synced=1\nworld_account=Raven\nworld_host=v.overed.link\n";
+    assert(read_marker() == expected);
+    set_env_var("ACV_WORLD_ACCOUNT", nullptr);
+    set_env_var("ACV_WORLD_SERVER", nullptr);
+
     /* Identical save -> deduplicates (returns same backup path without creating a second file) */
     std::string bak_dup;
     assert(acv::backup_world_savedata(base.string(), &bak_dup, 3));
     assert(bak_dup == bak1);
+    assert(read_marker() == expected);
+    set_env_var("ACV_WORLD_ACCOUNT", "bad/name");
+    set_env_var("ACV_WORLD_SERVER", "bad/host:50017");
+    assert(acv::backup_world_savedata(base.string(), nullptr, 3));
+    assert(read_marker() == expected);
+    set_env_var("ACV_WORLD_ACCOUNT", nullptr);
+    set_env_var("ACV_WORLD_SERVER", nullptr);
+#ifndef _WIN32
+    fs::remove(base / "world_synced.marker");
+    const auto victim = base / "victim";
+    { std::ofstream f(victim); f << "untouched"; }
+    fs::create_symlink(victim, base / "world_synced.marker");
+    assert(acv::backup_world_savedata(base.string(), nullptr, 3));
+    assert(fs::is_symlink(base / "world_synced.marker"));
+    assert(read_marker() == "untouched");
+    fs::remove(base / "world_synced.marker");
+#endif
 
     /* Changing GPROG.DAT 4 times with max_keep=3 rolls oldest backups out and keeps newest content */
     std::string last_bak;
