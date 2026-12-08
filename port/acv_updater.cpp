@@ -23,8 +23,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <shellapi.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#include <shellapi.h>
 #include <winhttp.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "winhttp.lib")
