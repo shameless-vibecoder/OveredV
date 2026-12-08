@@ -198,6 +198,7 @@ std::string scrub_diagnostic_text(const std::string& text, const std::vector<std
     std::string line;
     // Avoid regex stack exhaustion or quadratic scans on malicious/binary logs.
     while (std::getline(bounded, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (!s.empty()) s += '\n';
         s += line.size() > 2048 ? "[oversized diagnostic line omitted]" : line;
     }
@@ -434,6 +435,7 @@ LastRunCrashInfo diagnostics_begin_session(const std::string& data_dir, const st
         long long start_epoch = 0;
         std::string line;
         while (std::getline(input, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.starts_with("pid=")) {
                 try { std::size_t n = 0; auto value = line.substr(4); pid = std::stoul(value, &n); if (n != value.size()) pid = 0; } catch (...) { pid = 0; }
             }
@@ -506,7 +508,8 @@ void diagnostics_end_session_clean(const std::string& data_dir) {
     if (data_dir.empty()) return;
     const fs::path marker = path(data_dir) / "session_active.marker";
     const std::string contents = read_tail(marker, 4096);
-    if (contents.starts_with("pid=" + std::to_string(process_id()) + "\n")) {
+    const std::string pid_prefix = "pid=" + std::to_string(process_id());
+    if (contents.starts_with(pid_prefix + "\n") || contents.starts_with(pid_prefix + "\r\n")) {
         std::error_code ec;
         fs::remove(marker, ec);
     }

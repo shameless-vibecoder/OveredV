@@ -9,9 +9,26 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 static unsigned long pid() { return GetCurrentProcessId(); }
+static unsigned long parent_pid() {
+    const DWORD self = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    unsigned long ppid = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == self) { ppid = pe.th32ParentProcessID; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return ppid;
+}
 static void env(const char* k, const char* v) { _putenv_s(k, v); }
 #else
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <chrono>
@@ -156,7 +173,7 @@ int main() {
     auto end = [&] { acv::diagnostics_end_session_clean(root.string()); };
     assert(!begin().crashed); assert(fs::exists(root / "session_active.marker"));
     end(); end(); assert(!fs::exists(root / "session_active.marker")); assert(!begin().crashed); end();
-    write(root / "session_active.marker", "pid=2147483647\nversion=old-version\nstart=1\n");
+    write(root / "session_active.marker", "pid=2147483647\r\nversion=old-version\r\nstart=1\r\n");
     write(root / "overedv.prev.log", "FATAL previous crash " + p_home + " alice@example.org\n");
     write(root / "overedv.log", "current log only\n");
     auto crash = begin();
@@ -171,14 +188,37 @@ int main() {
     env("ACV_INTERNAL_REEXEC", "1"); assert(!begin().crashed);
     assert(!std::getenv("ACV_INTERNAL_REEXEC") || std::string(std::getenv("ACV_INTERNAL_REEXEC")) != "1"); end();
 #ifdef _WIN32
-    // Windows PID 4 is the long-lived System process (query denied means alive).
-    unsigned long other = 4;
+    // Parent shell process runs under the same user token and is queryable as live.
+    unsigned long other = parent_pid();
+    assert(other != 0 && other != pid());
 #else
     unsigned long other = static_cast<unsigned long>(getppid());
 #endif
     const std::string live_marker = "pid=" + std::to_string(other) + "\nversion=live\n";
     write(root / "session_active.marker", live_marker);
     assert(!begin().crashed); end(); assert(fs::exists(root / "session_active.marker"));
+    // Active lock file must suppress false crash detection even with a dead/unlisted PID.
+    write(root / "session_active.marker", "pid=2147483647\nversion=locked\n");
+#ifdef _WIN32
+    {
+        HANDLE lh = CreateFileW((root / "session_active.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(lh != INVALID_HANDLE_VALUE);
+        OVERLAPPED ov{};
+        assert(LockFileEx(lh, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov));
+        assert(!begin().crashed);
+        CloseHandle(lh);
+    }
+#else
+    {
+        int lfd = open((root / "session_active.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        assert(lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) == 0);
+        assert(!begin().crashed);
+        close(lfd);
+    }
+#endif
+    assert(fs::exists(root / "session_active.marker"));
 #ifndef _WIN32
     fs::remove(root / "session_active.marker");
     write(root / "untouched", "private");
