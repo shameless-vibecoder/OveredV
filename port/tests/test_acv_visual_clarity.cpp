@@ -43,10 +43,11 @@ void test_scan_tint_rules()
     ctx.rt_h = 720;
     ctx.blend = 0;
 
-    /* Vanilla preserves constants bit-for-bit. */
+    /* Vanilla preserves constants bit-for-bit, while scan-mode detector still identifies it. */
     float fpk[13 * 4], orig[13 * 4];
     fill_scan_grade_fpk(fpk);
     std::memcpy(orig, fpk, sizeof(orig));
+    assert(acv::visual_clarity_is_scan_mode_draw(ctx, fpk, 13));
     acv::ClaritySettings cfg{ acv::ScanTintMode::Vanilla, acv::ScreenDistortionMode::Vanilla };
     assert(!acv::visual_clarity_apply_draw(cfg, ctx, fpk, 13));
     assert(std::memcmp(fpk, orig, sizeof(orig)) == 0);
@@ -73,16 +74,18 @@ void test_scan_tint_rules()
     assert(approx(fpk[11 * 4 + 2], 0.0f));
     assert(approx(fpk[11 * 4 + 3], 1.0f));
 
-    /* Normal 1024x720 combat color grading is NEVER touched. */
+    /* Normal 1024x720 combat color grading is NEVER touched or flagged as Scan Mode. */
     fill_scan_grade_fpk(fpk);
     ctx.rt_w = 1024;
+    assert(!acv::visual_clarity_is_scan_mode_draw(ctx, fpk, 13));
     assert(!acv::visual_clarity_apply_draw(cfg, ctx, fpk, 13));
 
-    /* Non-blue / identity 1280x720 pass is NEVER touched. */
+    /* Non-blue / identity 1280x720 pass is NEVER touched or flagged as Scan Mode. */
     ctx.rt_w = 1280;
     std::memset(fpk, 0, sizeof(fpk));
     fpk[2 * 4 + 2] = 1.0f;
     fpk[11 * 4 + 3] = 1.0f;
+    assert(!acv::visual_clarity_is_scan_mode_draw(ctx, fpk, 13));
     assert(!acv::visual_clarity_apply_draw(cfg, ctx, fpk, 13));
 
     std::printf("  [PASS] test_scan_tint_rules\n");

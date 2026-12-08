@@ -35,6 +35,12 @@ struct ClarityDrawContext {
     uint32_t depth        = 0;
 };
 
+/* Pure detector for ACV's 1280x720 Scan Mode blue color-grading post-process pass
+ * (works even when scan_tint == Vanilla). */
+bool visual_clarity_is_scan_mode_draw(const ClarityDrawContext& ctx,
+                                      const float* fpk,
+                                      int fpk_count);
+
 /* Pure host constant transformation (unit-testable offline). Returns true if any
  * fp_k lane was modified. Unknown shaders are never touched. */
 bool visual_clarity_apply_draw(const ClaritySettings& cfg,
@@ -46,6 +52,9 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
 void visual_clarity_install_hooks();
 void visual_clarity_set_modes(ScanTintMode scan_tint, ScreenDistortionMode distortion);
 ClaritySettings visual_clarity_get_modes();
+/* True when ACV's Scan Mode post-process pass ran on the current or immediately
+ * preceding RSX frame (works even when scan_tint == Vanilla). */
+bool visual_clarity_is_scan_mode_active();
 
 /* Config/UI helpers. */
 const char* scan_tint_mode_to_ini(ScanTintMode m);

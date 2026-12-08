@@ -58,6 +58,15 @@ inline float distortion_strength(ScreenDistortionMode m)
 /* Packed atomic settings: low byte = ScanTintMode, next byte = ScreenDistortionMode. */
 std::atomic<uint32_t> g_packed_modes{0u};
 
+#ifndef ACV_VISUAL_CLARITY_UNIT_TEST
+/* Live Scan Mode frame tracker (updated on every RSX draw call, even in Vanilla mode). */
+std::atomic<uint64_t> g_cur_rsx_frame{0u};
+std::atomic<uint64_t> g_last_scan_frame{0u};
+std::atomic<bool>     g_ever_saw_scan{false};
+#endif
+
+constexpr uint64_t kFpScanGrade = 0x732df126817cf0f3ull;
+
 inline uint32_t pack_modes(ScanTintMode s, ScreenDistortionMode d)
 {
     return (static_cast<uint32_t>(s) & 0xFFu) |
@@ -130,6 +139,25 @@ const char* distortion_mode_label(ScreenDistortionMode m)
     return "VANILLA";
 }
 
+bool visual_clarity_is_scan_mode_draw(const ClarityDrawContext& ctx,
+                                      const float* fpk,
+                                      int fpk_count)
+{
+    if (!fpk || fpk_count < 13) return false;
+    if (ctx.fp_hash64 != kFpScanGrade ||
+        ctx.blend != 0u ||
+        ctx.rt_w < 1200u || ctx.rt_h < 680u) {
+        return false;
+    }
+    const float* k2  = &fpk[2 * 4];
+    const float* k11 = &fpk[11 * 4];
+    /* Match strictly the heavy blue-biased Scan Mode grading pass (never
+     * touches the normal 1024x720 scene pass or the 1280x720 identity pass). */
+    return (k2[3] > 0.35f) &&
+           (k11[0] < -0.25f) &&
+           (k11[2] > k11[0] + 0.15f);
+}
+
 bool visual_clarity_apply_draw(const ClaritySettings& cfg,
                                const ClarityDrawContext& ctx,
                                float* fpk,
@@ -154,7 +182,6 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
      *    Lerping toward the shader's exact observed identity pass reduces or
      *    neutralizes the heavy blue wash while keeping Scan outlines, Recon
      *    wave rings (0xaa2d7ea5a02e45a1), HUD, and Combat grading untouched. */
-    constexpr uint64_t kFpScanGrade       = 0x732df126817cf0f3ull;
     /* 2. Boost / velocity radial screen distortion pass:
      *    fp64 = 0x4c83462429063a85 (fp 0x033D0281), 640x360, blend=1, fpk_count >= 6.
      *    Combat idle neutral: k[0].w = k[4].w = k[5].w = 0, k[2].xy = (0, 0).
@@ -166,18 +193,8 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
     constexpr uint64_t kFpBoostStreak     = 0xb4a532c9274041f4ull;
 
     if (cfg.scan_tint != ScanTintMode::Vanilla &&
-        ctx.fp_hash64 == kFpScanGrade &&
-        ctx.blend == 0u &&
-        ctx.rt_w >= 1200u && ctx.rt_h >= 680u &&
-        fpk_count >= 13) {
-        const float* k2  = &fpk[2 * 4];
-        const float* k11 = &fpk[11 * 4];
-        /* Match strictly the heavy blue-biased Scan Mode grading pass (never
-         * touches the normal 1024x720 scene pass or the 1280x720 identity pass). */
-        const bool is_scan_blue = (k2[3] > 0.35f) &&
-                                  (k11[0] < -0.25f) &&
-                                  (k11[2] > k11[0] + 0.15f);
-        if (is_scan_blue) {
+        visual_clarity_is_scan_mode_draw(ctx, fpk, fpk_count)) {
+        {
             const float s = scan_tint_strength(cfg.scan_tint);
             static constexpr int kBlendSlots[] = { 2, 4, 5, 6, 7, 12 };
             for (int idx : kBlendSlots) {
@@ -347,6 +364,19 @@ void poll_live_file(uint64_t frame)
 void rsx_draw_hook(void* /*user*/, rsx_d3d12_draw_info* info)
 {
     if (!info) return;
+    /* Track Scan Mode frame-accurately across all draws, even when scan_tint == Vanilla. */
+    g_cur_rsx_frame.store(info->frame, std::memory_order_relaxed);
+    if (info->fp_hash64 == kFpScanGrade &&
+        info->blend == 0u &&
+        info->rt_w >= 1200u && info->rt_h >= 680u &&
+        info->fpk && info->fpk_count >= 13) {
+        const float* k2  = &info->fpk[2 * 4];
+        const float* k11 = &info->fpk[11 * 4];
+        if ((k2[3] > 0.35f) && (k11[0] < -0.25f) && (k11[2] > k11[0] + 0.15f)) {
+            g_last_scan_frame.store(info->frame, std::memory_order_relaxed);
+            g_ever_saw_scan.store(true, std::memory_order_release);
+        }
+    }
     if (!g_cap.live_file.empty()) {
         poll_live_file(info->frame);
     }
@@ -385,14 +415,9 @@ void rsx_draw_hook(void* /*user*/, rsx_d3d12_draw_info* info)
 
 void sync_rsx_callback()
 {
-    const ClaritySettings cfg = unpack_modes(g_packed_modes.load(std::memory_order_relaxed));
-    const bool env_on = (std::getenv("ACV_SCAN_TINT") != nullptr) ||
-                        (std::getenv("ACV_SCREEN_DISTORTION") != nullptr) ||
-                        !g_cap.live_file.empty();
-    const bool need_cb = g_cap.enabled || env_on ||
-                         cfg.scan_tint != ScanTintMode::Vanilla ||
-                         cfg.distortion != ScreenDistortionMode::Vanilla;
-    rsx_d3d12_set_draw_cb(need_cb ? rsx_draw_hook : nullptr, nullptr);
+    /* Always keep the lightweight draw hook registered so Scan Mode detection stays
+     * active even when scan_tint == Vanilla and distortion == Vanilla. */
+    rsx_d3d12_set_draw_cb(rsx_draw_hook, nullptr);
 }
 
 } // namespace
@@ -427,6 +452,16 @@ ClaritySettings visual_clarity_get_modes()
     return unpack_modes(g_packed_modes.load(std::memory_order_relaxed));
 }
 
+bool visual_clarity_is_scan_mode_active()
+{
+    if (!g_ever_saw_scan.load(std::memory_order_acquire)) return false;
+    const uint64_t cur  = g_cur_rsx_frame.load(std::memory_order_relaxed);
+    const uint64_t last = g_last_scan_frame.load(std::memory_order_relaxed);
+    /* 1-frame hysteresis prevents mid-frame flicker before the Scan Mode post-process
+     * pass executes on the new RSX frame. */
+    return (cur >= last) && ((cur - last) <= 1ull);
+}
+
 #else
 
 void visual_clarity_install_hooks() {}
@@ -438,6 +473,7 @@ ClaritySettings visual_clarity_get_modes()
 {
     return unpack_modes(g_packed_modes.load(std::memory_order_relaxed));
 }
+bool visual_clarity_is_scan_mode_active() { return false; }
 
 #endif
 

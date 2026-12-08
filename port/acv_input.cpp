@@ -1402,11 +1402,17 @@ unsigned InputController::poll_pad_hook()
     dt = std::clamp(dt, 0.004f, 0.050f);
     last_poll_us_ = now;
 
+    const bool prev_scan_mode = scan_mode_;
     const bool has_cam_now = (ops_.query_lock_sight != nullptr && cam.active);
     scan_mode_ = has_cam_now && cam.scan_mode;
+    /* In Scan Mode, ACV's LockSight projection sits high above center (y ~ 241),
+     * whereas the Scan Mode optics are centered on screen; pin the cursor anchor to
+     * exact screen center (640, 360) in Scan Mode and follow LockSight in Combat Mode. */
+    const float target_rx = scan_mode_ ? 640.0f : std::clamp(cam.screen_x, 160.0f, 1120.0f);
+    const float target_ry = scan_mode_ ? 360.0f : std::clamp(cam.screen_y, 90.0f, 630.0f);
     if (!cfg_.chase_reticle && has_cam_now) {
-        reticle_x_   = std::clamp(cam.screen_x, 160.0f, 1120.0f);
-        reticle_y_   = std::clamp(cam.screen_y, 90.0f, 630.0f);
+        reticle_x_   = target_rx;
+        reticle_y_   = target_ry;
         cam_coupled_ = true;
     }
 
@@ -1415,9 +1421,13 @@ unsigned InputController::poll_pad_hook()
         const StickBytePair st = compute_chase_stick(aim_x_, aim_y_, cfg_);
 
         if (has_cam) {
-            reticle_x_   = std::clamp(cam.screen_x, 160.0f, 1120.0f);
-            reticle_y_   = std::clamp(cam.screen_y, 90.0f, 630.0f);
+            reticle_x_   = target_rx;
+            reticle_y_   = target_ry;
             cam_coupled_ = true;
+            if (scan_mode_ != prev_scan_mode) {
+                anchor_x_ = reticle_x_;
+                anchor_y_ = reticle_y_;
+            }
         } else {
             cam_valid_   = false;
             cam_coupled_ = false;

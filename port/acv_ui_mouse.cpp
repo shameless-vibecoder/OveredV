@@ -13,6 +13,7 @@
 #ifndef ACV_UI_MOUSE_UNIT_TEST
 #  include "ps3emu/ppu_lift.h"
 #  include "acv_updater.h"
+#  include "acv_visual_clarity.h"
 #  include "acv_welcome.h"
 extern "C" {
 extern uint8_t* vm_base;
@@ -2087,10 +2088,11 @@ void acv_locksight_mgr_update_hook(ppu_context* ctx)
     const float ppd = std::clamp(640.0f * abs_m00 * (3.14159265358979323846f / 180.0f), 4.0f, 350.0f);
     const uint64_t t_now = now_us();
 
+    const bool scan_now = acv::visual_clarity_is_scan_mode_active();
     {
         std::lock_guard<std::mutex> lk(g_lock_sight.mtx);
         g_lock_sight.state.active     = true;
-        g_lock_sight.state.scan_mode  = (sy < 305.0f);
+        g_lock_sight.state.scan_mode  = scan_now;
         g_lock_sight.state.screen_x   = sx;
         g_lock_sight.state.screen_y   = sy;
         g_lock_sight.state.px_per_deg = ppd;
@@ -2109,8 +2111,8 @@ void acv_locksight_mgr_update_hook(ppu_context* ctx)
                 std::lock_guard<std::mutex> lk(g_lock_sight.mtx);
                 cur_seq = g_lock_sight.state.seq;
             }
-            std::printf("[ACV-LockSight] seq=%llu screen=(%.1f,%.1f) ppd=%.2f pitch=%.2f yaw=%.2f\n",
-                        static_cast<unsigned long long>(cur_seq), sx, sy, ppd, pitch_deg, yaw_deg);
+            std::printf("[ACV-LockSight] seq=%llu scan=%d screen=(%.1f,%.1f) ppd=%.2f pitch=%.2f yaw=%.2f\n",
+                        static_cast<unsigned long long>(cur_seq), scan_now ? 1 : 0, sx, sy, ppd, pitch_deg, yaw_deg);
             std::fflush(stdout);
         }
     }

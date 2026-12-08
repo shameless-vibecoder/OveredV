@@ -766,13 +766,15 @@ void test_continuous_orbit_scan_mode_and_chevron_cursor()
         assert(g_mock.last_sx == 128 && g_mock.last_sy == 128);
     }
 
-    /* 2. Scan Mode reticle visibility: visible even at rest (r == 0) in both Chase & Direct modes */
+    /* 2. Scan Mode reticle visibility & centering: visible even at rest (r == 0) in both
+     * Chase & Direct modes, and pinned to exact screen center (640, 360) regardless of
+     * ACV's upward-offset LockSight projection (e.g. y=241). */
     {
         g_mock = MockHost{};
         g_mock.wire_lock_sight = true;
         g_mock.cam.active      = true;
         g_mock.cam.scan_mode   = true;
-        g_mock.cam.screen_x    = 640.0f;
+        g_mock.cam.screen_x    = 612.0f;
         g_mock.cam.screen_y    = 241.0f;
         acv::InputController ic(make_ops());
         void* fake_hwnd = reinterpret_cast<void*>(0x1234);
@@ -781,6 +783,10 @@ void test_continuous_orbit_scan_mode_and_chevron_cursor()
         ic.poll_pad_hook();
         const auto ret_chase = ic.aim_reticle();
         assert(ret_chase.visible && ret_chase.scan_mode);
+        assert(std::fabs(ret_chase.anchor_x - 640.0f) < 0.5f);
+        assert(std::fabs(ret_chase.anchor_y - 360.0f) < 0.5f);
+        assert(std::fabs(ret_chase.reticle_x - 640.0f) < 0.5f);
+        assert(std::fabs(ret_chase.reticle_y - 360.0f) < 0.5f);
 
         auto cfg = ic.config();
         cfg.chase_reticle = false;
@@ -789,10 +795,28 @@ void test_continuous_orbit_scan_mode_and_chevron_cursor()
         ic.poll_pad_hook();
         const auto ret_direct = ic.aim_reticle();
         assert(ret_direct.visible && ret_direct.scan_mode);
-        assert(std::fabs(ret_direct.anchor_y - 241.0f) < 1.0f);
+        assert(std::fabs(ret_direct.anchor_x - 640.0f) < 0.5f);
+        assert(std::fabs(ret_direct.anchor_y - 360.0f) < 0.5f);
+
+        /* Returning to Combat Mode snaps anchor back to live CLockSightManager sight. */
+        cfg.chase_reticle = true;
+        ic.set_config(cfg);
+        g_mock.cam.scan_mode = false;
+        g_mock.cam.screen_x  = 650.0f;
+        g_mock.cam.screen_y  = 372.0f;
+        g_mock.clock_us += 20000;
+        ic.poll_pad_hook();
+        const auto ret_combat = ic.aim_reticle();
+        assert(!ret_combat.scan_mode);
+        assert(std::fabs(ret_combat.anchor_x - 650.0f) < 0.5f);
+        assert(std::fabs(ret_combat.anchor_y - 372.0f) < 0.5f);
 
         /* Codex P1 #3: Leaving 3D gameplay (e.g., results/loading screen) MUST clear scan_mode_
          * immediately so no stale Scan Mode reticle lingers when !in_3d. */
+        g_mock.cam.scan_mode = true;
+        g_mock.clock_us += 20000;
+        ic.poll_pad_hook();
+        assert(ic.aim_reticle().visible && ic.aim_reticle().scan_mode);
         g_mock.cam.active = false;
         g_mock.clock_us += 20000;
         ic.poll_pad_hook();

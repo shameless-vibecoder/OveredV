@@ -3725,6 +3725,37 @@ const char* fps_mode_label(const acv::LauncherConfig& cfg)
     return cfg.fps_60 ? "60 FPS" : "30 FPS (Native)";
 }
 
+/* Crisp upward mitered '^' caret (4 non-overlapping triangles, zero double-alpha seam
+ * at the apex) centered on the aim point (cx, cy) for Scan Mode optics. */
+void draw_scan_caret_px(AcvUiDraw* ui, float cx, float cy, float s, uint32_t rgba)
+{
+    const float hw  = 9.5f * s;
+    const float hh  = 8.5f * s;
+    const float th  = std::max(1.8f, 2.0f * s);
+    const float len = std::hypot(hw, hh);
+    const float nx  = hh / len;
+    const float ny  = hw / len;
+    const float vt  = th * (len / hw);
+
+    const float tx  = cx;
+    const float ty  = cy - 1.0f * s;
+    const float bx  = cx;
+    const float by  = ty + vt;
+    const float lox = cx - hw;
+    const float loy = ty + hh;
+    const float lix = lox + nx * th;
+    const float liy = loy + ny * th;
+    const float rox = cx + hw;
+    const float roy = ty + hh;
+    const float rix = rox - nx * th;
+    const float riy = roy + ny * th;
+
+    acv_ui_tri(ui, tx, ty, lox, loy, lix, liy, rgba);
+    acv_ui_tri(ui, tx, ty, lix, liy, bx,  by,  rgba);
+    acv_ui_tri(ui, tx, ty, bx,  by,  rix, riy, rgba);
+    acv_ui_tri(ui, tx, ty, rix, riy, rox, roy, rgba);
+}
+
 void draw_aim_reticle_preview(const DrawCtx& d, float x, float y, float w, float h,
                               const acv::LauncherConfig& cfg)
 {
@@ -3796,13 +3827,9 @@ void draw_aim_reticle_preview(const DrawCtx& d, float x, float y, float w, float
         d.rect(tx + 6.5f,  ty - 0.8f, 10.5f, 1.6f, arm_rgba);
         d.text(vx + 8.0f, vy + vh - 20.0f, 0.82f, kColTextDim, "Ring = Full-Turn Elasticity Band");
     } else {
-        /* Direct Stick mode: centered Scan Mode crosshair + center pip */
-        d.rect(cx - 0.8f, cy - 17.0f, 1.6f, 10.5f, arm_rgba);
-        d.rect(cx - 0.8f, cy + 6.5f,  1.6f, 10.5f, arm_rgba);
-        d.rect(cx - 17.0f, cy - 0.8f, 10.5f, 1.6f, arm_rgba);
-        d.rect(cx + 6.5f,  cy - 0.8f, 10.5f, 1.6f, arm_rgba);
-        d.rect(cx - 1.5f, cy - 1.5f, 3.0f, 3.0f, arm_rgba);
-        d.text(vx + 8.0f, vy + vh - 20.0f, 0.82f, kColTextDim, "Direct Stick: fixed velocity (Scan pip shown)");
+        /* Direct Stick mode: centered Scan Mode '^' caret */
+        draw_scan_caret_px(d.ui, d.px(cx), d.py(cy), d.s, arm_rgba);
+        d.text(vx + 8.0f, vy + vh - 20.0f, 0.82f, kColTextDim, "Direct Stick: fixed velocity (Scan caret shown)");
     }
 
     /* Live FCS Calibration Telemetry Readout */
@@ -5412,22 +5439,22 @@ void draw_hud_cursors(AcvUiDraw* ui, unsigned width, unsigned height,
                 acv_ui_rect(ui, px(dx) - dot * 0.5f, py(dy) - dot * 0.5f, dot, dot, dot_rgba);
             }
         }
-        /* Translucent customizable '+' crosshair matching ACV's targeting reticle geometry. */
         if (arm_a > 0u) {
-            const float cx  = px(tx);
-            const float cy  = py(ty);
-            const float gap = 6.5f * s;
-            const float len = 10.5f * s;
-            const float th  = std::max(1.3f, 1.5f * s);
-            const float half_th = th * 0.5f;
-            acv_ui_rect(ui, cx - half_th, cy - gap - len, th, len, arm_rgba); /* Top */
-            acv_ui_rect(ui, cx - half_th, cy + gap,       th, len, arm_rgba); /* Bottom */
-            acv_ui_rect(ui, cx - gap - len, cy - half_th, len, th, arm_rgba); /* Left */
-            acv_ui_rect(ui, cx + gap,       cy - half_th, len, th, arm_rgba); /* Right */
+            const float cx = px(tx);
+            const float cy = py(ty);
             if (ret.scan_mode) {
-                /* Subtle center pip in Scan Mode so exact scan aim center reads effortlessly. */
-                const float pip = std::max(2.0f, 2.4f * s);
-                acv_ui_rect(ui, cx - pip * 0.5f, cy - pip * 0.5f, pip, pip, arm_rgba);
+                /* Centered upward '^' caret in Scan Mode instead of '+' crosshair. */
+                draw_scan_caret_px(ui, cx, cy, s, arm_rgba);
+            } else {
+                /* Translucent customizable '+' crosshair matching ACV's targeting reticle geometry. */
+                const float gap = 6.5f * s;
+                const float len = 10.5f * s;
+                const float th  = std::max(1.3f, 1.5f * s);
+                const float half_th = th * 0.5f;
+                acv_ui_rect(ui, cx - half_th, cy - gap - len, th, len, arm_rgba); /* Top */
+                acv_ui_rect(ui, cx - half_th, cy + gap,       th, len, arm_rgba); /* Bottom */
+                acv_ui_rect(ui, cx - gap - len, cy - half_th, len, th, arm_rgba); /* Left */
+                acv_ui_rect(ui, cx + gap,       cy - half_th, len, th, arm_rgba); /* Right */
             }
         }
     }
