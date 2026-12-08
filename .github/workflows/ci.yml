@@ -61,6 +61,8 @@ jobs:
         run: |
           set -euo pipefail
           FLAGS="-std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Iport"
+          clang++ $FLAGS port/tests/test_acv_diagnostics.cpp port/acv_diagnostics.cpp -o /tmp/test_acv_diagnostics
+          /tmp/test_acv_diagnostics
           clang++ $FLAGS port/tests/test_acv_config.cpp port/acv_config.cpp -o /tmp/test_acv_config
           /tmp/test_acv_config
           clang++ $FLAGS -DACV_CAMERA_UNIT_TEST port/tests/test_acv_camera.cpp port/acv_camera.cpp -o /tmp/test_acv_camera
@@ -162,6 +164,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Exe $($CmdArgs -join ' ')" }
           }
           $flags = @("/std:c++20", "/EHsc", "/W3", "/DNOMINMAX", "/DWIN32_LEAN_AND_MEAN", "/D_CRT_SECURE_NO_WARNINGS", "/Iport")
+          Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_diagnostics.cpp", "port/acv_diagnostics.cpp", "/Fe:test_acv_diagnostics.exe"))
+          Run-Checked .\test_acv_diagnostics.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_config.cpp", "port/acv_config.cpp", "/Fe:test_acv_config.exe"))
           Run-Checked .\test_acv_config.exe @()
           Run-Checked cl ($flags + @("/DACV_CAMERA_UNIT_TEST", "port/tests/test_acv_camera.cpp", "port/acv_camera.cpp", "/Fe:test_acv_camera.exe"))

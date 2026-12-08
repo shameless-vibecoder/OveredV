@@ -560,35 +560,65 @@ if [ -z "${SSL_CERT_FILE:-}" ]; then
     done
 fi
 
+# Consume portable flags before collecting GAME_ARGS (never pass them after EBOOT).
+PORTABLE_CLI=0
+_FILTERED_ARGS=()
+for _arg in "$@"; do
+    if [ "$_arg" = "--portable" ]; then PORTABLE_CLI=1
+    else _FILTERED_ARGS+=("$_arg"); fi
+done
+set -- "${_FILTERED_ARGS[@]}"
 APPIMAGE_HOME=""
 if [ -n "${APPIMAGE:-}" ]; then
     APPIMAGE_REAL="$(readlink -f "$APPIMAGE" 2>/dev/null || printf '%s' "$APPIMAGE")"
     HOST_DIR="$(dirname "$APPIMAGE_REAL")"
-    if [ -d "${APPIMAGE_REAL}.home" ]; then
-        APPIMAGE_HOME="${APPIMAGE_REAL}.home"
-        export HOME="$APPIMAGE_HOME"
-    fi
+    if [ -d "${APPIMAGE_REAL}.home" ]; then APPIMAGE_HOME="${APPIMAGE_REAL}.home"; fi
 else
-    HOST_DIR="$ORIG_PWD"
+    HOST_DIR="$HERE"
 fi
-
-# Resolve writable player data directory:
-#   1. Explicit OVEREDV_DATA_DIR
-#   2. Portable <AppImage>.home/OveredV (if <AppImage>.home exists)
-#   3. Sibling $HOST_DIR (if an existing overedv_game.so or gamedata/acv_paths.env is already there)
-#   4. Standard XDG data dir (${XDG_DATA_HOME:-$HOME/.local/share}/OveredV)
+# portable.txt never rewrites HOME: preserve host X11/Pulse/XDG behavior.
+STANDARD_DATA="${XDG_DATA_HOME:-${APPIMAGE_ORIGINAL_HOME:-$HOME}/.local/share}/OveredV"
+PORTABLE_MODE=standard
+export OVEREDV_PORTABLE_FALLBACK="${OVEREDV_PORTABLE_FALLBACK:-0}"
 if [ -n "${OVEREDV_DATA_DIR:-}" ]; then
     DATA_BASE="$OVEREDV_DATA_DIR"
+    PORTABLE_MODE="${OVEREDV_PORTABLE_MODE:-standard}"
+elif [ "$PORTABLE_CLI" = 1 ]; then
+    DATA_BASE="$HOST_DIR"; PORTABLE_MODE=cli
+elif [ -f "$HOST_DIR/portable.txt" ]; then
+    DATA_BASE="$HOST_DIR"; PORTABLE_MODE=portable_txt
 elif [ -n "$APPIMAGE_HOME" ]; then
+    PORTABLE_MODE=appimage_home
     if [ -f "$APPIMAGE_HOME/overedv_game.so" ] || [ -d "$APPIMAGE_HOME/gamedata" ]; then
         DATA_BASE="$APPIMAGE_HOME"
     else
         DATA_BASE="$APPIMAGE_HOME/OveredV"
     fi
 elif [ -f "$HOST_DIR/overedv_game.so" ] || [ -f "$HOST_DIR/gamedata/acv_paths.env" ]; then
-    DATA_BASE="$HOST_DIR"
+    DATA_BASE="$HOST_DIR"; PORTABLE_MODE=legacy_sibling
 else
-    DATA_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/OveredV"
+    DATA_BASE="$STANDARD_DATA"
+fi
+if [ -z "${OVEREDV_DATA_DIR:-}" ] && [ "$PORTABLE_MODE" != standard ]; then
+    # mktemp uses exclusive creation, never a predictable symlink-following probe.
+    _probe="$(mktemp "$HOST_DIR/.overedv-probe.XXXXXXXX" 2>/dev/null)" || _probe=""
+    if [ -z "$_probe" ] || ! rm -f -- "$_probe"; then
+        [ -z "$_probe" ] || rm -f -- "$_probe"
+        DATA_BASE="$STANDARD_DATA"; PORTABLE_MODE=standard
+        export OVEREDV_PORTABLE_FALLBACK=1
+    elif [ "$PORTABLE_MODE" = appimage_home ]; then
+        _probe_dir="$APPIMAGE_HOME"
+        [ ! -d "$DATA_BASE" ] || _probe_dir="$DATA_BASE"
+        _probe="$(mktemp "$_probe_dir/.overedv-probe.XXXXXXXX" 2>/dev/null)" || _probe=""
+        if [ -z "$_probe" ]; then
+            DATA_BASE="$STANDARD_DATA"; PORTABLE_MODE=standard
+            export OVEREDV_PORTABLE_FALLBACK=1
+        else
+            rm -f -- "$_probe"
+            export APPIMAGE_ORIGINAL_HOME="${APPIMAGE_ORIGINAL_HOME:-$HOME}"
+            export HOME="$APPIMAGE_HOME"
+        fi
+    fi
 fi
 if ! mkdir -p "$DATA_BASE" 2>/dev/null; then
     echo "ERROR: Could not create data directory: $DATA_BASE" >&2
@@ -599,8 +629,15 @@ DATA_BASE="$(cd "$DATA_BASE" && pwd -P)" || {
     exit 1
 }
 
-export OVEREDV_HAS_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH+1}"
-export OVEREDV_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
+export OVEREDV_DATA_DIR="$DATA_BASE"
+export OVEREDV_APP_DIR="$HOST_DIR"
+export OVEREDV_PORTABLE_MODE="$PORTABLE_MODE"
+export OVEREDV_LOG_PATH="$DATA_BASE/overedv.log"
+export OVEREDV_PREV_LOG_PATH="$DATA_BASE/overedv.prev.log"
+if [ -z "${OVEREDV_HAS_ORIG_LD_LIBRARY_PATH+x}" ]; then
+    export OVEREDV_HAS_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH+1}"
+    export OVEREDV_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
+fi
 export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -831,7 +868,18 @@ fi
 # Capture session output to overedv.log when launched from a desktop icon,
 # file manager, or Steam (non-TTY stdout). Set OVEREDV_STDOUT=1 to keep stdout.
 if [ ! -t 1 ] && [ -z "${OVEREDV_STDOUT:-}" ]; then
-    exec >"$DATA_BASE/overedv.log" 2>&1
+    if [ -L "$OVEREDV_LOG_PATH" ]; then echo "ERROR: Refusing symlink log" >&2; exit 1; fi
+    if [ "${ACV_INTERNAL_REEXEC:-0}" = 1 ]; then
+        exec >>"$OVEREDV_LOG_PATH" 2>&1
+    else
+        if [ -f "$OVEREDV_LOG_PATH" ] && [ ! -L "$OVEREDV_LOG_PATH" ]; then
+            _log_tmp="$(mktemp "$DATA_BASE/.overedv-log.XXXXXXXX")" || exit 1
+            if tail -c 8388608 -- "$OVEREDV_LOG_PATH" >"$_log_tmp" && mv -f -- "$_log_tmp" "$OVEREDV_PREV_LOG_PATH"; then
+                rm -f -- "$OVEREDV_LOG_PATH"
+            else rm -f -- "$_log_tmp"; exit 1; fi
+        fi
+        exec >"$OVEREDV_LOG_PATH" 2>&1
+    fi
 fi
 exec "$HERE/usr/bin/OveredV" "$EBOOT" "${GAME_ARGS[@]}"
 EOF

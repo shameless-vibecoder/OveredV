@@ -1308,12 +1308,81 @@ static void test_world_account_saves(const fs::path& base)
     std::printf("  [PASS] test_world_account_saves\n");
 }
 
+static void test_portable_paths(const fs::path& base)
+{
+    acv::DataDirInputs in;
+    in.app_dir = "/app"; in.standard_dir = "/standard"; in.appimage_home_dir = "/app.home/OveredV";
+    in.portable_cli = in.portable_txt = in.legacy_sibling = true;
+    // Every portable tier must fall back immediately, never try a lower portable tier.
+    in.portable_target_writable = false;
+    for (int tier = 0; tier < 4; ++tier) {
+        auto ro = in;
+        ro.portable_cli = tier == 0;
+        ro.portable_txt = tier <= 1;
+        if (tier == 3) ro.appimage_home_dir.clear();
+        const auto result = acv::resolve_data_dir_precedence(ro);
+        assert(result.portable_fallback && result.data_dir == "/standard");
+    }
+    in.portable_target_writable = true;
+    in.env_override = "/override";
+    assert(acv::resolve_data_dir_precedence(in).data_dir == "/override");
+    in.env_override.clear();
+    assert(acv::resolve_data_dir_precedence(in).portable_mode == "cli");
+    in.portable_cli = false;
+    assert(acv::resolve_data_dir_precedence(in).portable_mode == "portable_txt");
+    in.portable_txt = false;
+    assert(acv::resolve_data_dir_precedence(in).portable_mode == "appimage_home");
+    in.appimage_home_dir.clear();
+    assert(acv::resolve_data_dir_precedence(in).portable_mode == "legacy_sibling");
+    in.portable_target_writable = false;
+    auto fallback = acv::resolve_data_dir_precedence(in);
+    assert(fallback.portable_fallback && !fallback.is_portable && fallback.data_dir == "/standard");
+    in.legacy_sibling = false;
+    assert(acv::resolve_data_dir_precedence(in).portable_mode == "standard");
+    in.env_override = "/explicit";
+    assert(acv::resolve_data_dir_precedence(in).data_dir == "/explicit");
+    const fs::path app = base / "portable";
+    fs::create_directories(app / "gamedata/savedata");
+    { std::ofstream save(app / "gamedata/savedata/save"); save << "keep"; }
+    std::string err;
+    assert(!acv::set_portable_mode_sentinel("", true, &err));
+    assert(!acv::is_directory_writable_probe((app / "missing").string()));
+    assert(acv::set_portable_mode_sentinel(app.string(), true, &err));
+    assert(fs::is_regular_file(app / "portable.txt"));
+    setenv("OVEREDV_APP_DIR", app.string().c_str(), 1);
+    setenv("OVEREDV_DATA_DIR", app.string().c_str(), 1);
+    setenv("OVEREDV_PORTABLE_MODE", "portable_txt", 1);
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, nullptr);
+    auto paths = acv::resolve_active_paths(cfg);
+    assert(paths.data_dir == app.string() && paths.is_portable && paths.portable_txt_present && paths.portable_dir_writable);
+    assert(fs::path(paths.savedata_dir) == app / "gamedata/savedata");
+    assert(fs::path(paths.profiles_dir) == app / "gamedata/profiles");
+    assert(fs::path(paths.config_dir) == app / "gamedata");
+    assert(fs::path(paths.log_path) == app / "overedv.log");
+    assert(fs::path(paths.prev_log_path) == app / "overedv.prev.log");
+    assert(acv::set_portable_mode_sentinel(app.string(), false, &err));
+    assert(acv::set_portable_mode_sentinel(app.string(), false, &err));
+    assert(!fs::exists(app / "portable.txt") && fs::exists(app / "gamedata/savedata/save"));
+#ifndef _WIN32
+    fs::create_directory_symlink(app, base / "portable-link");
+    assert(!acv::is_directory_writable_probe((base / "portable-link").string()));
+    fs::create_symlink(app / "gamedata/savedata/save", app / "portable.txt");
+    assert(acv::set_portable_mode_sentinel(app.string(), true, &err));
+    assert(!fs::is_symlink(app / "portable.txt"));
+    assert(acv::set_portable_mode_sentinel(app.string(), false, &err));
+#endif
+    unsetenv("OVEREDV_APP_DIR"); unsetenv("OVEREDV_DATA_DIR"); unsetenv("OVEREDV_PORTABLE_MODE");
+    std::printf("  [PASS] test_portable_paths\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
     fs::remove_all(tmp);
     fs::create_directories(tmp);
     std::printf("Running ACV launcher config unit tests...\n");
+    test_portable_paths(tmp);
     test_world_account_saves(tmp);
     test_validators();
     test_profiles_and_ini_roundtrip(tmp);

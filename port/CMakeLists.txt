@@ -211,6 +211,7 @@ add_executable(${PROJECT_NAME}
     stubs.cpp
     acv_camera.cpp
     acv_config.cpp
+    acv_diagnostics.cpp
     acv_fps.cpp
     acv_mo_sync.cpp
     acv_input.cpp
@@ -404,6 +405,9 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 # link language from the generated C would leave the C++ standard library out.
 set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)
 
+set_source_files_properties(acv_config.cpp PROPERTIES
+    COMPILE_DEFINITIONS "ACV_DIAGNOSTICS_RUNTIME;OVEREDV_VERSION_STR=\"v${PROJECT_VERSION}-beta\""
+)
 set_source_files_properties(acv_welcome.cpp acv_menu.cpp PROPERTIES
     COMPILE_DEFINITIONS "OVEREDV_VERSION_STR=\"v${PROJECT_VERSION}-beta\""
 )

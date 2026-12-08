@@ -57,6 +57,7 @@
 #endif
 
 #include "acv_font.h"
+#include "acv_config.h"
 
 #include <algorithm>
 #include <array>
@@ -644,6 +645,47 @@ inline std::string env_u8(const char* name)
 #else
     const char* v = std::getenv(name);
     return v ? std::string(v) : std::string();
+#endif
+}
+
+// Keep the setup executable independently linkable (no emulator/config runtime).
+bool setup_writable_probe(const std::string& dir)
+{
+    static std::atomic<unsigned long> seq{0};
+    const auto root = u8_path(dir);
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesW(root.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    auto probe = root / (".overedv-probe-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(seq++));
+    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                          FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD count = 0;
+    bool ok = WriteFile(h, "1", 1, &count, nullptr) && count == 1;
+    CloseHandle(h);
+    return ok;
+#else
+    int d = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (d < 0) return false;
+    auto name = ".overedv-probe-" + std::to_string(getpid()) + "-" + std::to_string(seq++);
+    int fd = openat(d, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool ok = fd >= 0;
+    if (ok) {
+        ok = write(fd, "1", 1) == 1;
+        if (close(fd)) ok = false;
+        if (unlinkat(d, name.c_str(), 0)) ok = false;
+    }
+    close(d);
+    return ok;
+#endif
+}
+void setup_export(const char* key, const std::string& value)
+{
+#ifdef _WIN32
+    SetEnvironmentVariableW(utf8_to_wide(key).c_str(), utf8_to_wide(value).c_str());
+#else
+    setenv(key, value.c_str(), 1);
 #endif
 }
 
@@ -2062,7 +2104,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             font.draw_clipped(50, static_cast<float>(oy + 13), 0.84f, kColTextDim,
                               "Optional: RPCS3 DLC .rap & saves auto-detected.", 318.0f);
         }
-        std::string dd = "Data folder: " + app.data_dir;
+        std::string dd = (env_u8("OVEREDV_PORTABLE_FALLBACK") == "1" ? "Portable folder read-only; using: " : "Data folder: ") + app.data_dir;
         font.draw_clipped(380, static_cast<float>(oy + 13), 0.84f, kColTextDim, dd, static_cast<float>(kWinW - 430));
         std::string cinfo = "Build tools: " + app.scan.compiler_msg;
         font.draw_clipped(50, static_cast<float>(oy + 39), 0.84f,
@@ -2399,6 +2441,9 @@ int win_launch_host(const std::filesystem::path& host_exe,
         }
     };
 
+    set_ev("OVEREDV_DATA_DIR", path_u8(data_dir));
+    set_ev("OVEREDV_APP_DIR", win_exe_dir());
+    set_ev("OVEREDV_PORTABLE_MODE", env_u8("OVEREDV_PORTABLE_MODE").empty() ? "standard" : env_u8("OVEREDV_PORTABLE_MODE"));
     const fs::path gd = data_dir / "gamedata";
     std::error_code ec;
     fs::create_directories(gd / "dev_hdd0", ec);
@@ -2478,11 +2523,41 @@ int win_launch_host(const std::filesystem::path& host_exe,
     DWORD flags = 0;
     BOOL inherit = FALSE;
     const fs::path log_path = data_dir / "overedv.log";
-    if (GetConsoleWindow() == nullptr) {
+    const fs::path prev_log = data_dir / "overedv.prev.log";
+    set_ev("OVEREDV_LOG_PATH", path_u8(log_path));
+    set_ev("OVEREDV_PREV_LOG_PATH", path_u8(prev_log));
+    const bool reexec = env_u8("ACV_INTERNAL_REEXEC") == "1";
+    const DWORD log_attributes = GetFileAttributesW(log_path.c_str());
+    const bool log_safe = log_attributes == INVALID_FILE_ATTRIBUTES ||
+        !(log_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
+    bool append_log = reexec;
+    if (GetConsoleWindow() == nullptr && log_safe) {
+        if (!reexec && log_attributes != INVALID_FILE_ATTRIBUTES &&
+            !MoveFileExW(log_path.c_str(), prev_log.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            // Preserve the prior session when rotation is blocked (e.g. a locked log).
+            append_log = true;
+        } else if (!reexec && log_attributes != INVALID_FILE_ATTRIBUTES) {
+            // Rotation already succeeded above.
+            // Retain only the final 8 MiB without loading an unbounded log into RAM.
+            std::ifstream input(prev_log, std::ios::binary | std::ios::ate);
+            constexpr std::streamoff cap = 8388608;
+            if (input && input.tellg() > cap) {
+                input.seekg(-cap, std::ios::end);
+                std::string tail(static_cast<size_t>(cap), '\0');
+                input.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+                const bool read_ok = input.gcount() == static_cast<std::streamsize>(tail.size());
+                input.close();
+                if (read_ok) {
+                    std::ofstream output(prev_log, std::ios::binary | std::ios::trunc);
+                    output.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+                }
+            }
+        }
         SECURITY_ATTRIBUTES sa_log{sizeof(sa_log), nullptr, TRUE};
         h_log = CreateFileW(log_path.wstring().c_str(), GENERIC_WRITE,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa_log,
-                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                            append_log ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (append_log && h_log != INVALID_HANDLE_VALUE) SetFilePointer(h_log, 0, nullptr, FILE_END);
         if (h_log != INVALID_HANDLE_VALUE) {
             si.dwFlags = STARTF_USESTDHANDLES;
             si.hStdInput = INVALID_HANDLE_VALUE;
@@ -2554,6 +2629,7 @@ int main(int argc, char** argv)
     std::string screenshot_path;
     std::string mock_state;
     bool force_setup = false;
+    bool portable_cli = false;
     std::vector<std::string> game_args;
 
     for (int i = 1; i < argc; ++i) {
@@ -2562,9 +2638,10 @@ int main(int argc, char** argv)
             if (i + 1 < argc) dst = argv[++i];
         };
         if (a == "-h" || a == "--help") {
-            std::printf("Usage: overedv-setup [--setup] [--src-root DIR] [--ps3recomp DIR] [--data-dir DIR] [--python BIN]\n");
+            std::printf("Usage: overedv-setup [--setup] [--portable] [--src-root DIR] [--ps3recomp DIR] [--data-dir DIR] [--python BIN]\n");
             return 0;
         } else if (a == "--setup" || a == "--reconfigure") force_setup = true;
+        else if (a == "--portable") portable_cli = true;
         else if (a == "--python") { need(app.python_bin); app.python_explicit = true; }
         else if (a == "--builder") need(app.builder_script);
         else if (a == "--src-root") need(app.src_root);
@@ -2582,29 +2659,53 @@ int main(int argc, char** argv)
     if (app.src_root.empty()) app.src_root = ".";
 #endif
     if (app.builder_script.empty()) app.builder_script = app.src_root + "/scripts/overedv_builder.py";
-    if (app.data_dir.empty()) {
-        const std::string e = env_u8("OVEREDV_DATA_DIR");
-        if (!e.empty()) app.data_dir = e;
-        else {
+    namespace fs = std::filesystem;
+    std::error_code path_ec;
+    acv::DataDirInputs paths;
+    paths.env_override = env_u8("OVEREDV_DATA_DIR");
+    // --data-dir remains an explicit setup override, below the environment override.
+    if (paths.env_override.empty()) paths.env_override = app.data_dir;
 #ifdef _WIN32
-            namespace fs = std::filesystem;
-            std::error_code ec;
-            const fs::path ed = u8_path(exe_dir);
-            if (fs::exists(ed / "portable.txt", ec) || fs::exists(ed / "overedv_game.dll", ec)) {
-                app.data_dir = exe_dir;
-            } else {
-                const std::string la = env_u8("LOCALAPPDATA");
-                app.data_dir = !la.empty() ? (la + "\\OveredV") : (exe_dir + "\\OveredV");
-            }
+    paths.app_dir = exe_dir;
+    paths.standard_dir = path_u8(u8_path(env_u8("LOCALAPPDATA")) / "OveredV");
+    paths.legacy_sibling = fs::is_regular_file(u8_path(exe_dir) / "overedv_game.dll", path_ec);
 #else
-            const std::string xdg = env_u8("XDG_DATA_HOME");
-            const std::string home = env_u8("HOME");
-            if (!xdg.empty()) app.data_dir = xdg + "/OveredV";
-            else if (!home.empty()) app.data_dir = home + "/.local/share/OveredV";
-            else app.data_dir = "./OveredV";
-#endif
-        }
+    const std::string image = env_u8("APPIMAGE");
+    fs::path executable = image.empty() ? fs::read_symlink("/proc/self/exe", path_ec) : fs::canonical(u8_path(image), path_ec);
+    paths.app_dir = path_u8(executable.parent_path());
+    const auto appdir = u8_path(paths.app_dir);
+    paths.legacy_sibling = fs::is_regular_file(appdir / "overedv_game.so", path_ec) || fs::is_regular_file(appdir / "gamedata/acv_paths.env", path_ec);
+    const std::string xdg = env_u8("XDG_DATA_HOME");
+    std::string home = env_u8("APPIMAGE_ORIGINAL_HOME");
+    if (home.empty()) home = env_u8("HOME");
+    paths.standard_dir = path_u8((xdg.empty() ? u8_path(home) / ".local/share" : u8_path(xdg)) / "OveredV");
+    fs::path image_home = executable; image_home += ".home";
+    if (!image.empty() && fs::is_directory(image_home, path_ec)) {
+        if (!fs::is_regular_file(image_home / "overedv_game.so", path_ec) && !fs::is_directory(image_home / "gamedata", path_ec)) image_home /= "OveredV";
+        paths.appimage_home_dir = path_u8(image_home);
     }
+#endif
+    paths.portable_cli = portable_cli;
+    paths.portable_txt = fs::is_regular_file(u8_path(paths.app_dir) / "portable.txt", path_ec);
+    paths.portable_target_writable = setup_writable_probe(paths.app_dir);
+    if (!paths.portable_cli && !paths.portable_txt && !paths.appimage_home_dir.empty()) {
+        fs::path home_dir = u8_path(paths.appimage_home_dir);
+        if (!fs::is_directory(home_dir, path_ec)) home_dir = home_dir.parent_path();
+        paths.portable_target_writable = paths.portable_target_writable && setup_writable_probe(path_u8(home_dir));
+    }
+    auto resolved = acv::resolve_data_dir_precedence(paths);
+    // AppRun already exported its final selection; preserve its mode/fallback.
+    if (!paths.env_override.empty() && !env_u8("OVEREDV_PORTABLE_MODE").empty())
+        resolved.portable_mode = env_u8("OVEREDV_PORTABLE_MODE");
+    resolved.portable_fallback = resolved.portable_fallback || env_u8("OVEREDV_PORTABLE_FALLBACK") == "1";
+    app.data_dir = resolved.data_dir;
+    fs::create_directories(u8_path(app.data_dir), path_ec);
+    auto absolute_data = fs::weakly_canonical(u8_path(app.data_dir), path_ec);
+    if (!path_ec) app.data_dir = path_u8(absolute_data);
+    setup_export("OVEREDV_DATA_DIR", app.data_dir);
+    setup_export("OVEREDV_APP_DIR", paths.app_dir);
+    setup_export("OVEREDV_PORTABLE_MODE", resolved.portable_mode);
+    setup_export("OVEREDV_PORTABLE_FALLBACK", resolved.portable_fallback ? "1" : "0");
 
 #ifdef _WIN32
     std::error_code win_ec;

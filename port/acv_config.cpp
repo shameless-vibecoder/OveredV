@@ -1,5 +1,8 @@
 #include "acv_config.h"
 #include "acv_input.h"
+#ifdef ACV_DIAGNOSTICS_RUNTIME
+#include "acv_diagnostics.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1156,12 +1159,157 @@ bool effective_60fps(const LauncherConfig& cfg)
     return cfg.fps_60;
 }
 
+bool is_directory_writable_probe(const std::string& dir)
+{
+    if (dir.empty()) return false;
+    static std::atomic<unsigned long> seq{0};
+    const fs::path root = u8_to_path(dir);
+#ifndef _WIN32
+    int d = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (d < 0) return false;
+    const std::string name = ".overedv-probe-" + std::to_string(getpid()) + "-" + std::to_string(seq++);
+    int fd = openat(d, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool ok = fd >= 0;
+    if (ok) {
+        ok = write(fd, "1", 1) == 1;
+        if (close(fd)) ok = false;
+        if (unlinkat(d, name.c_str(), 0)) ok = false;
+    }
+    close(d);
+    return ok;
+#else
+    DWORD attr = GetFileAttributesW(root.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    const fs::path probe = root / (".overedv-probe-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(seq++));
+    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                          FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD count = 0;
+    bool ok = WriteFile(h, "1", 1, &count, nullptr) && count == 1;
+    CloseHandle(h);
+    return ok;
+#endif
+}
+
+bool set_portable_mode_sentinel(const std::string& app_dir, bool enable, std::string* err)
+{
+    if (app_dir.empty()) { if (err) *err = "Application directory is empty"; return false; }
+    const fs::path sentinel = u8_to_path(app_dir) / "portable.txt";
+    if (!enable) {
+        std::error_code ec;
+        // Never remove a directory even when it happens to be named portable.txt.
+        if (fs::is_directory(fs::symlink_status(sentinel, ec))) {
+            if (err) *err = "portable.txt is a directory";
+            return false;
+        }
+        ec.clear();
+        fs::remove(sentinel, ec);
+        if (ec && err) *err = ec.message();
+        return !ec;
+    }
+    if (!is_directory_writable_probe(app_dir)) {
+        if (err) *err = "Application directory is not writable";
+        return false;
+    }
+    return write_file_atomic(path_to_u8(sentinel),
+        "OveredV Portable Mode: store player data beside the application.\nRemove only this file to use the standard data directory on next launch.\n", err);
+}
+
+ActivePathsInfo resolve_active_paths(const LauncherConfig& cfg)
+{
+    auto env = [](const char* name) {
+#ifdef _WIN32
+        const auto key = utf8_to_wide_cfg(name);
+        DWORD n = GetEnvironmentVariableW(key.c_str(), nullptr, 0);
+        if (!n) return std::string();
+        std::wstring value(n, L'\0');
+        DWORD got = GetEnvironmentVariableW(key.c_str(), value.data(), n);
+        if (!got || got >= n) return std::string();
+        value.resize(got);
+        return wide_to_utf8_cfg(value);
+#else
+        const char* e = std::getenv(name);
+        return e ? std::string(e) : std::string();
+#endif
+    };
+    DataDirInputs in;
+    in.env_override = env("OVEREDV_DATA_DIR");
+    in.app_dir = env("OVEREDV_APP_DIR");
+    std::error_code ec;
+    if (in.app_dir.empty()) {
+#ifdef _WIN32
+        wchar_t exe[32768]{};
+        DWORD n = GetModuleFileNameW(nullptr, exe, 32768);
+        if (n && n < 32768) {
+            fs::path ed = fs::path(exe).parent_path();
+            if (ed.filename() == L"bin" && fs::exists(ed.parent_path() / L"OveredV.exe", ec))
+                ed = ed.parent_path();
+            in.app_dir = path_to_u8(ed);
+        }
+#else
+        const std::string image = env("APPIMAGE");
+        fs::path exe = image.empty() ? fs::read_symlink("/proc/self/exe", ec) : fs::canonical(u8_to_path(image), ec);
+        if (!ec) in.app_dir = path_to_u8(exe.parent_path());
+#endif
+    }
+    const fs::path app = u8_to_path(in.app_dir);
+    in.portable_txt = fs::is_regular_file(app / "portable.txt", ec);
+#ifdef _WIN32
+    in.standard_dir = path_to_u8(u8_to_path(env("LOCALAPPDATA")) / "OveredV");
+    in.legacy_sibling = fs::is_regular_file(app / "overedv_game.dll", ec);
+#else
+    const std::string xdg = env("XDG_DATA_HOME");
+    std::string host_home = env("APPIMAGE_ORIGINAL_HOME");
+    if (host_home.empty()) host_home = env("HOME");
+    in.standard_dir = path_to_u8((xdg.empty() ? u8_to_path(host_home) / ".local/share" : u8_to_path(xdg)) / "OveredV");
+    in.legacy_sibling = fs::is_regular_file(app / "overedv_game.so", ec) || fs::is_regular_file(app / "gamedata/acv_paths.env", ec);
+    const std::string image = env("APPIMAGE");
+    if (!image.empty()) {
+        fs::path real = fs::canonical(u8_to_path(image), ec);
+        fs::path home = real; home += ".home";
+        if (!ec && fs::is_directory(home, ec)) {
+            if (!fs::is_regular_file(home / "overedv_game.so", ec) && !fs::is_directory(home / "gamedata", ec)) home /= "OveredV";
+            in.appimage_home_dir = path_to_u8(home);
+        }
+    }
+#endif
+    in.portable_cli = env("OVEREDV_PORTABLE_MODE") == "cli";
+    in.portable_target_writable = is_directory_writable_probe(in.app_dir);
+    const bool app_writable = in.portable_target_writable;
+    if (!in.portable_cli && !in.portable_txt && !in.appimage_home_dir.empty()) {
+        fs::path home = u8_to_path(in.appimage_home_dir);
+        if (!fs::is_directory(home, ec)) home = home.parent_path();
+        in.portable_target_writable = app_writable && is_directory_writable_probe(path_to_u8(home));
+    }
+    ActivePathsInfo out = resolve_data_dir_precedence(in);
+    out.portable_dir_writable = app_writable;
+    // Launchers have already resolved precedence and exported their exact mode.
+    const std::string mode = env("OVEREDV_PORTABLE_MODE");
+    if (!in.env_override.empty() && (mode == "cli" || mode == "portable_txt" || mode == "appimage_home" || mode == "legacy_sibling")) {
+        out.portable_mode = mode; out.is_portable = true;
+    }
+    out.portable_fallback = out.portable_fallback || env("OVEREDV_PORTABLE_FALLBACK") == "1";
+    out.savedata_dir = cfg.default_savedata_dir;
+    if (out.savedata_dir.empty()) out.savedata_dir = path_to_u8(u8_to_path(out.data_dir) / "gamedata/savedata");
+    out.profiles_dir = cfg.profiles_root;
+    if (out.profiles_dir.empty()) out.profiles_dir = path_to_u8(u8_to_path(out.data_dir) / "gamedata/profiles");
+    out.config_dir = cfg.ini_path.empty() ? path_to_u8(u8_to_path(out.data_dir) / "gamedata") : path_to_u8(u8_to_path(cfg.ini_path).parent_path());
+    out.log_path = env("OVEREDV_LOG_PATH");
+    if (out.log_path.empty()) out.log_path = path_to_u8(u8_to_path(out.data_dir) / "overedv.log");
+    out.prev_log_path = env("OVEREDV_PREV_LOG_PATH");
+    if (out.prev_log_path.empty()) out.prev_log_path = path_to_u8(u8_to_path(out.data_dir) / "overedv.prev.log");
+    out.shader_cache_dir = env("PS3_SHADER_CACHE");
+    if (out.shader_cache_dir.empty()) out.shader_cache_dir = path_to_u8(u8_to_path(out.data_dir) / "shader_cache");
+    return out;
+}
+
 void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
 {
     const char* canonical_base = std::getenv("ACV_DEFAULT_SAVEDATA_ROOT");
     std::string base = (canonical_base && canonical_base[0]) ? canonical_base
                      : (base_savedata_dir && base_savedata_dir[0]) ? base_savedata_dir
-                     : "./gamedata/savedata";
+                     : path_to_u8(u8_to_path(resolve_active_paths(cfg).data_dir) / "gamedata/savedata");
     fs::path save_p = u8_to_path(base);
     std::error_code ec;
     save_p = save_p.lexically_normal();
@@ -1175,6 +1323,17 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     cfg.profiles_root = path_to_u8(gd_root / "profiles");
     cfg.ini_path = path_to_u8(gd_root / "acv_launcher.ini");
     cfg.rpcn_ini_path = path_to_u8(gd_root / "rpcn_account.ini");
+
+#ifdef ACV_DIAGNOSTICS_RUNTIME
+    // Start once per host process; profile refreshes/config reloads are not new sessions.
+    static const std::string session_data = resolve_active_paths(cfg).data_dir;
+    static const bool session_started = [] {
+        (void)diagnostics_begin_session(session_data, OVEREDV_VERSION_STR);
+        std::atexit([] { diagnostics_end_session_clean(session_data); });
+        return true;
+    }();
+    (void)session_started;
+#endif
 
     // Seed defaults from current env vars so run.sh defaults are respected on first launch.
     if (const char* e = std::getenv("AUDIO_LAG_BLOCKS"); e && *e) {

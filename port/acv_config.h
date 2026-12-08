@@ -8,6 +8,45 @@
 
 namespace acv {
 
+struct ActivePathsInfo {
+    std::string data_dir, app_dir, savedata_dir, profiles_dir, config_dir;
+    std::string log_path, prev_log_path, shader_cache_dir, portable_mode;
+    bool is_portable = false;
+    bool portable_txt_present = false;
+    bool portable_dir_writable = false;
+    bool portable_fallback = false;
+};
+
+// Pure inputs allow deterministic permission/fallback tests on every platform.
+struct DataDirInputs {
+    std::string env_override, app_dir, standard_dir, appimage_home_dir;
+    bool portable_cli = false, portable_txt = false, legacy_sibling = false;
+    bool portable_target_writable = true;
+};
+inline ActivePathsInfo resolve_data_dir_precedence(const DataDirInputs& in) {
+    ActivePathsInfo out;
+    out.app_dir = in.app_dir;
+    out.portable_txt_present = in.portable_txt;
+    out.portable_dir_writable = in.portable_target_writable;
+    out.data_dir = in.standard_dir;
+    out.portable_mode = "standard";
+    if (!in.env_override.empty()) { out.data_dir = in.env_override; return out; }
+    if (in.portable_cli) { out.data_dir = in.app_dir; out.portable_mode = "cli"; }
+    else if (in.portable_txt) { out.data_dir = in.app_dir; out.portable_mode = "portable_txt"; }
+    else if (!in.appimage_home_dir.empty()) { out.data_dir = in.appimage_home_dir; out.portable_mode = "appimage_home"; }
+    else if (in.legacy_sibling) { out.data_dir = in.app_dir; out.portable_mode = "legacy_sibling"; }
+    out.is_portable = out.portable_mode != "standard";
+    if (out.is_portable && !in.portable_target_writable) {
+        out.data_dir = in.standard_dir; out.portable_mode = "standard";
+        out.is_portable = false; out.portable_fallback = true;
+    }
+    return out;
+}
+bool is_directory_writable_probe(const std::string& dir);
+bool set_portable_mode_sentinel(const std::string& app_dir, bool enable, std::string* err = nullptr);
+struct LauncherConfig;
+ActivePathsInfo resolve_active_paths(const LauncherConfig& cfg);
+
 enum class NetMode : int {
     Offline     = 0,
     Overed      = 1, // OveredV RPCN server (v.overed.link:31313, TLS, accounts, ranked, RPCS3 crossplay)
