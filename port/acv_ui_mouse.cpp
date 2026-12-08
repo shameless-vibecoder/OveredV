@@ -2113,14 +2113,23 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
         }
 
         if (!wheel_consumed && !wheel_is_lr) {
-            /* Pick the hovered list if any, else fall back to the dialog's focused non-carousel list
-             * so scrolling works even when the pointer rests near a scrollbar or row gap. */
+            /* Pick the hovered scrollable list if any, else fall back to a focused/visible
+             * non-carousel list that actually has vertical scroll range. Lists with no
+             * vertical scroll range never swallow the wheel. */
+            auto list_can_scroll_v = [&](uint32_t obj_va, ListCtrlKind kind) -> bool {
+                const uint32_t y_va = obj_va + (kind == ListCtrlKind::List2D ? 0x68u : 0x30u);
+                const bool locked = has_active_view_lock(obj_va, nullptr, nullptr);
+                const ListAxisInfo y_ax = read_guest_list_axis(y_va, locked);
+                return (y_ax.total > y_ax.vis && y_ax.vis > 0) ||
+                       (y_ax.scroll_mode == 1 && y_ax.total > 1);
+            };
             uint32_t     scroll_dlg  = 0u;
             uint32_t     scroll_obj  = 0u;
             ListCtrlKind scroll_kind = ListCtrlKind::None;
             if (hit_idx >= 0) {
                 const UiWidgetHit& hw = widgets[static_cast<size_t>(hit_idx)];
-                if (hw.list_kind != ListCtrlKind::None && !hw.is_hcarousel) {
+                if (hw.list_kind != ListCtrlKind::None && !hw.is_hcarousel &&
+                    list_can_scroll_v(hw.obj_va, hw.list_kind)) {
                     scroll_dlg  = hw.dlg_va ? hw.dlg_va : active_dlg;
                     scroll_obj  = hw.obj_va;
                     scroll_kind = hw.list_kind;
@@ -2128,7 +2137,8 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
             }
             if (scroll_obj == 0u) {
                 for (const auto& w : widgets) {
-                    if (w.list_kind != ListCtrlKind::None && !w.is_hcarousel && w.focused) {
+                    if (w.list_kind != ListCtrlKind::None && !w.is_hcarousel && w.focused &&
+                        list_can_scroll_v(w.obj_va, w.list_kind)) {
                         scroll_dlg  = w.dlg_va ? w.dlg_va : active_dlg;
                         scroll_obj  = w.obj_va;
                         scroll_kind = w.list_kind;
@@ -2138,7 +2148,8 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
             }
             if (scroll_obj == 0u) {
                 for (const auto& w : widgets) {
-                    if (w.list_kind != ListCtrlKind::None && !w.is_hcarousel) {
+                    if (w.list_kind != ListCtrlKind::None && !w.is_hcarousel &&
+                        list_can_scroll_v(w.obj_va, w.list_kind)) {
                         scroll_dlg  = w.dlg_va ? w.dlg_va : active_dlg;
                         scroll_obj  = w.obj_va;
                         scroll_kind = w.list_kind;
@@ -2380,6 +2391,15 @@ void on_scene_dialog_seen(ppu_context* ctx, uint32_t dlg_va)
     const uint64_t modal_us = g_ui_mouse.last_modal_us.load(std::memory_order_acquire);
     if (modal_us != 0u && t_now >= modal_us && (t_now - modal_us) < 80000ull) {
         return;
+    }
+
+    /* WorldMissionMapDialog is owned exclusively by process_mission_map_pre_update() while its
+     * tactical cursor is active, so scene-dialog sweep must not overwrite its node cache or pulses. */
+    if (vm_read32(dlg_va) == kVtWorldMissionMapDialog) {
+        const uint64_t map_us = g_ui_mouse.last_mission_map_us.load(std::memory_order_acquire);
+        if (map_us != 0u && t_now >= map_us && (t_now - map_us) < 120000ull) {
+            return;
+        }
     }
 
     /* Fast reject invisible dialogs. */
@@ -2679,6 +2699,18 @@ void process_mission_map_pre_update(uint32_t dlg_va)
     }
 
     if (did_lclick) {
+        /* Reject clicks outside the tactical map bounds so clicking an empty border near an
+         * edge node never moves the reticle or accidentally launches a mission. */
+        const bool valid_rect = std::isfinite(area_l) && std::isfinite(area_t) &&
+                                std::isfinite(area_r) && std::isfinite(area_b) &&
+                                area_r > area_l + 16.0f && area_b > area_t + 16.0f;
+        const float eff_l = valid_rect ? area_l : 0.0f;
+        const float eff_t = valid_rect ? area_t : 0.0f;
+        const float eff_r = valid_rect ? area_r : 1280.0f;
+        const float eff_b = valid_rect ? area_b : 720.0f;
+        if (lc_x < eff_l || lc_x > eff_r || lc_y < eff_t || lc_y > eff_b) {
+            return;
+        }
         float tx = 0.0f, ty = 0.0f;
         const int hit_node = compute_mission_map_cursor(
             lc_x, lc_y, area_l, area_t, area_r, area_b,

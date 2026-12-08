@@ -2701,6 +2701,13 @@ bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
+    auto clear_if_launcher_owned = [](const wchar_t *val_key, const wchar_t *own_key) {
+        wchar_t buf[8]{};
+        if (GetEnvironmentVariableW(own_key, buf, 8) == 1 && buf[0] == L'1')
+            SetEnvironmentVariableW(val_key, nullptr);
+    };
+    clear_if_launcher_owned(L"PAD_KEYS", L"ACV_LAUNCHER_PAD_KEYS");
+    clear_if_launcher_owned(L"PAD_MAP",  L"ACV_LAUNCHER_PAD_MAP");
     for (const wchar_t *key : {L"ACV_SKIP_MENU",    L"PAD_FILE",
                                L"ACV_AUTOPAD",      L"RPCN_PASSWORD",
                                L"RPCN_TOKEN",       L"RPCN_SERVER",

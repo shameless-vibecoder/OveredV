@@ -180,7 +180,7 @@ diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
              slot = i; break;                      /* stale: fall through and redo */
          }
      }
-@@ -7975,17 +8062,133 @@
+@@ -7975,17 +8062,162 @@
                    start_delta, w * h * bpp, 10); } } }
      if (slot < 0) slot = freeslot;
      VPTexSlot* t = &s_d3d.vp_tex[slot];
@@ -235,12 +235,41 @@ diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
 +                               ov.rgba8 + (size_t)y * ov.width * 4u,
 +                               (size_t)ov.width * 4u);
 +                    }
-+                    if (ov.release) { ov.release(ov.release_ctx, ov.rgba8); ov.rgba8 = NULL; }
-+                    for (u32 m = 1; m < ov_mips; m++) {
-+                        tex_ov_build_mip_rgba8(
-+                            stage + mip_off[m], mip_pitch[m], mip_w[m], mip_h[m],
-+                            stage + mip_off[m - 1], mip_pitch[m - 1], mip_w[m - 1], mip_h[m - 1]);
++                    /* Build mips 1..ov_mips-1 strictly in cached CPU RAM so we never read
++                     * back from write-combined D3D12_HEAP_TYPE_UPLOAD staging memory. */
++                    if (ov_mips > 1u) {
++                        const size_t m1_bytes = (size_t)mip_w[1] * mip_h[1] * 4u;
++                        const size_t m2_bytes = (ov_mips > 2u) ? ((size_t)mip_w[2] * mip_h[2] * 4u) : 0u;
++                        u8* cpu_a = (u8*)malloc(m1_bytes);
++                        u8* cpu_b = m2_bytes ? (u8*)malloc(m2_bytes) : NULL;
++                        const u8* prev_cpu = ov.rgba8;
++                        u32 prev_pitch = ov.width * 4u;
++                        for (u32 m = 1; m < ov_mips; m++) {
++                            u8* cur_cpu = (m & 1u) ? cpu_a : cpu_b;
++                            const u32 cur_row_bytes = mip_w[m] * 4u;
++                            if (cur_cpu && prev_cpu) {
++                                tex_ov_build_mip_rgba8(
++                                    cur_cpu, cur_row_bytes, mip_w[m], mip_h[m],
++                                    prev_cpu, prev_pitch, mip_w[m - 1], mip_h[m - 1]);
++                                for (u32 y = 0; y < mip_h[m]; y++) {
++                                    memcpy(stage + mip_off[m] + (u64)y * mip_pitch[m],
++                                           cur_cpu + (size_t)y * cur_row_bytes,
++                                           cur_row_bytes);
++                                }
++                                prev_cpu = cur_cpu;
++                                prev_pitch = cur_row_bytes;
++                            } else {
++                                /* OOM fallback only: downsample directly in staging. */
++                                tex_ov_build_mip_rgba8(
++                                    stage + mip_off[m], mip_pitch[m], mip_w[m], mip_h[m],
++                                    stage + mip_off[m - 1], mip_pitch[m - 1], mip_w[m - 1], mip_h[m - 1]);
++                                prev_cpu = NULL;
++                            }
++                        }
++                        free(cpu_b);
++                        free(cpu_a);
 +                    }
++                    if (ov.release) { ov.release(ov.release_ctx, ov.rgba8); ov.rgba8 = NULL; }
 +                    if (!ov_fresh) {
 +                        D3D12_RESOURCE_BARRIER b = {0};
 +                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -319,7 +348,7 @@ diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
          tex_res_release(t);
      if (!t->res) {
          D3D12_RESOURCE_DESC td = {0};
-@@ -8391,6 +8594,8 @@
+@@ -8391,6 +8623,8 @@
          s_vp_tex_index_dirty = 1;
      t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
      t->cube = cube; t->used = 1; t->face_bytes = _face_bytes;
@@ -328,7 +357,7 @@ diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
      tcj_order_add(slot);
      { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
        t->csum = TEX_CSUM(vm_base + off, nb);
-@@ -9118,8 +9323,14 @@
+@@ -9118,8 +9352,14 @@
      u32 k[RSX_FP_UNITS * SAMP_KEY_W];
      for (int u = 0; u < RSX_FP_UNITS; u++) {
          const int set = dr && dr->tex[u].set;
@@ -344,7 +373,7 @@ diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
                                      : (u ? 0x02060001u : 0x01010001u);
          k[u * SAMP_KEY_W + 2] = set && addr_has_border(dr->tex[u].addr) ? dr->tex[u].border : 0;
      }
-@@ -10388,7 +10599,7 @@
+@@ -10388,7 +10628,7 @@
      sv.Format = fmt;
      sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
      sv.Shader4ComponentMapping = mapping;
@@ -353,7 +382,7 @@ diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
      if (cube) {   /* must match the TextureCube declaration in the HLSL */
          sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
          sv.TextureCube.MipLevels = 1;
-@@ -13255,6 +13466,7 @@
+@@ -13255,6 +13495,7 @@
           * texture, or a null SRV. */
          double _sv0 = perf_on() ? perf_now() : 0.0;
          dr->d2c_mask = 0;
@@ -361,7 +390,7 @@ diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
          /* Once per draw: it walks all sixteen units, and the unit loop below
           * and the PSO lookup after it each wanted it. */
          const u32 _cmask = dr_cube_mask(dr);
-@@ -13469,11 +13681,18 @@
+@@ -13469,11 +13710,18 @@
                           * ones are viewed as stored, like an offscreen RT. */
                          const int _x8 = _tl.fmt == RSX_TEXFMT_R8G8B8A8 ||
                                          _tl.fmt == RSX_TEXFMT_R8G8 || _tl.compressed;
@@ -385,7 +414,7 @@ diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
                          continue;
                      }
                  }
-@@ -18488,6 +18707,7 @@
+@@ -18488,6 +18736,7 @@
      pso_index_flush();
      if (InterlockedExchange(&s_overlay_on, 0) && s_overlay.release)
          s_overlay.release(s_overlay.user);
@@ -393,7 +422,7 @@ diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
  
      /* Release D3D12 resources */
      if (s_wbg.buf)  { s_wbg.buf->lpVtbl->Release(s_wbg.buf);   s_wbg.buf = NULL; }
-@@ -18826,6 +19046,13 @@
+@@ -18826,6 +19075,13 @@
      s_draw_cb_user = user;
      if (cb) InterlockedExchange(&s_draw_cb_on, 1);
  }
@@ -407,7 +436,7 @@ diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
  void rsx_d3d12_set_borderless(int on)
  {
  #ifdef _WIN32
-@@ -19112,6 +19339,7 @@
+@@ -19112,6 +19368,7 @@
  void rsx_d3d12_backend_present(void) {}
  void rsx_d3d12_set_overlay(const rsx_d3d12_overlay* overlay) { (void)overlay; }
  void rsx_d3d12_set_draw_cb(rsx_d3d12_draw_cb cb, void* user) { (void)cb; (void)user; }
