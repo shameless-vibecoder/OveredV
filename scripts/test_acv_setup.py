@@ -23,7 +23,7 @@ class TestSpuTableManifest(unittest.TestCase):
         self.assertEqual(self.manifest["title"]["version"], "01.03")
         self.assertEqual(len(self.manifest["images"]), 24)
         self.assertIn("jq_pm", self.manifest["jobs"])
-        self.assertEqual(len(self.manifest["overlays"]), 35)
+        self.assertEqual(len(self.manifest["overlays"]), 36)
         self.assertGreaterEqual(len(self.manifest.get("jc_jobs", [])), 1)
 
         hex64 = re.compile(r"^0x[0-9A-F]{16}$")

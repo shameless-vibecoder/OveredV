@@ -1,0 +1,149 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index fce3b83..0ae032b 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -274,6 +274,8 @@ typedef struct {
+      * (wave's debug tiles) position quads with this, not with constants --
+      * forcing full-target viewports drew every tile window-sized. */
+     u32 vp_x, vp_y, vp_w, vp_h;
++    /* Guest scissor rect at draw time (target pixels; 0/0 = unset/full). */
++    u32 sc_x, sc_y, sc_w, sc_h;
+     /* Ordered clear op (offscreen surfaces only; display clears stay the
+      * frame-start backbuffer clear). is_clear records also set is_vp so the
+      * legacy replay pass skips them. */
+@@ -14124,8 +14126,10 @@ rtt_dump_done:;
+                       if (_vp_prof) s_rf_vp[1] += perf_now() - _t0;
+                       cur_pso = want_pso;
+                   } }
+-                /* Per-draw viewport: the guest rect when sane, else the
+-                 * full target. Scissor tracks the same rect. */
++                /* Per-draw viewport and guest scissor: intersect the guest RSX
++                 * scissor (NV4097_SET_SCISSOR_HORIZONTAL/VERTICAL) with the
++                 * viewport rect before scaling for RSX_SCALE. Reset default is
++                 * 0,0,4096,4096; zero width/height is treated as unset. */
+                 {
+                     float tw = cur_nocol ? vp_last_w
+                              : (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].w : (float)s_d3d.width;
+@@ -14140,18 +14144,34 @@ rtt_dump_done:;
+                         dvp.Width    = (float)dr->vp_w;
+                         dvp.Height   = (float)dr->vp_h;
+                     }
+-                    D3D12_RECT dsc = {(LONG)dvp.TopLeftX, (LONG)dvp.TopLeftY,
+-                                      (LONG)(dvp.TopLeftX + dvp.Width),
+-                                      (LONG)(dvp.TopLeftY + dvp.Height)};
++                    float sc_l = dvp.TopLeftX;
++                    float sc_t = dvp.TopLeftY;
++                    float sc_r = dvp.TopLeftX + dvp.Width;
++                    float sc_b = dvp.TopLeftY + dvp.Height;
++                    if (dr->sc_w > 0 && dr->sc_h > 0) {
++                        float gl = (float)dr->sc_x;
++                        float gt = (float)dr->sc_y;
++                        float gr = (float)(dr->sc_x + dr->sc_w);
++                        float gb = (float)(dr->sc_y + dr->sc_h);
++                        if (gl > sc_l) sc_l = gl;
++                        if (gt > sc_t) sc_t = gt;
++                        if (gr < sc_r) sc_r = gr;
++                        if (gb < sc_b) sc_b = gb;
++                        if (sc_r < sc_l) sc_r = sc_l;
++                        if (sc_b < sc_t) sc_b = sc_t;
++                    }
++                    D3D12_RECT dsc = {(LONG)sc_l, (LONG)sc_t, (LONG)sc_r, (LONG)sc_b};
+                     dvp_x = dvp.TopLeftX; dvp_y = dvp.TopLeftY;
+                     dvp_w = dvp.Width;    dvp_h = dvp.Height;
+                     if (tgt_sx != 1.0f || tgt_sy != 1.0f) {   /* RSX_SCALE: the guest rect, scaled */
+                         dvp.TopLeftX *= tgt_sx; dvp.Width  *= tgt_sx;
+                         dvp.TopLeftY *= tgt_sy; dvp.Height *= tgt_sy;
+-                        dsc.left   = lroundf(dvp.TopLeftX);
+-                        dsc.top    = lroundf(dvp.TopLeftY);
+-                        dsc.right  = lroundf(dvp.TopLeftX + dvp.Width);
+-                        dsc.bottom = lroundf(dvp.TopLeftY + dvp.Height);
++                        dsc.left   = lroundf(sc_l * tgt_sx);
++                        dsc.top    = lroundf(sc_t * tgt_sy);
++                        dsc.right  = lroundf(sc_r * tgt_sx);
++                        dsc.bottom = lroundf(sc_b * tgt_sy);
++                        if (dsc.right < dsc.left) dsc.right = dsc.left;
++                        if (dsc.bottom < dsc.top) dsc.bottom = dsc.top;
+                     }
+                     if (!state_dedup || !cur_vp_valid ||
+                         dvp.TopLeftX != cur_dvp.TopLeftX || dvp.TopLeftY != cur_dvp.TopLeftY ||
+@@ -17686,7 +17706,14 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                     dr->vp_y = s_d3d.current_rsx_state->viewport_y;
+                     dr->vp_w = s_d3d.current_rsx_state->viewport_w;
+                     dr->vp_h = s_d3d.current_rsx_state->viewport_h;
+-                } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
++                    dr->sc_x = s_d3d.current_rsx_state->scissor_x;
++                    dr->sc_y = s_d3d.current_rsx_state->scissor_y;
++                    dr->sc_w = s_d3d.current_rsx_state->scissor_w;
++                    dr->sc_h = s_d3d.current_rsx_state->scissor_h;
++                } else {
++                    dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0;
++                    dr->sc_x = dr->sc_y = dr->sc_w = dr->sc_h = 0;
++                }
+                 dr->cb_slot = s_d3d.draw_count;
+                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+                 present_stats_record(&s_d3d.draws[s_d3d.draw_count]);
+@@ -17750,6 +17777,10 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                 pv->fp_addr == fpnow && primitive == RSX_PRIMITIVE_TRIANGLES &&
+                 pv->begin_epoch == (s_d3d.current_rsx_state
+                                     ? s_d3d.current_rsx_state->begin_epoch : 0) &&
++                pv->sc_x == (s_d3d.current_rsx_state ? s_d3d.current_rsx_state->scissor_x : 0) &&
++                pv->sc_y == (s_d3d.current_rsx_state ? s_d3d.current_rsx_state->scissor_y : 0) &&
++                pv->sc_w == (s_d3d.current_rsx_state ? s_d3d.current_rsx_state->scissor_w : 0) &&
++                pv->sc_h == (s_d3d.current_rsx_state ? s_d3d.current_rsx_state->scissor_h : 0) &&
+                 pv->index_count == 0 &&
+             pv->vb_byte_offset + pv->vertex_count * VP_VERT_STRIDE == rec) {
+                 pv->vertex_count += emitted;
+@@ -17814,7 +17845,14 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                 dr->vp_y = s_d3d.current_rsx_state->viewport_y;
+                 dr->vp_w = s_d3d.current_rsx_state->viewport_w;
+                 dr->vp_h = s_d3d.current_rsx_state->viewport_h;
+-            } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
++                dr->sc_x = s_d3d.current_rsx_state->scissor_x;
++                dr->sc_y = s_d3d.current_rsx_state->scissor_y;
++                dr->sc_w = s_d3d.current_rsx_state->scissor_w;
++                dr->sc_h = s_d3d.current_rsx_state->scissor_h;
++            } else {
++                dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0;
++                dr->sc_x = dr->sc_y = dr->sc_w = dr->sc_h = 0;
++            }
+             dr->cb_slot = s_d3d.draw_count;
+                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+             present_stats_record(&s_d3d.draws[s_d3d.draw_count]);
+@@ -17904,6 +17942,10 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+         if (en && pv->is_vp && pv->index_count && pv->vertex_count &&
+             pv->begin_epoch == s_d3d.current_rsx_state->begin_epoch &&
+             pv->fp_addr == s_d3d.current_rsx_state->shader_program &&
++            pv->sc_x == s_d3d.current_rsx_state->scissor_x &&
++            pv->sc_y == s_d3d.current_rsx_state->scissor_y &&
++            pv->sc_w == s_d3d.current_rsx_state->scissor_w &&
++            pv->sc_h == s_d3d.current_rsx_state->scissor_h &&
+             pv->ib_first + pv->index_count == s_d3d.vp_ib_offset &&
+             (pv->fetch || pv->vb_byte_offset + pv->vertex_count * VP_VERT_STRIDE == s_d3d.vp_vb_offset))
+             mpv = pv;
+@@ -17976,6 +18018,10 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+             pv->fp_addr == fpnow &&
+             pv->begin_epoch == (s_d3d.current_rsx_state
+                                 ? s_d3d.current_rsx_state->begin_epoch : 0) &&
++            pv->sc_x == (s_d3d.current_rsx_state ? s_d3d.current_rsx_state->scissor_x : 0) &&
++            pv->sc_y == (s_d3d.current_rsx_state ? s_d3d.current_rsx_state->scissor_y : 0) &&
++            pv->sc_w == (s_d3d.current_rsx_state ? s_d3d.current_rsx_state->scissor_w : 0) &&
++            pv->sc_h == (s_d3d.current_rsx_state ? s_d3d.current_rsx_state->scissor_h : 0) &&
+             pv->index_count == 0 &&
+             pv->vb_byte_offset + pv->vertex_count * VP_VERT_STRIDE == rec) {
+             pv->vertex_count += emitted;
+@@ -18042,7 +18088,14 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+             dr->vp_y = s_d3d.current_rsx_state->viewport_y;
+             dr->vp_w = s_d3d.current_rsx_state->viewport_w;
+             dr->vp_h = s_d3d.current_rsx_state->viewport_h;
+-        } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
++            dr->sc_x = s_d3d.current_rsx_state->scissor_x;
++            dr->sc_y = s_d3d.current_rsx_state->scissor_y;
++            dr->sc_w = s_d3d.current_rsx_state->scissor_w;
++            dr->sc_h = s_d3d.current_rsx_state->scissor_h;
++        } else {
++            dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0;
++            dr->sc_x = dr->sc_y = dr->sc_w = dr->sc_h = 0;
++        }
+         dr->cb_slot = s_d3d.draw_count;
+                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+         present_stats_record(&s_d3d.draws[s_d3d.draw_count]);

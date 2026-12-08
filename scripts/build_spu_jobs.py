@@ -130,6 +130,7 @@ def main(argv=None):
         {"name": "fmod_dsp_highpass",   "ea": "0x01AE3900", "size":  6304, "lsas": ["0x14940"], "entry_off": "0x48",  "extra_offs": ["0x1748"]},
         {"name": "fmod_dsp_lowpass_s",  "ea": "0x01AEAE00", "size":  4416, "lsas": ["0x14820"], "entry_off": "0x48",  "extra_offs": ["0xF68"]},
         {"name": "fmod_dsp_parameq",    "ea": "0x01AEDA00", "size":  5152, "lsas": ["0x148C0"], "entry_off": "0x48",  "extra_offs": ["0x1270"]},
+        {"name": "fmod_dsp_sfxreverb",  "ea": "0x01AF2B80", "size": 11920, "lsas": ["0x1C6A0"], "entry_off": "0x2BC0", "extra_offs": ["0x2C38", "0x2CA0"]},
     ])
     if jq_overlays and os.path.isfile(a.eboot):
         eboot = open(a.eboot, "rb").read()

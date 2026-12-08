@@ -1,7 +1,8 @@
 diff --git a/libs/network/np_psnr.h b/libs/network/np_psnr.h
+index 57e7aa1..bfb6369 100644
 --- a/libs/network/np_psnr.h
 +++ b/libs/network/np_psnr.h
-@@ -41,8 +41,11 @@
+@@ -41,8 +41,11 @@ int np_psnr_request_ticket(const char* service_id, const uint8_t* cookie, uint32
  int np_psnr_peer_known_addr(const uint8_t ip[4]);
  /* Live signaled peer endpoint (RPCN mode). Returns 1 if known, 0 otherwise. */
  int np_psnr_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port);
@@ -15,9 +16,10 @@ diff --git a/libs/network/np_psnr.h b/libs/network/np_psnr.h
  int np_psnr_world_list(uint32_t* out, int max_count);
  uint32_t np_psnr_world_id(void);
 diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
+index 680fa82..b68fabb 100644
 --- a/libs/network/np_psnr.c
 +++ b/libs/network/np_psnr.c
-@@ -381,12 +381,30 @@
+@@ -381,12 +381,30 @@ int np_psnr_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port)
      return 0;
  }
  
@@ -48,7 +50,7 @@ diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
  int np_psnr_world_list(uint32_t* out, int max_count)
  {
      if (np_rpcn_enabled()) return np_rpcn_world_list(out, max_count);
-@@ -442,7 +460,7 @@
+@@ -442,7 +460,7 @@ static void dropped(const char* why, const uint8_t ip[4], uint16_t port)
  int np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* from_port)
  {
      if (np_rpcn_enabled()) {
@@ -57,7 +59,7 @@ diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
              return 1;
          if (s_sig_pending_fn && s_sig_pending_fn(from_ip, *from_port))
              return 1;
-@@ -551,7 +569,9 @@
+@@ -551,7 +569,9 @@ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port)
  
  int np_psnr_p2p_route(const void* buf, uint32_t len, const uint8_t ip[4], uint16_t port)
  {
@@ -69,9 +71,10 @@ diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
      uint16_t sport;
      uint32_t to = 0;
 diff --git a/libs/network/rpcn/np_rpcn.h b/libs/network/rpcn/np_rpcn.h
+index 06c4e8e..053e249 100644
 --- a/libs/network/rpcn/np_rpcn.h
 +++ b/libs/network/rpcn/np_rpcn.h
-@@ -35,13 +35,20 @@
+@@ -35,13 +35,20 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
  
  void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2p_send_fn p2p_send);
  
@@ -94,6 +97,7 @@ diff --git a/libs/network/rpcn/np_rpcn.h b/libs/network/rpcn/np_rpcn.h
  int  np_rpcn_world_list(uint32_t* out, int max_count);
  uint32_t np_rpcn_world_id(void);
 diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+index e41e7e6..cf1f522 100644
 --- a/libs/network/rpcn/np_rpcn.c
 +++ b/libs/network/rpcn/np_rpcn.c
 @@ -11,6 +11,10 @@
@@ -107,7 +111,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
  static SRWLOCK s_rlock = SRWLOCK_INIT;
  #  define RLOCK()   AcquireSRWLockExclusive(&s_rlock)
  #  define RUNLOCK() ReleaseSRWLockExclusive(&s_rlock)
-@@ -18,8 +22,10 @@
+@@ -18,8 +22,10 @@ static uint64_t r_now_ms(void) { return GetTickCount64(); }
  static uint64_t r_now_us(void) { return GetTickCount64() * 1000ull; }
  static void r_sleep_ms(int ms) { Sleep((DWORD)ms); }
  #else
@@ -118,7 +122,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
  static pthread_mutex_t s_rlock = PTHREAD_MUTEX_INITIALIZER;
  #  define RLOCK()   pthread_mutex_lock(&s_rlock)
  #  define RUNLOCK() pthread_mutex_unlock(&s_rlock)
-@@ -53,10 +59,43 @@
+@@ -53,10 +59,43 @@ static void r_sleep_ms(int ms)
  #include <stdlib.h>
  #include <string.h>
  
@@ -160,13 +164,13 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +#define RPCN_DIRECT_PUNCH_COUNT    24
 +#define RPCN_DIRECT_PUNCH_MS       250ull
 +#define RPCN_RELAY_FALLBACK_MS     1000ull
-+#define RPCN_RELAY_FAST_MS         250ull
++#define RPCN_RELAY_FAST_MS         200ull
 +#define RPCN_RELAY_SIGN_COUNT      12
-+#define RPCN_RELAY_SIGN_MS         300ull
++#define RPCN_RELAY_SIGN_MS         200ull
  
  typedef struct {
      uint16_t id;
-@@ -72,14 +111,33 @@
+@@ -72,14 +111,33 @@ typedef struct {
  } r_attrs;
  
  typedef struct {
@@ -203,7 +207,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
  } r_peer;
  
  typedef struct {
-@@ -89,13 +147,15 @@
+@@ -89,13 +147,15 @@ typedef struct {
      uint8_t          psnr_type;
      np_rpcn_reply_fn fn;
      void*            user;
@@ -221,7 +225,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
  static char              s_comm_id[13] = "NPWR03050_00";
  static char              s_self_npid[17] = "";
  static char              s_cred_user[32] = "";
-@@ -112,6 +172,7 @@
+@@ -112,6 +172,7 @@ static uint64_t          s_room_pwd_mask = 0;
  static uint32_t          s_next_req = 1;
  
  static uint16_t          s_owner_member_id = 0;
@@ -229,7 +233,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
  static r_peer            s_peers[RPCN_MAX_PEERS];
  static int               s_peer_count = 0;
  
-@@ -128,6 +189,17 @@
+@@ -128,6 +189,17 @@ static int               s_ext_ip_valid = 0;
  static uint64_t          s_sig_rl_window_ms = 0;
  static int               s_sig_rl_count = 0;
  
@@ -247,7 +251,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
  /* Synchronous waiter slot for RPCN_CMD_REQUEST_TICKET (28), shared with np_rpcn_pump(). */
  #define RPCN_DEFER_MAX 16
  static int               s_tkt_busy = 0;
-@@ -242,16 +314,250 @@
+@@ -242,16 +314,257 @@ static int eq_ci(const char* a, const char* b)
      return *a == '\0' && *b == '\0';
  }
  
@@ -473,9 +477,16 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +                dst->port = other->port;
 +                dst->direct_connected = 1;
 +                dst->connected = 1;
-+            } else if (ip_is_zero(dst->ip) && !ip_is_zero(other->ip) && other->port != 0) {
-+                memcpy(dst->ip, other->ip, 4);
-+                dst->port = other->port;
++            } else {
++                if (ip_is_zero(dst->ip) && !ip_is_zero(other->ip) && other->port != 0) {
++                    memcpy(dst->ip, other->ip, 4);
++                    dst->port = other->port;
++                }
++                if (other->relay_connected && other->use_relay) {
++                    /* Teammate is already connected via OVRL relay in another concurrent room:
++                     * start relayed SIGN_CONNECT immediately once this room binds on OVRL. */
++                    dst->use_relay = 1;
++                }
 +            }
 +            break;
 +        }
@@ -499,7 +510,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
  static uint32_t map_rpcn_err_to_psnr(uint8_t e)
  {
      switch (e) {
-@@ -492,7 +798,7 @@
+@@ -492,7 +805,7 @@ typedef struct {
      uint8_t  max_slot;
      uint32_t flag_attr;
      r_attrs  in_attrs;
@@ -508,7 +519,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
      int      member_count;
  } parsed_room_internal;
  
-@@ -515,7 +821,7 @@
+@@ -515,7 +828,7 @@ static int parse_pb_room_internal(const uint8_t* data, size_t len, parsed_room_i
          } else if (f == 7 && wt == PB_WT_LEN) {
              const uint8_t* bp = NULL; size_t bl = 0;
              if (!pb_r_bytes(&r, &bp, &bl)) return 0;
@@ -517,7 +528,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
                  r_peer mp;
                  if (parse_pb_member_internal(bp, bl, &mp)) out->members[out->member_count++] = mp;
              }
-@@ -577,7 +883,7 @@
+@@ -577,7 +890,7 @@ static void build_psnr_room_joined(const parsed_room_internal* ri, uint16_t my_m
      if (in_len) { memcpy(p, tmp, in_len); p += in_len; }
      uint8_t* count_pos = p++;
      uint8_t emitted = 0;
@@ -526,7 +537,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          const r_peer* m = &ri->members[i];
          size_t dl = pack_psnr_attrs(&m->data, tmp, sizeof(tmp));
          if ((size_t)(end - p) < 31u + dl) break;
-@@ -588,8 +894,20 @@
+@@ -588,8 +901,20 @@ static void build_psnr_room_joined(const parsed_room_internal* ri, uint16_t my_m
          if (nl > 16) nl = 16;
          memcpy(p, m->npid, nl);
          p += 16;
@@ -549,7 +560,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          *p++ = (m->member_id == ri->owner_id) ? 1u : 0u;
          p = psnr_put16(p, (uint16_t)dl);
          if (dl) { memcpy(p, tmp, dl); p += dl; }
-@@ -743,7 +1061,10 @@
+@@ -743,7 +1068,10 @@ void np_rpcn_disconnect(void)
              memset(&s_pend[i], 0, sizeof(s_pend[i]));
          }
      }
@@ -561,7 +572,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
      s_peer_count = 0;
      s_owner_member_id = 0;
      s_self_npid[0] = '\0';
-@@ -752,6 +1073,7 @@
+@@ -752,6 +1080,7 @@ void np_rpcn_disconnect(void)
      s_probed_ok = 0;
      s_ext_ip_valid = 0;
      memset(s_ext_ip, 0, sizeof(s_ext_ip));
@@ -569,7 +580,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
      defer_clear_locked();
      if (s_tkt_pkt_id != 0) {
          ticket_complete_locked(NULL);
-@@ -773,13 +1095,17 @@
+@@ -773,13 +1102,17 @@ void np_rpcn_disconnect(void)
  int np_rpcn_connect(const char* comm_id)
  {
      if (!np_rpcn_enabled()) return -1;
@@ -578,20 +589,20 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 -    if (s_cli || s_tried) {
 -        int r = s_cli ? 0 : -1;
 +    if (s_cli) {
-+        RUNLOCK();
-+        return 0;
-+    }
-+    if (s_connecting || (s_last_connect_fail_ms && now - s_last_connect_fail_ms < RPCN_RECONNECT_COOLDOWN_MS)) {
          RUNLOCK();
 -        return r;
-+        return -1;
++        return 0;
      }
 -    s_tried = 1;
++    if (s_connecting || (s_last_connect_fail_ms && now - s_last_connect_fail_ms < RPCN_RECONNECT_COOLDOWN_MS)) {
++        RUNLOCK();
++        return -1;
++    }
 +    s_connecting = 1;
      char user_buf[32] = {0}, pass_buf[96] = {0}, tok_buf[96] = {0};
      if (s_cred_set) {
          memcpy(user_buf, s_cred_user, sizeof(user_buf));
-@@ -792,6 +1118,10 @@
+@@ -792,6 +1125,10 @@ int np_rpcn_connect(const char* comm_id)
      if (!srv || !*srv) {
          rpcn_secure_zero(pass_buf, sizeof(pass_buf));
          rpcn_secure_zero(tok_buf, sizeof(tok_buf));
@@ -602,7 +613,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          return -1;
      }
      char host[256] = {0};
-@@ -806,6 +1136,8 @@
+@@ -806,6 +1143,8 @@ int np_rpcn_connect(const char* comm_id)
              rpcn_secure_zero(pass_buf, sizeof(pass_buf));
              rpcn_secure_zero(tok_buf, sizeof(tok_buf));
              RLOCK();
@@ -611,7 +622,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
              snprintf(s_last_err, sizeof(s_last_err), "Invalid RPCN server port");
              RUNLOCK();
              return -1;
-@@ -832,6 +1164,8 @@
+@@ -832,6 +1171,8 @@ int np_rpcn_connect(const char* comm_id)
          rpcn_secure_zero(pass_buf, sizeof(pass_buf));
          rpcn_secure_zero(tok_buf, sizeof(tok_buf));
          RLOCK();
@@ -620,7 +631,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          snprintf(s_last_err, sizeof(s_last_err), "RPCN username and password not configured");
          RUNLOCK();
          printf("[rpcn] cannot connect to %s:%u: username/password not set\n", host, port);
-@@ -846,6 +1180,8 @@
+@@ -846,6 +1187,8 @@ int np_rpcn_connect(const char* comm_id)
      rpcn_secure_zero(tok_buf, sizeof(tok_buf));
      if (!cli) {
          RLOCK();
@@ -629,7 +640,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          snprintf(s_last_err, sizeof(s_last_err), "%s", err);
          RUNLOCK();
          printf("[rpcn] login to %s:%u failed: %s\n", host, port, err);
-@@ -908,6 +1244,8 @@
+@@ -908,6 +1251,8 @@ int np_rpcn_connect(const char* comm_id)
  
      RLOCK();
      s_cli = cli;
@@ -638,7 +649,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
      memcpy(s_comm_id, cid, 13);
      snprintf(s_self_npid, sizeof(s_self_npid), "%s", info.npid);
      s_world_count = nworlds;
-@@ -924,6 +1262,11 @@
+@@ -924,6 +1269,11 @@ int np_rpcn_connect(const char* comm_id)
      s_probed_ok = 0;
      s_ext_ip_valid = 0;
      memset(s_ext_ip, 0, sizeof(s_ext_ip));
@@ -650,7 +661,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
      RUNLOCK();
  
      printf("[rpcn] connected to %s:%u as \"%s\" (user %lld, %s, srv %u, world %u, %d friends)\n",
-@@ -945,6 +1288,7 @@
+@@ -945,6 +1295,7 @@ static int alloc_pend_locked(uint64_t pkt_id, uint8_t psnr_type, np_rpcn_reply_f
              s_pend[i].psnr_type  = psnr_type;
              s_pend[i].fn         = fn;
              s_pend[i].user       = user;
@@ -658,7 +669,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
              s_pend[i].n_names    = 0;
              if (out_req) *out_req = s_pend[i].req_id;
              return i;
-@@ -1016,6 +1360,7 @@
+@@ -1016,6 +1367,7 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
      uint16_t rpcn_cmd = 0;
      uint8_t* wire = NULL;
      uint32_t wire_len = 0;
@@ -666,7 +677,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
      uint16_t saved_n_names = 0;
      char saved_names[32][17];
      memset(saved_names, 0, sizeof(saved_names));
-@@ -1117,6 +1462,7 @@
+@@ -1117,6 +1469,7 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
      } else if (psnr_type == PSNR_LEAVE_ROOM && p && len >= 8) {
          rpcn_cmd = RPCN_CMD_LEAVE_ROOM;
          uint64_t room_id = psnr_get64(p);
@@ -674,7 +685,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          pb_w pb; pb_w_init(&pb);
          pb_w_u64(&pb, 1, room_id);
          wire = pack_com_and_pb(cid, &pb, &wire_len);
-@@ -1247,9 +1593,12 @@
+@@ -1247,9 +1600,12 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
          uint64_t pid = rpcn_send(s_cli, rpcn_cmd, wire, wire_len);
          if (pid) {
              int slot = alloc_pend_locked(pid, psnr_type, fn, user, &out_req);
@@ -690,7 +701,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
              }
          }
      }
-@@ -1267,6 +1616,19 @@
+@@ -1267,6 +1623,19 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
      out->req = pend->req_id;
  
      if (rep->err != RPCN_ERR_NO_ERROR) {
@@ -710,7 +721,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          if (pend->psnr_type == PSNR_RECORD_SCORE && rep->err == RPCN_ERR_SCORE_NOT_BEST) {
              uint8_t* b = (uint8_t*)malloc(4);
              if (b) { psnr_put32(b, 1); out->type = PSNR_SCORE_RECORDED; out->data = b; out->len = 4; }
-@@ -1279,9 +1641,23 @@
+@@ -1279,9 +1648,23 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
      if (pend->psnr_type == PSNR_LEAVE_ROOM || pend->psnr_type == PSNR_SET_ROOM_DATA ||
          pend->psnr_type == PSNR_ROOM_MESSAGE || pend->psnr_type == PSNR_SEND_INVITE) {
          if (pend->psnr_type == PSNR_LEAVE_ROOM) {
@@ -735,7 +746,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          }
          out->type = PSNR_OK;
          return;
-@@ -1370,7 +1746,7 @@
+@@ -1370,7 +1753,7 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
          parsed_room_internal ri;
          memset(&ri, 0, sizeof(ri));
          typedef struct { uint16_t mid; uint8_t ip[4]; uint16_t port; } sig_t;
@@ -744,7 +755,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          int nsig = 0;
  
          uint32_t f = 0, wt = 0;
-@@ -1381,7 +1757,7 @@
+@@ -1381,7 +1764,7 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
              } else if (pend->psnr_type == PSNR_JOIN_ROOM && f == 2 && wt == PB_WT_LEN) {
                  /* Matching2SignalingInfo { 1: uint16 member_id, 2: SignalingAddr addr } */
                  const uint8_t* bp = NULL; size_t bl = 0;
@@ -753,7 +764,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
                      pb_r sr; pb_r_init(&sr, bp, bl);
                      uint32_t sf = 0, swt = 0;
                      memset(&sigs[nsig], 0, sizeof(sigs[nsig]));
-@@ -1406,6 +1782,7 @@
+@@ -1406,6 +1789,7 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
          for (int i = 0; i < ri.member_count; i++) {
              for (int j = 0; j < nsig; j++) {
                  if (sigs[j].mid == ri.members[i].member_id &&
@@ -761,7 +772,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
                      peer_ip_allowed(sigs[j].ip, "rpcn join peer")) {
                      memcpy(ri.members[i].ip, sigs[j].ip, 4);
                      ri.members[i].port = sigs[j].port;
-@@ -1415,25 +1792,39 @@
+@@ -1415,25 +1799,39 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
          }
          if (!my_mid && ri.member_count > 0) my_mid = ri.members[ri.member_count - 1].member_id;
  
@@ -809,7 +820,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
                      peer_ip_allowed(ri.members[i].ip, "rpcn sign connect")) {
                      uint8_t spkt[RPCN_SIGN_PKT_LEN];
                      rpcn_build_sign_packet(spkt, RPCN_SIG_CONNECT, ts, 0,
-@@ -1542,39 +1933,59 @@
+@@ -1542,39 +1940,59 @@ static void handle_notification(const rpcn_msg* ntf, np_rpcn_push_fn push_fn,
                  if (pb_r_bytes(&r, &ap, &al)) parse_pb_signaling_addr(ap, al, mp.ip, &mp.port);
              } else pb_r_skip(&r, wt);
          }
@@ -883,7 +894,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
              wp = psnr_put16(wp, (uint16_t)dl);
              if (dl) { memcpy(wp, tmp, dl); wp += dl; }
              psnr_msg pm = { PSNR_MEMBER_JOINED, 0, buf, (uint32_t)(wp - buf) };
-@@ -1594,17 +2005,25 @@
+@@ -1594,17 +2012,28 @@ static void handle_notification(const rpcn_msg* ntf, np_rpcn_push_fn push_fn,
              } else pb_r_skip(&r, wt);
          }
          RLOCK();
@@ -904,7 +915,10 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +        if (owner == mp.member_id) {
 +            uint16_t next_owner = 0;
 +            for (int i = 0; i < s_peer_count; i++) {
-+                if (s_peers[i].room_id == rid) { next_owner = s_peers[i].member_id; break; }
++                if (s_peers[i].room_id == rid && s_peers[i].member_id != 0 &&
++                    (next_owner == 0 || s_peers[i].member_id < next_owner)) {
++                    next_owner = s_peers[i].member_id;
++                }
 +            }
 +            if (next_owner) {
 +                owner = next_owner;
@@ -914,7 +928,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          }
          RUNLOCK();
          if (push_fn) {
-@@ -1617,9 +2036,17 @@
+@@ -1617,9 +2046,17 @@ static void handle_notification(const rpcn_msg* ntf, np_rpcn_push_fn push_fn,
          }
      } else if (ntf->cmd == RPCN_NTF_ROOM_DESTROYED && l >= 8) {
          uint64_t rid = rpcn_get64(d);
@@ -933,7 +947,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          if (push_fn) {
              uint8_t buf[8];
              psnr_put64(buf, rid);
-@@ -1740,26 +2167,41 @@
+@@ -1740,26 +2177,41 @@ static void handle_notification(const rpcn_msg* ntf, np_rpcn_push_fn push_fn,
          if (cdl && dp) memcpy(ib + 32, dp, cdl);
          psnr_msg im = { PSNR_INVITE_RECEIVED, 0, ib, 32u + cdl };
          invite_fn(&im);
@@ -981,7 +995,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          }
      }
  }
-@@ -1767,6 +2209,7 @@
+@@ -1767,6 +2219,7 @@ static void handle_notification(const rpcn_msg* ntf, np_rpcn_push_fn push_fn,
  void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2p_send_fn p2p_send)
  {
      uint64_t now = r_now_ms();
@@ -989,7 +1003,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
  
      /* Expire stale unanswered pending slots (>30s) so table can never wedge. */
      {
-@@ -1775,6 +2218,9 @@
+@@ -1775,6 +2228,9 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
          RLOCK();
          for (int i = 0; i < RPCN_PENDING_MAX; i++) {
              if (s_pend[i].pkt_id && now - s_pend[i].created_ms > 30000ull) {
@@ -999,7 +1013,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
                  expired[nexp++] = s_pend[i];
                  memset(&s_pend[i], 0, sizeof(s_pend[i]));
              }
-@@ -1789,44 +2235,181 @@
+@@ -1789,44 +2245,184 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
          }
      }
  
@@ -1142,7 +1156,10 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +                snprintf(refreshes[nref++], 17, "%s", pe->npid);
 +            }
 +
-+            uint64_t relay_after = (pe->port == 0 || ip_is_zero(pe->ip)) ? RPCN_RELAY_FAST_MS : RPCN_RELAY_FALLBACK_MS;
++            int same_wan = (s_ext_ip_valid && !ip_is_zero(pe->ip) && memcmp(pe->ip, s_ext_ip, 4) == 0);
++            uint64_t relay_after = pe->use_relay ? 0ull
++                                 : ((pe->port == 0 || ip_is_zero(pe->ip) || same_wan)
++                                    ? RPCN_RELAY_FAST_MS : RPCN_RELAY_FALLBACK_MS);
 +            if (rtok && rport != 0 && !pe->direct_connected && !pe->relay_connected &&
 +                pe->relay_signs_left > 0 && pe->npid[0] && pe->room_id &&
 +                elapsed >= relay_after && room_is_relay_bound_locked(pe->room_id) &&
@@ -1189,7 +1206,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
      }
  
      for (int drained = 0; drained < 64; drained++) {
-@@ -1843,11 +2426,16 @@
+@@ -1843,11 +2439,16 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
              printf("[rpcn] connection lost\n");
              rpcn_close(s_cli);
              s_cli = NULL;
@@ -1206,7 +1223,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
              defer_clear_locked();
              if (s_tkt_pkt_id != 0) {
                  ticket_complete_locked(NULL);
-@@ -1891,6 +2479,62 @@
+@@ -1891,6 +2492,62 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
  
          if (handled_ticket) {
              /* Delivered to synchronous np_rpcn_request_ticket() waiter. */
@@ -1269,7 +1286,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          } else if (m.pkt_type == RPCN_PKT_REPLY && has_pend) {
              psnr_msg pm;
              translate_reply(&found, &m, &pm, p2p_send);
-@@ -1903,20 +2547,37 @@
+@@ -1903,20 +2560,37 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
      }
  }
  
@@ -1314,7 +1331,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          int first = 0;
          int ext_pub = !ps3_net_ip_local(p + 3);
          RLOCK();
-@@ -1932,13 +2593,160 @@
+@@ -1932,19 +2606,182 @@ int np_rpcn_p2p_filter(const void* buf, uint32_t len, const uint8_t from_ip[4],
          return 1;
      }
  
@@ -1383,6 +1400,8 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +
 +            int matched = 0;
 +            int rl_ok = 0;
++            int newly_connected = 0;
++            uint16_t newly_mid = 0;
 +            uint64_t rtok = 0;
 +            char self_npid[17] = {0};
 +            uint8_t out_sig_ip[4] = {0};
@@ -1392,6 +1411,11 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +            s_ovrl_last_ack_ms = now;
 +            memcpy(self_npid, s_self_npid, sizeof(self_npid));
 +            rtok = (s_ovrl_state == 3) ? s_ovrl_token : 0;
++            if (rid != 0 && s_ovrl_state == 3) {
++                /* Server only forwards OVRL DATA when our session is bound to rid. */
++                r_room* rmb = room_find_locked(rid);
++                if (rmb) rmb->relay_bound = 1;
++            }
 +            int is_self = (src_npid[0] && self_npid[0] && eq_ci(src_npid, self_npid));
 +            if (!is_self && rid != 0 && src_npid[0] &&
 +                (!is_sign || sign_npid[0] == '\0' || eq_ci(sign_npid, src_npid))) {
@@ -1401,6 +1425,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +                        matched = 1;
 +                        if (is_sign) {
 +                            if (cmd == RPCN_SIG_CONNECT || cmd == RPCN_SIG_CONNECT_ACK || cmd == RPCN_SIG_CONFIRM) {
++                                if (!pe->connected) { newly_connected = 1; newly_mid = pe->member_id; }
 +                                pe->relay_connected = 1;
 +                                pe->connected = 1;
 +                                if (!pe->direct_connected) pe->use_relay = 1;
@@ -1417,6 +1442,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +                                }
 +                            }
 +                            if (!pe->direct_connected) {
++                                if (!pe->connected) { newly_connected = 1; newly_mid = pe->member_id; }
 +                                pe->relay_connected = 1;
 +                                pe->connected = 1;
 +                                pe->use_relay = 1;
@@ -1429,6 +1455,10 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +                }
 +            }
 +            RUNLOCK();
++            if (newly_connected) {
++                printf("[rpcn] peer room=%llu mid=%u connected via OVRL relay\n",
++                       (unsigned long long)rid, newly_mid);
++            }
 +
 +            if (!matched) return 1;
 +            if (is_sign) {
@@ -1477,7 +1507,16 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          /* Only accept/reply to SIGN packets from already-authorized room peers matching IP+callsign
           * (prevents unauthenticated peer-table IP poisoning, SSRF, and callsign oracle/reflection).
           * Compute peer_ip_allowed BEFORE taking RLOCK to avoid recursive lock deadlock. */
-@@ -1952,15 +2760,15 @@
+         int ip_ok = peer_ip_allowed(from_ip, "rpcn sign reply");
+         int matched = 0;
+         int rl_ok = 0;
++        uint64_t log_rid[RPCN_MAX_ROOMS];
++        uint16_t log_mid[RPCN_MAX_ROOMS];
++        int nlog = 0;
+         char self_npid[17] = {0};
+         uint64_t now = r_now_ms();
+         RLOCK();
+@@ -1952,15 +2789,15 @@ int np_rpcn_p2p_filter(const void* buf, uint32_t len, const uint8_t from_ip[4],
          int is_self = (peer_npid[0] != '\0' && self_npid[0] != '\0' && eq_ci(peer_npid, self_npid));
          for (int i = 0; !is_self && i < s_peer_count; i++) {
              if (self_npid[0] != '\0' && eq_ci(s_peers[i].npid, self_npid)) continue;
@@ -1496,13 +1535,18 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
                                  is_rfc1918_unicast(s_peers[i].ip) &&
                                  (is_rfc1918_unicast(from_ip) ||
                                   (s_ext_ip_valid && memcmp(from_ip, s_ext_ip, 4) == 0));
-@@ -1969,23 +2777,16 @@
+@@ -1969,52 +2806,185 @@ int np_rpcn_p2p_filter(const void* buf, uint32_t len, const uint8_t from_ip[4],
                  lan_nat_match) {
                  matched = 1;
                  if (ip_zero || lan_nat_match) memcpy(s_peers[i].ip, from_ip, 4);
 -                s_peers[i].port = from_port;
 +                s_peers[i].port = fport;
                  if (cmd == RPCN_SIG_CONNECT || cmd == RPCN_SIG_CONNECT_ACK || cmd == RPCN_SIG_CONFIRM) {
++                    if (!s_peers[i].direct_connected && nlog < RPCN_MAX_ROOMS) {
++                        log_rid[nlog] = s_peers[i].room_id;
++                        log_mid[nlog] = s_peers[i].member_id;
++                        nlog++;
++                    }
 +                    s_peers[i].direct_connected = 1;
                      s_peers[i].connected = 1;
 +                    s_peers[i].use_relay = 0; /* direct path confirmed: prefer direct over relay */
@@ -1523,9 +1567,13 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
          }
 +        if (matched) rl_ok = sig_rl_allow_locked(now);
          RUNLOCK();
++        for (int i = 0; i < nlog; i++) {
++            printf("[rpcn] peer room=%llu mid=%u connected via direct SIGN\n",
++                   (unsigned long long)log_rid[i], log_mid[i]);
++        }
  
          if (matched && rl_ok && ip_ok && p2p_send) {
-@@ -1993,28 +2794,137 @@
+             uint8_t rep[RPCN_SIGN_PKT_LEN];
              if (cmd == RPCN_SIG_CONNECT) {
                  /* RPCS3 signaling_handler: CONNECT_ACK echoes peer's ts_sender and sets own ts_receiver */
                  rpcn_build_sign_packet(rep, RPCN_SIG_CONNECT_ACK, ts_s, r_now_us(),
@@ -1566,20 +1614,36 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +    RLOCK();
 +    int match_idx = -1;
 +    for (int i = 0; i < s_peer_count; i++) {
++        if (s_self_npid[0] && eq_ci(s_peers[i].npid, s_self_npid)) continue;
 +        if (!ip_is_zero(s_peers[i].ip) && memcmp(s_peers[i].ip, from_ip, 4) == 0) {
 +            if (s_peers[i].port == fport) { match_idx = i; break; }
 +            if (match_idx < 0) match_idx = i;
 +        }
 +    }
 +    if (match_idx >= 0) {
-+        r_peer* pe = &s_peers[match_idx];
-+        pe->port = fport;
-+        pe->direct_connected = 1;
-+        pe->connected = 1;
-+        pe->use_relay = 0;
-+        if (pe->sig_port != 0 && !ip_is_zero(pe->sig_ip)) {
-+            memcpy(from_ip, pe->sig_ip, 4);
-+            *from_port = pe->sig_port;
++        char matched_npid[17] = {0};
++        uint8_t out_sig_ip[4] = {0};
++        uint16_t out_sig_port = 0;
++        snprintf(matched_npid, sizeof(matched_npid), "%s", s_peers[match_idx].npid);
++        if (s_peers[match_idx].sig_port != 0 && !ip_is_zero(s_peers[match_idx].sig_ip)) {
++            memcpy(out_sig_ip, s_peers[match_idx].sig_ip, 4);
++            out_sig_port = s_peers[match_idx].sig_port;
++        }
++        for (int i = 0; i < s_peer_count; i++) {
++            int same_peer = (i == match_idx) ||
++                            (matched_npid[0] && eq_ci(s_peers[i].npid, matched_npid)) ||
++                            (!matched_npid[0] && !ip_is_zero(s_peers[i].ip) &&
++                             memcmp(s_peers[i].ip, from_ip, 4) == 0 && s_peers[i].port == fport);
++            if (same_peer) {
++                s_peers[i].port = fport;
++                s_peers[i].direct_connected = 1;
++                s_peers[i].connected = 1;
++                s_peers[i].use_relay = 0;
++            }
++        }
++        if (out_sig_port != 0 && !ip_is_zero(out_sig_ip)) {
++            memcpy(from_ip, out_sig_ip, 4);
++            *from_port = out_sig_port;
 +        }
 +    }
 +    RUNLOCK();
@@ -1618,18 +1682,24 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +
 +    RLOCK();
 +    int best = -1;
++    int best_score = -1;
 +    for (int i = 0; i < s_peer_count; i++) {
 +        const r_peer* pe = &s_peers[i];
++        if (s_self_npid[0] && eq_ci(pe->npid, s_self_npid)) continue;
 +        int match_sig = (pe->sig_port != 0 && pe->sig_port == port && memcmp(pe->sig_ip, ip, 4) == 0);
 +        int match_live = (pe->port != 0 && pe->port == port && memcmp(pe->ip, ip, 4) == 0);
 +        if (!match_sig && !match_live) continue;
-+        if (best < 0) {
++        int score = 0;
++        if (pe->direct_connected) {
++            score = 3;
++        } else if (pe->use_relay && pe->relay_connected && room_is_relay_bound_locked(pe->room_id)) {
++            score = 2;
++        } else if (pe->use_relay && room_is_relay_bound_locked(pe->room_id)) {
++            score = 1;
++        }
++        if (best < 0 || score > best_score) {
 +            best = i;
-+        } else if (pe->use_relay && room_is_relay_bound_locked(pe->room_id) &&
-+                   !room_is_relay_bound_locked(s_peers[best].room_id)) {
-+            best = i;
-+        } else if (pe->direct_connected && !s_peers[best].direct_connected) {
-+            best = i;
++            best_score = score;
 +        }
 +    }
 +    if (best >= 0) {
@@ -1673,7 +1743,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
      return 0;
  }
  
-@@ -2039,20 +2949,60 @@
+@@ -2039,20 +3009,60 @@ int np_rpcn_peer_known(const uint8_t ip[4])
      int ok = 0;
      RLOCK();
      for (int i = 0; i < s_peer_count; i++) {
@@ -1690,13 +1760,10 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
  
 -int np_rpcn_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port)
 +int np_rpcn_peer_endpoint_in_room(uint64_t room_id, uint16_t member_id, uint8_t ip[4], uint16_t* port)
- {
-     int found = 0;
-     RLOCK();
-     for (int i = 0; i < s_peer_count; i++) {
--        if (s_peers[i].member_id == member_id && s_peers[i].port != 0) {
--            if (ip) memcpy(ip, s_peers[i].ip, 4);
--            if (port) *port = s_peers[i].port;
++{
++    int found = 0;
++    RLOCK();
++    for (int i = 0; i < s_peer_count; i++) {
 +        if (s_peers[i].member_id == member_id && (room_id == 0 || s_peers[i].room_id == room_id)) {
 +            if (s_peers[i].sig_port != 0 && !ip_is_zero(s_peers[i].sig_ip)) {
 +                if (ip) memcpy(ip, s_peers[i].sig_ip, 4);
@@ -1717,10 +1784,13 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
 +}
 +
 +int np_rpcn_freeze_peer_endpoint(uint64_t room_id, uint16_t member_id, uint8_t ip[4], uint16_t* port)
-+{
-+    int found = 0;
-+    RLOCK();
-+    for (int i = 0; i < s_peer_count; i++) {
+ {
+     int found = 0;
+     RLOCK();
+     for (int i = 0; i < s_peer_count; i++) {
+-        if (s_peers[i].member_id == member_id && s_peers[i].port != 0) {
+-            if (ip) memcpy(ip, s_peers[i].ip, 4);
+-            if (port) *port = s_peers[i].port;
 +        if (s_peers[i].member_id == member_id && (room_id == 0 || s_peers[i].room_id == room_id)) {
 +            r_peer* pe = &s_peers[i];
 +            if (pe->sig_port == 0 || ip_is_zero(pe->sig_ip)) {
@@ -1739,7 +1809,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
              found = 1;
              break;
          }
-@@ -2061,12 +3011,19 @@
+@@ -2061,12 +3071,19 @@ int np_rpcn_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port)
      return found;
  }
  
@@ -1761,7 +1831,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
              conn = 1;
              break;
          }
-@@ -2075,6 +3032,11 @@
+@@ -2075,6 +3092,11 @@ int np_rpcn_peer_connected(uint16_t member_id)
      return conn;
  }
  
@@ -1773,7 +1843,7 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
  int np_rpcn_local_ip(uint8_t ip[4])
  {
      RLOCK();
-@@ -2237,11 +3199,16 @@
+@@ -2237,11 +3259,16 @@ int np_rpcn_request_ticket(const char* service_id, const uint8_t* cookie, uint32
                  printf("[rpcn] connection lost while waiting for ticket\n");
                  rpcn_close(s_cli);
                  s_cli = NULL;
@@ -1791,9 +1861,22 @@ diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
                  ticket_complete_locked(NULL);
                  done = 1;
 diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
+index f1af22c..242682c 100644
 --- a/libs/network/sceNpMatching2.c
 +++ b/libs/network/sceNpMatching2.c
-@@ -131,6 +131,7 @@
+@@ -82,8 +82,9 @@ enum {
+     SERVER_STATUS_AVAILABLE = 1,
+ };
+ 
+-#define ROOM_FLAG_FULL          0x20000000u
+-#define MEMBER_FLAG_OWNER       0x80000000u
++#define ROOM_FLAG_FULL              0x20000000u
++#define ROOM_FLAG_OWNER_AUTO_GRANT  0x80000000u
++#define MEMBER_FLAG_OWNER           0x80000000u
+ #define SERVER_ID               1
+ #define WORLD_ID                1
+ 
+@@ -131,6 +132,7 @@ static void rb_free(rb_t* r) { free(r->b); free(r->rel); memset(r, 0, sizeof(*r)
  #define ATTR_MAX    16
  #define BIN_MAX     256
  #define MEMBER_MAX  32
@@ -1801,7 +1884,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
  
  typedef struct { u16 id; u8 kind; u32 num; u16 len; u8 bin[BIN_MAX]; } m2_attr;
  typedef struct { m2_attr a[ATTR_MAX]; int n; } m2_attrs;
-@@ -165,7 +166,7 @@
+@@ -165,7 +167,7 @@ typedef struct {
      u32 msg_cb, msg_arg;
      u32 sig_cb, sig_arg;
      u32 def_cb, def_arg;   /* default request opt param */
@@ -1810,7 +1893,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
  } m2_ctx;
  
  static int    s_init;
-@@ -216,8 +217,9 @@
+@@ -216,8 +218,9 @@ typedef struct {
      u32 req;
      u16 event;
      u32 cb, arg;
@@ -1821,7 +1904,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
      u32 start, max, flag_filter, flag_attr;
      struct { u8 op; u16 id; u32 num; } ifl[8];
      int nifl;
-@@ -473,14 +475,71 @@
+@@ -473,14 +476,71 @@ static int parse_joined(m2_room* r, const psnr_msg* m)
  
  static m2_member* room_member(m2_room* r, u16 id)
  {
@@ -1896,7 +1979,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
      return NULL;
  }
  
-@@ -555,34 +614,36 @@
+@@ -555,34 +615,36 @@ static u32 rb_room_internal(rb_t* r, const m2_room* room)
   * Signaling and room events
   * -----------------------------------------------------------------------*/
  
@@ -1945,7 +2028,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
  typedef struct {
      int used;
      u16 ctx;
-@@ -608,23 +669,25 @@
+@@ -608,23 +670,25 @@ static u64 now_ms(void)
  #endif
  }
  
@@ -1975,7 +2058,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
          memcpy(ip, ep_ip, 4);
          port = ep_port;
      }
-@@ -635,7 +698,7 @@
+@@ -635,7 +699,7 @@ static void establish_later(m2_ctx* c, u16 member)
          if (!s_sig[i].used) {
              s_sig[i].used = 1;
              s_sig[i].ctx = ctx_id(c);
@@ -1984,7 +2067,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
              s_sig[i].member = member;
              s_sig[i].added = now;
              s_sig[i].due = now + (u64)delay;
-@@ -648,22 +711,25 @@
+@@ -648,43 +712,97 @@ static void establish_later(m2_ctx* c, u16 member)
      UNLOCK();
  }
  
@@ -2004,8 +2087,10 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
  static int peer_sig_pending(const uint8_t ip[4], uint16_t port)
  {
 -    struct { u16 member; u8 ip[4]; u16 port; } snap[SIG_PENDING_MAX];
+-    int n = 0;
 +    struct { u64 room; u16 member; u8 ip[4]; u16 port; } snap[SIG_PENDING_MAX];
-     int n = 0;
++    struct { u64 room; u16 member; u8 ip[4]; u16 port; } est[SIG_PENDING_MAX];
++    int n = 0, nest = 0;
      LOCK();
      for (int i = 0; i < SIG_PENDING_MAX; i++) {
          if (!s_sig[i].used) continue;
@@ -2013,7 +2098,50 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
          snap[n].member = s_sig[i].member;
          memcpy(snap[n].ip, s_sig[i].ip, 4);
          snap[n].port = s_sig[i].port;
-@@ -678,7 +744,7 @@
+         n++;
+     }
++    if (n > 0) {
++        /* Snapshot remote peers already established in another concurrent room
++         * (not currently in s_sig[]) so joining a second room (e.g. Sortie Room)
++         * never drops live datagrams for an already-established room (e.g. Team Room). */
++        for (int ci = 1; ci <= SCE_NP_MATCHING2_CTX_MAX && nest < SIG_PENDING_MAX; ci++) {
++            if (!s_ctx[ci].in_use) continue;
++            for (int ri = 0; ri < M2_ROOM_MAX && nest < SIG_PENDING_MAX; ri++) {
++                const m2_room* r = s_ctx[ci].rooms[ri];
++                if (!r || !r->in) continue;
++                for (int mi = 0; mi < r->n && nest < SIG_PENDING_MAX; mi++) {
++                    const m2_member* m = &r->m[mi];
++                    if (m->id == r->me) continue;
++                    int in_sig = 0;
++                    for (int si = 0; si < SIG_PENDING_MAX; si++) {
++                        if (s_sig[si].used && s_sig[si].ctx == (u16)ci &&
++                            s_sig[si].room == r->id && s_sig[si].member == m->id) {
++                            in_sig = 1;
++                            break;
++                        }
++                    }
++                    if (!in_sig) {
++                        est[nest].room = r->id;
++                        est[nest].member = m->id;
++                        memcpy(est[nest].ip, m->ip, 4);
++                        est[nest].port = m->port;
++                        nest++;
++                    }
++                }
++            }
++        }
++    }
+     UNLOCK();
++    int pending = 0;
+     for (int i = 0; i < n; i++) {
+         if (snap[i].ip[0] || snap[i].ip[1] || snap[i].ip[2] || snap[i].ip[3]) {
+             if (memcmp(snap[i].ip, ip, 4) == 0 &&
+-                (snap[i].port == 0 || port == 0 || snap[i].port == port))
+-                return 1;
++                (snap[i].port == 0 || port == 0 || snap[i].port == port)) {
++                pending = 1;
++                break;
++            }
          }
          uint8_t ep_ip[4] = {0};
          uint16_t ep_port = 0;
@@ -2021,8 +2149,32 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
 +        if (np_psnr_peer_endpoint_in_room(snap[i].room, snap[i].member, ep_ip, &ep_port) &&
              memcmp(ep_ip, ip, 4) == 0 &&
              (ep_port == 0 || port == 0 || ep_port == port)) {
-             return 1;
-@@ -703,7 +769,7 @@
+-            return 1;
++            pending = 1;
++            break;
+         }
+     }
+-    return 0;
++    if (!pending) return 0;
++    for (int i = 0; i < nest; i++) {
++        if (est[i].ip[0] || est[i].ip[1] || est[i].ip[2] || est[i].ip[3]) {
++            if (memcmp(est[i].ip, ip, 4) == 0 &&
++                (est[i].port == 0 || port == 0 || est[i].port == port))
++                return 0;
++        }
++        uint8_t ep_ip[4] = {0};
++        uint16_t ep_port = 0;
++        if (np_psnr_peer_endpoint_in_room(est[i].room, est[i].member, ep_ip, &ep_port) &&
++            memcmp(ep_ip, ip, 4) == 0 &&
++            (ep_port == 0 || port == 0 || ep_port == port)) {
++            return 0;
++        }
++    }
++    return 1;
+ }
+ 
+ static void m2_tick(void)
+@@ -703,7 +821,7 @@ static void m2_tick(void)
          if (due) s_sig[i].used = 0;
          UNLOCK();
  
@@ -2031,7 +2183,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
              LOCK();
              if (s_sig[i].used && s_sig[i].ctx == ctx && s_sig[i].room == room && s_sig[i].member == member) {
                  s_sig[i].used = 0;
-@@ -713,32 +779,37 @@
+@@ -713,32 +831,37 @@ static void m2_tick(void)
          }
          if (!due) continue;
          m2_ctx* c = ctx_get(ctx);
@@ -2082,7 +2234,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
  }
  
  /* SceNpMatching2RoomDataInternalUpdateInfo                                36 bytes
-@@ -748,9 +819,9 @@
+@@ -748,9 +871,9 @@ static void room_gone(m2_ctx* c)
   * Arcade's host writes its slot map with SetRoomDataInternal as a player
   * joins, and assigns the newcomer a transport channel when its own update
   * event comes back. psnr pushes to the others; the writer's is raised here. */
@@ -2094,7 +2246,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
      rb_t img = {0};
      u32 o = rb_alloc(&img, 36, 8);
      rb_ptr(&img, o, rb_room_internal(&img, r));
-@@ -770,18 +841,18 @@
+@@ -770,18 +893,18 @@ static void internal_updated(m2_ctx* c, int flags_changed, u32 prev_flags, int b
          }
          rb_32(&img, o + 32, n);
      }
@@ -2117,7 +2269,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
      const u8 *p = m->data + 8, *end = m->data + m->len;
  
      switch (m->type) {
-@@ -791,8 +862,8 @@
+@@ -791,8 +914,8 @@ static void on_push(const psnr_msg* m)
          m2_member* nm = &r->m[r->n++];
          printf("[sceNpMatching2] room %llu: %s joined as member %u\n",
                 (unsigned long long)r->id, nm->online_id, nm->id);
@@ -2128,7 +2280,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
          break;
      }
      case PSNR_MEMBER_LEFT: {
-@@ -801,10 +872,12 @@
+@@ -801,20 +924,32 @@ static void on_push(const psnr_msg* m)
          m2_member* gm = room_member(r, gone);
          if (!gm) return;
          printf("[sceNpMatching2] room %llu: %s left\n", (unsigned long long)r->id, gm->online_id);
@@ -2143,9 +2295,35 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
 +        }
 +        member_event(c, r, gm, ROOM_EV_MemberLeft, CAUSE_LEAVE_ACTION);
          *gm = r->m[--r->n];
-         /* The owner left: psnr has handed the room on. As on RPCN, the
-          * members see it only in the member data (the owner flag), with no
-@@ -827,7 +900,7 @@
+-        /* The owner left: psnr has handed the room on. As on RPCN, the
+-         * members see it only in the member data (the owner flag), with no
+-         * RoomOwnerChanged event: titles take the owner's MemberLeft as the
+-         * end of the session, and the event told the one left that it now
+-         * runs it. */
+-        if (owner != r->owner) {
++        /* When ownership transfers (e.g. RPCN or ROOM_FLAG_OWNER_AUTO_GRANT rooms
++         * such as ACV Team Sessions), update r->owner and emit ROOM_EV_RoomOwnerChanged
++         * (0x1105) so remaining members promote the new host instead of timing out. */
++        if (owner != 0 && owner != r->owner) {
++            u16 prev_owner = r->owner;
+             printf("[sceNpMatching2] room %llu: member %u is the owner now\n",
+                    (unsigned long long)r->id, owner);
+             r->owner = owner;
++            if ((r->flags & ROOM_FLAG_OWNER_AUTO_GRANT) || np_psnr_is_rpcn()) {
++                /* SceNpMatching2RoomOwnerUpdateInfo {
++                 *   u16 prevOwner; u16 newOwner; u8 eventCause; u8 pad[3];
++                 *   u32 roomPassword (NULL); PresenceOptionData optData (20); } 32 bytes */
++                rb_t img = {0};
++                u32 o = rb_alloc(&img, 32, 4);
++                rb_16(&img, o + 0, prev_owner);
++                rb_16(&img, o + 2, owner);
++                rb_8(&img, o + 4, CAUSE_LEAVE_ACTION);
++                room_event(c, r->id, ROOM_EV_RoomOwnerChanged, &img);
++            }
+         }
+         break;
+     }
+@@ -827,7 +962,7 @@ static void on_push(const psnr_msg* m)
          if (which == 0) { attrs_unpack(&r->ext, p + 3, l); return; }   /* external: no event */
          if (which == 1) attrs_unpack(&r->in_attrs, p + 3, l);
          if (which == 2 && l == 4) r->flags = psnr_get32(p + 3);
@@ -2154,7 +2332,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
          break;
      }
      case PSNR_ROOM_MSG: {
-@@ -857,11 +930,12 @@
+@@ -857,11 +992,12 @@ static void on_push(const psnr_msg* m)
      }
      case PSNR_KICKED: {
          /* SceNpMatching2RoomUpdateInfo { u8 cause; pad[3]; s32 errorCode; optData }  28 bytes */
@@ -2169,7 +2347,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
          break;
      }
      default:
-@@ -893,6 +967,7 @@
+@@ -893,6 +1029,7 @@ static s32 m2_term(void)
      LOCK();
      if (!s_init) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED; }
      s_init = 0;
@@ -2177,7 +2355,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
      memset(s_ctx, 0, sizeof(s_ctx));
      memset(s_sig, 0, sizeof(s_sig));
      for (int i = 0; i < EVENT_RING; i++) {
-@@ -958,8 +1033,10 @@
+@@ -958,8 +1095,10 @@ s32 sceNpMatching2DestroyContext(u16 ctxId)
      if (!s_init) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED; }
      m2_ctx* c = ctx_get(ctxId);
      if (!c) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND; }
@@ -2188,7 +2366,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
      return CELL_OK;
  }
  
-@@ -1169,7 +1246,7 @@
+@@ -1169,7 +1308,7 @@ static void on_search(void* user, const psnr_msg* m)
      rb_t img = {0};
      u32 o = rb_alloc(&img, 16, 4);
      u32 matched = 0, listed = 0, prev = 0;
@@ -2197,7 +2375,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
          u64 room_id = psnr_get64(p);
          char owner[17] = {0};
          memcpy(owner, p + 8, 16);
-@@ -1182,7 +1259,9 @@
+@@ -1182,7 +1321,9 @@ static void on_search(void* user, const psnr_msg* m)
  
          m2_attrs ext;
          attrs_unpack(&ext, ext_p, l);
@@ -2208,7 +2386,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
          int ok = 1;
          for (int f = 0; f < op->nifl && ok; f++) {
              const m2_attr* a = attr_find(&ext, op->ifl[f].id);
-@@ -1300,12 +1379,23 @@
+@@ -1300,12 +1441,23 @@ static void on_joined(void* user, const psnr_msg* m)
  {
      m2_op* op = (m2_op*)user;
      m2_ctx* c = ctx_get(op->ctx);
@@ -2234,7 +2412,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
      u32 wid = op->world_id ? op->world_id : np_psnr_world_id();
      r->world_id = wid ? wid : WORLD_ID;
      printf("[sceNpMatching2] %s room %llu as member %u (%d/%u, flags 0x%08X)\n",
-@@ -1317,7 +1407,7 @@
+@@ -1317,7 +1469,7 @@ static void on_joined(void* user, const psnr_msg* m)
      answer(op, 0, &img);
      /* Mesh signaling: everyone already here is reachable now. */
      for (int i = 0; i < r->n; i++)
@@ -2243,7 +2421,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
      free(op);
  }
  
-@@ -1403,22 +1493,27 @@
+@@ -1403,22 +1555,27 @@ static void on_done(void* user, const psnr_msg* m)
      if (op->event == EV_LeaveRoom && c) {
          /* If the room already disappeared on the server while leaving, finish cleanly. */
          if (err == (s32)SCE_NP_MATCHING2_SERVER_ERROR_NO_SUCH_ROOM) err = 0;
@@ -2276,7 +2454,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
      if (!np_psnr_request(type, body, len, on_done, op)) {
          free(op);
          return (s32)SCE_NP_MATCHING2_ERROR_NOT_CONNECTED;
-@@ -1436,13 +1531,14 @@
+@@ -1436,13 +1593,14 @@ s32 sceNpMatching2LeaveRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
       * fails synchronously with SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND (0x80022335).
       * Titles (including ACV Ps3NpSessionLight QuickJoin -> CreateRoom fallback)
       * check explicitly for 0x80022335 to proceed without a server round-trip. */
@@ -2294,7 +2472,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
  }
  
  /* SceNpMatching2KickoutRoomMemberRequest { u64 roomId; u16 target; u8 blockKickFlag; ... } */
-@@ -1450,9 +1546,10 @@
+@@ -1450,9 +1608,10 @@ s32 sceNpMatching2KickoutRoomMember(u16 ctxId, u32 req, u32 opt, u32 reqId)
  {
      REQUIRE_STARTED(c, ctxId);
      if (!req) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
@@ -2307,7 +2485,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
  }
  
  /* Host transfer is not implemented in psnr; fail synchronously so callers never
-@@ -1469,17 +1566,19 @@
+@@ -1469,17 +1628,19 @@ s32 sceNpMatching2GrantRoomOwner(u16 ctxId, u32 req, u32 opt, u32 reqId)
  s32 sceNpMatching2SetRoomDataExternal(u16 ctxId, u32 req, u32 opt, u32 reqId)
  {
      REQUIRE_STARTED(c, ctxId);
@@ -2335,7 +2513,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
  }
  
  /* SceNpMatching2SetRoomDataInternalRequest { u64 roomId; u32 flagFilter; u32 flagAttr;
-@@ -1488,34 +1587,37 @@
+@@ -1488,34 +1649,37 @@ s32 sceNpMatching2SetRoomDataExternal(u16 ctxId, u32 req, u32 opt, u32 reqId)
  s32 sceNpMatching2SetRoomDataInternal(u16 ctxId, u32 req, u32 opt, u32 reqId)
  {
      REQUIRE_STARTED(c, ctxId);
@@ -2385,7 +2563,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
  }
  
  /* SceNpMatching2SendRoomMessageRequest { u64 roomId; u8 castType; u8 pad[3];
-@@ -1545,7 +1647,7 @@
+@@ -1545,7 +1709,7 @@ s32 sceNpMatching2SendRoomMessage(u16 ctxId, u32 req, u32 opt, u32 reqId)
          p = psnr_put16(p, (u16)len);
          if (len) memcpy(p, vm_ptr8(msg), len);
          if (i == nt - 1)
@@ -2394,7 +2572,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
          else
              np_psnr_request(PSNR_ROOM_MESSAGE, body, 12 + len, NULL, NULL);
      }
-@@ -1618,11 +1720,12 @@
+@@ -1618,11 +1782,12 @@ s32 sceNpMatching2SignalingGetConnectionStatus(u16 ctxId, u64 roomId, u16 member
  {
      m2_ctx* c = ctx_get(ctxId);
      if (!c) return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
@@ -2409,7 +2587,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
              memcpy(m->ip, ep_ip, 4);
              m->port = ep_port;
          }
-@@ -1630,7 +1733,8 @@
+@@ -1630,7 +1795,8 @@ s32 sceNpMatching2SignalingGetConnectionStatus(u16 ctxId, u64 roomId, u16 member
      if (connStatus) vm_write32(connStatus, m ? SIG_CONN_ACTIVE : SIG_CONN_INACTIVE);
      if (peerAddr) memcpy(vm_ptr8(peerAddr), m ? m->ip : (const u8*)"\0\0\0\0", 4);
      if (peerPort) vm_write16(peerPort, m ? m->port : 0);
@@ -2419,7 +2597,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
                    m->online_id, m->ip[0], m->ip[1], m->ip[2], m->ip[3], m->port);
      return CELL_OK;
  }
-@@ -1640,11 +1744,13 @@
+@@ -1640,11 +1806,13 @@ s32 sceNpMatching2SignalingGetConnectionStatus(u16 ctxId, u64 roomId, u16 member
  s32 sceNpMatching2SignalingGetPingInfo(u16 ctxId, u32 req, u32 opt, u32 reqId)
  {
      REQUIRE_STARTED(c, ctxId);
@@ -2435,7 +2613,7 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
      rb_32(&img, o + 16, 30000);   /* ponytail: a nominal 30 ms; measure over the P2P socket if a title shows it */
      return answer_now(op_new(c, ctxId, EV_SignalingGetPingInfo, opt, reqId), 0, &img);
  }
-@@ -1656,20 +1762,22 @@
+@@ -1656,20 +1824,22 @@ int np_matching2_get_room_snapshot(NpMatching2RoomSnapshot* out)
      LOCK();
      for (int i = 1; i <= SCE_NP_MATCHING2_CTX_MAX; i++) {
          m2_ctx* c = &s_ctx[i];
@@ -2468,9 +2646,10 @@ diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
          UNLOCK();
          return 1;
 diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
+index ca3fb4e..fb820b1 100644
 --- a/libs/network/sysNet.c
 +++ b/libs/network/sysNet.c
-@@ -542,17 +542,41 @@
+@@ -542,17 +542,41 @@ static int32_t p2p_open_port(void)
       * on 127.0.0.1 (WSAEADDRNOTAVAIL) -- Simpsons Arcade's every packet failed
       * that way. The port is what peers use. */
      struct sockaddr_in a;
@@ -2517,7 +2696,7 @@ diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
      int gen = s_p2p_gen;
  #ifdef _WIN32
      HANDLE th = CreateThread(NULL, 0, p2p_rx_main, (LPVOID)(intptr_t)gen, 0, NULL);
-@@ -647,8 +671,8 @@
+@@ -647,8 +671,8 @@ static int32_t p2p_send_dgram(int32_t s, const void* buf, uint32_t len,
      }
      memcpy(f + hdr_len, buf, len);
      int n;
@@ -2529,9 +2708,10 @@ diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
          if (f != small) free(f);
          return fail(SYS_NET_EHOSTUNREACH);
 diff --git a/libs/network/tests/test_np_matching2.c b/libs/network/tests/test_np_matching2.c
+index ab521a7..b2bb322 100644
 --- a/libs/network/tests/test_np_matching2.c
 +++ b/libs/network/tests/test_np_matching2.c
-@@ -49,7 +49,13 @@
+@@ -49,7 +49,13 @@ int np_psnr_connect(const char* comm_id) { (void)comm_id; return 0; }
  int np_psnr_connected(void) { return 1; }
  int np_psnr_peer_endpoint(uint16_t member_id, uint8_t ip[4], uint16_t* port)
  { (void)member_id; (void)ip; (void)port; return 0; }
@@ -2545,3 +2725,107 @@ diff --git a/libs/network/tests/test_np_matching2.c b/libs/network/tests/test_np
  int np_psnr_world_list(uint32_t* out, int max_count) { (void)out; (void)max_count; return 0; }
  uint32_t np_psnr_world_id(void) { return s_mock_world_id; }
  void np_psnr_set_world_id(uint32_t world_id) { if (world_id) s_mock_world_id = world_id; }
+@@ -66,13 +72,21 @@ void np_psnr_on_sig_pending(int (*fn)(const uint8_t ip[4], uint16_t port)) { s_s
+ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port) { (void)user; (void)ip; (void)port; }
+ void np_psnr_peer_left(uint32_t user) { (void)user; }
+ 
+-/* sysutil: remember the last callback queued */
++/* sysutil: remember the last callback queued (and count all queued callbacks) */
+ static u32 s_cb_opd;
+ static u64 s_cb[8];
++static u32 s_cb_hist_opd[16];
++static u64 s_cb_hist[16][8];
++static int s_cb_hist_n;
+ s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8])
+ {
+     s_cb_opd = opd;
+     memcpy(s_cb, args, sizeof(s_cb));
++    if (s_cb_hist_n < 16) {
++        s_cb_hist_opd[s_cb_hist_n] = opd;
++        memcpy(s_cb_hist[s_cb_hist_n], args, sizeof(s_cb));
++        s_cb_hist_n++;
++    }
+     return 0;
+ }
+ 
+@@ -180,6 +194,80 @@ int main(void)
+     assert(sceNpMatching2SignalingGetConnectionStatus(ctx, 9, 2, REQ, REQ + 4, REQ + 8) == 0);
+     assert(vm_read32(REQ) == 2 && vm_read8(REQ + 4) == 127 && vm_read16(REQ + 8) == 3659);
+ 
++    /* Multi-room peer_sig_pending: joining room 10 with the same already-established peer
++     * (127.0.0.1:3659) MUST NOT drop datagrams while room 10 is pending, while a brand-new
++     * peer (127.0.0.1:3660) IS gated until its signaling establishes. */
++    {
++        assert(sceNpMatching2CreateJoinRoom(ctx, REQ, OPT, REQID) == 0);
++        w = r;
++        w = psnr_put64(w, 10); w = psnr_put16(w, 1); w = psnr_put16(w, 1); *w++ = 4;
++        w = psnr_put32(w, 0u);
++        w = psnr_put16(w, 0); w = psnr_put16(w, 0);
++        *w++ = 3;
++        w = psnr_put16(w, 1); w = psnr_put32(w, 42);
++        memset(w, 0, 16); memcpy(w, "homer", 5); w += 16;
++        *w++ = 127; *w++ = 0; *w++ = 0; *w++ = 1; w = psnr_put16(w, 3658); *w++ = 1;
++        w = psnr_put16(w, 0);
++        w = psnr_put16(w, 2); w = psnr_put32(w, 43);
++        memset(w, 0, 16); memcpy(w, "bart", 4); w += 16;
++        *w++ = 127; *w++ = 0; *w++ = 0; *w++ = 1; w = psnr_put16(w, 3659); *w++ = 0;
++        w = psnr_put16(w, 0);
++        w = psnr_put16(w, 3); w = psnr_put32(w, 44);
++        memset(w, 0, 16); memcpy(w, "lisa", 4); w += 16;
++        *w++ = 127; *w++ = 0; *w++ = 0; *w++ = 1; w = psnr_put16(w, 3660); *w++ = 0;
++        w = psnr_put16(w, 0);
++        reply(PSNR_ROOM_JOINED, r, (u32)(w - r));
++        const u8 bart_ip[4] = {127, 0, 0, 1};
++        assert(s_sig_pending_cb != NULL);
++        assert(s_sig_pending_cb(bart_ip, 3659) == 0); /* already established in room 9 */
++        assert(s_sig_pending_cb(bart_ip, 3660) == 1); /* brand-new peer only in pending room 10 */
++    }
++
++    /* Owner migration in ROOM_FLAG_OWNER_AUTO_GRANT room 9: when owner (member 1) leaves
++     * and member 2 becomes owner, ROOM_EV_MemberLeft (0x1102) MUST be followed by
++     * ROOM_EV_RoomOwnerChanged (0x1105) with SceNpMatching2RoomOwnerUpdateInfo (32 bytes). */
++    {
++        u8 left_buf[12];
++        psnr_put64(left_buf, 9);
++        psnr_put16(left_buf + 8, 1);   /* gone = owner (1) */
++        psnr_put16(left_buf + 10, 2);  /* new owner = 2 */
++        s_cb_hist_n = 0;
++        psnr_msg lpush = { PSNR_MEMBER_LEFT, 0, left_buf, 12 };
++        s_push(&lpush);
++        int saw_left = 0, saw_owner = 0;
++        u32 owner_key = 0, owner_sz = 0;
++        for (int i = 0; i < s_cb_hist_n; i++) {
++            if (s_cb_hist_opd[i] == 0x1100 && s_cb_hist[i][2] == 0x1102) saw_left = 1;
++            if (s_cb_hist_opd[i] == 0x1100 && s_cb_hist[i][2] == 0x1105) {
++                saw_owner = 1;
++                owner_key = (u32)s_cb_hist[i][3];
++                owner_sz  = (u32)s_cb_hist[i][5];
++            }
++        }
++        assert(saw_left && saw_owner && owner_sz == 32u);
++        assert(sceNpMatching2GetEventData(ctx, owner_key, BUF, 4096) == 32);
++        assert(vm_read16(BUF + 0) == 1); /* prevOwner */
++        assert(vm_read16(BUF + 2) == 2); /* newOwner */
++        assert(vm_read8(BUF + 4) == CAUSE_LEAVE_ACTION);
++        assert(vm_read32(BUF + 8) == 0); /* roomPassword NULL */
++    }
++
++    /* Non-AUTO_GRANT PSNR room (room 10, flags=0, !is_rpcn): owner leave does NOT emit 0x1105. */
++    {
++        u8 left_buf[12];
++        psnr_put64(left_buf, 10);
++        psnr_put16(left_buf + 8, 1);
++        psnr_put16(left_buf + 10, 2);
++        s_cb_hist_n = 0;
++        psnr_msg lpush = { PSNR_MEMBER_LEFT, 0, left_buf, 12 };
++        s_push(&lpush);
++        int saw_owner = 0;
++        for (int i = 0; i < s_cb_hist_n; i++) {
++            if (s_cb_hist_opd[i] == 0x1100 && s_cb_hist[i][2] == 0x1105) saw_owner = 1;
++        }
++        assert(!saw_owner);
++    }
++
+     printf("test_np_matching2: all passed\n");
+     return 0;
+ }

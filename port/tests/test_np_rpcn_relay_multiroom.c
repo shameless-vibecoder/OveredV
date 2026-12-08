@@ -493,12 +493,159 @@ static void test_reconnect_cooldown_and_drop_recovery(void)
     printf("  [PASS] test_reconnect_cooldown_and_drop_recovery\n");
 }
 
+static uint16_t g_last_left_owner = 0;
+static void capture_left_push(const psnr_msg* m)
+{
+    if (m && m->type == PSNR_MEMBER_LEFT && m->len >= 12) {
+        g_last_left_owner = psnr_get16(m->data + 10);
+    }
+}
+
+static void test_relay_inheritance_scoring_and_owner_migration(void)
+{
+    reset_all("Gilgamesh");
+    uint64_t now = r_now_ms();
+    RLOCK();
+    s_cli = (rpcn_client*)&g_dummy_cli;
+    s_ovrl_state = 3;
+    s_ovrl_token = 0x5555666677778888ull;
+    s_ovrl_last_ack_ms = now;
+    s_ovrl_next_keepalive_ms = now + 60000ull;
+    s_next_probe_ms = now + 60000ull;
+    s_ext_ip[0] = 203; s_ext_ip[1] = 0; s_ext_ip[2] = 113; s_ext_ip[3] = 55;
+    s_ext_ip_valid = 1;
+    snprintf(s_self_npid, sizeof(s_self_npid), "Gilgamesh");
+
+    /* 1. Same-WAN (hairpin) peer starts OVRL after RPCN_RELAY_FAST_MS (200ms), not 1000ms */
+    r_room* rm1 = room_upsert_locked(500, 16, 16);
+    rm1->relay_bound = 1;
+    r_peer raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.member_id = 33;
+    snprintf(raw.npid, sizeof(raw.npid), "Enkidu");
+    memcpy(raw.ip, s_ext_ip, 4);
+    raw.port = 7424;
+    peer_init_entry_locked(&s_peers[0], &raw, 500, 0, now - RPCN_RELAY_FAST_MS - 10ull);
+    s_peer_count = 1;
+    RUNLOCK();
+
+    g_udp_count = 0;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    int saw_ovrl_sign = 0;
+    for (int i = 0; i < g_udp_count; i++) {
+        if (g_udps[i].port == OVRL_DEFAULT_PORT && g_udps[i].len == OVRL_DATA_OUT_HDR_LEN + RPCN_SIGN_PKT_LEN)
+            saw_ovrl_sign = 1;
+    }
+    assert(saw_ovrl_sign);
+
+    /* 2. Receiving OVRL_TYPE_DATA on room 500 even if relay_bound was 0 (lost BIND_ACK) sets relay_bound=1 */
+    RLOCK();
+    rm1->relay_bound = 0;
+    RUNLOCK();
+    {
+        uint8_t spkt[RPCN_SIGN_PKT_LEN];
+        rpcn_build_sign_packet(spkt, RPCN_SIG_CONNECT_ACK, 1, 2, g_server_ip, OVRL_DEFAULT_PORT, "Enkidu");
+        uint8_t pkt[OVRL_DATA_IN_HDR_LEN + RPCN_SIGN_PKT_LEN];
+        memcpy(pkt, "OVRL", 4); pkt[4] = 1; pkt[5] = OVRL_TYPE_DATA;
+        psnr_put64(pkt + 6, 500ull);
+        memset(pkt + 14, 0, 16); memcpy(pkt + 14, "Enkidu", 6);
+        memcpy(pkt + OVRL_DATA_IN_HDR_LEN, spkt, sizeof(spkt));
+        uint32_t plen = sizeof(pkt);
+        uint8_t fip[4]; memcpy(fip, g_server_ip, 4);
+        uint16_t fport = OVRL_DEFAULT_PORT;
+        assert(np_rpcn_p2p_filter_rw(pkt, &plen, fip, &fport, mock_p2p_send) == 1);
+    }
+    RLOCK();
+    assert(rm1->relay_bound == 1);
+    assert(s_peers[0].relay_connected == 1 && s_peers[0].use_relay == 1);
+    RUNLOCK();
+
+    /* 3. Joining room 501 inherits use_relay=1 AND starts OVRL SIGN immediately (elapsed=0) */
+    RLOCK();
+    r_room* rm2 = room_upsert_locked(501, 16, 16);
+    rm2->relay_bound = 1;
+    peer_init_entry_locked(&s_peers[1], &raw, 501, 0, r_now_ms());
+    s_peer_count = 2;
+    assert(s_peers[1].use_relay == 1 && s_peers[1].relay_connected == 0);
+    RUNLOCK();
+
+    g_udp_count = 0;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    int saw_r501_sign = 0;
+    for (int i = 0; i < g_udp_count; i++) {
+        if (g_udps[i].port == OVRL_DEFAULT_PORT && g_udps[i].len == OVRL_DATA_OUT_HDR_LEN + RPCN_SIGN_PKT_LEN &&
+            psnr_get64(g_udps[i].data + 14) == 501ull)
+            saw_r501_sign = 1;
+    }
+    assert(saw_r501_sign);
+
+    /* 4. np_rpcn_p2p_route prefers OVRL-connected room even when an unconnected bound room sits at index 0 */
+    RLOCK();
+    r_peer tmp = s_peers[0];
+    s_peers[0] = s_peers[1]; /* index 0: room 501, relay_bound=1, relay_connected=0, use_relay=0 */
+    s_peers[0].use_relay = 0;
+    s_peers[1] = tmp;        /* index 1: room 500, relay_bound=1, relay_connected=1, use_relay=1 */
+    RUNLOCK();
+    g_udp_count = 0;
+    const uint8_t game_payload[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+    assert(np_rpcn_p2p_route(game_payload, sizeof(game_payload), s_ext_ip, 7424, mock_p2p_send) == 1);
+    assert(g_udp_count == 1 && g_udps[0].port == OVRL_DEFAULT_PORT);
+    assert(psnr_get64(g_udps[0].data + 14) == 500ull);
+
+    /* 5. Direct game datagram upgrades ALL concurrent rooms sharing that peer */
+    {
+        uint8_t dgram[16] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        uint32_t dlen = 8;
+        uint8_t fip[4]; memcpy(fip, s_ext_ip, 4);
+        uint16_t fport = 7424;
+        assert(np_rpcn_p2p_filter_rw(dgram, &dlen, fip, &fport, mock_p2p_send) == 0);
+        RLOCK();
+        assert(s_peers[0].direct_connected == 1 && s_peers[0].use_relay == 0);
+        assert(s_peers[1].direct_connected == 1 && s_peers[1].use_relay == 0);
+        RUNLOCK();
+    }
+
+    /* 6. RPCN_NTF_USER_LEFT_ROOM when owner leaves picks MINIMUM remaining member_id (matching BTreeMap) */
+    RLOCK();
+    memset(s_peers, 0, sizeof(s_peers));
+    s_peer_count = 0;
+    r_room* rm3 = room_upsert_locked(600, 33, 16);
+    (void)rm3;
+    s_peers[0].room_id = 600; s_peers[0].member_id = 16; snprintf(s_peers[0].npid, 17, "Owner");
+    s_peers[1].room_id = 600; s_peers[1].member_id = 40; snprintf(s_peers[1].npid, 17, "Peer40");
+    s_peers[2].room_id = 600; s_peers[2].member_id = 22; snprintf(s_peers[2].npid, 17, "Peer22");
+    s_peers[3].room_id = 600; s_peers[3].member_id = 33; snprintf(s_peers[3].npid, 17, "Gilgamesh");
+    s_peer_count = 4;
+    RUNLOCK();
+    {
+        /* Build RPCN_NTF_USER_LEFT_ROOM: room_id(8 LE) | pb_len(4 LE) | { 1: { 3: member_id=16 } } */
+        uint8_t mem_pb[2] = { (3u << 3) | 0u, 16u };
+        uint8_t upd_pb[8] = { (1u << 3) | 2u, 2u, mem_pb[0], mem_pb[1] };
+        uint8_t ntf_buf[32];
+        rpcn_put64(ntf_buf, 600ull);
+        rpcn_put32(ntf_buf + 8, 4u);
+        memcpy(ntf_buf + 12, upd_pb, 4);
+        rpcn_msg ntf;
+        memset(&ntf, 0, sizeof(ntf));
+        ntf.pkt_type = RPCN_PKT_NOTIFICATION;
+        ntf.cmd = RPCN_NTF_USER_LEFT_ROOM;
+        ntf.data = ntf_buf;
+        ntf.len = 16u;
+        g_last_left_owner = 0;
+        handle_notification(&ntf, capture_left_push, NULL, mock_p2p_send);
+        assert(g_last_left_owner == 22u); /* minimum remaining member_id, NOT array-first 40! */
+    }
+
+    printf("  [PASS] test_relay_inheritance_scoring_and_owner_migration\n");
+}
+
 int main(void)
 {
     printf("Running RPCN multi-room, reconnect & OVRL v1 relay unit tests...\n");
     test_ovrl_handshake_relay_and_direct_upgrade();
     test_multiroom_team_plus_sortie_isolation();
     test_reconnect_cooldown_and_drop_recovery();
+    test_relay_inheritance_scoring_and_owner_migration();
     printf("ALL RPCN MULTI-ROOM & OVRL RELAY TESTS PASSED!\n");
     return 0;
 }
