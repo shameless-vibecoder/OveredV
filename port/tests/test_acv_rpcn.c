@@ -181,6 +181,23 @@ static void test_rpcs3_sign_v3_packet(void)
     printf("  [PASS] test_rpcs3_sign_v3_packet\n");
 }
 
+static void test_rpcs3_password_kdf(void)
+{
+    char hex[65];
+    rpcn_derive_password("password", hex);
+    assert(strcmp(hex, "B09A048D27C3129F9AF3023CCECCB4C42ADAD43C10B50B22277DF68F83C9D9F7") == 0);
+
+    rpcn_derive_password("TestPass123!", hex);
+    assert(strcmp(hex, "C7FDB24398678D24CB1662F3FB162DE1E0C570732D3053ED8823606F3C44CCA3") == 0);
+
+    char a64[65];
+    memset(a64, 'A', 64);
+    a64[64] = '\0';
+    rpcn_derive_password(a64, hex);
+    assert(strcmp(hex, "26076E00A0B59BD0417C964ABD62D50D5AA6BA0E08196EEE62D0F5FAF238606F") == 0);
+    printf("  [PASS] test_rpcs3_password_kdf\n");
+}
+
 static void test_error_strings(void)
 {
     assert(rpcn_error_str(RPCN_ERR_NO_ERROR) != NULL);
@@ -197,6 +214,7 @@ int main(void)
     test_endian_helpers();
     test_protobuf_roundtrip_and_zero_uint_wrappers();
     test_rpcs3_sign_v3_packet();
+    test_rpcs3_password_kdf();
     test_error_strings();
     printf("ALL RPCN WIRE PROTOCOL TESTS PASSED!\n");
     return 0;
