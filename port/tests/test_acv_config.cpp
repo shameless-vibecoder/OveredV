@@ -1384,6 +1384,94 @@ static void test_portable_paths(const fs::path& base)
     std::printf("  [PASS] test_portable_paths\n");
 }
 
+void test_custom_control_schemes_and_pad_map(const fs::path& tmp)
+{
+    const fs::path sd = tmp / "schemes_sd";
+    fs::create_directories(sd);
+    unsetenv("PAD_KEYS");
+    unsetenv("ACV_LAUNCHER_PAD_KEYS");
+    unsetenv("PAD_MAP");
+    unsetenv("ACV_LAUNCHER_PAD_MAP");
+
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, sd.string().c_str());
+    assert(cfg.control_schemes.size() == 3);
+    assert(cfg.control_schemes[0].id == "builtin:classic" && cfg.control_schemes[0].builtin);
+    assert(cfg.control_schemes[1].id == "builtin:ac6" && cfg.control_schemes[1].builtin);
+    assert(cfg.control_schemes[2].id == "builtin:ijkl" && cfg.control_schemes[2].builtin);
+
+    /* Built-in presets reject rename/delete */
+    std::string err;
+    assert(!acv::control_scheme_rename(cfg, "builtin:classic", "Hacked", &err));
+    assert(!acv::control_scheme_delete(cfg, "builtin:classic", &err));
+
+    /* Auto-clone on edit protects built-in presets */
+    assert(acv::control_scheme_select(cfg, "builtin:ijkl"));
+    const int editable = acv::control_scheme_ensure_editable(cfg, &err);
+    assert(editable == 3 && !cfg.control_schemes[3].builtin);
+    assert(cfg.control_schemes[3].base_preset == 2);
+    cfg.control_schemes[3].pad_keys_overrides = acv::set_custom_pad_key("", "r2", "mouse4");
+    cfg.control_schemes[3].pad_map = acv::set_pad_map_binding("", "l2", "l1");
+    acv::control_scheme_sync_legacy_fields(cfg);
+
+    /* Create + clone + rename + save + reload round-trip */
+    assert(acv::control_scheme_clone(cfg, cfg.active_control_scheme, "Sniper Left", &err));
+    assert(acv::control_scheme_rename(cfg, cfg.active_control_scheme, "Sniper Pro", &err));
+    assert(acv::config_save(cfg, &err));
+
+    acv::LauncherConfig reloaded;
+    acv::config_init(reloaded, sd.string().c_str());
+    assert(reloaded.control_schemes.size() == 5);
+    const auto& act = acv::active_control_scheme_const(reloaded);
+    assert(!act.builtin && act.name == "Sniper Pro" && act.base_preset == 2);
+    assert(act.pad_keys_overrides == "r2=mouse4");
+    assert(act.pad_map == "l2=l1");
+    assert(acv::effective_pad_map_for_config(reloaded) == "l2=l1");
+    assert(acv::effective_pad_keys_for_config(reloaded).find("ls_up=i") != std::string::npos);
+    assert(acv::effective_pad_keys_for_config(reloaded).find("r2=mouse4") != std::string::npos);
+
+    /* config_apply_env exports PAD_MAP + sentinel unless explicit user PAD_MAP override is set */
+    acv::config_apply_env(reloaded);
+    assert(std::getenv("PAD_MAP") && std::string(std::getenv("PAD_MAP")) == "l2=l1");
+    assert(std::getenv("ACV_LAUNCHER_PAD_MAP") && std::string(std::getenv("ACV_LAUNCHER_PAD_MAP")) == "1");
+
+    /* Delete active custom scheme falls back cleanly to builtin:classic */
+    assert(acv::control_scheme_delete(reloaded, act.id, &err));
+    assert(reloaded.active_control_scheme == "builtin:classic");
+
+    /* Explicit CLI PAD_MAP override is preserved across config_init + config_apply_env */
+    unsetenv("ACV_LAUNCHER_PAD_MAP");
+    setenv("PAD_MAP", "cross=circle,circle=cross", 1);
+    acv::LauncherConfig cli_cfg;
+    acv::config_init(cli_cfg, sd.string().c_str());
+    assert(cli_cfg.user_pad_map_override);
+    acv::config_apply_env(cli_cfg);
+    assert(std::string(std::getenv("PAD_MAP")) == "cross=circle,circle=cross");
+
+    /* Legacy v0.2.x INI without active_control_scheme migrates pad_keys_custom cleanly */
+    unsetenv("PAD_MAP");
+    unsetenv("ACV_LAUNCHER_PAD_MAP");
+    const fs::path leg_sd = tmp / "legacy_schemes_sd";
+    fs::create_directories(leg_sd);
+    acv::LauncherConfig leg;
+    acv::config_init(leg, leg_sd.string().c_str());
+    {
+        std::ofstream f(leg.ini_path);
+        f << "[launcher]\nkbm_enabled=1\nkbm_preset=ac6\npad_keys_custom=l1=f,r1=mouse5\n";
+    }
+    acv::LauncherConfig leg2;
+    acv::config_init(leg2, leg_sd.string().c_str());
+    assert(leg2.active_control_scheme == "custom");
+    assert(acv::active_control_scheme_const(leg2).base_preset == 1);
+    assert(acv::active_control_scheme_const(leg2).pad_keys_overrides == "l1=f,r1=mouse5");
+
+    unsetenv("PAD_KEYS");
+    unsetenv("ACV_LAUNCHER_PAD_KEYS");
+    unsetenv("PAD_MAP");
+    unsetenv("ACV_LAUNCHER_PAD_MAP");
+    std::printf("  [PASS] test_custom_control_schemes_and_pad_map\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
@@ -1391,6 +1479,7 @@ int main()
     fs::create_directories(tmp);
     std::printf("Running ACV launcher config unit tests...\n");
     test_portable_paths(tmp);
+    test_custom_control_schemes_and_pad_map(tmp);
     test_world_account_saves(tmp);
     test_validators();
     test_profiles_and_ini_roundtrip(tmp);

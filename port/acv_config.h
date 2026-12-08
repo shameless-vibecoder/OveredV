@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "acv_input.h"
+
 namespace acv {
 
 struct ActivePathsInfo {
@@ -181,8 +183,10 @@ struct LauncherConfig {
 
     // Keyboard, mouse & gyro controls (persisted in acv_launcher.ini)
     bool         kbm_enabled = true;      // apply ACV KB+M PAD_KEYS preset (unless user passed PAD_KEYS)
-    int          kbm_preset = 0;          // 0=Type-A (Classic), 1=AC6 Modern
-    std::string  pad_keys_custom;         // optional user target=key overrides (comma-separated)
+    int          kbm_preset = 0;          // 0=Type-A (Classic), 1=AC6 Modern, 2=IJKL Left-Handed (synced with active scheme)
+    std::string  pad_keys_custom;         // synced with active scheme's KB+M overrides (comma-separated)
+    std::string  active_control_scheme = "builtin:classic"; // active scheme id ("builtin:*" or custom slug)
+    std::vector<ControlScheme> control_schemes;             // 3 built-in presets + up to 16 custom schemes
     bool         mouse_look = true;       // relative mouse -> right analog stick (click or F2 to capture)
     MouseAimMode mouse_aim_mode = MouseAimMode::ChaseReticle;
     ReticleColor reticle_color = ReticleColor::Cyan;
@@ -201,6 +205,7 @@ struct LauncherConfig {
     ButtonGlyphMode     button_glyphs = ButtonGlyphMode::Auto;
     VirtualKeyboardMode virtual_keyboard = VirtualKeyboardMode::Auto;
     bool                user_pad_keys_override = false; // runtime-only: preserve explicit PAD_KEYS env var
+    bool                user_pad_map_override  = false; // runtime-only: preserve explicit PAD_MAP env var
 
     // Runtime-scanned profiles and presets
     std::vector<SaveProfileInfo> profiles;
@@ -316,6 +321,26 @@ bool profile_create(LauncherConfig& cfg, const std::string& name, std::string* e
 bool profile_clone(LauncherConfig& cfg, const std::string& src_id, const std::string& dst_name,
                    std::string* err = nullptr);
 bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err = nullptr);
+
+// Custom Control Scheme management (3 built-in presets + up to 16 user schemes).
+bool validate_control_scheme_name(const std::string& name, std::string* err = nullptr);
+void control_schemes_init_builtins(LauncherConfig& cfg);
+int  active_control_scheme_index(const LauncherConfig& cfg);
+const ControlScheme& active_control_scheme_const(const LauncherConfig& cfg);
+void control_scheme_sync_legacy_fields(LauncherConfig& cfg);
+bool control_scheme_select(LauncherConfig& cfg, const std::string& id);
+bool control_scheme_create(LauncherConfig& cfg, const std::string& name, int base_preset,
+                           std::string* err = nullptr);
+bool control_scheme_clone(LauncherConfig& cfg, const std::string& src_id, const std::string& new_name,
+                          std::string* err = nullptr);
+bool control_scheme_rename(LauncherConfig& cfg, const std::string& id, const std::string& new_name,
+                           std::string* err = nullptr);
+bool control_scheme_delete(LauncherConfig& cfg, const std::string& id, std::string* err = nullptr);
+// Returns mutable index of active custom scheme; if active scheme is a built-in preset,
+// automatically clones it into a new custom scheme so edits never mutate built-in presets.
+int  control_scheme_ensure_editable(LauncherConfig& cfg, std::string* err = nullptr);
+std::string effective_pad_keys_for_config(const LauncherConfig& cfg);
+std::string effective_pad_map_for_config(const LauncherConfig& cfg);
 
 // Load/save INI atomically (.tmp + rename).
 bool config_load(LauncherConfig& cfg);

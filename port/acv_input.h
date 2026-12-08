@@ -26,9 +26,20 @@ inline constexpr const char* kAc6ModernPadKeys =
     "l1=c|mouse4,r1=e|mouse5,l2=mouse2|2,r2=mouse1|3,"
     "l3=lctrl|q,r3=x|mouse3,start=p|f4,select=tab";
 
+/* IJKL Left-Handed KB+M preset: mirrored IJKL movement, RShift Hi-Boost, RCtrl/M Glide Boost,
+ * U Boost On/Off, O Shoulder, Y Bay Switch, N Scan/Back, B Recon, RAlt Walk, LMB/RMB arms. */
+inline constexpr const char* kIjklLeftPadKeys =
+    "ls_up=i,ls_down=k,ls_left=j,ls_right=l,walk=ralt,"
+    "rs_up=w,rs_down=s,rs_left=a,rs_right=d,"
+    "up=up,down=down,left=left,right=right,"
+    "cross=space|enter,circle=n|backspace,square=rshift|h,triangle=y|7,"
+    "l1=u|mouse4,r1=o|mouse3|mouse5,l2=mouse1|8,r2=mouse2|9,"
+    "l3=rctrl|m,r3=b|g,start=p|f4,select=tab";
+
 enum class KbmPreset : int {
     TypeA     = 0,
     Ac6Modern = 1,
+    IjklLeft  = 2,
 };
 
 enum class GyroAimMode : int {
@@ -43,7 +54,8 @@ struct RemapActionDesc {
     const char* label;
 };
 
-inline constexpr int kRemapActionCount = 10;
+/* Keep the 10 primary combat actions at indices 0..9, followed by movement/utility binds. */
+inline constexpr int kRemapActionCount = 17;
 inline constexpr RemapActionDesc kRemapActions[kRemapActionCount] = {
     { "r2",       "Right Arm (R2)"      },
     { "l2",       "Left Arm (L2)"       },
@@ -55,16 +67,72 @@ inline constexpr RemapActionDesc kRemapActions[kRemapActionCount] = {
     { "triangle", "Bay Switch (Tri)"    },
     { "l3",       "Glide Boost (L3)"    },
     { "r3",       "Recon Unit (R3)"     },
+    { "ls_up",    "Move Forward"        },
+    { "ls_down",  "Move Backward"       },
+    { "ls_left",  "Strafe Left"         },
+    { "ls_right", "Strafe Right"        },
+    { "walk",     "Walk Modifier"       },
+    { "start",    "Pause / Menu (Start)"},
+    { "select",   "Guide / Map (Select)"},
+};
+
+/* All 16 PS3 gamepad buttons supported by cellPad's live PAD_MAP knob (bit 0..15). */
+struct GamepadActionDesc {
+    const char* pad_button;
+    const char* label;
+    int         bit_index;
+};
+
+inline constexpr int kGamepadActionCount = 16;
+inline constexpr GamepadActionDesc kGamepadActions[kGamepadActionCount] = {
+    { "r2",       "Right Arm (R2)",      9  },
+    { "l2",       "Left Arm (L2)",       8  },
+    { "l1",       "Boost On/Off (L1)",   10 },
+    { "r1",       "Shoulder Unit (R1)",  11 },
+    { "cross",    "Jump / OK (Cross)",   14 },
+    { "square",   "Hi-Boost (Square)",   15 },
+    { "circle",   "Scan / Back (Circle)",13 },
+    { "triangle", "Bay Switch (Tri)",    12 },
+    { "l3",       "Glide Boost (L3)",    1  },
+    { "r3",       "Recon Unit (R3)",     2  },
+    { "start",    "Pause (Start)",       3  },
+    { "select",   "Guide (Select)",      0  },
+    { "up",       "D-Pad Up",            4  },
+    { "down",     "D-Pad Down",          6  },
+    { "left",     "D-Pad Left",          7  },
+    { "right",    "D-Pad Right",         5  },
+};
+
+/* Canonical 16-entry bit-order lookup table matching CELL_PAD_CTRL_* bit 0..15. */
+inline constexpr const char* kPadButtonNamesByBit[16] = {
+    "select", "l3", "r3", "start",
+    "up", "right", "down", "left",
+    "l2", "r2", "l1", "r1",
+    "triangle", "circle", "cross", "square"
+};
+
+/* Named Control Scheme holding both KB+M bindings and live 16-button Gamepad PAD_MAP. */
+struct ControlScheme {
+    std::string id;                 /* "builtin:classic", "builtin:ac6", "builtin:ijkl", or slug */
+    std::string name;               /* 1..28 printable ASCII display name */
+    bool        builtin = false;    /* built-in presets are cloneable templates */
+    int         base_preset = 0;    /* KbmPreset baseline (0=Classic, 1=AC6, 2=IJKL) */
+    std::string pad_keys_overrides; /* sanitized comma-separated target=key overrides */
+    std::string pad_map;            /* sanitized comma-separated game=host gamepad remaps */
 };
 
 inline const char* kbm_preset_pad_keys(KbmPreset preset)
 {
-    return (preset == KbmPreset::Ac6Modern) ? kAc6ModernPadKeys : kDefaultPadKeys;
+    if (preset == KbmPreset::Ac6Modern) return kAc6ModernPadKeys;
+    if (preset == KbmPreset::IjklLeft)  return kIjklLeftPadKeys;
+    return kDefaultPadKeys;
 }
 
 inline const char* kbm_preset_label(KbmPreset preset)
 {
-    return (preset == KbmPreset::Ac6Modern) ? "AC6 Modern" : "Type-A (Classic)";
+    if (preset == KbmPreset::Ac6Modern) return "Armored Core VI";
+    if (preset == KbmPreset::IjklLeft)  return "IJKL Left-Handed";
+    return "ACV Classic (Type-A)";
 }
 
 inline const char* gyro_aim_mode_label(GyroAimMode mode)
@@ -80,12 +148,112 @@ inline const char* gyro_aim_mode_label(GyroAimMode mode)
 
 inline bool is_valid_pad_key_token(const std::string& tok)
 {
-    if (tok.empty() || tok.size() > 16) return false;
+    if (tok.empty() || tok.size() > 32) return false;
     for (char c : tok) {
         const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '|';
         if (!ok) return false;
     }
     return tok.front() != '|' && tok.back() != '|' && tok.find("||") == std::string::npos;
+}
+
+inline bool is_valid_pad_button_name(const std::string& b)
+{
+    for (int i = 0; i < 16; ++i) {
+        if (b == kPadButtonNamesByBit[i]) return true;
+    }
+    return false;
+}
+
+inline const char* pad_bit_to_button_name(int bit)
+{
+    if (bit < 0 || bit >= 16) return "";
+    return kPadButtonNamesByBit[bit];
+}
+
+inline const char* pad_button_display_name(const std::string& b)
+{
+    if (b == "r2")       return "R2 / RT";
+    if (b == "l2")       return "L2 / LT";
+    if (b == "r1")       return "R1 / RB";
+    if (b == "l1")       return "L1 / LB";
+    if (b == "cross")    return "Cross / A";
+    if (b == "circle")   return "Circle / B";
+    if (b == "square")   return "Square / X";
+    if (b == "triangle") return "Tri / Y";
+    if (b == "l3")       return "L3 / LS";
+    if (b == "r3")       return "R3 / RS";
+    if (b == "start")    return "Start / Menu";
+    if (b == "select")   return "Select / View";
+    if (b == "up")       return "D-Pad Up";
+    if (b == "down")     return "D-Pad Down";
+    if (b == "left")     return "D-Pad Left";
+    if (b == "right")    return "D-Pad Right";
+    return "?";
+}
+
+inline std::string sanitize_pad_map(const std::string& raw)
+{
+    std::string mapped[16];
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t comma = raw.find(',', pos);
+        if (comma == std::string::npos) comma = raw.size();
+        const std::string item = raw.substr(pos, comma - pos);
+        const size_t eq = item.find('=');
+        if (eq != std::string::npos && eq > 0 && eq + 1 < item.size()) {
+            std::string k = item.substr(0, eq);
+            std::string v = item.substr(eq + 1);
+            for (char& c : k) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            for (char& c : v) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            int kidx = -1;
+            for (int i = 0; i < 16; ++i) {
+                if (k == kPadButtonNamesByBit[i]) { kidx = i; break; }
+            }
+            if (kidx >= 0 && is_valid_pad_button_name(v)) {
+                mapped[kidx] = (v == k) ? std::string() : v;
+            }
+        }
+        pos = (comma < raw.size()) ? (comma + 1) : raw.size();
+    }
+    std::string out;
+    for (int i = 0; i < 16; ++i) {
+        if (!mapped[i].empty()) {
+            if (!out.empty()) out.push_back(',');
+            out += std::string(kPadButtonNamesByBit[i]) + "=" + mapped[i];
+        }
+    }
+    return out;
+}
+
+inline std::string extract_pad_map_binding(const std::string& pad_map, const char* game_btn)
+{
+    if (!game_btn || !is_valid_pad_button_name(game_btn)) return {};
+    const std::string clean = sanitize_pad_map(pad_map);
+    const std::string want(game_btn);
+    size_t pos = 0;
+    while (pos < clean.size()) {
+        size_t comma = clean.find(',', pos);
+        if (comma == std::string::npos) comma = clean.size();
+        const size_t eq = clean.find('=', pos);
+        if (eq != std::string::npos && eq < comma && clean.compare(pos, eq - pos, want) == 0) {
+            return clean.substr(eq + 1, comma - (eq + 1));
+        }
+        pos = (comma < clean.size()) ? (comma + 1) : clean.size();
+    }
+    return want;
+}
+
+inline std::string set_pad_map_binding(const std::string& existing_map,
+                                       const char* game_btn,
+                                       const std::string& host_btn)
+{
+    if (!game_btn || !is_valid_pad_button_name(game_btn) || !is_valid_pad_button_name(host_btn)) {
+        return sanitize_pad_map(existing_map);
+    }
+    std::string combined = sanitize_pad_map(existing_map);
+    if (!combined.empty()) combined.push_back(',');
+    combined += std::string(game_btn) + "=" + host_btn;
+    return sanitize_pad_map(combined);
 }
 
 inline bool is_valid_pad_target_name(const std::string& t)
@@ -452,6 +620,9 @@ void            input_set_preboot_gamepad_active(bool active);
 bool            input_has_connected_gamepad(bool is_preboot);
 /* Poll physical gamepads (SDL2 on Linux/Deck; XInput + Sony HID on Windows) into MenuPadBits. */
 uint32_t        input_poll_menu_gamepad_raw(bool is_preboot);
+/* Poll all 16 raw physical gamepad buttons (CELL_PAD_CTRL_* bits 0..15, pre-PAD_MAP)
+ * for interactive gamepad button remapping in the Controls menu. */
+uint16_t        input_poll_raw_gamepad_buttons(bool is_preboot);
 /* Monotonic host microsecond clock for menu input repeaters. */
 uint64_t        input_now_us();
 /* Register a lightweight callback polled from cellPadGetData(0) so menu pad-release

@@ -2711,7 +2711,8 @@ bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_
                                L"ACV_SERVER_PORT",  L"RSX_SCALE",
                                L"RSX_AA",           L"RSX_OUTFILTER",
                                L"RSX_ANISO",        L"ACV_60FPS",
-                               L"ACV_SP_60FPS",     L"ACV_LAUNCHER_PAD_KEYS"})
+                               L"ACV_SP_60FPS",     L"ACV_LAUNCHER_PAD_KEYS",
+                               L"ACV_LAUNCHER_PAD_MAP"})
         SetEnvironmentVariableW(key, nullptr);
     SetEnvironmentVariableW(L"ACV_SKIP_MENU", skip_menu ? L"1" : L"0");
     SetEnvironmentVariableW(L"ACV_INTERNAL_REEXEC", L"1");

@@ -165,6 +165,11 @@ enum class ModalKind {
     AddFriend,
     WorldSyncWarn,
     RebindKey,
+    RebindGamepad,
+    NewControlScheme,
+    CloneControlScheme,
+    RenameControlScheme,
+    DeleteControlSchemeConfirm,
 };
 
 struct HitRect {
@@ -303,6 +308,14 @@ enum ActionId {
     ACT_VERIFY_CODE,
     ACT_CONTROL_SCROLL,
     ACT_PROFILE_SCROLL,
+    ACT_CYCLE_CONTROL_SCHEME,
+    ACT_CONTROLS_SUBTAB,
+    ACT_NEW_CONTROL_SCHEME,
+    ACT_CLONE_CONTROL_SCHEME,
+    ACT_RENAME_CONTROL_SCHEME,
+    ACT_DELETE_CONTROL_SCHEME,
+    ACT_REBIND_GAMEPAD,
+    ACT_RESET_GAMEPAD_BINDS,
 };
 
 struct MenuState {
@@ -347,7 +360,7 @@ struct MenuState {
     bool                restart_requested = false;
     std::string         pending_open_url;
 
-    int controls_scroll = 0, last_right_blade = 2;
+    int controls_scroll = 0, controls_subtab = 0, last_right_blade = 2;
     int remembered_action[4] = {}, remembered_param[4] = {}, remembered_zone[4] = {};
     int blade = 0, launch_blade = 0, settings_tab = 0, indep_submode = 0;
     bool indep_map = true;
@@ -376,6 +389,10 @@ struct MenuState {
 
     ModalKind           modal = ModalKind::None;
     int                 rebind_action_idx = -1;
+    bool                rebind_gp_wait_release = false;
+    uint64_t            rebind_gp_session_gen = 0;
+    int                 rebind_gp_pending_bit = -1;
+    uint64_t            rebind_gp_pending_since_us = 0;
     std::string         modal_input;
     std::string         modal_target_id;
     std::string         modal_err;
@@ -463,6 +480,9 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
             if (!default_savedata_dir.empty() &&
                 (k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT")) return true;
             if (clear_launcher_pad_keys && (k == "PAD_KEYS" || k == "ACV_LAUNCHER_PAD_KEYS")) return true;
+            if (k == "ACV_LAUNCHER_PAD_MAP" ||
+                (std::getenv("ACV_LAUNCHER_PAD_MAP") && std::strcmp(std::getenv("ACV_LAUNCHER_PAD_MAP"), "1") == 0 && k == "PAD_MAP"))
+                return true;
             return false;
         };
         if (environ) {
@@ -567,13 +587,14 @@ void apply_live_settings_locked()
     std::snprintf(buf, sizeof(buf), "%d", g_menu.cfg.spurs_boost);
     ps3_setenv("SPURS_BOOST_MULTI_SPUS", buf);
     if (!g_menu.cfg.user_pad_keys_override) {
-        const std::string eff_keys = g_menu.cfg.kbm_enabled
-            ? acv::build_effective_pad_keys(
-                  static_cast<acv::KbmPreset>(std::clamp(g_menu.cfg.kbm_preset, 0, 1)),
-                  g_menu.cfg.pad_keys_custom)
-            : std::string();
+        const std::string eff_keys = acv::effective_pad_keys_for_config(g_menu.cfg);
         ps3_setenv("PAD_KEYS", eff_keys.c_str());
         ps3_setenv("ACV_LAUNCHER_PAD_KEYS", "1");
+    }
+    if (!g_menu.cfg.user_pad_map_override) {
+        const std::string eff_map = acv::effective_pad_map_for_config(g_menu.cfg);
+        ps3_setenv("PAD_MAP", eff_map.c_str());
+        ps3_setenv("ACV_LAUNCHER_PAD_MAP", "1");
     }
     const bool en60 = acv::effective_60fps(g_menu.cfg);
     ps3_setenv("ACV_60FPS", en60 ? "1" : "0");
@@ -817,6 +838,8 @@ size_t modal_max_len_locked(ModalKind mk)
     if (mk == ModalKind::EditRpcnPass || mk == ModalKind::EditRpcnNewPass || mk == ModalKind::EditRpcnToken) return 64;
     if (mk == ModalKind::EditServerHost || mk == ModalKind::EditWorldHost || mk == ModalKind::EditRpcnEmail) return 128;
     if (mk == ModalKind::EditWorldPubkey) return 256;
+    if (mk == ModalKind::NewControlScheme || mk == ModalKind::CloneControlScheme ||
+        mk == ModalKind::RenameControlScheme) return 28;
     return 32;
 }
 
@@ -857,6 +880,9 @@ void close_modal_locked()
     g_menu.modal_untouched = false;
     g_menu.modal_show_pass = false;
     g_menu.modal_vkb_open = false;
+    g_menu.rebind_gp_wait_release = false;
+    g_menu.rebind_gp_pending_bit = -1;
+    g_menu.rebind_gp_pending_since_us = 0;
 }
 
 void open_text_modal_locked(ModalKind mk, const std::string& initial)
@@ -877,7 +903,9 @@ void open_text_modal_locked(ModalKind mk, const std::string& initial)
 
 bool is_confirm_modal(ModalKind mk)
 {
-    return mk == ModalKind::DeleteConfirm || mk == ModalKind::WorldSyncWarn || mk == ModalKind::RebindKey;
+    return mk == ModalKind::DeleteConfirm || mk == ModalKind::DeleteControlSchemeConfirm ||
+           mk == ModalKind::WorldSyncWarn || mk == ModalKind::RebindKey ||
+           mk == ModalKind::RebindGamepad;
 }
 
 void push_modal_char_locked(unsigned ch)
@@ -1011,6 +1039,58 @@ void paste_clipboard_into_osk_locked()
         g_menu.osk.on_char(static_cast<uint32_t>(c));
     }
 }
+
+void apply_kbm_rebind_locked(int action_idx, const std::string& tok)
+{
+    if (action_idx < 0 || action_idx >= acv::kRemapActionCount || tok.empty()) return;
+    const bool was_builtin = acv::active_control_scheme_const(g_menu.cfg).builtin;
+    std::string err;
+    const int sidx = acv::control_scheme_ensure_editable(g_menu.cfg, &err);
+    if (sidx < 0 || sidx >= static_cast<int>(g_menu.cfg.control_schemes.size())) {
+        set_status_locked(err.empty() ? "Could not create editable control scheme" : err, true);
+        return;
+    }
+    auto& sc = g_menu.cfg.control_schemes[static_cast<size_t>(sidx)];
+    const auto& desc = acv::kRemapActions[action_idx];
+    sc.pad_keys_overrides = acv::set_custom_pad_key(sc.pad_keys_overrides, desc.pad_target, tok);
+    acv::control_scheme_sync_legacy_fields(g_menu.cfg);
+    g_menu.cfg.kbm_enabled = true;
+    apply_live_settings_locked();
+    save_config_locked();
+    std::string up = tok;
+    for (char& c : up) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    if (was_builtin) {
+        set_status_locked("Cloned preset -> '" + sc.name + "' & bound " + desc.label + " -> " + up);
+    } else {
+        set_status_locked(std::string("Bound ") + desc.label + " -> " + up + " (applied live)");
+    }
+}
+
+void apply_gamepad_rebind_locked(int action_idx, const std::string& host_btn)
+{
+    if (action_idx < 0 || action_idx >= acv::kGamepadActionCount || host_btn.empty()) return;
+    const bool was_builtin = acv::active_control_scheme_const(g_menu.cfg).builtin;
+    std::string err;
+    const int sidx = acv::control_scheme_ensure_editable(g_menu.cfg, &err);
+    if (sidx < 0 || sidx >= static_cast<int>(g_menu.cfg.control_schemes.size())) {
+        set_status_locked(err.empty() ? "Could not create editable control scheme" : err, true);
+        return;
+    }
+    auto& sc = g_menu.cfg.control_schemes[static_cast<size_t>(sidx)];
+    const auto& desc = acv::kGamepadActions[action_idx];
+    sc.pad_map = acv::set_pad_map_binding(sc.pad_map, desc.pad_button, host_btn);
+    acv::control_scheme_sync_legacy_fields(g_menu.cfg);
+    apply_live_settings_locked();
+    save_config_locked();
+    const char* disp = acv::pad_button_display_name(host_btn);
+    if (was_builtin) {
+        set_status_locked("Cloned preset -> '" + sc.name + "' & mapped " + desc.label + " -> " + disp);
+    } else {
+        set_status_locked(std::string("Mapped ") + desc.label + " -> " + disp + " (applied live)");
+    }
+}
+
+void clear_nav_targets_locked(bool activate_pad_focus);
 
 void commit_modal_locked()
 {
@@ -1266,16 +1346,61 @@ void commit_modal_locked()
     case ModalKind::RebindKey:
         /* Clicking "BIND LMB (MOUSE1)" inside the RebindKey modal binds mouse1 cleanly. */
         if (g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount) {
-            const auto& desc = acv::kRemapActions[g_menu.rebind_action_idx];
-            g_menu.cfg.pad_keys_custom = acv::set_custom_pad_key(
-                g_menu.cfg.pad_keys_custom, desc.pad_target, "mouse1");
-            g_menu.cfg.kbm_enabled = true;
-            apply_live_settings_locked();
-            save_config_locked();
-            set_status_locked(std::string("Bound ") + desc.label + " -> MOUSE1 (applied live)");
+            apply_kbm_rebind_locked(g_menu.rebind_action_idx, "mouse1");
         }
         g_menu.rebind_action_idx = -1;
         close_modal_locked();
+        break;
+    case ModalKind::RebindGamepad:
+        /* Clicking "RESET DEFAULT" resets this single gamepad button back to identity. */
+        if (g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kGamepadActionCount) {
+            const auto& desc = acv::kGamepadActions[g_menu.rebind_action_idx];
+            apply_gamepad_rebind_locked(g_menu.rebind_action_idx, desc.pad_button);
+        }
+        g_menu.rebind_action_idx = -1;
+        g_menu.rebind_gp_wait_release = false;
+        close_modal_locked();
+        break;
+    case ModalKind::NewControlScheme: {
+        const auto& cur_sc = acv::active_control_scheme_const(g_menu.cfg);
+        if (acv::control_scheme_create(g_menu.cfg, g_menu.modal_input, cur_sc.base_preset, &err)) {
+            apply_live_settings_locked();
+            save_config_locked();
+            set_status_locked("Created control scheme '" + acv::active_control_scheme_const(g_menu.cfg).name + "'");
+            close_modal_locked();
+        } else {
+            g_menu.modal_err = err;
+        }
+        break;
+    }
+    case ModalKind::CloneControlScheme:
+        if (acv::control_scheme_clone(g_menu.cfg, g_menu.modal_target_id, g_menu.modal_input, &err)) {
+            apply_live_settings_locked();
+            save_config_locked();
+            set_status_locked("Cloned scheme -> '" + acv::active_control_scheme_const(g_menu.cfg).name + "'");
+            close_modal_locked();
+        } else {
+            g_menu.modal_err = err;
+        }
+        break;
+    case ModalKind::RenameControlScheme:
+        if (acv::control_scheme_rename(g_menu.cfg, g_menu.modal_target_id, g_menu.modal_input, &err)) {
+            save_config_locked();
+            set_status_locked("Renamed control scheme to '" + acv::active_control_scheme_const(g_menu.cfg).name + "'");
+            close_modal_locked();
+        } else {
+            g_menu.modal_err = err;
+        }
+        break;
+    case ModalKind::DeleteControlSchemeConfirm:
+        if (acv::control_scheme_delete(g_menu.cfg, g_menu.modal_target_id, &err)) {
+            apply_live_settings_locked();
+            save_config_locked();
+            set_status_locked("Deleted custom control scheme");
+            close_modal_locked();
+        } else {
+            g_menu.modal_err = err;
+        }
         break;
     case ModalKind::None:
         break;
@@ -1502,10 +1627,61 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                            uint64_t* osk_finish_gen = nullptr, bool* resume_req = nullptr)
 {
     switch (action) {
-    case ACT_CONTROL_SCROLL:
-        g_menu.controls_scroll =
-            std::clamp(g_menu.controls_scroll + param, 0, std::max(0, acv::kRemapActionCount - 3));
+    case ACT_CONTROL_SCROLL: {
+        const int total = (g_menu.controls_subtab == 2) ? acv::kGamepadActionCount : acv::kRemapActionCount;
+        g_menu.controls_scroll = std::clamp(g_menu.controls_scroll + param, 0, std::max(0, total - 8));
         break;
+    }
+    case ACT_CONTROLS_SUBTAB:
+        g_menu.controls_subtab = std::clamp(param, 0, 2);
+        g_menu.controls_scroll = 0;
+        break;
+    case ACT_CYCLE_CONTROL_SCHEME: {
+        acv::control_schemes_init_builtins(g_menu.cfg);
+        const int n = static_cast<int>(g_menu.cfg.control_schemes.size());
+        if (n > 0) {
+            const int dir = (param < 0) ? -1 : 1;
+            const int cur = std::max(0, acv::active_control_scheme_index(g_menu.cfg));
+            const int next = (cur + n + dir) % n;
+            acv::control_scheme_select(g_menu.cfg, g_menu.cfg.control_schemes[static_cast<size_t>(next)].id);
+            apply_live_settings_locked();
+            save_config_locked();
+            const auto& sc = acv::active_control_scheme_const(g_menu.cfg);
+            set_status_locked(std::string("Control Scheme: ") + (sc.builtin ? "[PRESET] " : "[CUSTOM] ") +
+                              sc.name + " (applied live)");
+        }
+        break;
+    }
+    case ACT_NEW_CONTROL_SCHEME:
+        open_text_modal_locked(ModalKind::NewControlScheme, "");
+        break;
+    case ACT_CLONE_CONTROL_SCHEME: {
+        const auto& sc = acv::active_control_scheme_const(g_menu.cfg);
+        g_menu.modal_target_id = sc.id;
+        open_text_modal_locked(ModalKind::CloneControlScheme, sc.name.substr(0, 20) + " Copy");
+        break;
+    }
+    case ACT_RENAME_CONTROL_SCHEME: {
+        const auto& sc = acv::active_control_scheme_const(g_menu.cfg);
+        if (sc.builtin) {
+            set_status_locked("Built-in presets are read-only - click CLONE to customize", true);
+        } else {
+            g_menu.modal_target_id = sc.id;
+            open_text_modal_locked(ModalKind::RenameControlScheme, sc.name);
+        }
+        break;
+    }
+    case ACT_DELETE_CONTROL_SCHEME: {
+        const auto& sc = acv::active_control_scheme_const(g_menu.cfg);
+        if (sc.builtin) {
+            set_status_locked("Built-in presets cannot be deleted", true);
+        } else {
+            g_menu.modal_target_id = sc.id;
+            g_menu.modal = ModalKind::DeleteControlSchemeConfirm;
+            g_menu.modal_err.clear();
+        }
+        break;
+    }
     case ACT_PROFILE_SCROLL:
         g_menu.profile_scroll = std::clamp(g_menu.profile_scroll + param, 0,
                                            std::max(0, static_cast<int>(g_menu.cfg.profiles.size()) - 1));
@@ -2061,24 +2237,14 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         set_status_locked("Opened OveredV release page in your browser");
         break;
     }
-    case ACT_TOGGLE_KBM: {
-        /* Cycle cleanly: OFF -> Type-A (Classic) -> AC6 Modern -> OFF */
-        const int dir = (param < 0) ? -1 : 1;
-        int state = g_menu.cfg.kbm_enabled ? (g_menu.cfg.kbm_preset == 1 ? 2 : 1) : 0;
-        state = (state + 3 + dir) % 3;
-        g_menu.cfg.kbm_enabled = (state != 0);
-        if (state == 1) g_menu.cfg.kbm_preset = 0;
-        else if (state == 2) g_menu.cfg.kbm_preset = 1;
+    case ACT_TOGGLE_KBM:
+        g_menu.cfg.kbm_enabled = !g_menu.cfg.kbm_enabled;
         apply_live_settings_locked();
         save_config_locked();
-        if (!g_menu.cfg.kbm_enabled) {
-            set_status_locked("KB+M Preset: OFF (gamepad-only / stock fallback)");
-        } else {
-            const auto pr = static_cast<acv::KbmPreset>(g_menu.cfg.kbm_preset);
-            set_status_locked(std::string("KB+M Preset: ") + acv::kbm_preset_label(pr) + " (applied live)");
-        }
+        set_status_locked(g_menu.cfg.kbm_enabled
+            ? "KB+M Controls: ON (active control scheme applied live)"
+            : "KB+M Controls: OFF (gamepad-only)");
         break;
-    }
     case ACT_TOGGLE_MOUSE_LOOK:
         g_menu.cfg.mouse_look = !g_menu.cfg.mouse_look;
         apply_live_settings_locked();
@@ -2276,14 +2442,48 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             g_menu.modal_err.clear();
         }
         break;
-    case ACT_RESET_KEYBINDS:
+    case ACT_RESET_KEYBINDS: {
+        const int sidx = acv::active_control_scheme_index(g_menu.cfg);
+        if (sidx >= 0 && sidx < static_cast<int>(g_menu.cfg.control_schemes.size()) &&
+            !g_menu.cfg.control_schemes[static_cast<size_t>(sidx)].builtin) {
+            g_menu.cfg.control_schemes[static_cast<size_t>(sidx)].pad_keys_overrides.clear();
+        }
         g_menu.cfg.pad_keys_custom.clear();
+        acv::control_scheme_sync_legacy_fields(g_menu.cfg);
         apply_live_settings_locked();
         save_config_locked();
-        set_status_locked(std::string("Custom keybinds cleared - restored ") +
-                          acv::kbm_preset_label(static_cast<acv::KbmPreset>(std::clamp(g_menu.cfg.kbm_preset, 0, 1))) +
+        set_status_locked(std::string("KB+M binds reset to ") +
+                          acv::kbm_preset_label(static_cast<acv::KbmPreset>(std::clamp(g_menu.cfg.kbm_preset, 0, 2))) +
                           " defaults");
         break;
+    }
+    case ACT_REBIND_GAMEPAD:
+        if (g_menu.cfg.user_pad_map_override) {
+            set_status_locked("PAD_MAP environment override is active; unset PAD_MAP to remap in launcher", true);
+        } else if (param >= 0 && param < acv::kGamepadActionCount) {
+            g_menu.rebind_action_idx = param;
+            g_menu.rebind_gp_wait_release = true;
+            g_menu.rebind_gp_pending_bit = -1;
+            g_menu.rebind_gp_pending_since_us = 0;
+            ++g_menu.rebind_gp_session_gen;
+            g_menu.modal = ModalKind::RebindGamepad;
+            g_menu.modal_err.clear();
+        }
+        break;
+    case ACT_RESET_GAMEPAD_BINDS: {
+        const int sidx = acv::active_control_scheme_index(g_menu.cfg);
+        if (sidx >= 0 && sidx < static_cast<int>(g_menu.cfg.control_schemes.size()) &&
+            !g_menu.cfg.control_schemes[static_cast<size_t>(sidx)].builtin) {
+            g_menu.cfg.control_schemes[static_cast<size_t>(sidx)].pad_map.clear();
+            acv::control_scheme_sync_legacy_fields(g_menu.cfg);
+            apply_live_settings_locked();
+            save_config_locked();
+            set_status_locked("Gamepad button remaps cleared (1:1 stock layout applied live)");
+        } else {
+            set_status_locked("Built-in presets already use default gamepad layout");
+        }
+        break;
+    }
     case ACT_MODAL_WORLD_SWITCH_SAVE:
         g_menu.cfg.active_profile = g_menu.world_guard.existing_world_profile_id;
         g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
@@ -3106,15 +3306,7 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount) {
                 const std::string tok = acv::vk_or_mouse_to_pad_key_name(msg, wp);
                 if (!tok.empty()) {
-                    const auto& desc = acv::kRemapActions[g_menu.rebind_action_idx];
-                    g_menu.cfg.pad_keys_custom = acv::set_custom_pad_key(
-                        g_menu.cfg.pad_keys_custom, desc.pad_target, tok);
-                    g_menu.cfg.kbm_enabled = true;
-                    apply_live_settings_locked();
-                    save_config_locked();
-                    std::string up = tok;
-                    for (char& c : up) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-                    set_status_locked(std::string("Bound ") + desc.label + " -> " + up + " (applied live)");
+                    apply_kbm_rebind_locked(g_menu.rebind_action_idx, tok);
                     g_menu.rebind_action_idx = -1;
                     close_modal_locked();
                     clear_nav_targets_locked(false);
@@ -3134,10 +3326,11 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 else if (delta > 0) g_menu.profile_scroll = std::max(0, g_menu.profile_scroll - 1);
             }
             else if (g_menu.mode == Mode::PrebootMenu && g_menu.blade == 3 && g_menu.settings_tab == 1 &&
-                     g_menu.modal == ModalKind::None)
+                     g_menu.controls_subtab > 0 && g_menu.modal == ModalKind::None)
             {
+                const int total = (g_menu.controls_subtab == 2) ? acv::kGamepadActionCount : acv::kRemapActionCount;
                 g_menu.controls_scroll = std::clamp(g_menu.controls_scroll + (delta < 0 ? 1 : -1), 0,
-                                                    std::max(0, acv::kRemapActionCount - 3));
+                                                    std::max(0, total - 8));
             }
             else if (g_menu.mode == Mode::InGameOverlay && g_menu.overlay_page == 2 &&
                      g_menu.modal == ModalKind::None)
@@ -3186,21 +3379,20 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 } else if (g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount) {
                     const std::string tok = acv::vk_or_mouse_to_pad_key_name(msg, wp);
                     if (!tok.empty()) {
-                        const auto& desc = acv::kRemapActions[g_menu.rebind_action_idx];
-                        g_menu.cfg.pad_keys_custom = acv::set_custom_pad_key(
-                            g_menu.cfg.pad_keys_custom, desc.pad_target, tok);
-                        g_menu.cfg.kbm_enabled = true;
-                        apply_live_settings_locked();
-                        save_config_locked();
-                        std::string up = tok;
-                        for (char& c : up) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-                        set_status_locked(std::string("Bound ") + desc.label + " -> " + up + " (applied live)");
+                        apply_kbm_rebind_locked(g_menu.rebind_action_idx, tok);
                         g_menu.rebind_action_idx = -1;
                         close_modal_locked();
                         clear_nav_targets_locked(false);
                     } else {
                         g_menu.modal_err = "Key reserved (Esc/F1/F2) or unsupported - try another key";
                     }
+                }
+            } else if (g_menu.modal == ModalKind::RebindGamepad) {
+                if (wp == kVkEscape) {
+                    g_menu.rebind_action_idx = -1;
+                    g_menu.rebind_gp_wait_release = false;
+                    execute_action_locked(ACT_MODAL_CANCEL, 0);
+                    clear_nav_targets_locked(g_menu.nav.pad_focus_active());
                 }
             } else if (g_menu.modal != ModalKind::None) {
                 if (is_paste_key && !is_confirm_modal(g_menu.modal)) {
@@ -4182,28 +4374,100 @@ void draw_blade_settings(const DrawCtx &d)
     }
     else if (g_menu.settings_tab == 1)
     {
-        row(0, "KB+M",
-            c.kbm_enabled ? acv::kbm_preset_label(static_cast<acv::KbmPreset>(c.kbm_preset)) : "OFF",
-            ACT_TOGGLE_KBM);
-        row(1, "Mouse-Look", c.mouse_look ? "ON" : "OFF", ACT_TOGGLE_MOUSE_LOOK);
-        row(2, "Mouse Menus", c.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
-        row(3, "Gyro Mode", acv::gyro_aim_mode_label(static_cast<acv::GyroAimMode>(c.gyro_mode)),
-            ACT_CYCLE_GYRO_MODE);
-        row(4, "Gyro Sensitivity", std::to_string(c.gyro_sensitivity), ACT_CYCLE_GYRO_SENS);
-        row(5, "Gyro Invert", c.gyro_invert_y ? "ON" : "OFF", ACT_TOGGLE_GYRO_INVERT_Y);
-        row(6, "Button Glyphs", glyph_mode_label(c.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
-        row(7, "On-Screen Keyboard", acv::virtual_keyboard_mode_label(c.virtual_keyboard),
-            ACT_CYCLE_VIRTUAL_KEYBOARD);
-        // A compact scroll window keeps all rebind actions reachable.
-        const int first = std::clamp(g_menu.controls_scroll, 0, std::max(0, acv::kRemapActionCount - 3));
-        for (int i = 0; i < 3 && first + i < acv::kRemapActionCount; ++i)
+        /* Pinned Control Scheme selector + CRUD bar + 3-way sub-tabs (General / KB+M / Gamepad). */
+        const auto &sc = acv::active_control_scheme_const(c);
+        const std::string scheme_val = (sc.builtin ? "[PRESET] " : "[CUSTOM] ") + sc.name;
+        d.acv_setting_row(28, 92, 632, 30, "Control Scheme", scheme_val.c_str(), ACT_CYCLE_CONTROL_SCHEME);
+        d.acv_button(28,  126, 152, 26, "NEW",    ACT_NEW_CONTROL_SCHEME,    0, 0, .82f, 14);
+        d.acv_button(188, 126, 152, 26, "CLONE",  ACT_CLONE_CONTROL_SCHEME,  0, 0, .82f, 14);
+        d.acv_button(348, 126, 152, 26, "RENAME", ACT_RENAME_CONTROL_SCHEME, 0, sc.builtin ? 3 : 0, .82f, 14);
+        d.acv_button(508, 126, 152, 26, "DELETE", ACT_DELETE_CONTROL_SCHEME, 0, sc.builtin ? 3 : 2, .82f, 14);
+
+        const char *sub_names[3] = {"GENERAL & GYRO", "KB+M BINDS", "GAMEPAD BINDS"};
+        for (int i = 0; i < 3; ++i)
         {
-            const auto &a = acv::kRemapActions[first + i];
-            d.acv_button(28, 366 + 34.f * i, 632, 30, a.label, ACT_REBIND_KEY, first + i, 0, .85f);
+            d.acv_button(28 + 213.f * i, 158, 206, 28, sub_names[i], ACT_CONTROLS_SUBTAB, i,
+                         g_menu.controls_subtab == i ? 1 : 0, .82f, 15);
         }
-        d.acv_button(28, 474, 152, 30, "PREV BINDS", ACT_CONTROL_SCROLL, -3, 0, .8f);
-        d.acv_button(188, 474, 152, 30, "NEXT BINDS", ACT_CONTROL_SCROLL, 3, 0, .8f);
-        d.acv_button(348, 474, 312, 30, "RESET KEYBINDS", ACT_RESET_KEYBINDS, 0, 0, .85f);
+
+        auto draw_bind_row = [&](int i, const char *lbl, const std::string &val, bool custom, int act, int param)
+        {
+            const float rx = 28.0f, ry = 194.0f + 34.0f * i, rw = 632.0f, rh = 30.0f;
+            bool pad_foc = false;
+            const bool hov = d.add_focus_hit(rx, ry, rw, rh, act, param, 0, false, &pad_foc);
+            d.acv_gloss_bar(rx, ry, rw, rh, false, hov, false);
+            if (pad_foc) d.draw_focus_frame(rx, ry, rw, rh);
+            const float ty = ry + (rh - static_cast<float>(ACV_UI_FONT_H)) * 0.5f;
+            d.text(rx + 14.0f, ty, 0.90f, hov ? 0xF8FDFFFFu : kColText, lbl, 330.0f);
+            const uint32_t vcol = custom ? kOlOr : (hov ? 0xFFF2E0FFu : kOlCy);
+            const float vw = acv_ui_text_width(val.c_str(), 0.90f);
+            d.text(rx + rw - 14.0f - std::min(vw, 260.0f), ty, 0.90f, vcol, val.c_str(), 260.0f);
+        };
+
+        if (g_menu.controls_subtab == 0)
+        {
+            auto sub_row = [&](int i, const char *label, const std::string &value, int action)
+            { d.acv_setting_row(28, 194 + 34.f * i, 632, 30, label, value.c_str(), action); };
+            sub_row(0, "KB+M Controls", c.kbm_enabled ? "ON" : "OFF (Gamepad Only)", ACT_TOGGLE_KBM);
+            sub_row(1, "Mouse-Look", c.mouse_look ? "ON" : "OFF", ACT_TOGGLE_MOUSE_LOOK);
+            sub_row(2, "Mouse Menus", c.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
+            sub_row(3, "Gyro Mode", acv::gyro_aim_mode_label(static_cast<acv::GyroAimMode>(c.gyro_mode)),
+                    ACT_CYCLE_GYRO_MODE);
+            sub_row(4, "Gyro Sensitivity", std::to_string(c.gyro_sensitivity) + "%", ACT_CYCLE_GYRO_SENS);
+            sub_row(5, "Gyro Invert Y", c.gyro_invert_y ? "ON" : "OFF", ACT_TOGGLE_GYRO_INVERT_Y);
+            sub_row(6, "Button Glyphs", glyph_mode_label(c.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
+            sub_row(7, "On-Screen Keyboard", acv::virtual_keyboard_mode_label(c.virtual_keyboard),
+                    ACT_CYCLE_VIRTUAL_KEYBOARD);
+            const char *hint = sc.builtin
+                ? "Built-in preset active. Rebinding any key/button auto-clones into a custom scheme."
+                : "Custom scheme active. All KB+M & Gamepad edits save and apply live immediately.";
+            d.text(28, 474, .82f, kOlMuted, hint, 632);
+        }
+        else if (g_menu.controls_subtab == 1)
+        {
+            const std::string base_pk = acv::kbm_preset_pad_keys(
+                static_cast<acv::KbmPreset>(std::clamp(sc.base_preset, 0, 2)));
+            const std::string eff_pk = acv::build_effective_pad_keys(
+                static_cast<acv::KbmPreset>(std::clamp(sc.base_preset, 0, 2)), sc.pad_keys_overrides);
+            const int first = std::clamp(g_menu.controls_scroll, 0, std::max(0, acv::kRemapActionCount - 8));
+            for (int i = 0; i < 8 && first + i < acv::kRemapActionCount; ++i)
+            {
+                const auto &a = acv::kRemapActions[first + i];
+                const std::string cur_b  = acv::extract_pad_key_binding(eff_pk, a.pad_target);
+                const std::string base_b = acv::extract_pad_key_binding(base_pk, a.pad_target);
+                std::string disp = cur_b.empty() ? "---" : cur_b;
+                for (char &ch : disp) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+                draw_bind_row(i, a.label, disp, cur_b != base_b, ACT_REBIND_KEY, first + i);
+            }
+            const int page = (first / 8) + 1;
+            const int pages = (acv::kRemapActionCount + 7) / 8;
+            d.acv_button(28,  474, 140, 30, "PREV", ACT_CONTROL_SCROLL, -8, 0, .82f, 16);
+            std::string pg_lbl = std::to_string(page) + " / " + std::to_string(pages);
+            d.text(176 + (76.f - acv_ui_text_width(pg_lbl.c_str(), .85f)) * .5f, 481, .85f, kOlMuted, pg_lbl.c_str());
+            d.acv_button(260, 474, 140, 30, "NEXT", ACT_CONTROL_SCROLL, 8, 0, .82f, 16);
+            d.acv_button(408, 474, 252, 30, "RESET KB+M BINDS", ACT_RESET_KEYBINDS, 0, 0, .82f, 16);
+        }
+        else
+        {
+            const int first = std::clamp(g_menu.controls_scroll, 0, std::max(0, acv::kGamepadActionCount - 8));
+            for (int i = 0; i < 8 && first + i < acv::kGamepadActionCount; ++i)
+            {
+                const auto &g = acv::kGamepadActions[first + i];
+                const std::string mapped = acv::extract_pad_map_binding(sc.pad_map, g.pad_button);
+                const bool custom = (mapped != g.pad_button);
+                std::string disp = custom
+                    ? (std::string("-> ") + acv::pad_button_display_name(mapped))
+                    : std::string(acv::pad_button_display_name(mapped));
+                draw_bind_row(i, g.label, disp, custom, ACT_REBIND_GAMEPAD, first + i);
+            }
+            const int page = (first / 8) + 1;
+            const int pages = (acv::kGamepadActionCount + 7) / 8;
+            d.acv_button(28,  474, 140, 30, "PREV", ACT_CONTROL_SCROLL, -8, 0, .82f, 16);
+            std::string pg_lbl = std::to_string(page) + " / " + std::to_string(pages);
+            d.text(176 + (76.f - acv_ui_text_width(pg_lbl.c_str(), .85f)) * .5f, 481, .85f, kOlMuted, pg_lbl.c_str());
+            d.acv_button(260, 474, 140, 30, "NEXT", ACT_CONTROL_SCROLL, 8, 0, .82f, 16);
+            d.acv_button(408, 474, 252, 30, "RESET GAMEPAD", ACT_RESET_GAMEPAD_BINDS, 0, 0, .82f, 16);
+        }
     }
     else if (g_menu.settings_tab == 2)
     {
@@ -4734,27 +4998,34 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         d.acv_button(644, 432, 300, 40, "CANCEL", ACT_MODAL_CANCEL, 0, 0, .9f, 41);
         return;
     }
-    const bool is_del = (g_menu.modal == ModalKind::DeleteConfirm);
+    const bool is_del = (g_menu.modal == ModalKind::DeleteConfirm ||
+                         g_menu.modal == ModalKind::DeleteControlSchemeConfirm);
     const bool is_rebind = (g_menu.modal == ModalKind::RebindKey);
+    const bool is_rebind_gp = (g_menu.modal == ModalKind::RebindGamepad);
     const bool is_pw  = (g_menu.modal == ModalKind::EditRpcnPass || g_menu.modal == ModalKind::EditRpcnNewPass);
     const bool digits_only = (g_menu.modal == ModalKind::EditServerPort || g_menu.modal == ModalKind::EditP2PPort ||
                               g_menu.modal == ModalKind::EditWorldPort);
-    const bool show_vkb = (!is_del && !is_rebind && g_menu.modal_vkb_open);
+    const bool show_vkb = (!is_del && !is_rebind && !is_rebind_gp && g_menu.modal_vkb_open);
 
-    const float mw = (is_del || is_rebind) ? 600.0f : 680.0f;
+    const float mw = (is_del || is_rebind || is_rebind_gp) ? 600.0f : 680.0f;
     const float mh =
-        is_rebind ? 256.0f : (is_del ? 286.0f : (show_vkb ? (digits_only ? 380.0f : 504.0f) : 238.0f));
+        (is_rebind || is_rebind_gp) ? 256.0f : (is_del ? 286.0f : (show_vkb ? (digits_only ? 380.0f : 504.0f) : 238.0f));
     const float mx = (1280.0f - mw) * 0.5f;
     const float my = (720.0f - mh) * 0.5f;
     d.grad(mx, my, mw, mh, 0x161E28F6u, 0x0A0E14F6u);
     d.acv_chamfer_frame(mx, my, mw, mh, 16.0f, kColCyan);
 
     const char* title = "INPUT";
-    if (g_menu.modal == ModalKind::NewProfile)           title = "CREATE NEW SAVE PROFILE";
-    else if (g_menu.modal == ModalKind::CloneProfile)    title = "CLONE SAVE PROFILE";
-    else if (g_menu.modal == ModalKind::PvpProfile)      title = "CREATE PVP-READY CLONE (99M AU + ALL PARTS)";
-    else if (g_menu.modal == ModalKind::DeleteConfirm)   title = "CONFIRM PROFILE DELETION";
-    else if (g_menu.modal == ModalKind::RebindKey)       title = "REBIND COMBAT ACTION";
+    if (g_menu.modal == ModalKind::NewProfile)                   title = "CREATE NEW SAVE PROFILE";
+    else if (g_menu.modal == ModalKind::CloneProfile)            title = "CLONE SAVE PROFILE";
+    else if (g_menu.modal == ModalKind::PvpProfile)              title = "CREATE PVP-READY CLONE (99M AU + ALL PARTS)";
+    else if (g_menu.modal == ModalKind::DeleteConfirm)           title = "CONFIRM PROFILE DELETION";
+    else if (g_menu.modal == ModalKind::DeleteControlSchemeConfirm) title = "DELETE CONTROL SCHEME";
+    else if (g_menu.modal == ModalKind::NewControlScheme)        title = "CREATE NEW CONTROL SCHEME";
+    else if (g_menu.modal == ModalKind::CloneControlScheme)      title = "CLONE CONTROL SCHEME";
+    else if (g_menu.modal == ModalKind::RenameControlScheme)     title = "RENAME CONTROL SCHEME";
+    else if (g_menu.modal == ModalKind::RebindKey)               title = "REBIND KB+M ACTION";
+    else if (g_menu.modal == ModalKind::RebindGamepad)           title = "REBIND GAMEPAD BUTTON";
     else if (g_menu.modal == ModalKind::EditOnlineId)    title = "EDIT CALLSIGN";
     else if (g_menu.modal == ModalKind::EditServerHost)  title = "EDIT SERVER HOSTNAME / IP";
     else if (g_menu.modal == ModalKind::EditServerPort)  title = "EDIT SERVER PORT";
@@ -4785,10 +5056,28 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
         }
         d.acv_button(mx + 28,  my + 186, 260, 46, "CANCEL (ESC)",     ACT_MODAL_CANCEL, 0, 0, 0.96f, 20);
         d.acv_button(mx + 312, my + 186, 260, 46, "BIND LMB (MOUSE1)", ACT_MODAL_OK,     0, 1, 0.94f, 20);
+    } else if (is_rebind_gp) {
+        const char* act_lbl = (g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kGamepadActionCount)
+            ? acv::kGamepadActions[g_menu.rebind_action_idx].label : "Button";
+        std::string l1 = std::string("Press any physical gamepad button / trigger for: ") + act_lbl;
+        d.text(mx + 28, my + 78, 0.94f, kColText, l1.c_str(), mw - 56.0f);
+        d.text(mx + 28, my + 112, 0.88f, kColCyanSoft,
+               "Press ESC (or Start+Select on gamepad) to cancel. Changes apply live.", mw - 56.0f);
+        if (!g_menu.modal_err.empty()) {
+            d.text(mx + 28, my + 144, 0.88f, kColDangerHover, g_menu.modal_err.c_str(), mw - 56.0f);
+        }
+        d.acv_button(mx + 28,  my + 186, 260, 46, "CANCEL (ESC)",  ACT_MODAL_CANCEL, 0, 0, 0.96f, 20);
+        d.acv_button(mx + 312, my + 186, 260, 46, "RESET DEFAULT", ACT_MODAL_OK,     0, 1, 0.94f, 20);
     } else if (is_del) {
-        std::string q = "Permanently delete profile '" + g_menu.modal_target_id + "' and its saves?";
+        const bool is_scheme_del = (g_menu.modal == ModalKind::DeleteControlSchemeConfirm);
+        std::string q = is_scheme_del
+            ? ("Permanently delete custom control scheme '" + acv::active_control_scheme_const(g_menu.cfg).name + "'?")
+            : ("Permanently delete profile '" + g_menu.modal_target_id + "' and its saves?");
+        const char* sub = is_scheme_del
+            ? "Built-in presets remain untouched. Active scheme will return to ACV Classic."
+            : "This action cannot be undone. Default profile is untouched.";
         d.text(mx + 28, my + 82, 1.0f, kColText, q.c_str(), mw - 56.0f);
-        d.text(mx + 28, my + 114, 0.92f, kColTextDim, "This action cannot be undone. Default profile is untouched.");
+        d.text(mx + 28, my + 114, 0.92f, kColTextDim, sub, mw - 56.0f);
         if (!g_menu.modal_err.empty()) {
             d.text(mx + 28, my + 160, 0.92f, kColDangerHover, g_menu.modal_err.c_str(), mw - 56.0f);
         }
@@ -5273,8 +5562,8 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
                           static_cast<float>(std::clamp(g_menu.cfg.gyro_sensitivity, 50, 300) - 50) / 250.0f);
         d.acv_setting_row(rx + 12, rr0 + rrs * 5, col_w - 24, 30, "Button Glyphs",
                           glyph_mode_label(g_menu.cfg.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
-        d.acv_setting_row(rx + 12, rr0 + rrs * 6, col_w - 24, 30, "On-Screen Keyboard",
-                          acv::virtual_keyboard_mode_label(g_menu.cfg.virtual_keyboard), ACT_CYCLE_VIRTUAL_KEYBOARD);
+        d.acv_setting_row(rx + 12, rr0 + rrs * 6, col_w - 24, 30, "Control Scheme",
+                          acv::active_control_scheme_const(g_menu.cfg).name.c_str(), ACT_CYCLE_CONTROL_SCHEME);
         d.acv_setting_row(rx + 12, rr0 + rrs * 7, col_w - 24, 30, "Scan Mode Blue Tint",
                           acv::scan_tint_mode_label(static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 2))),
                           ACT_CYCLE_SCAN_TINT);
@@ -5662,14 +5951,19 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
     }
 
     bool is_preboot = false;
+    bool is_rebind_gp = false;
+    uint64_t rebind_gp_gen = 0;
     {
         std::lock_guard<std::mutex> lk(g_menu.mtx);
         if (g_menu.mode == Mode::InGameHidden) return;
         is_preboot = (g_menu.mode == Mode::PrebootMenu);
+        is_rebind_gp = (g_menu.modal == ModalKind::RebindGamepad);
+        if (is_rebind_gp) rebind_gp_gen = g_menu.rebind_gp_session_gen;
     }
 
     /* Poll physical gamepads outside g_menu.mtx so SDL/XInput never nests inside UI locks. */
     const uint32_t raw_pad = acv::input_poll_menu_gamepad_raw(is_preboot);
+    const uint16_t raw_gp_btns = is_rebind_gp ? acv::input_poll_raw_gamepad_buttons(is_preboot) : 0u;
     const uint64_t now_us  = acv::input_now_us();
 
     bool need_restart = false;
@@ -5685,19 +5979,69 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         if (g_menu.mode == Mode::InGameHidden) return;
         is_preboot = (g_menu.mode == Mode::PrebootMenu);
 
-        const uint32_t triggered = g_menu.pad_repeater.poll(raw_pad, now_us);
-        if (triggered != acv::kMenuPadNone) {
-            apply_menu_nav_locked(
-                triggered, &osk_finish_req, &osk_finish_gen, &resume_overlay_req,
-                (triggered & acv::kMenuPadDirMask & ~g_menu.pad_repeater.fresh_directions()) == 0);
-            need_restart = g_menu.restart_requested;
-            if (need_restart) {
-                restart_savedata_dir = g_menu.cfg.default_savedata_dir;
-                restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
+        if (g_menu.modal == ModalKind::RebindGamepad) {
+            /* Only consume a sample captured for this exact modal session; prevents a race
+             * where the window thread opens RebindGamepad after our first lock and a stale
+             * placeholder 0 clears rebind_gp_wait_release prematurely. */
+            if (is_rebind_gp && rebind_gp_gen == g_menu.rebind_gp_session_gen) {
+                constexpr uint16_t kCancelChord = 0x0001u | 0x0008u; /* Select + Start */
+                constexpr uint64_t kChordWindowUs = 280000ull;       /* 280ms to complete chord */
+                auto commit_gp_bit_locked = [&](int bit) {
+                    const char* host_btn = acv::pad_bit_to_button_name(bit);
+                    if (host_btn && *host_btn) {
+                        apply_gamepad_rebind_locked(g_menu.rebind_action_idx, host_btn);
+                    }
+                    g_menu.rebind_action_idx = -1;
+                    close_modal_locked();
+                    g_menu.pad_repeater.arm_suppress_on_next_poll();
+                    clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+                };
+                if (g_menu.rebind_gp_wait_release) {
+                    if (raw_gp_btns == 0u) g_menu.rebind_gp_wait_release = false;
+                } else if ((raw_gp_btns & kCancelChord) == kCancelChord) {
+                    g_menu.rebind_action_idx = -1;
+                    close_modal_locked();
+                    g_menu.pad_repeater.arm_suppress_on_next_poll();
+                    clear_nav_targets_locked(g_menu.nav.pad_focus_active());
+                } else if (g_menu.rebind_gp_pending_bit >= 0) {
+                    const uint16_t pmask = static_cast<uint16_t>(1u << g_menu.rebind_gp_pending_bit);
+                    const bool released = (raw_gp_btns & pmask) == 0u;
+                    const bool expired  = (now_us >= g_menu.rebind_gp_pending_since_us &&
+                                           (now_us - g_menu.rebind_gp_pending_since_us) >= kChordWindowUs);
+                    if (released || expired) {
+                        commit_gp_bit_locked(g_menu.rebind_gp_pending_bit);
+                    }
+                } else if (raw_gp_btns != 0u) {
+                    if (raw_gp_btns == 0x0001u || raw_gp_btns == 0x0008u) {
+                        /* Defer binding solo Select or Start briefly so Start+Select across
+                         * adjacent frames reliably cancels instead of saving one of them. */
+                        g_menu.rebind_gp_pending_bit = (raw_gp_btns == 0x0001u) ? 0 : 3;
+                        g_menu.rebind_gp_pending_since_us = now_us;
+                    } else {
+                        for (int bit = 0; bit < 16; ++bit) {
+                            if ((raw_gp_btns & (1u << bit)) != 0u) {
+                                commit_gp_bit_locked(bit);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            if (!g_menu.pending_open_url.empty()) {
-                open_url_req = std::move(g_menu.pending_open_url);
-                g_menu.pending_open_url.clear();
+        } else {
+            const uint32_t triggered = g_menu.pad_repeater.poll(raw_pad, now_us);
+            if (triggered != acv::kMenuPadNone) {
+                apply_menu_nav_locked(
+                    triggered, &osk_finish_req, &osk_finish_gen, &resume_overlay_req,
+                    (triggered & acv::kMenuPadDirMask & ~g_menu.pad_repeater.fresh_directions()) == 0);
+                need_restart = g_menu.restart_requested;
+                if (need_restart) {
+                    restart_savedata_dir = g_menu.cfg.default_savedata_dir;
+                    restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
+                }
+                if (!g_menu.pending_open_url.empty()) {
+                    open_url_req = std::move(g_menu.pending_open_url);
+                    g_menu.pending_open_url.clear();
+                }
             }
         }
 

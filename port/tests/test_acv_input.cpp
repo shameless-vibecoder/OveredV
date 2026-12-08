@@ -1241,6 +1241,39 @@ static void test_kbm_presets_remapping_zoom_and_gyro()
     ic.set_config(deck_cfg);
     assert(!s_gyro_sensor_enabled);
 
+    /* IJKL Left-Handed preset & PAD_MAP helpers */
+    {
+        const std::string ijkl = acv::kbm_preset_pad_keys(acv::KbmPreset::IjklLeft);
+        assert(acv::extract_pad_key_binding(ijkl, "ls_up") == "i");
+        assert(acv::extract_pad_key_binding(ijkl, "ls_left") == "j");
+        assert(acv::extract_pad_key_binding(ijkl, "ls_down") == "k");
+        assert(acv::extract_pad_key_binding(ijkl, "ls_right") == "l");
+        assert(acv::extract_pad_key_binding(ijkl, "walk") == "ralt");
+        assert(acv::extract_pad_key_binding(ijkl, "l2") == "mouse1|8");
+        assert(acv::extract_pad_key_binding(ijkl, "r2") == "mouse2|9");
+        assert(acv::kRemapActionCount == 17);
+        assert(acv::kGamepadActionCount == 16);
+
+        /* PAD_MAP sanitization strips identity, invalid entries, and deduplicates last-wins */
+        assert(acv::sanitize_pad_map("L1=L2,l2=l1,cross=cross,bogus=r1,r1=evil;rm").compare("l2=l1,l1=l2") == 0);
+        std::string pm;
+        pm = acv::set_pad_map_binding(pm, "l2", "l1");
+        pm = acv::set_pad_map_binding(pm, "l1", "l2");
+        assert(acv::extract_pad_map_binding(pm, "l2") == "l1");
+        assert(acv::extract_pad_map_binding(pm, "l1") == "l2");
+        assert(acv::extract_pad_map_binding(pm, "cross") == "cross");
+        pm = acv::set_pad_map_binding(pm, "l2", "l2"); /* back to identity removes entry */
+        assert(pm == "l1=l2");
+
+        /* Gyro AimL2 also responds to post-PAD_MAP L2 bit (4u) */
+        deck_cfg.gyro_mode = acv::GyroAimMode::AimL2;
+        ic.set_config(deck_cfg);
+        g_mock.stick_calls = 0;
+        g_mock.pad_triggers_held = 4u;
+        ic.poll_pad_hook();
+        assert(g_mock.stick_calls == 1 && g_mock.last_sx > 160);
+    }
+
     std::printf("  [PASS] test_kbm_presets_remapping_zoom_and_gyro\n");
 }
 

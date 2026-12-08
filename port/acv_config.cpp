@@ -1355,6 +1355,13 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     if (pk != nullptr && !launcher_owned_pk) {
         cfg.user_pad_keys_override = true;
     }
+    const char* pm = std::getenv("PAD_MAP");
+    const char* pm_owned = std::getenv("ACV_LAUNCHER_PAD_MAP");
+    const bool launcher_owned_pm =
+        (pm_owned && std::strcmp(pm_owned, "1") == 0 && pm != nullptr);
+    if (pm != nullptr && !launcher_owned_pm) {
+        cfg.user_pad_map_override = true;
+    }
     const char* ws_env = std::getenv("ACV_WORLD_SERVER");
     const char* ws_owned = std::getenv("ACV_LAUNCHER_WORLD");
     const bool launcher_owned_ws = (ws_owned && std::strcmp(ws_owned, "1") == 0);
@@ -1369,6 +1376,7 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     }
 
     init_default_servers(cfg);
+    control_schemes_init_builtins(cfg);
     // On Steam Deck hardware / SteamOS Gaming Mode, default fresh configs to native controller
     // controls & Steam Deck glyphs (persisted acv_launcher.ini overrides this if the user prefers KB+M).
     if (is_explicit_steam_deck_env()) {
@@ -1720,27 +1728,369 @@ bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err
     return true;
 }
 
+static constexpr size_t kMaxCustomControlSchemes = 16;
+
+static bool is_valid_control_scheme_slug(const std::string& s)
+{
+    if (s.empty() || s.size() > 32) return false;
+    const std::string low = to_lower_ascii(s);
+    if (low.rfind("builtin:", 0) == 0 || low == "launcher") return false;
+    for (char c : s) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static int parse_kbm_preset_str(const std::string& val)
+{
+    const std::string lv = to_lower_ascii(val);
+    if (lv == "ac6" || lv == "ac6_modern" || lv == "1") return 1;
+    if (lv == "ijkl" || lv == "ijkl_left" || lv == "left" || lv == "2") return 2;
+    return 0;
+}
+
+static const char* kbm_preset_ini_token(int preset)
+{
+    if (preset == 1) return "ac6";
+    if (preset == 2) return "ijkl";
+    return "type_a";
+}
+
+bool validate_control_scheme_name(const std::string& name, std::string* err)
+{
+    const std::string t = trim_ascii(name);
+    if (t.empty()) {
+        if (err) *err = "Scheme name cannot be empty.";
+        return false;
+    }
+    if (t.size() > 28) {
+        if (err) *err = "Scheme name must be 28 characters or fewer.";
+        return false;
+    }
+    for (unsigned char c : t) {
+        if (c < 0x20u || c > 0x7Eu || c == '=' || c == '[' || c == ']' || c == '\\' || c == '/') {
+            if (err) *err = "Use printable ASCII without = [ ] / \\.";
+            return false;
+        }
+    }
+    return true;
+}
+
+void control_schemes_init_builtins(LauncherConfig& cfg)
+{
+    std::vector<ControlScheme> custom;
+    for (const auto& s : cfg.control_schemes) {
+        if (!s.builtin && is_valid_control_scheme_slug(s.id)) {
+            custom.push_back(s);
+            if (custom.size() >= kMaxCustomControlSchemes) break;
+        }
+    }
+    cfg.control_schemes.clear();
+    cfg.control_schemes.push_back(ControlScheme{
+        "builtin:classic", "ACV Classic (Type-A)", true, 0, "", ""
+    });
+    cfg.control_schemes.push_back(ControlScheme{
+        "builtin:ac6", "Armored Core VI", true, 1, "", ""
+    });
+    cfg.control_schemes.push_back(ControlScheme{
+        "builtin:ijkl", "IJKL Left-Handed", true, 2, "", ""
+    });
+    for (auto& s : custom) {
+        cfg.control_schemes.push_back(std::move(s));
+    }
+    if (cfg.active_control_scheme.empty()) {
+        cfg.active_control_scheme = "builtin:classic";
+    }
+}
+
+static int find_control_scheme_index_ci(const LauncherConfig& cfg, const std::string& id)
+{
+    const std::string want = to_lower_ascii(id);
+    for (size_t i = 0; i < cfg.control_schemes.size(); ++i) {
+        if (to_lower_ascii(cfg.control_schemes[i].id) == want) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+int active_control_scheme_index(const LauncherConfig& cfg)
+{
+    if (cfg.control_schemes.empty()) return -1;
+    const int idx = find_control_scheme_index_ci(cfg, cfg.active_control_scheme);
+    return (idx >= 0) ? idx : 0;
+}
+
+const ControlScheme& active_control_scheme_const(const LauncherConfig& cfg)
+{
+    static const ControlScheme kFallback{
+        "builtin:classic", "ACV Classic (Type-A)", true, 0, "", ""
+    };
+    const int idx = active_control_scheme_index(cfg);
+    if (idx < 0 || idx >= static_cast<int>(cfg.control_schemes.size())) return kFallback;
+    return cfg.control_schemes[static_cast<size_t>(idx)];
+}
+
+void control_scheme_sync_legacy_fields(LauncherConfig& cfg)
+{
+    if (cfg.control_schemes.empty()) control_schemes_init_builtins(cfg);
+    const ControlScheme& s = active_control_scheme_const(cfg);
+    cfg.active_control_scheme = s.id;
+    cfg.kbm_preset = std::clamp(s.base_preset, 0, 2);
+    cfg.pad_keys_custom = sanitize_pad_keys_custom(s.pad_keys_overrides);
+}
+
+bool control_scheme_select(LauncherConfig& cfg, const std::string& id)
+{
+    if (cfg.control_schemes.empty()) control_schemes_init_builtins(cfg);
+    const int idx = find_control_scheme_index_ci(cfg, id);
+    if (idx < 0) return false;
+    cfg.active_control_scheme = cfg.control_schemes[static_cast<size_t>(idx)].id;
+    control_scheme_sync_legacy_fields(cfg);
+    return true;
+}
+
+static std::string make_unique_scheme_slug(const LauncherConfig& cfg, const std::string& display_name)
+{
+    std::string base;
+    for (char ch : display_name) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            base.push_back(ch);
+        } else if (ch >= 'A' && ch <= 'Z') {
+            base.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else if (ch == ' ' && !base.empty() && base.back() != '_') {
+            base.push_back('_');
+        }
+        if (base.size() >= 24) break;
+    }
+    while (!base.empty() && (base.back() == '_' || base.back() == '-')) base.pop_back();
+    if (base.empty() || !is_valid_control_scheme_slug(base)) base = "custom";
+    if (find_control_scheme_index_ci(cfg, base) < 0) return base;
+    for (int n = 2; n < 1000; ++n) {
+        std::string cand = base.substr(0, 24) + "_" + std::to_string(n);
+        if (is_valid_control_scheme_slug(cand) && find_control_scheme_index_ci(cfg, cand) < 0) {
+            return cand;
+        }
+    }
+    return "custom_scheme";
+}
+
+static size_t count_custom_schemes(const LauncherConfig& cfg)
+{
+    size_t n = 0;
+    for (const auto& s : cfg.control_schemes) if (!s.builtin) ++n;
+    return n;
+}
+
+bool control_scheme_create(LauncherConfig& cfg, const std::string& name, int base_preset,
+                           std::string* err)
+{
+    if (cfg.control_schemes.empty()) control_schemes_init_builtins(cfg);
+    if (count_custom_schemes(cfg) >= kMaxCustomControlSchemes) {
+        if (err) *err = "Maximum of 16 custom control schemes reached.";
+        return false;
+    }
+    const std::string trimmed = trim_ascii(name);
+    if (!validate_control_scheme_name(trimmed, err)) return false;
+    for (const auto& s : cfg.control_schemes) {
+        if (to_lower_ascii(s.name) == to_lower_ascii(trimmed)) {
+            if (err) *err = "A control scheme with that name already exists.";
+            return false;
+        }
+    }
+    ControlScheme ns{};
+    ns.id          = make_unique_scheme_slug(cfg, trimmed);
+    ns.name        = trimmed;
+    ns.builtin     = false;
+    ns.base_preset = std::clamp(base_preset, 0, 2);
+    cfg.control_schemes.push_back(ns);
+    cfg.active_control_scheme = ns.id;
+    control_scheme_sync_legacy_fields(cfg);
+    return true;
+}
+
+bool control_scheme_clone(LauncherConfig& cfg, const std::string& src_id, const std::string& new_name,
+                          std::string* err)
+{
+    if (cfg.control_schemes.empty()) control_schemes_init_builtins(cfg);
+    const int src_idx = find_control_scheme_index_ci(cfg, src_id);
+    if (src_idx < 0) {
+        if (err) *err = "Source control scheme not found.";
+        return false;
+    }
+    const ControlScheme src = cfg.control_schemes[static_cast<size_t>(src_idx)];
+    if (!control_scheme_create(cfg, new_name, src.base_preset, err)) return false;
+    auto& dst = cfg.control_schemes.back();
+    dst.pad_keys_overrides = sanitize_pad_keys_custom(src.pad_keys_overrides);
+    dst.pad_map            = sanitize_pad_map(src.pad_map);
+    control_scheme_sync_legacy_fields(cfg);
+    return true;
+}
+
+bool control_scheme_rename(LauncherConfig& cfg, const std::string& id, const std::string& new_name,
+                           std::string* err)
+{
+    if (cfg.control_schemes.empty()) control_schemes_init_builtins(cfg);
+    const int idx = find_control_scheme_index_ci(cfg, id);
+    if (idx < 0) {
+        if (err) *err = "Control scheme not found.";
+        return false;
+    }
+    if (cfg.control_schemes[static_cast<size_t>(idx)].builtin) {
+        if (err) *err = "Built-in presets cannot be renamed (clone it first).";
+        return false;
+    }
+    const std::string trimmed = trim_ascii(new_name);
+    if (!validate_control_scheme_name(trimmed, err)) return false;
+    for (size_t i = 0; i < cfg.control_schemes.size(); ++i) {
+        if (static_cast<int>(i) != idx &&
+            to_lower_ascii(cfg.control_schemes[i].name) == to_lower_ascii(trimmed)) {
+            if (err) *err = "A control scheme with that name already exists.";
+            return false;
+        }
+    }
+    cfg.control_schemes[static_cast<size_t>(idx)].name = trimmed;
+    return true;
+}
+
+bool control_scheme_delete(LauncherConfig& cfg, const std::string& id, std::string* err)
+{
+    if (cfg.control_schemes.empty()) control_schemes_init_builtins(cfg);
+    const int idx = find_control_scheme_index_ci(cfg, id);
+    if (idx < 0) {
+        if (err) *err = "Control scheme not found.";
+        return false;
+    }
+    if (cfg.control_schemes[static_cast<size_t>(idx)].builtin) {
+        if (err) *err = "Built-in presets cannot be deleted.";
+        return false;
+    }
+    const bool was_active = (to_lower_ascii(cfg.active_control_scheme) ==
+                             to_lower_ascii(cfg.control_schemes[static_cast<size_t>(idx)].id));
+    cfg.control_schemes.erase(cfg.control_schemes.begin() + idx);
+    if (was_active) {
+        cfg.active_control_scheme = "builtin:classic";
+    }
+    control_scheme_sync_legacy_fields(cfg);
+    return true;
+}
+
+int control_scheme_ensure_editable(LauncherConfig& cfg, std::string* err)
+{
+    if (cfg.control_schemes.empty()) control_schemes_init_builtins(cfg);
+    const int idx = active_control_scheme_index(cfg);
+    if (idx >= 0 && !cfg.control_schemes[static_cast<size_t>(idx)].builtin) {
+        return idx;
+    }
+    const ControlScheme src = active_control_scheme_const(cfg);
+    std::string base_lbl = "Classic Custom";
+    if (src.base_preset == 1) base_lbl = "AC6 Custom";
+    else if (src.base_preset == 2) base_lbl = "IJKL Custom";
+
+    std::string candidate = base_lbl;
+    for (int n = 2; n < 100; ++n) {
+        bool clash = false;
+        for (const auto& s : cfg.control_schemes) {
+            if (to_lower_ascii(s.name) == to_lower_ascii(candidate)) { clash = true; break; }
+        }
+        if (!clash) break;
+        candidate = base_lbl + " " + std::to_string(n);
+    }
+    if (!control_scheme_clone(cfg, src.id, candidate, err)) return -1;
+    return active_control_scheme_index(cfg);
+}
+
+std::string effective_pad_keys_for_config(const LauncherConfig& cfg)
+{
+    if (!cfg.kbm_enabled) return {};
+    if (cfg.control_schemes.empty()) {
+        return build_effective_pad_keys(static_cast<KbmPreset>(std::clamp(cfg.kbm_preset, 0, 2)),
+                                        cfg.pad_keys_custom);
+    }
+    const ControlScheme& s = active_control_scheme_const(cfg);
+    if (s.builtin && (!cfg.pad_keys_custom.empty() || std::clamp(cfg.kbm_preset, 0, 2) != s.base_preset)) {
+        return build_effective_pad_keys(static_cast<KbmPreset>(std::clamp(cfg.kbm_preset, 0, 2)),
+                                        cfg.pad_keys_custom);
+    }
+    return build_effective_pad_keys(static_cast<KbmPreset>(std::clamp(s.base_preset, 0, 2)),
+                                    s.pad_keys_overrides);
+}
+
+std::string effective_pad_map_for_config(const LauncherConfig& cfg)
+{
+    if (cfg.control_schemes.empty()) return {};
+    const ControlScheme& s = active_control_scheme_const(cfg);
+    return sanitize_pad_map(s.pad_map);
+}
+
 bool config_load(LauncherConfig& cfg)
 {
+    control_schemes_init_builtins(cfg);
     load_rpcn_account_file(cfg);
 
     std::ifstream in(u8_to_path(cfg.ini_path));
     if (!in.is_open()) return false;
 
     bool saw_net_mode = false;
+    bool saw_active_scheme = false;
     bool migrated_from_local = false;
     std::string legacy_local_host = "127.0.0.1";
     int legacy_local_port = 36100;
     ServerProtocol legacy_local_proto = ServerProtocol::Psnr;
     int raw_server_idx = -1;
+    std::string section = "launcher";
+    int cur_scheme_idx = -1;
     std::string line;
     while (std::getline(in, line)) {
         std::string t = trim_ascii(line);
-        if (t.empty() || t[0] == '#' || t[0] == ';' || t[0] == '[') continue;
+        if (t.empty() || t[0] == '#' || t[0] == ';') continue;
+        if (t[0] == '[') {
+            auto rb = t.find(']');
+            if (rb != std::string::npos && rb > 1) {
+                section = trim_ascii(t.substr(1, rb - 1));
+                cur_scheme_idx = -1;
+                if (section.rfind("scheme.", 0) == 0) {
+                    const std::string sid = section.substr(7);
+                    if (is_valid_control_scheme_slug(sid)) {
+                        int existing = find_control_scheme_index_ci(cfg, sid);
+                        if (existing >= 0 && !cfg.control_schemes[static_cast<size_t>(existing)].builtin) {
+                            cur_scheme_idx = existing;
+                        } else if (existing < 0 && count_custom_schemes(cfg) < kMaxCustomControlSchemes) {
+                            ControlScheme ns{};
+                            ns.id = sid;
+                            ns.name = sid;
+                            ns.builtin = false;
+                            cfg.control_schemes.push_back(ns);
+                            cur_scheme_idx = static_cast<int>(cfg.control_schemes.size()) - 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         auto eq = t.find('=');
         if (eq == std::string::npos) continue;
         std::string key = trim_ascii(t.substr(0, eq));
         std::string val = trim_ascii(t.substr(eq + 1));
+
+        if (section.rfind("scheme.", 0) == 0) {
+            if (cur_scheme_idx >= 0 && cur_scheme_idx < static_cast<int>(cfg.control_schemes.size())) {
+                auto& sc = cfg.control_schemes[static_cast<size_t>(cur_scheme_idx)];
+                if (key == "name") {
+                    if (validate_control_scheme_name(val)) sc.name = trim_ascii(val);
+                } else if (key == "base") {
+                    sc.base_preset = parse_kbm_preset_str(val);
+                } else if (key == "pad_keys") {
+                    sc.pad_keys_overrides = sanitize_pad_keys_custom(val);
+                } else if (key == "pad_map") {
+                    sc.pad_map = sanitize_pad_map(val);
+                }
+            }
+            continue;
+        }
+        if (to_lower_ascii(section) != "launcher") continue;
 
         if (key == "active_profile") {
             if (val == "default" || validate_profile_name(val)) cfg.active_profile = val;
@@ -1852,11 +2202,14 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "kbm_enabled") {
             cfg.kbm_enabled = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "kbm_preset") {
-            std::string lv = to_lower_ascii(val);
-            if (lv == "ac6" || lv == "ac6_modern" || lv == "1") cfg.kbm_preset = 1;
-            else cfg.kbm_preset = 0;
+            cfg.kbm_preset = parse_kbm_preset_str(val);
         } else if (key == "pad_keys_custom") {
             cfg.pad_keys_custom = sanitize_pad_keys_custom(val);
+        } else if (key == "active_control_scheme") {
+            if (!val.empty() && val.size() <= 40) {
+                cfg.active_control_scheme = val;
+                saw_active_scheme = true;
+            }
         } else if (key == "mouse_look") {
             cfg.mouse_look = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "mouse_aim_mode") {
@@ -1937,6 +2290,29 @@ bool config_load(LauncherConfig& cfg)
         }
     }
     sync_custom_server_preset(cfg);
+    // Migrate legacy v0.2.x kbm_preset + pad_keys_custom cleanly into named control schemes.
+    if (!saw_active_scheme) {
+        if (!cfg.pad_keys_custom.empty()) {
+            ControlScheme legacy{};
+            legacy.id = "custom";
+            legacy.name = "Custom";
+            legacy.builtin = false;
+            legacy.base_preset = std::clamp(cfg.kbm_preset, 0, 2);
+            legacy.pad_keys_overrides = cfg.pad_keys_custom;
+            const int ex = find_control_scheme_index_ci(cfg, legacy.id);
+            if (ex >= 0 && !cfg.control_schemes[static_cast<size_t>(ex)].builtin) {
+                cfg.control_schemes[static_cast<size_t>(ex)] = legacy;
+            } else if (ex < 0 && count_custom_schemes(cfg) < kMaxCustomControlSchemes) {
+                cfg.control_schemes.push_back(legacy);
+            }
+            cfg.active_control_scheme = "custom";
+        } else {
+            if (cfg.kbm_preset == 1) cfg.active_control_scheme = "builtin:ac6";
+            else if (cfg.kbm_preset == 2) cfg.active_control_scheme = "builtin:ijkl";
+            else cfg.active_control_scheme = "builtin:classic";
+        }
+    }
+    control_scheme_sync_legacy_fields(cfg);
     return true;
 }
 
@@ -1988,9 +2364,23 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "discord_rpc=" << (cfg.discord_rpc ? 1 : 0) << "\n";
     oss << "share_map_region=" << (cfg.share_map_region ? 1 : 0) << "\n";
     oss << "kbm_enabled=" << (cfg.kbm_enabled ? 1 : 0) << "\n";
-    oss << "kbm_preset=" << (cfg.kbm_preset == 1 ? "ac6" : "type_a") << "\n";
-    if (!cfg.pad_keys_custom.empty()) {
-        oss << "pad_keys_custom=" << sanitize_pad_keys_custom(cfg.pad_keys_custom) << "\n";
+    const bool has_schemes = !cfg.control_schemes.empty();
+    const ControlScheme& active_sc = active_control_scheme_const(cfg);
+    const bool use_legacy_fallback = !has_schemes ||
+        (active_sc.builtin && (!cfg.pad_keys_custom.empty() ||
+                               std::clamp(cfg.kbm_preset, 0, 2) != active_sc.base_preset));
+    const int eff_preset = use_legacy_fallback
+        ? std::clamp(cfg.kbm_preset, 0, 2)
+        : std::clamp(active_sc.base_preset, 0, 2);
+    const std::string eff_custom = use_legacy_fallback
+        ? sanitize_pad_keys_custom(cfg.pad_keys_custom)
+        : sanitize_pad_keys_custom(active_sc.pad_keys_overrides);
+    oss << "kbm_preset=" << kbm_preset_ini_token(eff_preset) << "\n";
+    if (!eff_custom.empty()) {
+        oss << "pad_keys_custom=" << eff_custom << "\n";
+    }
+    if (has_schemes && !use_legacy_fallback) {
+        oss << "active_control_scheme=" << active_sc.id << "\n";
     }
     oss << "mouse_look=" << (cfg.mouse_look ? 1 : 0) << "\n";
     oss << "mouse_aim_mode=" << (cfg.mouse_aim_mode == MouseAimMode::DirectStick ? "direct" : "chase") << "\n";
@@ -2026,6 +2416,16 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "gyro_mode=" << gyro_str << "\n";
     oss << "gyro_sensitivity=" << std::clamp(cfg.gyro_sensitivity, 25, 300) << "\n";
     oss << "gyro_invert_y=" << (cfg.gyro_invert_y ? 1 : 0) << "\n";
+    for (const auto& sc : cfg.control_schemes) {
+        if (sc.builtin || !is_valid_control_scheme_slug(sc.id)) continue;
+        oss << "\n[scheme." << sc.id << "]\n";
+        oss << "name=" << sc.name << "\n";
+        oss << "base=" << kbm_preset_ini_token(std::clamp(sc.base_preset, 0, 2)) << "\n";
+        const std::string pk_clean = sanitize_pad_keys_custom(sc.pad_keys_overrides);
+        if (!pk_clean.empty()) oss << "pad_keys=" << pk_clean << "\n";
+        const std::string pm_clean = sanitize_pad_map(sc.pad_map);
+        if (!pm_clean.empty()) oss << "pad_map=" << pm_clean << "\n";
+    }
     if (!write_file_atomic(cfg.ini_path, oss.str(), err)) return false;
     return save_rpcn_account_file(cfg, err);
 }
@@ -2205,12 +2605,14 @@ void config_apply_env(const LauncherConfig& cfg)
     }
 
     if (!cfg.user_pad_keys_override) {
-        const std::string eff_keys = cfg.kbm_enabled
-            ? build_effective_pad_keys(static_cast<KbmPreset>(std::clamp(cfg.kbm_preset, 0, 1)),
-                                       cfg.pad_keys_custom)
-            : std::string();
+        const std::string eff_keys = effective_pad_keys_for_config(cfg);
         ps3_setenv("PAD_KEYS", eff_keys.c_str());
         ps3_setenv("ACV_LAUNCHER_PAD_KEYS", "1");
+    }
+    if (!cfg.user_pad_map_override) {
+        const std::string eff_map = effective_pad_map_for_config(cfg);
+        ps3_setenv("PAD_MAP", eff_map.c_str());
+        ps3_setenv("ACV_LAUNCHER_PAD_MAP", "1");
     }
 
     // In Steam Deck Gaming Mode (Gamescope / SteamGamepadUI), Steam's Desktop Layout
