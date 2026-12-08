@@ -1,15 +1,56 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace acv {
 
 struct UpdateStatus {
-    enum State { Idle, Checking, UpToDate, UpdateAvailable, Failed } state = Idle;
+    enum State {
+        Idle,
+        Checking,
+        UpToDate,
+        UpdateAvailable,
+        Downloading,
+        Verifying,
+        Applying,
+        ReadyToRestart,
+        Failed
+    } state = Idle;
     std::string current_version;
     std::string latest_version;
     std::string release_url;
+    bool can_self_update = false;
+    uint64_t downloaded_bytes = 0;
+    uint64_t total_bytes = 0;
+    std::string status_detail, relaunch_path;
+    std::string asset_url, sha256sums_url, asset_name;
 };
+
+struct ReleaseAssetInfo {
+    std::string tag, html_url;
+    bool prerelease = false, draft = false;
+    std::string linux_appimage_url, win64_zip_url, sha256sums_url;
+};
+bool updater_select_best_release_json(const std::string& json, const std::string& current_version,
+                                      ReleaseAssetInfo& out);
+bool updater_parse_sha256sums(const std::string&, const std::string&, std::string&);
+std::string updater_sha256_bytes(const void* data, size_t len);
+bool updater_sha256_file(const std::string&, std::string&, uint64_t* out_size = nullptr);
+bool updater_is_allowed_download_url(const std::string&);
+bool updater_validate_zip_entry_path(const std::string&);
+bool updater_apply_linux_appimage_staged(const std::string& staged_tmp,
+                                         const std::string& target_appimage,
+                                         const std::string& expected_sha256,
+                                         std::string* err = nullptr);
+bool updater_start_install(const std::string& data_dir);
+bool updater_has_pending_windows_update(const std::string& data_dir,
+                                        std::string* out_tag = nullptr);
+// Integration hook: pending ZIP extraction must use the entry allowlist. The
+// standalone updater stages only; this returns false until an extractor is
+// wired.
+bool updater_apply_pending_windows_update(const std::string& data_dir, std::string* err = nullptr);
 
 // SemVer 2.0 ordering, accepting an optional lowercase 'v'. Build metadata is
 // ignored. Invalid versions sort below valid versions, then lexicographically.
@@ -18,13 +59,14 @@ int updater_compare_versions(const std::string& a, const std::string& b);
 
 // Requires a complete JSON object with unique, nonempty top-level string fields
 // tag_name/html_url. Outputs are cleared on failure (and must be distinct).
-// The release URL must belong to https://github.com/shameless-vibecoder/OveredV/.
-bool updater_parse_github_release_json(const std::string& json,
-                                       std::string& out_tag,
+// The release URL must belong to
+// https://github.com/shameless-vibecoder/OveredV/.
+bool updater_parse_github_release_json(const std::string& json, std::string& out_tag,
                                        std::string& out_html_url);
 
 // Starts at most once. Disabled calls have no effect. Shutdown is terminal,
-// cancels outstanding work, and joins the worker; also performed at normal exit.
+// cancels outstanding work, and joins the worker; also performed at normal
+// exit.
 void updater_start_check(const char* current_version, bool enabled);
 UpdateStatus updater_get_status();
 void updater_shutdown();

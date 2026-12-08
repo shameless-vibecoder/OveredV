@@ -1,12 +1,19 @@
 #include "acv_updater.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <mutex>
+#include <set>
+#include <sstream>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -16,8 +23,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
 #include <shellapi.h>
+#include <windows.h>
 #include <winhttp.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "winhttp.lib")
@@ -28,6 +35,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
@@ -36,13 +44,19 @@ extern char** environ;
 namespace acv {
 namespace {
 constexpr std::size_t max_response = 128U * 1024U;
-constexpr std::string_view release_prefix =
-    "https://github.com/shameless-vibecoder/OveredV/";
+constexpr std::string_view release_prefix = "https://github.com/shameless-vibecoder/OveredV/";
 #ifndef _WIN32
-constexpr const char* api_url =
-    "https://api.github.com/repos/shameless-vibecoder/OveredV/releases/latest";
+constexpr const char* api_url = "https://api.github.com/repos/shameless-vibecoder/OveredV/"
+                                "releases?per_page=5";
 #endif
 using Clock = std::chrono::steady_clock;
+std::filesystem::path utf8_path(const std::string& value) {
+    return std::filesystem::path(std::u8string(value.begin(), value.end()));
+}
+std::string path_utf8(const std::filesystem::path& value) {
+    auto bytes = value.u8string();
+    return std::string(bytes.begin(), bytes.end());
+}
 
 bool digit(char c) { return c >= '0' && c <= '9'; }
 bool alpha(char c) {
@@ -103,22 +117,25 @@ bool parse_version(std::string_view s, Version& v) {
 }
 
 bool safe_url(std::string_view url) {
-    const std::size_t scheme = url.starts_with("https://") ? 8U :
-                               (url.starts_with("http://") ? 7U : 0U);
-    if (scheme == 0 || url.size() <= scheme || url.size() > 8192) return false;
+    const std::size_t scheme =
+        url.starts_with("https://") ? 8U : (url.starts_with("http://") ? 7U : 0U);
+    if (scheme == 0 || url.size() <= scheme || url.size() > 8192)
+        return false;
     const auto host_end = url.find_first_of("/?#", scheme);
-    const auto authority = url.substr(scheme, host_end == std::string_view::npos
-                                              ? host_end : host_end - scheme);
-    if (authority.empty() || authority.front() == ':' || authority.find('@') !=
-        std::string_view::npos) return false;
+    const auto authority =
+        url.substr(scheme, host_end == std::string_view::npos ? host_end : host_end - scheme);
+    if (authority.empty() || authority.front() == ':' ||
+        authority.find('@') != std::string_view::npos)
+        return false;
     for (char character : url) {
         const auto c = static_cast<unsigned char>(character);
-        if (c <= 0x20 || c >= 0x7f) return false;
-        // Conservative URL alphabet: rejects shell metacharacters even though
-        // both launch paths pass the URL as a single argument without a shell.
+        if (c <= 0x20 || c >= 0x7f)
+            return false;
+        // Conservative ASCII URL alphabet. Ampersands are required by signed
+        // GitHub CDN queries; all callers pass URLs without involving a shell.
         if (!alpha(static_cast<char>(c)) && !digit(static_cast<char>(c)) &&
-            std::string_view("-._~:/?#%=+,").find(static_cast<char>(c)) ==
-                std::string_view::npos) return false;
+            std::string_view("-._~:/?#%=+,&").find(static_cast<char>(c)) == std::string_view::npos)
+            return false;
     }
     return true;
 }
@@ -126,29 +143,145 @@ bool safe_url(std::string_view url) {
 // Small, bounded recursive-descent JSON reader. Unknown fields are still fully
 // validated; matching text inside nested objects or strings is never a field.
 class Json {
-public:
+  public:
     explicit Json(std::string_view input) : text_(input) {}
     bool release(std::string& tag, std::string& url) {
-        if (!take('{')) return false;
+        if (!take('{'))
+            return false;
         bool got_tag = false, got_url = false;
         if (!take('}')) {
             do {
                 std::string key;
-                if (!string(key) || !take(':')) return false;
+                if (!string(key) || !take(':'))
+                    return false;
                 if (key == "tag_name" || key == "html_url") {
                     bool& seen = key == "tag_name" ? got_tag : got_url;
-                    if (seen || !string(key == "tag_name" ? tag : url)) return false;
+                    if (seen || !string(key == "tag_name" ? tag : url))
+                        return false;
                     seen = true;
-                } else if (!value(1)) return false;
-                if (take('}')) break;
-                if (!take(',')) return false;
+                } else if (!value(1))
+                    return false;
+                if (take('}'))
+                    break;
+                if (!take(','))
+                    return false;
             } while (true);
         }
         whitespace();
         return pos_ == text_.size() && got_tag && got_url && !tag.empty() &&
                url.starts_with(release_prefix) && safe_url(url);
     }
-private:
+    bool releases(std::vector<ReleaseAssetInfo>& out) {
+        if (take('[')) {
+            if (!take(']'))
+                for (;;) {
+                    ReleaseAssetInfo r;
+                    if (!release_info(r))
+                        return false;
+                    out.push_back(std::move(r));
+                    if (take(']'))
+                        break;
+                    if (!take(','))
+                        return false;
+                }
+        } else {
+            ReleaseAssetInfo r;
+            if (!release_info(r))
+                return false;
+            out.push_back(std::move(r));
+        }
+        whitespace();
+        return pos_ == text_.size();
+    }
+
+  private:
+    bool boolean(bool& b) {
+        whitespace();
+        for (auto v : {std::string_view("true"), std::string_view("false")})
+            if (text_.substr(pos_, v.size()) == v) {
+                pos_ += v.size();
+                b = v == "true";
+                return true;
+            }
+        return false;
+    }
+    bool release_info(ReleaseAssetInfo& r) {
+        if (!take('{'))
+            return false;
+        std::set<std::string> seen;
+        std::vector<std::pair<std::string, std::string>> assets;
+        if (!take('}'))
+            for (;;) {
+                std::string k;
+                if (!string(k) || !take(':') || !seen.insert(k).second)
+                    return false;
+                if (k == "tag_name") {
+                    if (!string(r.tag))
+                        return false;
+                } else if (k == "html_url") {
+                    if (!string(r.html_url))
+                        return false;
+                } else if (k == "draft") {
+                    if (!boolean(r.draft))
+                        return false;
+                } else if (k == "prerelease") {
+                    if (!boolean(r.prerelease))
+                        return false;
+                } else if (k == "assets") {
+                    if (!take('['))
+                        return false;
+                    if (!take(']'))
+                        for (;;) {
+                            if (!take('{'))
+                                return false;
+                            std::string name, url;
+                            std::set<std::string> keys;
+                            if (!take('}'))
+                                for (;;) {
+                                    std::string a;
+                                    if (!string(a) || !take(':') || !keys.insert(a).second)
+                                        return false;
+                                    if (a == "name") {
+                                        if (!string(name))
+                                            return false;
+                                    } else if (a == "browser_download_url") {
+                                        if (!string(url))
+                                            return false;
+                                    } else if (!value(3))
+                                        return false;
+                                    if (take('}'))
+                                        break;
+                                    if (!take(','))
+                                        return false;
+                                }
+                            assets.emplace_back(name, url);
+                            if (take(']'))
+                                break;
+                            if (!take(','))
+                                return false;
+                        }
+                } else if (!value(1))
+                    return false;
+                if (take('}'))
+                    break;
+                if (!take(','))
+                    return false;
+            }
+        for (const auto& [name, url] : assets) {
+            std::string* dst = name == "OveredV-x86_64.AppImage" ? &r.linux_appimage_url
+                               : name == "OveredV-win64.zip"     ? &r.win64_zip_url
+                               : name == "SHA256SUMS.txt"        ? &r.sha256sums_url
+                                                                 : nullptr;
+            if (!dst)
+                continue;
+            const std::string expected =
+                std::string(release_prefix) + "releases/download/" + r.tag + "/" + name;
+            if (!dst->empty() || url != expected || !safe_url(url))
+                return false;
+            *dst = url;
+        }
+        return true;
+    }
     std::string_view text_;
     std::size_t pos_ = 0;
     void whitespace() {
@@ -312,11 +445,11 @@ bool fetch(std::string& body, const std::atomic<bool>& stop) {
                                               INTERNET_DEFAULT_HTTPS_PORT, 0));
     if (!connection.handle || stop.load()) return false;
     InternetHandle request(WinHttpOpenRequest(connection.handle, L"GET",
-        L"/repos/shameless-vibecoder/OveredV/releases/latest", nullptr,
+        L"/repos/shameless-vibecoder/OveredV/releases?per_page=5", nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
     if (!request.handle) return false;
-    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    if (!WinHttpSetOption(request.handle, WINHTTP_OPTION_REDIRECT_POLICY,
+    DWORD redirect = WINHTTP_DISABLE_REDIRECTS;
+    if (!WinHttpSetOption(request.handle, WINHTTP_OPTION_DISABLE_FEATURE,
                           &redirect, sizeof(redirect))) return false;
     const auto deadline = Clock::now() + std::chrono::seconds(4);
     if (stop.load() || !WinHttpSendRequest(request.handle,
@@ -407,7 +540,7 @@ bool fetch(std::string& body, const std::atomic<bool>& stop) {
         if (fds[1] > STDERR_FILENO) close(fds[1]);
         if (null_fd > STDERR_FILENO) close(null_fd);
         environ = environment.pointers.data();
-        const char* args[] = {"curl", "-fsSL", "--connect-timeout", "3", "--max-time", "4",
+        const char* args[] = {"curl", "-fsS", "--connect-timeout", "3", "--max-time", "4",
             "-A", "OveredV-Updater", "-H", "Accept: application/vnd.github+json", api_url, nullptr};
         execvp(args[0], const_cast<char* const*>(args));
         _exit(127);
@@ -462,15 +595,23 @@ struct Updater {
     UpdateStatus status;
     std::atomic<bool> stop{false};
     bool started = false;
+    std::atomic<bool> installer_active{false};
     std::thread worker;
+    std::thread installer;
     void shutdown() {
         std::lock_guard lock(lifecycle);
         stop.store(true);
-        if (worker.joinable()) worker.join();
+        if (worker.joinable())
+            worker.join();
+        if (installer.joinable())
+            installer.join();
     }
     ~Updater() { shutdown(); }
 };
-Updater& updater() { static Updater instance; return instance; }
+Updater& updater() {
+    static Updater instance;
+    return instance;
+}
 } // namespace
 
 int updater_compare_versions(const std::string& a, const std::string& b) {
@@ -504,11 +645,902 @@ bool updater_parse_github_release_json(const std::string& json,
     return true;
 }
 
+namespace {
+// FIPS 180-4, sections 4.1.2, 4.2.2, 6.2: 512-bit blocks and big-endian words.
+class Sha256 {
+    std::array<uint32_t, 8> h{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                              0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    std::array<unsigned char, 64> block{};
+    size_t used = 0;
+    uint64_t count = 0;
+    static uint32_t rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+    void compress() {
+        static constexpr uint32_t k[64] = {
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2};
+        uint32_t w[64]{};
+        for (size_t i = 0; i < 16; ++i)
+            for (size_t j = 0; j < 4; ++j)
+                w[i] = (w[i] << 8) | block[4 * i + j];
+        for (size_t i = 16; i < 64; ++i) {
+            uint32_t a = w[i - 15], b = w[i - 2];
+            w[i] = w[i - 16] + (rotr(a, 7) ^ rotr(a, 18) ^ (a >> 3)) + w[i - 7] +
+                   (rotr(b, 17) ^ rotr(b, 19) ^ (b >> 10));
+        }
+        auto v = h;
+        for (size_t i = 0; i < 64; ++i) {
+            uint32_t t1 = v[7] + (rotr(v[4], 6) ^ rotr(v[4], 11) ^ rotr(v[4], 25)) +
+                          ((v[4] & v[5]) ^ (~v[4] & v[6])) + k[i] + w[i];
+            uint32_t t2 = (rotr(v[0], 2) ^ rotr(v[0], 13) ^ rotr(v[0], 22)) +
+                          ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+            for (size_t j = 7; j > 0; --j)
+                v[j] = v[j - 1];
+            v[4] += t1;
+            v[0] = t1 + t2;
+        }
+        for (size_t i = 0; i < 8; ++i)
+            h[i] += v[i];
+    }
+
+  public:
+    void add(const void* ptr, size_t n) {
+        auto p = static_cast<const unsigned char*>(ptr);
+        count += n;
+        while (n) {
+            size_t take = std::min(n, 64 - used);
+            std::memcpy(block.data() + used, p, take);
+            used += take;
+            p += take;
+            n -= take;
+            if (used == 64) {
+                compress();
+                used = 0;
+            }
+        }
+    }
+    std::string finish() {
+        uint64_t bits = count * 8;
+        unsigned char pad = 0x80, zero = 0;
+        add(&pad, 1);
+        while (used != 56)
+            add(&zero, 1);
+        unsigned char length[8];
+        for (size_t i = 0; i < 8; ++i)
+            length[7 - i] = static_cast<unsigned char>(bits >> (i * 8));
+        add(length, 8);
+        std::string out;
+        for (auto word : h)
+            for (int i = 7; i >= 0; --i)
+                out += "0123456789abcdef"[(word >> (i * 4)) & 15];
+        return out;
+    }
+};
+bool hash_equal(const std::string& a, const std::string& b) {
+    if (a.size() != 64 || b.size() != 64)
+        return false;
+    unsigned diff = 0;
+    for (size_t i = 0; i < 64; ++i)
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return diff == 0;
+}
+bool filename_only(const std::string& name) {
+    if (name.empty() || name == "." || name.find("..") != std::string::npos)
+        return false;
+    for (unsigned char c : name)
+        if (c <= 32 || c >= 127 || c == '/' || c == '\\' || c == ':')
+            return false;
+    return true;
+}
+} // namespace
+
+std::string updater_sha256_bytes(const void* data, size_t len) {
+    Sha256 h;
+    h.add(data, len);
+    return h.finish();
+}
+bool updater_sha256_file(const std::string& path, std::string& out, uint64_t* size) {
+    out.clear();
+    if (size)
+        *size = 0;
+    std::ifstream f(utf8_path(path), std::ios::binary);
+    if (!f)
+        return false;
+    Sha256 h;
+    uint64_t total = 0;
+    std::array<char, 65536> buf;
+    while (f) {
+        f.read(buf.data(), buf.size());
+        auto n = f.gcount();
+        h.add(buf.data(), static_cast<size_t>(n));
+        total += static_cast<uint64_t>(n);
+    }
+    if (!f.eof())
+        return false;
+    out = h.finish();
+    if (size)
+        *size = total;
+    return true;
+}
+bool updater_parse_sha256sums(const std::string& text, const std::string& name, std::string& out) {
+    std::string found;
+    auto fail = [&] {
+        out.clear();
+        return false;
+    };
+    if (text.size() > 65536 || !filename_only(name))
+        return fail();
+    std::istringstream input(text);
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.size() != 66 + name.size() || line.substr(66) != name)
+            continue;
+        if (line[64] != ' ' || (line[65] != ' ' && line[65] != '*'))
+            return fail();
+        std::string hex = line.substr(0, 64);
+        for (char& c : hex) {
+            if (c >= 'A' && c <= 'F')
+                c = static_cast<char>(c - 'A' + 'a');
+            if (!digit(c) && !(c >= 'a' && c <= 'f'))
+                return fail();
+        }
+        if (!found.empty() && found != hex)
+            return fail();
+        found = hex;
+    }
+    out = found;
+    return !out.empty();
+}
+bool updater_is_allowed_download_url(const std::string& url) {
+    if (!url.starts_with("https://") || !safe_url(url))
+        return false;
+    auto end = url.find_first_of("/?#", 8);
+    auto host = url.substr(8, end == std::string::npos ? end : end - 8);
+    return host == "github.com" || host == "objects.githubusercontent.com" ||
+           host == "release-assets.githubusercontent.com" ||
+           host == "github-releases.githubusercontent.com";
+}
+bool updater_select_best_release_json(const std::string& json, const std::string& current,
+                                      ReleaseAssetInfo& out) {
+    std::vector<ReleaseAssetInfo> releases;
+    Version v;
+    ReleaseAssetInfo best;
+    const bool ok =
+        json.size() <= max_response && parse_version(current, v) && Json(json).releases(releases);
+    if (ok)
+        for (auto& r : releases) {
+            Version rv;
+            if (r.draft)
+                continue;
+            if (!parse_version(r.tag, rv) || (v.pre.empty() && (r.prerelease || !rv.pre.empty())) ||
+                !r.html_url.starts_with(release_prefix) || !safe_url(r.html_url) ||
+                updater_compare_versions(r.tag, current) <= 0)
+                continue;
+            if (best.tag.empty() || updater_compare_versions(r.tag, best.tag) > 0)
+                best = std::move(r);
+        }
+    out = std::move(best);
+    return ok && !out.tag.empty();
+}
+bool updater_validate_zip_entry_path(const std::string& path) {
+    if (path.empty() || path.front() == '/' || path.find('\\') != std::string::npos ||
+        path.find(':') != std::string::npos)
+        return false;
+    for (unsigned char c : path)
+        if (c < 32 || c == 127)
+            return false;
+    size_t start = 0;
+    while (start < path.size()) {
+        auto end = path.find('/', start);
+        auto part = path.substr(start, end == std::string::npos ? end : end - start);
+        if (part.empty() || part == "." || part == ".." || part.back() == '.' || part.back() == ' ')
+            return false;
+        std::string lower = part;
+        for (char& c : lower)
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+        for (auto denied : {"overedv_game.dll", "overedv_game.so", "gamedata", "work", "tools",
+                            "shader_cache", "portable.txt", "acv_launcher.ini", "rpcn_account.ini",
+                            "overedv.log", "overedv.prev.log"})
+            if (lower == denied)
+                return false;
+        auto base = lower.substr(0, lower.find('.'));
+        if (base == "con" || base == "prn" || base == "aux" || base == "nul" ||
+            (base.size() == 4 && (base.starts_with("com") || base.starts_with("lpt")) &&
+             base[3] >= '1' && base[3] <= '9'))
+            return false;
+        if (part.find_first_of("<>\"|?*") != std::string::npos)
+            return false;
+        if (end == std::string::npos)
+            break;
+        start = end + 1;
+    }
+    for (auto file : {"OveredV.exe", "SDL2.dll", "README.txt", "LICENSE", "THIRD_PARTY_NOTICES.md"})
+        if (path == file)
+            return true;
+    for (auto dir : {"bin/", "scripts/", "port/", "ps3recomp/", "licenses/"})
+        if (path.starts_with(dir))
+            return true;
+    return false;
+}
+bool updater_apply_linux_appimage_staged(const std::string& staged, const std::string& target,
+                                         const std::string& expected, std::string* err) {
+#ifdef _WIN32
+    (void)staged;
+    (void)target;
+    (void)expected;
+    if (err)
+        *err = "AppImage apply is Linux-only";
+    return false;
+#else
+    namespace fs = std::filesystem;
+    if (err)
+        err->clear();
+    std::error_code ec;
+    auto real = fs::canonical(target, ec);
+    auto fail = [&](const char* msg) {
+        // Never unlink the target, even if a caller accidentally aliases it.
+        std::error_code ignored;
+        if (!fs::equivalent(staged, target, ignored))
+            fs::remove(staged, ignored);
+        if (err)
+            *err = msg;
+        return false;
+    };
+    if (ec)
+        return fail("Cannot resolve AppImage target");
+    auto stage = fs::absolute(staged, ec);
+    auto parent = fs::canonical(stage.parent_path(), ec);
+    if (ec || parent != real.parent_path() || stage.filename() == real.filename())
+        return fail("Update must be staged beside the AppImage");
+    struct stat target_stat{}, stage_stat{}, dir_stat{};
+    if (stat(real.c_str(), &target_stat) || lstat(staged.c_str(), &stage_stat) ||
+        stat(parent.c_str(), &dir_stat) || !S_ISREG(target_stat.st_mode) ||
+        !S_ISREG(stage_stat.st_mode) || stage_stat.st_nlink != 1 ||
+        (stage_stat.st_dev == target_stat.st_dev && stage_stat.st_ino == target_stat.st_ino) ||
+        !(target_stat.st_mode & 0222) || !(dir_stat.st_mode & 0222) || access(parent.c_str(), W_OK))
+        return fail("AppImage location is not writable or staging is unsafe");
+    std::string actual;
+    if (!updater_sha256_file(staged, actual) || !hash_equal(actual, expected))
+        return fail("SHA-256 verification failed — update aborted");
+    int fd = open(staged.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return fail("Cannot open staged AppImage");
+    struct stat opened{};
+    bool ok = fstat(fd, &opened) == 0 && opened.st_ino == stage_stat.st_ino &&
+              opened.st_dev == stage_stat.st_dev && fchmod(fd, 0755) == 0 && fsync(fd) == 0;
+    close(fd);
+    if (!ok)
+        return fail("Cannot sync staged AppImage");
+    int dir = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0)
+        return fail("Cannot open AppImage directory");
+    ok = rename(staged.c_str(), real.c_str()) == 0;
+    if (ok)
+        ok = fsync(dir) == 0;
+    close(dir);
+    if (!ok)
+        return fail("Cannot atomically replace or sync AppImage");
+    return true;
+#endif
+}
+
+namespace {
+using Progress = std::function<void(uint64_t, uint64_t)>;
+struct Headers {
+    int status = 0;
+    uint64_t length = 0;
+    std::string location;
+};
+#ifndef _WIN32
+Headers read_headers(int fd) {
+    std::array<char, 65537> buf{};
+    auto n = pread(fd, buf.data(), buf.size() - 1, 0);
+    Headers h;
+    if (n <= 0)
+        return h;
+    std::istringstream input(std::string(buf.data(), static_cast<size_t>(n)));
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.starts_with("HTTP/")) {
+            h = Headers{};
+            std::istringstream status(line);
+            std::string protocol;
+            status >> protocol >> h.status;
+            continue;
+        }
+        auto colon = line.find(':');
+        if (colon == std::string::npos)
+            continue;
+        std::string key = line.substr(0, colon);
+        for (char& c : key)
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+        auto value = line.substr(colon + 1);
+        auto first = value.find_first_not_of(" \t");
+        value = first == std::string::npos ? "" : value.substr(first);
+        if (key == "location")
+            h.location = value;
+        if (key == "content-length") {
+            h.length = 0;
+            if (!numeric(value) || value.size() > 18) {
+                h.length = UINT64_MAX;
+                continue;
+            }
+            for (char c : value)
+                h.length = h.length * 10 + static_cast<unsigned>(c - '0');
+        }
+    }
+    return h;
+}
+#endif
+bool download(std::string url, const std::string& path, uint64_t cap, int seconds,
+              const std::atomic<bool>& stop, const Progress& progress, std::string& err) {
+    const auto deadline = Clock::now() + std::chrono::seconds(seconds);
+    auto fail = [&](const std::string& message) {
+        err = message;
+        return false;
+    };
+    for (int hop = 0; hop <= 5; ++hop) {
+        if (stop.load())
+            return fail("Update cancelled");
+        if (Clock::now() >= deadline)
+            return fail("Download timed out");
+        if (!updater_is_allowed_download_url(url))
+            return fail("Untrusted update download URL");
+#ifdef _WIN32
+        std::wstring wide(url.begin(), url.end());
+        URL_COMPONENTS parts{};
+        parts.dwStructSize = sizeof(parts);
+        parts.dwHostNameLength = static_cast<DWORD>(-1);
+        parts.dwUrlPathLength = static_cast<DWORD>(-1);
+        parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+        if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts))
+            return fail("Invalid download URL");
+        std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+        std::wstring resource(parts.lpszUrlPath, parts.dwUrlPathLength);
+        if (parts.dwExtraInfoLength)
+            resource.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+        InternetHandle session(WinHttpOpen(L"OveredV-Updater", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+        if (!session.handle)
+            return fail("WinHTTP unavailable");
+        WinHttpSetTimeouts(session.handle, 10000, 10000, 15000, 30000);
+        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        if (!WinHttpSetOption(session.handle, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols,
+                              sizeof(protocols)))
+            return fail("TLS 1.2 unavailable");
+        InternetHandle conn(
+            WinHttpConnect(session.handle, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0));
+        if (!conn.handle)
+            return fail("Cannot connect to update host");
+        InternetHandle req(WinHttpOpenRequest(conn.handle, L"GET", resource.c_str(), nullptr,
+                                              WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                              WINHTTP_FLAG_SECURE));
+        DWORD disable = WINHTTP_DISABLE_REDIRECTS;
+        if (!req.handle ||
+            !WinHttpSetOption(req.handle, WINHTTP_OPTION_DISABLE_FEATURE, &disable,
+                              sizeof(disable)) ||
+            !WinHttpSendRequest(req.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !WinHttpReceiveResponse(req.handle, nullptr))
+            return fail("HTTPS download failed");
+        DWORD status = 0, size = sizeof(status);
+        if (!WinHttpQueryHeaders(req.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
+                                 WINHTTP_NO_HEADER_INDEX))
+            return fail("Missing HTTP status");
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            std::array<wchar_t, 8193> location{};
+            size = static_cast<DWORD>(location.size() * sizeof(wchar_t));
+            if (!WinHttpQueryHeaders(req.handle, WINHTTP_QUERY_LOCATION,
+                                     WINHTTP_HEADER_NAME_BY_INDEX, location.data(), &size,
+                                     WINHTTP_NO_HEADER_INDEX))
+                return fail("Missing redirect Location");
+            std::wstring next(location.data());
+            url.assign(next.begin(), next.end());
+            continue;
+        }
+        if (status != 200)
+            return fail("Update host returned an HTTP error");
+        DWORD length = 0;
+        size = sizeof(length);
+        WinHttpQueryHeaders(req.handle, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &length, &size, WINHTTP_NO_HEADER_INDEX);
+        if (length > cap)
+            return fail("Download exceeds size limit");
+        struct FileHandle {
+            HANDLE handle;
+            ~FileHandle() {
+                if (handle != INVALID_HANDLE_VALUE)
+                    CloseHandle(handle);
+            }
+        } output{CreateFileW(utf8_path(path).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (output.handle == INVALID_HANDLE_VALUE ||
+            !GetFileInformationByHandle(output.handle, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+            info.nNumberOfLinks != 1 || !SetEndOfFile(output.handle))
+            return fail("Unsafe staged download file");
+        uint64_t received = 0;
+        std::array<char, 65536> buf;
+        for (;;) {
+            if (stop.load() || Clock::now() >= deadline)
+                return fail("Download cancelled or timed out");
+            DWORD n = 0;
+            if (!WinHttpReadData(req.handle, buf.data(), static_cast<DWORD>(buf.size()), &n))
+                return fail("Download read failed");
+            if (!n)
+                break;
+            if (n > cap - received)
+                return fail("Download exceeds size limit");
+            DWORD written = 0;
+            if (!WriteFile(output.handle, buf.data(), n, &written, nullptr) || written != n)
+                return fail("Staging write failed");
+            received += n;
+            progress(received, length);
+        }
+        if (length && length != received)
+            return fail("Truncated update download");
+        if (!FlushFileBuffers(output.handle))
+            return fail("Cannot sync staged download");
+        progress(received, length);
+        return true;
+#else
+        HostEnvironment environment;
+        int output =
+            open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (output < 0)
+            return fail("Cannot create staged download");
+        char header_name[] = "/tmp/overedv-headers-XXXXXX";
+        int header = private_fd(mkstemp(header_name));
+        if (header < 0) {
+            close(output);
+            return fail("Cannot stage HTTP headers");
+        }
+        unlink(header_name);
+        fcntl(header, F_SETFD, FD_CLOEXEC);
+        const std::string header_path = "/proc/self/fd/" + std::to_string(header);
+        const std::string limit = std::to_string(cap), timeout = std::to_string(seconds);
+        std::vector<const char*> args = {"curl",
+                                         "-sS",
+                                         "--proto",
+                                         "=https",
+                                         "--tlsv1.2",
+                                         "--max-redirs",
+                                         "0",
+                                         "--connect-timeout",
+                                         "10",
+                                         "--max-time",
+                                         timeout.c_str(),
+                                         "--max-filesize",
+                                         limit.c_str(),
+                                         "-D",
+                                         header_path.c_str(),
+                                         "-A",
+                                         "OveredV-Updater"};
+        const char* cert = std::getenv("SSL_CERT_FILE");
+        if (cert && *cert) {
+            args.push_back("--cacert");
+            args.push_back(cert);
+        }
+        args.push_back(url.c_str());
+        args.push_back(nullptr);
+        int fds[2];
+        if (!make_pipe(fds)) {
+            close(header);
+            close(output);
+            return fail("Cannot create download pipe");
+        }
+        int nullfd = private_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
+        if (nullfd < 0) {
+            close(fds[0]);
+            close(fds[1]);
+            close(header);
+            close(output);
+            return fail("Cannot open null device");
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (fcntl(header, F_SETFD, 0) < 0)
+                _exit(127);
+            close(fds[0]);
+            if (!redirect_fd(fds[1], STDOUT_FILENO) || !redirect_fd(nullfd, STDERR_FILENO) ||
+                !redirect_fd(nullfd, STDIN_FILENO))
+                _exit(127);
+            close(fds[1]);
+            close(nullfd);
+            environ = environment.pointers.data();
+            execvp(args[0], const_cast<char* const*>(args.data()));
+            _exit(127);
+        }
+        close(fds[1]);
+        close(nullfd);
+        bool ok = pid > 0 && fcntl(fds[0], F_SETFL, O_NONBLOCK) != -1;
+        bool eof = false, reaped = false, owned = pid > 0;
+        int status = 0;
+        uint64_t received = 0;
+        Headers headers;
+        std::array<char, 65536> buf;
+        while (ok && !stop.load() && Clock::now() < deadline) {
+            struct stat hs{};
+            if (fstat(header, &hs) || hs.st_size > 65536) {
+                ok = false;
+                break;
+            }
+            headers = read_headers(header);
+            if (headers.length > cap) {
+                ok = false;
+                break;
+            }
+            pollfd pfd{fds[0], POLLIN, 0};
+            int ready = poll(&pfd, 1, 25);
+            if (ready < 0 && errno != EINTR) {
+                ok = false;
+                break;
+            }
+            if (ready > 0 && !eof) {
+                auto n = read(fds[0], buf.data(), buf.size());
+                if (n > 0) {
+                    if (static_cast<uint64_t>(n) > cap - received) {
+                        ok = false;
+                        break;
+                    }
+                    ssize_t done = 0;
+                    while (done < n) {
+                        auto w = write(output, buf.data() + done, static_cast<size_t>(n - done));
+                        if (w < 0 && errno == EINTR)
+                            continue;
+                        if (w <= 0) {
+                            ok = false;
+                            break;
+                        }
+                        done += w;
+                    }
+                    received += static_cast<uint64_t>(n);
+                    progress(received, headers.length);
+                } else if (n == 0)
+                    eof = true;
+                else if (errno != EINTR && errno != EAGAIN)
+                    ok = false;
+            }
+            if (!reaped && owned) {
+                auto result = wait_child(pid, &status, WNOHANG);
+                if (result == pid)
+                    reaped = true;
+                else if (result < 0) {
+                    owned = false;
+                    ok = false;
+                }
+            }
+            if (eof && reaped)
+                break;
+        }
+        close(fds[0]);
+        if (!reaped && owned) {
+            kill(pid, SIGKILL);
+            reaped = wait_child(pid, &status, 0) == pid;
+        }
+        headers = read_headers(header);
+        close(header);
+        if (close(output))
+            ok = false;
+        if (reaped && WIFEXITED(status) && WEXITSTATUS(status) == 127)
+            return fail("curl is missing; install curl or open the release page");
+        if (!ok || !eof || !reaped || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+            stop.load() || Clock::now() >= deadline)
+            return fail("Download failed, exceeded size limit, or timed out");
+        if (headers.status == 301 || headers.status == 302 || headers.status == 303 ||
+            headers.status == 307 || headers.status == 308) {
+            url = headers.location;
+            continue;
+        }
+        if (headers.status != 200 || (headers.length && headers.length != received))
+            return fail("Invalid or truncated HTTP response");
+        progress(received, headers.length);
+        return true;
+#endif
+    }
+    return fail("Too many update redirects");
+}
+std::string install_target() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+#ifdef _WIN32
+    std::array<wchar_t, 32768> module{};
+    DWORD n = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
+    if (!n || n >= module.size())
+        return {};
+    auto mod_dir = fs::path(module.data()).parent_path();
+    auto install_root = mod_dir;
+    if (mod_dir.filename() == L"bin" && fs::exists(mod_dir.parent_path() / L"OveredV.exe", ec))
+        install_root = mod_dir.parent_path();
+    auto target = install_root / L"OveredV.exe";
+    auto probe =
+        install_root / (L".overedv-write-probe-" + std::to_wstring(GetCurrentProcessId()));
+    HANDLE f = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return {};
+    CloseHandle(f);
+    return path_utf8(target);
+#else
+    const char* app = std::getenv("APPIMAGE");
+    if (!app || !*app)
+        return {};
+    auto target = fs::canonical(app, ec);
+    if (ec)
+        return {};
+    struct stat st{}, ds{};
+    if (stat(target.c_str(), &st) || !S_ISREG(st.st_mode) || !(st.st_mode & 0222) ||
+        access(target.c_str(), W_OK) || stat(target.parent_path().c_str(), &ds) ||
+        !(ds.st_mode & 0222))
+        return {};
+    std::string probe = (target.parent_path() / ".overedv-probe-XXXXXX").string();
+    int fd = mkstemp(probe.data());
+    if (fd < 0)
+        return {};
+    close(fd);
+    unlink(probe.c_str());
+    return path_utf8(target);
+#endif
+}
+void install_assets(UpdateStatus& result, const ReleaseAssetInfo& release) {
+    result.asset_name =
+#ifdef _WIN32
+        "OveredV-win64.zip";
+    result.asset_url = release.win64_zip_url;
+#else
+        "OveredV-x86_64.AppImage";
+    result.asset_url = release.linux_appimage_url;
+#endif
+    result.sha256sums_url = release.sha256sums_url;
+    result.relaunch_path = install_target();
+    result.can_self_update = !result.asset_url.empty() && !result.sha256sums_url.empty() &&
+                             !result.relaunch_path.empty();
+}
+} // namespace
+
+bool updater_start_install(const std::string& data_dir) {
+    auto& state = updater();
+    std::lock_guard lifecycle(state.lifecycle);
+    if (state.installer.joinable()) {
+        if (state.installer_active.load())
+            return false;
+        state.installer.join();
+    }
+    UpdateStatus snapshot;
+    {
+        std::lock_guard lock(state.status_mutex);
+        const bool can_start_state = (state.status.state == UpdateStatus::UpdateAvailable ||
+                                      state.status.state == UpdateStatus::Failed);
+        if (state.stop.load() || !can_start_state || !state.status.can_self_update ||
+            updater_compare_versions(state.status.latest_version, state.status.current_version) <=
+                0)
+            return false;
+        // Re-probe before downloading: the filesystem may have changed since
+        // checking.
+        if (install_target() != state.status.relaunch_path) {
+            state.status.can_self_update = false;
+            state.status.status_detail = "Install location is not writable; open the release page";
+            return false;
+        }
+        snapshot = state.status;
+        state.status.state = UpdateStatus::Downloading;
+        state.status.downloaded_bytes = 0;
+        state.status.total_bytes = 0;
+        state.status.status_detail = "Downloading SHA256SUMS.txt";
+    }
+    state.installer_active.store(true);
+    try {
+        state.installer = std::thread([&state, snapshot, data_dir] {
+            struct ActiveGuard {
+                std::atomic<bool>& flag;
+                ~ActiveGuard() { flag.store(false); }
+            } active_guard{state.installer_active};
+            namespace fs = std::filesystem;
+            fs::path stage, sums, pending_tmp;
+            bool own_stage = false, own_sums = false, own_pending = false;
+            auto publish = [&](UpdateStatus::State value, const std::string& detail) {
+                std::lock_guard lock(state.status_mutex);
+                state.status.state = value;
+                state.status.status_detail = detail;
+            };
+            auto progress = [&](uint64_t bytes, uint64_t total) {
+                std::lock_guard lock(state.status_mutex);
+                state.status.downloaded_bytes = bytes;
+                state.status.total_bytes = total;
+            };
+            try {
+#ifdef _WIN32
+                auto dir = utf8_path(data_dir) / "update_stage";
+                fs::create_directories(dir);
+                if (fs::is_symlink(fs::symlink_status(dir)))
+                    throw std::runtime_error("Unsafe staging directory");
+                stage = dir / "OveredV-win64.zip";
+                sums = dir / "SHA256SUMS.txt";
+                if (fs::exists(stage) || fs::exists(sums) || fs::exists(dir / "update.pending"))
+                    throw std::runtime_error(
+                        "An update is already staged; restart or clear update_stage");
+#else
+                (void)data_dir;
+                stage = snapshot.relaunch_path + "." + std::to_string(getpid()) + ".update.tmp";
+                sums = stage.string() + ".sums";
+                for (const auto& path : {stage, sums}) {
+                    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                    if (fd < 0)
+                        throw std::runtime_error("Cannot create exclusive update staging file");
+                    close(fd);
+                    if (path == stage)
+                        own_stage = true;
+                    else
+                        own_sums = true;
+                }
+#endif
+#ifdef _WIN32
+                // Reserve names without replacing existing files or reparse points.
+                for (const auto& path : {stage, sums}) {
+                    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (f == INVALID_HANDLE_VALUE)
+                        throw std::runtime_error("Cannot reserve staging file");
+                    CloseHandle(f);
+                    if (path == stage)
+                        own_stage = true;
+                    else
+                        own_sums = true;
+                }
+#endif
+                std::string error, expected;
+                if (!download(snapshot.sha256sums_url, path_utf8(sums), 65536, 15, state.stop,
+                              progress, error))
+                    throw std::runtime_error(error);
+                std::ifstream input(sums, std::ios::binary);
+                std::string text((std::istreambuf_iterator<char>(input)), {});
+                input.close();
+                if (!updater_parse_sha256sums(text, snapshot.asset_name, expected))
+                    throw std::runtime_error("Missing or invalid asset SHA-256 checksum");
+                fs::remove(sums);
+                sums.clear();
+                publish(UpdateStatus::Downloading, "Downloading " + snapshot.asset_name);
+                progress(0, 0);
+                if (!download(snapshot.asset_url, path_utf8(stage), 256ULL * 1024 * 1024, 300,
+                              state.stop, progress, error))
+                    throw std::runtime_error(error);
+                publish(UpdateStatus::Verifying, "Verifying SHA-256");
+                std::string actual;
+                if (!updater_sha256_file(path_utf8(stage), actual) ||
+                    !hash_equal(actual, expected)) {
+                    fs::remove(stage);
+                    stage.clear();
+                    throw std::runtime_error("SHA-256 verification failed — update aborted");
+                }
+                if (state.stop.load())
+                    throw std::runtime_error("Update cancelled");
+                publish(UpdateStatus::Applying, "Applying verified update");
+#ifdef _WIN32
+                pending_tmp = stage.parent_path() / "update.pending.tmp";
+                HANDLE metadata = CreateFileW(pending_tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (metadata == INVALID_HANDLE_VALUE)
+                    throw std::runtime_error("Cannot reserve pending update metadata");
+                own_pending = true;
+                std::string content = "tag=" + snapshot.latest_version + "\nsha256=" + expected +
+                                      "\nzip=OveredV-win64.zip\n";
+                DWORD written = 0;
+                bool committed = WriteFile(metadata, content.data(),
+                                           static_cast<DWORD>(content.size()), &written, nullptr) &&
+                                 written == content.size() && FlushFileBuffers(metadata);
+                CloseHandle(metadata);
+                if (!committed || !MoveFileExW(pending_tmp.c_str(),
+                                               (stage.parent_path() / "update.pending").c_str(),
+                                               MOVEFILE_WRITE_THROUGH))
+                    throw std::runtime_error("Cannot commit pending update");
+                pending_tmp.clear();
+                stage.clear();
+                publish(UpdateStatus::ReadyToRestart, "Downloaded & verified " +
+                                                          snapshot.latest_version +
+                                                          " — restart OveredV to apply");
+#else
+                if (!updater_apply_linux_appimage_staged(path_utf8(stage), snapshot.relaunch_path,
+                                                         expected, &error))
+                    throw std::runtime_error(error);
+                stage.clear();
+                publish(UpdateStatus::ReadyToRestart,
+                        "Updated to " + snapshot.latest_version + " — restart to run new version");
+#endif
+            } catch (const std::exception& e) {
+                std::error_code ignored;
+                if (own_stage && !stage.empty())
+                    fs::remove(stage, ignored);
+                if (own_sums && !sums.empty())
+                    fs::remove(sums, ignored);
+                if (own_pending && !pending_tmp.empty())
+                    fs::remove(pending_tmp, ignored);
+                publish(UpdateStatus::Failed, e.what());
+            } catch (...) {
+                std::error_code ignored;
+                if (own_stage && !stage.empty())
+                    fs::remove(stage, ignored);
+                if (own_sums && !sums.empty())
+                    fs::remove(sums, ignored);
+                if (own_pending && !pending_tmp.empty())
+                    fs::remove(pending_tmp, ignored);
+                publish(UpdateStatus::Failed, "Update failed");
+            }
+        });
+    } catch (...) {
+        state.installer_active.store(false);
+        std::lock_guard lock(state.status_mutex);
+        state.status.state = UpdateStatus::Failed;
+        state.status.status_detail = "Cannot start update worker";
+        return false;
+    }
+    return true;
+}
+bool updater_has_pending_windows_update(const std::string& dir, std::string* tag) {
+    if (tag)
+        tag->clear();
+    auto root = utf8_path(dir) / "update_stage";
+    std::error_code ec;
+    auto pending = root / "update.pending";
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(root, ec)) ||
+        std::filesystem::is_symlink(std::filesystem::symlink_status(pending, ec)) ||
+        std::filesystem::file_size(pending, ec) > 1024 || ec)
+        return false;
+    std::ifstream input(pending, std::ios::binary);
+    std::string t, h, z, extra;
+    if (!std::getline(input, t) || !std::getline(input, h) || !std::getline(input, z) ||
+        std::getline(input, extra) || !t.starts_with("tag=") || !h.starts_with("sha256=") ||
+        z != "zip=OveredV-win64.zip")
+        return false;
+    Version v;
+    if (!parse_version(t.substr(4), v) || h.size() != 71)
+        return false;
+    std::string expected = h.substr(7);
+    for (char c : expected)
+        if (!digit(c) && !(c >= 'a' && c <= 'f'))
+            return false;
+    auto zip = root / "OveredV-win64.zip";
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(zip, ec)) || ec)
+        return false;
+    std::string actual;
+    uint64_t bytes = 0;
+    if (std::filesystem::file_size(zip, ec) > 256ULL * 1024 * 1024 || ec ||
+        !updater_sha256_file(path_utf8(zip), actual, &bytes) || !hash_equal(actual, expected))
+        return false;
+    if (tag)
+        *tag = t.substr(4);
+    return true;
+}
+bool updater_apply_pending_windows_update(const std::string& dir, std::string* err) {
+    const bool pending = updater_has_pending_windows_update(dir);
+    if (err)
+        *err = pending ? "Verified update pending; setup ZIP extractor integration "
+                         "required"
+                       : "No valid pending update";
+    return false;
+}
+
 void updater_start_check(const char* current_version, bool enabled) {
-    if (!enabled) return;
+    if (!enabled)
+        return;
     auto& state = updater();
     std::lock_guard lifecycle_lock(state.lifecycle);
-    if (state.started || state.stop.load()) return;
+    if (state.started || state.stop.load())
+        return;
     state.started = true;
     {
         std::lock_guard status_lock(state.status_mutex);
@@ -524,17 +1556,43 @@ void updater_start_check(const char* current_version, bool enabled) {
             }
             result.state = UpdateStatus::Failed;
             try {
-                std::string body, tag, url;
-                Version current, latest;
-                if (fetch(body, state.stop) &&
-                    updater_parse_github_release_json(body, tag, url) &&
-                    parse_version(result.current_version, current) && parse_version(tag, latest)) {
-                    result.latest_version = std::move(tag);
-                    result.release_url = std::move(url);
-                    result.state = updater_compare_versions(result.current_version,
-                        result.latest_version) < 0 ? UpdateStatus::UpdateAvailable : UpdateStatus::UpToDate;
+                std::string body;
+                Version current;
+                if (fetch(body, state.stop) && parse_version(result.current_version, current)) {
+                    std::vector<ReleaseAssetInfo> releases;
+                    if (Json(body).releases(releases)) {
+                        ReleaseAssetInfo best;
+                        if (updater_select_best_release_json(body, result.current_version, best)) {
+                            result.latest_version = best.tag;
+                            result.release_url = best.html_url;
+                            install_assets(result, best);
+                            result.state = UpdateStatus::UpdateAvailable;
+                        } else {
+                            bool valid = false;
+                            for (const auto& r : releases) {
+                                Version v;
+                                if (!r.draft && parse_version(r.tag, v) &&
+                                    r.html_url.starts_with(release_prefix) &&
+                                    safe_url(r.html_url)) {
+                                    valid = true;
+                                    if (result.latest_version.empty() ||
+                                        updater_compare_versions(r.tag, result.latest_version) >
+                                            0) {
+                                        result.latest_version = r.tag;
+                                        result.release_url = r.html_url;
+                                    }
+                                }
+                            }
+                            if (valid || releases.empty())
+                                result.state = UpdateStatus::UpToDate;
+                        }
+                    }
                 }
-            } catch (...) { /* A failed check must never terminate the application. */ }
+                if (result.state == UpdateStatus::Failed)
+                    result.status_detail = "Release check failed; check connectivity and "
+                                           "that curl is installed (Linux)";
+            } catch (...) { /* A failed check must never terminate the application. */
+            }
             std::lock_guard lock(state.status_mutex);
             state.status = std::move(result);
         });
@@ -552,6 +1610,11 @@ void updater_shutdown() { updater().shutdown(); }
 
 bool open_url_external(const char* url) {
     if (!url || !safe_url(url)) return false;
+    // Allow '&' only inside the query string (e.g. pre-filled GitHub Issue URLs),
+    // never in the authority or path.
+    const char* amp = std::strchr(url, '&');
+    const char* q = std::strchr(url, '?');
+    if (amp && (!q || amp < q)) return false;
 #ifdef _WIN32
     const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, nullptr, 0);
     if (length <= 0) return false;
