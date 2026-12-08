@@ -224,6 +224,13 @@ static void test_ovrl_handshake_relay_and_direct_upgrade(void)
     assert(strcmp((const char*)g_cmds[0].body, svc) == 0);
     assert(rpcn_get32(g_cmds[0].body + slen + 1u) == 16u);
     assert(memcmp(g_cmds[0].body + slen + 5u, s_ovrl_nonce, 16) == 0);
+    /* Patch 0068: OVRL ticket cookie MUST carry the "OVRL1" domain separation prefix. */
+    assert(memcmp(s_ovrl_nonce, "OVRL1", 5) == 0);
+    {
+        uint8_t acc = 0;
+        for (int i = 5; i < 16; i++) acc |= s_ovrl_nonce[i];
+        assert(acc != 0);
+    }
 
     /* 2. Deliver ticket reply -> pump sends OVRL_REG to server_ip:36100 */
     uint8_t trep[128];

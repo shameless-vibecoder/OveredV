@@ -1,0 +1,16 @@
+diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+--- a/libs/network/rpcn/np_rpcn.c
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -2251,8 +2251,11 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
+         if (s_cli && s_ovrl_state == 0 && !ps3_net_locked_offline()) {
+             const char* svc = "UP0700-BLUS30516_00";
+             size_t svc_len = strlen(svc);
++            /* Domain-separate OVRL relay tickets ("OVRL1" || 11 random bytes) so
++             * World Gate cmd 3 tickets and OVRL REG tickets can never be confused. */
+             uint8_t nonce[16];
+-            ovrl_random_bytes(nonce, sizeof(nonce));
++            memcpy(nonce, "OVRL1", 5);
++            ovrl_random_bytes(nonce + 5, sizeof(nonce) - 5u);
+             uint8_t wire[64];
+             memcpy(wire, svc, svc_len + 1u);
+             rpcn_put32(wire + svc_len + 1u, 16u);
