@@ -1,0 +1,117 @@
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 97070d5e..349b6c2d 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -3992,13 +3992,27 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
+             if all_insns[_k].mnemonic == 'blr':
+                 return _k + 1
+         return 0
++    def _scan_hi_addr(i):
++        """Address of the next function boundary after all_insns[i], or None."""
++        if func_starts:
++            k = _bisect.bisect_right(func_starts, all_insns[i].addr)
++            while k < len(func_starts):
++                j = _bisect.bisect_left(_addrs, func_starts[k])
++                if j == 0 or all_insns[j - 1].mnemonic in ('b', 'blr', 'bctr', 'ba'):
++                    return func_starts[k]
++                k += 1
++            return text_hi
++        return all_insns[-1].addr + 4 if all_insns else None
+     def _live(lo, i):
+-        """all_insns[lo:i] minus blocks that end in `blr` -- they return, so
+-        they cannot flow into the dispatch at i. Scanning backward straight
+-        through them latches an epilogue's `ld r30,0xA0(r1)` restore as the
+-        "nearest definition" of the base register. A dead block starts at the
+-        nearest branch target at or before its blr, or just after a branch."""
++        """all_insns[lo:i] minus blocks that end in `blr` or a tail-call `b`
++        leaving the enclosing function -- they exit before reaching i, so they
++        cannot flow into the dispatch at i. Scanning backward straight through
++        them latches an epilogue's `ld r30,0xA0(r1)` restore as the "nearest
++        definition" of the base register. A dead block starts at the nearest
++        branch target at or before its terminator, or just after a branch."""
+         seg = all_insns[lo:i]
++        fn_lo_addr = all_insns[_scan_lo(i)].addr
++        fn_hi_addr = _scan_hi_addr(i)
+         targets = set()
+         for x in seg:
+             if x.mnemonic.startswith('b') and x.mnemonic not in ('blr', 'bctr', 'bctrl', 'blrl'):
+@@ -4010,9 +4024,22 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
+                         pass
+         def _ends_block(x):     # a branch that does not return to the next insn
+             return x.mnemonic.startswith('b') and x.mnemonic not in ('bl', 'bctrl', 'blrl')
++        def _exits_func(x):
++            if x.mnemonic == 'blr':
++                return True
++            if x.mnemonic in ('b', 'ba'):
++                last = x.operands.split(',')[-1].strip()
++                if last.startswith('0x'):
++                    try:
++                        tgt = int(last, 16)
++                        if tgt < fn_lo_addr or (fn_hi_addr is not None and tgt >= fn_hi_addr):
++                            return True
++                    except ValueError:
++                        pass
++            return False
+         out, k = [], len(seg) - 1
+         while k >= 0:
+-            if seg[k].mnemonic == 'blr':
++            if _exits_func(seg[k]):
+                 # back to the block's first insn: a branch target, or the insn
+                 # right after another branch (fallthrough entry)
+                 while k > 0 and seg[k].addr not in targets and not _ends_block(seg[k - 1]):
+diff --git a/tools/test_ppu_jumptables.py b/tools/test_ppu_jumptables.py
+index 35aac532..eb9d3b21 100644
+--- a/tools/test_ppu_jumptables.py
++++ b/tools/test_ppu_jumptables.py
+@@ -52,6 +52,7 @@ def w_li(rt, si):          return (14 << 26) | (rt << 21) | (si & 0xFFFF)
+ def w_addis(rt, ra, si):   return (15 << 26) | (rt << 21) | (ra << 16) | (si & 0xFFFF)
+ def w_stdu(rs, ra, d):     return (62 << 26) | (rs << 21) | (ra << 16) | (d & 0xFFFC) | 1
+ def w_bc(bo, bi, rel):     return (16 << 26) | (bo << 21) | (bi << 16) | (rel & 0xFFFC)
++def w_b(rel):              return (18 << 26) | (rel & 0x03FFFFFC)
+ 
+ 
+ def w_mtctr(rs):
+@@ -192,6 +193,35 @@ def test_two_level_base_past_early_return():
+           [0x11100, 0x11200])
+ 
+ 
++def test_two_level_base_past_tail_call():
++    """Two-level base loaded in the prologue, a tail-call epilogue in between.
++
++        lwz    r30, 8(r2)        <- prologue: the base's base
++        cmplwi cr0, r3, 2
++        bc     (le) -> +12       <- to the dispatch
++        ld     r30, 0(r1)        <- tail-call epilogue restores r30...
++        b      -0x100            <- ...and tail-calls another function: dead!
++        lwz    r11, -16(r30)     <- the table base, through r30
++        slwi r9,r3,2; lwzx r0,r9,r11; add r0,r0,r11; mtctr r0; bctr
++
++    ACV func_0092CE50 (Decal Parts Select). _live() previously only stripped
++    blocks ending in `blr`, so the tail-call epilogue's `ld r30` shadowed the
++    prologue's TOC load and dropped the entire switch table.
++    """
++    mid, table = 0x200800, 0x11000
++    mem = {TOC + 8: mid, mid - 16: table,
++           table + 0: 0x100, table + 4: 0x200, table + 8: 0xFFFFFFFF}
++    words = [w_lwz(30, 2, 8), w_cmplwi(0, 3, 2), w_bc(4, 1, 12),
++             w_ld(30, 1, 0), w_b(-0x100),
++             w_lwz(11, 30, -16), w_slwi(9, 3, 2), w_lwzx(0, 9, 11),
++             w_add(0, 0, 11), w_mtctr(0), w_bctr()]
++    insns = decode_all(words)
++    tables = discover_jump_tables(insns, lambda a: mem.get(a & 0xFFFFFFFF),
++                                  [TOC], TEXT_LO, TEXT_HI, func_starts=[TEXT_LO])
++    check("two-level base past a tail-call epilogue", tables.get(insns[-1].addr),
++          [0x11100, 0x11200])
++
++
+ def test_base_before_fallthrough_split():
+     """The table base is loaded before a split point that is not an entry.
+ 
+@@ -254,6 +284,7 @@ def main() -> int:
+     test_offset_both_operands_r2_loaded()
+     test_tie_keeps_first_candidate()
+     test_two_level_base_past_early_return()
++    test_two_level_base_past_tail_call()
+     test_base_before_fallthrough_split()
+     test_const_base_no_table()
+     test_const_base_needs_constant()

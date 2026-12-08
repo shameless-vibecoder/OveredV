@@ -67,6 +67,8 @@ jobs:
           /tmp/test_acv_config
           clang++ $FLAGS -DACV_CAMERA_UNIT_TEST port/tests/test_acv_camera.cpp port/acv_camera.cpp -o /tmp/test_acv_camera
           /tmp/test_acv_camera
+          clang++ $FLAGS -DACV_DECAL_FIX_UNIT_TEST port/tests/test_acv_decal_fix.cpp port/acv_decal_fix.cpp -o /tmp/test_acv_decal_fix
+          /tmp/test_acv_decal_fix
           clang++ $FLAGS port/tests/test_acv_save_pvp.cpp port/acv_save_pvp.cpp port/acv_config.cpp -o /tmp/test_acv_save_pvp
           /tmp/test_acv_save_pvp
           clang++ $FLAGS -DACV_FPS_UNIT_TEST port/tests/test_acv_fps.cpp port/acv_fps.cpp -o /tmp/test_acv_fps
@@ -107,11 +109,12 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py
 
-      - name: Verify ps3recomp patch series (0001..0071) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0073) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
           bash scripts/apply_patches.sh ps3recomp
+          python3 -B ps3recomp/tools/test_ppu_jumptables.py
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c -lm -o /tmp/test_acv_hooks_fma
           /tmp/test_acv_hooks_fma
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mno-fma -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c -lm -o /tmp/test_acv_hooks_nofma
@@ -172,6 +175,8 @@ jobs:
           Run-Checked .\test_acv_config.exe @()
           Run-Checked cl ($flags + @("/DACV_CAMERA_UNIT_TEST", "port/tests/test_acv_camera.cpp", "port/acv_camera.cpp", "/Fe:test_acv_camera.exe"))
           Run-Checked .\test_acv_camera.exe @()
+          Run-Checked cl ($flags + @("/DACV_DECAL_FIX_UNIT_TEST", "port/tests/test_acv_decal_fix.cpp", "port/acv_decal_fix.cpp", "/Fe:test_acv_decal_fix.exe"))
+          Run-Checked .\test_acv_decal_fix.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_save_pvp.cpp", "port/acv_save_pvp.cpp", "port/acv_config.cpp", "/Fe:test_acv_save_pvp.exe"))
           Run-Checked .\test_acv_save_pvp.exe @()
           Run-Checked cl ($flags + @("/DACV_FPS_UNIT_TEST", "port/tests/test_acv_fps.cpp", "port/acv_fps.cpp", "/Fe:test_acv_fps.exe"))

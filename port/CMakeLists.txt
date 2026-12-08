@@ -211,6 +211,7 @@ add_executable(${PROJECT_NAME}
     stubs.cpp
     acv_camera.cpp
     acv_config.cpp
+    acv_decal_fix.cpp
     acv_diagnostics.cpp
     acv_fps.cpp
     acv_mo_sync.cpp

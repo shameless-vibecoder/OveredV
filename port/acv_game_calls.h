@@ -35,14 +35,17 @@
 
 /* Direct lifted PPU functions hooked or called by port/ */
 #define ACV_DIRECT_GAME_CALLS(X) \
+    X(0046B6A8) /* DecalPartSelect helper Update */ \
     X(004987A0) /* CMenuSliderCtrl::SetPos */ \
     X(0049F978) /* CMenuGridCtrl::GetCursorRect */ \
     X(0049FC78) /* CMenuListCtrl::GetCursorRect */ \
     X(004A0CD0) /* CMenuListCtrl::SetCur */ \
     X(006DFDAC) /* Boot/Title GameFlow init (resets S+0x98) */ \
+    X(006F1538) /* Base scene/dialog Update (called by func_0092CE50) */ \
     X(00825E48) /* WelcomeTips::Init */ \
     X(00827E50) /* WelcomeTips owner Update */ \
     X(0088E368) /* LobbySceneManager::Enter (online jobs & lobby gate) */ \
+    X(0092CBF4) /* DecalPartSelect::SelectPart (tail-called by func_0092CE50) */ \
     X(00986250) /* Boot message task Start */ \
     X(009890A8) /* SetupJob builder (World Mode S+0x98 gate) */ \
     X(00CF16D0) /* CLockSightManager::Update */ \
@@ -91,14 +94,17 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #undef ACV_GAME_CALL_DECL_
 }
 #define ACV_LIFTED_FN(HEX) acv_game_calls::f_##HEX
+#define func_0046B6A8 acv_game_calls::f_0046B6A8
 #define func_004987A0 acv_game_calls::f_004987A0
 #define func_0049F978 acv_game_calls::f_0049F978
 #define func_0049FC78 acv_game_calls::f_0049FC78
 #define func_004A0CD0 acv_game_calls::f_004A0CD0
 #define func_006DFDAC acv_game_calls::f_006DFDAC
+#define func_006F1538 acv_game_calls::f_006F1538
 #define func_00825E48 acv_game_calls::f_00825E48
 #define func_00827E50 acv_game_calls::f_00827E50
 #define func_0088E368 acv_game_calls::f_0088E368
+#define func_0092CBF4 acv_game_calls::f_0092CBF4
 #define func_00986250 acv_game_calls::f_00986250
 #define func_009890A8 acv_game_calls::f_009890A8
 #define func_00CF16D0 acv_game_calls::f_00CF16D0

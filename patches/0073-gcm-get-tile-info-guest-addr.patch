@@ -1,0 +1,58 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index fedd419a..d99d780f 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -453,6 +453,13 @@ static u32 s_labels[CELL_GCM_MAX_LABEL_COUNT];
+  * label slots (0x03000000..0x03001000). Fields are big-endian (vm_write32). */
+ #define GCM_CONTROL_GUEST_ADDR (VM_HLE_INJECT_BASE + 0x2000u)
+ 
++/* Guest-mapped CellGcmTileInfo[15] array (15 * 16 = 240 bytes, big-endian).
++ * On PS3, cellGcmGetTileInfo(void) takes no arguments and returns a pointer
++ * to the 15-entry hardware tile descriptor array. Keep entries zeroed so
++ * titles see untiled (linear) host RSX surfaces without NULL-dereferencing
++ * or receiving a truncated 64-bit host pointer. */
++#define GCM_TILE_INFO_GUEST_ADDR (VM_HLE_INJECT_BASE + 0x2400u)
++
+ /* Synthetic guest code EA for the FIFO command-buffer-full callback. The title's
+  * inline gcmReserve calls context->callback(context, count) when `current` nears
+  * `end`; we point the context's callback OPD at this EA and register it in the
+@@ -637,6 +644,8 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
+     vm_write32(GCM_CONTROL_GUEST_ADDR + 0, 0);
+     vm_write32(GCM_CONTROL_GUEST_ADDR + 4, 0);
+     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, 0);
++    for (u32 ti = 0; ti < CELL_GCM_MAX_TILE_COUNT * 4u; ti++)
++        vm_write32(GCM_TILE_INFO_GUEST_ADDR + ti * 4u, 0u);
+ 
+     /* Watch SPU DMA for pushbuffers. A title that builds its command stream on
+      * an SPU never tells libgcm where that stream is, so the write is the only
+@@ -3948,14 +3957,10 @@ u32 cellGcmGetVBlankCount(void)
+     return s_vblank_count++;
+ }
+ 
+-/* Return tile info for a given index */
+-CellGcmTileInfo* cellGcmGetTileInfo(u8 index)
++/* Return guest address of the 15-entry CellGcmTileInfo table (PS3 SDK takes void) */
++CellGcmTileInfo* cellGcmGetTileInfo(void)
+ {
+-    if (index >= CELL_GCM_MAX_TILE_COUNT) {
+-        printf("[cellGcmSys] WARNING: GetTileInfo index %u out of range\n", index);
+-        return NULL;
+-    }
+-    return &s_tiles[index];
++    return (CellGcmTileInfo*)(uintptr_t)GCM_TILE_INFO_GUEST_ADDR;
+ }
+ 
+ /* Return zcull info for a given index */
+diff --git a/libs/video/cellGcmSys.h b/libs/video/cellGcmSys.h
+index e3934fc3..b31603ed 100644
+--- a/libs/video/cellGcmSys.h
++++ b/libs/video/cellGcmSys.h
+@@ -399,7 +399,7 @@ s32 cellGcmUnreserveIoMapSize(u32 size);
+ u32 cellGcmGetVBlankCount(void);
+ 
+ /* Tile / Zcull info getters */
+-CellGcmTileInfo* cellGcmGetTileInfo(u8 index);
++CellGcmTileInfo* cellGcmGetTileInfo(void);
+ CellGcmZcullInfo* cellGcmGetZcullInfo(u8 index);
+ 
+ /* Display info by index */
