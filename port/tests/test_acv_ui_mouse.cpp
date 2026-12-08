@@ -353,6 +353,128 @@ void test_sliders_steppers_and_companion_strip()
     std::printf("  [PASS] test_sliders_steppers_and_companion_strip\n");
 }
 
+void test_decoupled_viewport_wheel_and_cursor_rect()
+{
+    /* 1. Center-anchored clamped list (Workshop/Assembly style: vis=7, total=10, anc=1, scr=0):
+     * first wheel notch down from disp=0 (top=0) MUST immediately shift top from 0 -> 1! */
+    {
+        const int d1 = acv::step_list_disp_for_wheel(0, 7, 10, 1, 0, +1);
+        assert(acv::compute_list_top_index(d1, 7, 10, 1, 0) == 1);
+        const int d2 = acv::step_list_disp_for_wheel(d1, 7, 10, 1, 0, +1);
+        assert(acv::compute_list_top_index(d2, 7, 10, 1, 0) == 2);
+        const int d3 = acv::step_list_disp_for_wheel(d2, 7, 10, 1, 0, +1);
+        assert(acv::compute_list_top_index(d3, 7, 10, 1, 0) == 3);
+        /* Clamped at bottom (max_top = 3): further wheel down stays at top=3. */
+        const int d4 = acv::step_list_disp_for_wheel(d3, 7, 10, 1, 0, +2);
+        assert(acv::compute_list_top_index(d4, 7, 10, 1, 0) == 3);
+        /* Wheel up shifts back immediately 3 -> 2 -> 1 -> 0. */
+        const int u1 = acv::step_list_disp_for_wheel(d4, 7, 10, 1, 0, -1);
+        assert(acv::compute_list_top_index(u1, 7, 10, 1, 0) == 2);
+        const int u2 = acv::step_list_disp_for_wheel(u1, 7, 10, 1, 0, -2);
+        assert(acv::compute_list_top_index(u2, 7, 10, 1, 0) == 0);
+    }
+
+    /* 2. Circular list (scroll_mode == 1): wraps smoothly in both directions. */
+    {
+        assert(acv::step_list_disp_for_wheel(0, 5, 8, 1, 1, -1) == 7);
+        assert(acv::step_list_disp_for_wheel(7, 5, 8, 1, 1, +1) == 0);
+        assert(acv::step_list_disp_for_wheel(2, 5, 8, 0, 1, +3) == 5);
+    }
+
+    /* 3. Paged list (scroll_mode == 2): advances by full page. */
+    {
+        const int p1 = acv::step_list_disp_for_wheel(0, 4, 10, 0, 2, +1);
+        assert(acv::compute_list_top_index(p1, 4, 10, 0, 2) == 4);
+        const int p2 = acv::step_list_disp_for_wheel(p1, 4, 10, 0, 2, +1);
+        assert(acv::compute_list_top_index(p2, 4, 10, 0, 2) == 8);
+        const int p3 = acv::step_list_disp_for_wheel(p2, 4, 10, 0, 2, -1);
+        assert(acv::compute_list_top_index(p3, 4, 10, 0, 2) == 4);
+    }
+
+    /* 4. Short list (total <= vis) stays unchanged on wheel. */
+    assert(acv::step_list_disp_for_wheel(2, 7, 5, 1, 0, +1) == 2);
+
+    /* 5. adjust_cursor_rect_for_disp_cur aligns external cursor box to locked viewport! */
+    {
+        /* Center-anchored list (vis=7, total=8, anc=1, scr=0), cell_h=40, container y=100..380.
+         * Selected row cur=5, locked disp_cur=0 (top_disp=0 -> slot_disp=5 -> y=300..340).
+         * Vanilla GetCursorRect computed top_cur=1 -> slot_cur=4 -> y=260..300. */
+        acv::ListAxisInfo xa{0, 1, 1, 0, 0, 0, 0, false};
+        acv::ListAxisInfo ya{5, 7, 8, 0, 1, 0, 0, false};
+        float l = 50.0f, t = 260.0f, r = 300.0f, b = 300.0f;
+        assert(acv::adjust_cursor_rect_for_disp_cur(&l, &t, &r, &b, xa, ya, true));
+        assert(std::fabs(t - 300.0f) < 0.01f && std::fabs(b - 340.0f) < 0.01f);
+        assert(std::fabs(l - 50.0f) < 0.01f && std::fabs(r - 300.0f) < 0.01f);
+
+        /* Selected row cur=0 scrolled offscreen when disp_cur=6 (top_disp=3, visible 3..9). */
+        acv::ListAxisInfo ya_off{0, 7, 10, 3, 1, 0, 6, false};
+        float l2 = 50.0f, t2 = 100.0f, r2 = 300.0f, b2 = 140.0f;
+        assert(!acv::adjust_cursor_rect_for_disp_cur(&l2, &t2, &r2, &b2, xa, ya_off, false));
+        assert(l2 == 0.0f && t2 == 0.0f && r2 == 0.0f && b2 == 0.0f);
+    }
+
+    /* 6. Circular list adjust_cursor_rect_for_disp_cur wraps slot cleanly. */
+    {
+        /* total=8, vis=5, anc=0, scr=1: cur=1, disp_cur=7 -> visible items [7,0,1,2,3], cur=1 at slot 2!
+         * Vanilla GetCursorRect with top_cur=1 put cur=1 at slot 0 (y=100..140). */
+        acv::ListAxisInfo xa{};
+        acv::ListAxisInfo ya{1, 5, 8, 7, 0, 1, 7, false};
+        float l = 10.0f, t = 100.0f, r = 200.0f, b = 140.0f;
+        assert(acv::adjust_cursor_rect_for_disp_cur(&l, &t, &r, &b, xa, ya, false));
+        assert(std::fabs(t - 180.0f) < 0.01f && std::fabs(b - 220.0f) < 0.01f);
+    }
+
+    /* 7. expand_list_cells with view_locked=true does NOT flag disp_cur!=cur as scrolling. */
+    {
+        acv::ListAxisInfo xa{0, 1, 1, 0, 0, 0, 0, false};
+        acv::ListAxisInfo ya{5, 7, 8, 0, 1, 0, 0, false};
+        std::vector<acv::UiWidgetHit> out;
+        assert(acv::expand_list_cells(0x1000, 0x2000, 1, true, 50.0f, 100.0f, 300.0f, 380.0f,
+                                      acv::ListCtrlKind::List2D, xa, ya, 8, out, false, true));
+        assert(out.size() == 7);
+        assert(!out[0].list_scrolling);
+        assert(out[5].focused && out[5].cell_row == 5);
+    }
+
+    std::printf("  [PASS] test_decoupled_viewport_wheel_and_cursor_rect\n");
+}
+
+void test_mission_map_cursor_and_snap()
+{
+    const acv::MissionMapNode nodes[] = {
+        { 101, 420.0f, 260.0f },
+        { 102, 740.0f, 390.0f },
+        { -1,  422.0f, 262.0f }, /* invalid mission_id ignored */
+    };
+    float tx = 0.0f, ty = 0.0f;
+
+    /* Within 24px snap radius of node 0 -> snaps directly to (420, 260). */
+    const int hit0 = acv::compute_mission_map_cursor(
+        435.0f, 270.0f, 80.0f, 60.0f, 1200.0f, 660.0f, nodes, 3, 24.0f, &tx, &ty);
+    assert(hit0 == 0);
+    assert(std::fabs(tx - 420.0f) < 0.01f && std::fabs(ty - 260.0f) < 0.01f);
+
+    /* Outside snap radius -> free 1:1 tracking clamped to area_rect, returns -1. */
+    const int miss = acv::compute_mission_map_cursor(
+        600.0f, 320.0f, 80.0f, 60.0f, 1200.0f, 660.0f, nodes, 3, 24.0f, &tx, &ty);
+    assert(miss == -1);
+    assert(std::fabs(tx - 600.0f) < 0.01f && std::fabs(ty - 320.0f) < 0.01f);
+
+    /* Beyond area_rect bounds -> clamps cleanly inside [80..1200] x [60..660]. */
+    const int clamped = acv::compute_mission_map_cursor(
+        10.0f, 710.0f, 80.0f, 60.0f, 1200.0f, 660.0f, nodes, 3, 24.0f, &tx, &ty);
+    assert(clamped == -1);
+    assert(std::fabs(tx - 80.0f) < 0.01f && std::fabs(ty - 660.0f) < 0.01f);
+
+    /* Degenerate area_rect falls back safely to 1280x720. */
+    const int fb = acv::compute_mission_map_cursor(
+        735.0f, 385.0f, 0.0f, 0.0f, 0.0f, 0.0f, nodes, 3, 24.0f, &tx, &ty);
+    assert(fb == 1);
+    assert(std::fabs(tx - 740.0f) < 0.01f && std::fabs(ty - 390.0f) < 0.01f);
+
+    std::printf("  [PASS] test_mission_map_cursor_and_snap\n");
+}
+
 } // namespace
 
 int main()
@@ -363,6 +485,8 @@ int main()
     test_pulse_queue();
     test_list_top_index_and_cells();
     test_sliders_steppers_and_companion_strip();
+    test_decoupled_viewport_wheel_and_cursor_rect();
+    test_mission_map_cursor_and_snap();
     std::printf("ALL acv_ui_mouse TESTS PASSED\n");
     return 0;
 }

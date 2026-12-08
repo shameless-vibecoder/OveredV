@@ -93,12 +93,41 @@ int compute_list_top_index(int cur, int vis, int total, int anchor_mode, int scr
 
 /* Expand a CMenuListCtrl container rect (sl, st, sr, sb) in 1280x720 virtual space into
  * individual visible cell UiWidgetHit entries matching ACV's exact GetCursorRect geometry.
+ * Pass view_locked=true when a mouse viewport anchor intentionally decouples disp_cur from cur.
  * Returns true if at least one valid cell was appended to `out`. */
 bool expand_list_cells(uint32_t dlg_va, uint32_t obj_va, int32_t id, bool obj_focused,
                        float sl, float st, float sr, float sb,
                        ListCtrlKind kind, const ListAxisInfo& x_axis, const ListAxisInfo& y_axis,
                        int32_t total_items, std::vector<UiWidgetHit>& out,
-                       bool is_hcarousel = false);
+                       bool is_hcarousel = false, bool view_locked = false);
+
+/* Compute the next visual anchor (disp_cur) when scrolling a list by delta_rows (+ = down,
+ * - = up) so every wheel notch moves the visible top row immediately across all anchor/scroll
+ * modes (including center-anchored and circular lists). */
+int step_list_disp_for_wheel(int cur_disp, int vis, int total,
+                             int anchor_mode, int scroll_mode, int delta_rows);
+
+/* Adjust ACV's GetCursorRect output {l, t, r, b} (which computes slot offsets from axis.cur)
+ * to align with a decoupled visual viewport anchor (axis.disp_cur). Returns false and zeros
+ * the rect if the selected item is currently scrolled out of the visible viewport. */
+bool adjust_cursor_rect_for_disp_cur(float* l, float* t, float* r, float* b,
+                                     const ListAxisInfo& x_axis, const ListAxisInfo& y_axis,
+                                     bool is_2d);
+
+/* Projected mission node entry extracted from WorldMissionMapDialog (dlg+0x45C). */
+struct MissionMapNode {
+    int32_t mission_id = -1;
+    float   x          = 0.0f;
+    float   y          = 0.0f;
+};
+
+/* Map a virtual 1280x720 mouse coordinate onto WorldMissionMapDialog's tactical map cursor
+ * clamped to [area_l, area_r] x [area_t, area_b], magnetically snapping to the nearest valid
+ * MissionMapNode within snap_radius. Returns the matched node index or -1 if over empty map. */
+int compute_mission_map_cursor(float mouse_vx, float mouse_vy,
+                               float area_l, float area_t, float area_r, float area_b,
+                               const MissionMapNode* nodes, int node_count,
+                               float snap_radius, float* out_x, float* out_y);
 
 /* Decide whether hovering a list/grid cell should move ACV's cursor to that cell.
  * Non-scrolling cells respond immediately when the list is settled; view-shifting cells

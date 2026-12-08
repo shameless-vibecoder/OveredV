@@ -176,7 +176,7 @@ bool expand_list_cells(uint32_t dlg_va, uint32_t obj_va, int32_t id, bool obj_fo
                        float sl, float st, float sr, float sb,
                        ListCtrlKind kind, const ListAxisInfo& x_in, const ListAxisInfo& y_axis,
                        int32_t total_items, std::vector<UiWidgetHit>& out,
-                       bool is_hcarousel)
+                       bool is_hcarousel, bool view_locked)
 {
     if (kind == ListCtrlKind::None) return false;
 
@@ -204,7 +204,7 @@ bool expand_list_cells(uint32_t dlg_va, uint32_t obj_va, int32_t id, bool obj_fo
     const int draw_row = (y_axis.disp_cur >= 0 && y_axis.disp_cur < y_axis.total)
         ? y_axis.disp_cur : y_axis.cur;
     const bool any_scrolling = x_axis.scrolling || y_axis.scrolling ||
-                               (draw_col != x_axis.cur) || (draw_row != y_axis.cur);
+                               (!view_locked && ((draw_col != x_axis.cur) || (draw_row != y_axis.cur)));
 
     const int top_col = compute_list_top_index(draw_col, x_axis.vis, x_axis.total,
                                                x_axis.anchor_mode, x_axis.scroll_mode);
@@ -277,6 +277,146 @@ bool expand_list_cells(uint32_t dlg_va, uint32_t obj_va, int32_t id, bool obj_fo
 bool should_hover_select_list_cell(bool shifts_view, bool list_scrolling)
 {
     return !shifts_view && !list_scrolling;
+}
+
+int step_list_disp_for_wheel(int cur_disp, int vis, int total,
+                             int anchor_mode, int scroll_mode, int delta_rows)
+{
+    if (total <= 0 || vis <= 0 || delta_rows == 0) return cur_disp;
+    cur_disp = std::clamp(cur_disp, 0, total - 1);
+
+    if (scroll_mode == 1) {
+        if (total <= 1) return cur_disp;
+        return ((cur_disp + delta_rows) % total + total) % total;
+    }
+
+    if (total <= vis) return cur_disp;
+
+    const int cur_top = compute_list_top_index(cur_disp, vis, total, anchor_mode, scroll_mode);
+    if (cur_top < 0) return cur_disp;
+
+    if (scroll_mode == 2) {
+        const int max_page_top = ((total - 1) / vis) * vis;
+        const int step_pages   = (delta_rows > 0) ? 1 : -1;
+        return std::clamp(cur_top + step_pages * vis, 0, max_page_top);
+    }
+
+    const int max_top    = std::max(0, total - vis);
+    const int target_top = std::clamp(cur_top + delta_rows, 0, max_top);
+    if (target_top == cur_top) return cur_disp;
+
+    int offset = 0;
+    if (anchor_mode == 1) {
+        offset = -std::min(vis / 2, total / 2);
+    } else if (anchor_mode == 2) {
+        offset = -std::min(vis - 1, total - 1);
+    }
+    return std::clamp(target_top - offset, 0, total - 1);
+}
+
+static bool adjust_axis_cursor_slot(const ListAxisInfo& ax, int* out_dslot)
+{
+    *out_dslot = 0;
+    if (ax.total <= 0 || ax.vis <= 0 || ax.cur < 0 || ax.cur >= ax.total) return true;
+    const int disp = (ax.disp_cur >= 0 && ax.disp_cur < ax.total) ? ax.disp_cur : ax.cur;
+    if (disp == ax.cur) return true;
+
+    const int top_cur  = compute_list_top_index(ax.cur, ax.vis, ax.total, ax.anchor_mode, ax.scroll_mode);
+    const int top_disp = compute_list_top_index(disp, ax.vis, ax.total, ax.anchor_mode, ax.scroll_mode);
+    if (ax.scroll_mode != 1 && (top_cur < 0 || top_disp < 0)) return true;
+
+    const int slot_cur = ax.cur - top_cur;
+    int slot_disp = 0;
+    if (ax.scroll_mode == 1) {
+        slot_disp = ((ax.cur - top_disp) % ax.total + ax.total) % ax.total;
+        if (slot_disp >= ax.vis || slot_disp >= ax.total) return false;
+    } else {
+        slot_disp = ax.cur - top_disp;
+        if (slot_disp < 0 || slot_disp >= ax.vis) return false;
+    }
+    *out_dslot = slot_disp - slot_cur;
+    return true;
+}
+
+bool adjust_cursor_rect_for_disp_cur(float* l, float* t, float* r, float* b,
+                                     const ListAxisInfo& x_axis, const ListAxisInfo& y_axis,
+                                     bool is_2d)
+{
+    if (!l || !t || !r || !b) return false;
+    if (!std::isfinite(*l) || !std::isfinite(*t) || !std::isfinite(*r) || !std::isfinite(*b)) {
+        return false;
+    }
+    const float cw = *r - *l;
+    const float ch = *b - *t;
+    if (cw <= 0.0f && ch <= 0.0f) return false;
+
+    int dx_slot = 0;
+    int dy_slot = 0;
+    const bool vis_x = !is_2d || adjust_axis_cursor_slot(x_axis, &dx_slot);
+    const bool vis_y = adjust_axis_cursor_slot(y_axis, &dy_slot);
+    if (!vis_x || !vis_y) {
+        *l = *t = *r = *b = 0.0f;
+        return false;
+    }
+    if (dx_slot != 0 && cw > 0.0f) {
+        const float shift_x = static_cast<float>(dx_slot) * cw;
+        *l += shift_x;
+        *r += shift_x;
+    }
+    if (dy_slot != 0 && ch > 0.0f) {
+        const float shift_y = static_cast<float>(dy_slot) * ch;
+        *t += shift_y;
+        *b += shift_y;
+    }
+    return true;
+}
+
+int compute_mission_map_cursor(float mouse_vx, float mouse_vy,
+                               float area_l, float area_t, float area_r, float area_b,
+                               const MissionMapNode* nodes, int node_count,
+                               float snap_radius, float* out_x, float* out_y)
+{
+    if (!std::isfinite(area_l) || !std::isfinite(area_t) ||
+        !std::isfinite(area_r) || !std::isfinite(area_b) ||
+        area_r <= area_l + 4.0f || area_b <= area_t + 4.0f) {
+        area_l = 0.0f;
+        area_t = 0.0f;
+        area_r = 1280.0f;
+        area_b = 720.0f;
+    }
+    const float cx = std::clamp(std::isfinite(mouse_vx) ? mouse_vx : (area_l + area_r) * 0.5f,
+                                area_l, area_r);
+    const float cy = std::clamp(std::isfinite(mouse_vy) ? mouse_vy : (area_t + area_b) * 0.5f,
+                                area_t, area_b);
+
+    int   best_idx = -1;
+    float best_d2  = (snap_radius > 0.0f && std::isfinite(snap_radius))
+        ? (snap_radius * snap_radius) : 0.0f;
+
+    if (nodes && node_count > 0 && best_d2 > 0.0f) {
+        for (int i = 0; i < node_count; i++) {
+            const MissionMapNode& n = nodes[i];
+            if (n.mission_id < 0) continue;
+            if (!std::isfinite(n.x) || !std::isfinite(n.y)) continue;
+            if (n.x < 0.0f || n.x > 1280.0f || n.y < 0.0f || n.y > 720.0f) continue;
+            const float dx = n.x - cx;
+            const float dy = n.y - cy;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 <= best_d2) {
+                best_d2  = d2;
+                best_idx = i;
+            }
+        }
+    }
+
+    if (best_idx >= 0) {
+        if (out_x) *out_x = std::clamp(nodes[best_idx].x, area_l, area_r);
+        if (out_y) *out_y = std::clamp(nodes[best_idx].y, area_t, area_b);
+    } else {
+        if (out_x) *out_x = cx;
+        if (out_y) *out_y = cy;
+    }
+    return best_idx;
 }
 
 unsigned choose_list_step_pad_bit(int cur_col, int cur_row,
@@ -525,6 +665,12 @@ inline bool valid_guest_ptr(uint32_t ea)
     return ea >= 0x00010000u && ea < 0xD0000000u && (ea & 3u) == 0u;
 }
 
+inline bool valid_guest_out_rect_ptr(uint32_t ea)
+{
+    /* Covers both heap/static objects (< 0xD0000000) and PS3 thread stacks (0xD0001000..0xDFFFFFFF). */
+    return ea >= 0x00010000u && ea <= (0xE0000000u - 16u) && (ea & 3u) == 0u;
+}
+
 inline bool valid_vtable_ptr(uint32_t vt)
 {
     /* ELF .rodata vtable range in BLUS30516 v01.03 */
@@ -542,6 +688,13 @@ inline float vm_read_f32(uint32_t ea)
     float f = 0.0f;
     std::memcpy(&f, &bits, 4);
     return f;
+}
+
+void vm_write_f32(uint32_t ea, float f)
+{
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, 4);
+    vm_write32(ea, bits);
 }
 
 /* Snapshot of all volatile PPC64 + VMX registers around synthetic guest calls. */
@@ -790,6 +943,197 @@ bool call_guest_slider_set_pos(ppu_context* ctx, uint32_t obj_va, int32_t new_po
     return static_cast<int32_t>(vm_read32(obj_va + 0x3Cu)) == target;
 }
 
+constexpr uint32_t kVtWorldMissionMapDialog = 0x01B1ED98u;
+constexpr uint32_t kFnList2DGetCursorRect   = 0x0049F978u;
+constexpr uint32_t kFnList1DGetCursorRect   = 0x0049FC78u;
+
+ListCtrlKind detect_list_ctrl_kind(uint32_t obj_va)
+{
+    const uint32_t ovt = vm_read32(obj_va);
+    if (!valid_vtable_ptr(ovt)) return ListCtrlKind::None;
+    const uint32_t opd44 = vm_read32(ovt + 0x44u);
+    if (!valid_opd_ptr(opd44)) return ListCtrlKind::None;
+    const uint32_t fn44 = vm_read32(opd44);
+    if (fn44 == kFnList2DGetCursorRect) return ListCtrlKind::List2D;
+    if (fn44 == kFnList1DGetCursorRect) return ListCtrlKind::List1D;
+    return ListCtrlKind::None;
+}
+
+void apply_guest_axis_disp_cur(uint32_t axis_va, int32_t disp_cur)
+{
+    const int32_t vis         = static_cast<int32_t>(vm_read32(axis_va + 0x0Cu));
+    const int32_t total       = static_cast<int32_t>(vm_read32(axis_va + 0x10u));
+    const int32_t anchor_mode = static_cast<int32_t>(vm_read32(axis_va + 0x20u));
+    const int32_t scroll_mode = static_cast<int32_t>(vm_read32(axis_va + 0x24u));
+    if (total <= 0 || vis <= 0) return;
+    disp_cur = std::clamp(disp_cur, 0, total - 1);
+    const int32_t top = compute_list_top_index(disp_cur, vis, total, anchor_mode, scroll_mode);
+    vm_write32(axis_va + 0x08u, static_cast<uint32_t>(disp_cur));
+    if (scroll_mode == 1 || top >= 0) {
+        vm_write32(axis_va + 0x14u, static_cast<uint32_t>(top));
+    }
+    vm_write32(axis_va + 0x18u, 0u); /* scroll_anim_dir = 0.0f */
+    vm_write32(axis_va + 0x1Cu, 0u); /* scroll_anim_timer = 0.0f */
+}
+
+void apply_guest_list_disp_cur(uint32_t obj_va, ListCtrlKind kind, int32_t disp_x, int32_t disp_y)
+{
+    if (!valid_guest_ptr(obj_va)) return;
+    if (kind == ListCtrlKind::List2D) {
+        apply_guest_axis_disp_cur(obj_va + 0x40u, disp_x);
+        apply_guest_axis_disp_cur(obj_va + 0x68u, disp_y);
+    } else if (kind == ListCtrlKind::List1D) {
+        apply_guest_axis_disp_cur(obj_va + 0x30u, disp_y);
+    }
+}
+
+void call_guest_notify_scrollbar(ppu_context* ctx, uint32_t obj_va,
+                                 int32_t total, int32_t vis, int32_t top)
+{
+    if (!valid_guest_ptr(obj_va)) return;
+    const uint32_t parent_dlg = vm_read32(obj_va + 0x0Cu);
+    if (!valid_guest_ptr(parent_dlg)) return;
+    const uint32_t pvt = vm_read32(parent_dlg);
+    if (!valid_vtable_ptr(pvt)) return;
+    const uint32_t opd0c = vm_read32(pvt + 0x0Cu);
+    if (!valid_opd_ptr(opd0c)) return;
+    const uint32_t fn  = vm_read32(opd0c);
+    const uint32_t toc = vm_read32(opd0c + 4u);
+    if (fn < 0x00010000u || fn >= 0x01B00000u) return;
+    if (toc < 0x01C00000u || toc >= 0x02000000u) return;
+
+    const uint64_t old_sp = ctx->gpr[1];
+    if (old_sp < 0x00020000ull || old_sp > 0xE0000000ull) return;
+
+    PpuCallSave saved{};
+    save_volatiles(ctx, &saved);
+
+    const uint64_t new_sp = (old_sp - 0x140ull) & ~0xFull;
+    const uint32_t msg_ea = static_cast<uint32_t>(new_sp + 0x80ull);
+    vm_write64(new_sp, old_sp);
+    vm_write32(msg_ea + 0u,  0u);
+    vm_write32(msg_ea + 4u,  static_cast<uint32_t>(total));
+    vm_write32(msg_ea + 8u,  static_cast<uint32_t>(vis));
+    vm_write32(msg_ea + 12u, static_cast<uint32_t>(std::max<int32_t>(0, top)));
+
+    ctx->gpr[1] = new_sp;
+    ctx->gpr[2] = toc;
+    ctx->gpr[3] = parent_dlg;
+    ctx->gpr[4] = 0ull;
+    ctx->gpr[5] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(0x80090000u)));
+    ctx->gpr[6] = msg_ea;
+    ctx->gpr[7] = 0ull;
+    ctx->ctr    = fn;
+    ctx->lr     = 0x00010000ull;
+    ps3_indirect_call(ctx);
+    acv_drain_trampoline(ctx);
+
+    restore_volatiles(ctx, saved);
+}
+
+bool call_guest_list_set_cur(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va,
+                             ListCtrlKind kind, int32_t target_col, int32_t target_row)
+{
+    if (!valid_guest_ptr(obj_va)) return false;
+    if (dlg_va != 0u && vm_read32(obj_va + 0x0Cu) != dlg_va) return false;
+    if (detect_list_ctrl_kind(obj_va) != kind) return false;
+
+    const uint32_t vt = vm_read32(obj_va);
+    if (!valid_vtable_ptr(vt)) return false;
+    const uint64_t old_sp = ctx->gpr[1];
+    if (old_sp < 0x00020000ull || old_sp > 0xE0000000ull) return false;
+
+    if (kind == ListCtrlKind::List1D) {
+        const int32_t cur_r = static_cast<int32_t>(vm_read32(obj_va + 0x34u));
+        const int32_t tot_r = static_cast<int32_t>(vm_read32(obj_va + 0x40u));
+        if (tot_r <= 0 || target_row < 0 || target_row >= tot_r) return false;
+        if (cur_r == target_row) return true;
+
+        const uint32_t opd18 = vm_read32(vt + 0x18u);
+        if (!valid_opd_ptr(opd18)) return false;
+        const uint32_t toc = vm_read32(opd18 + 4u);
+        if (toc < 0x01C00000u || toc >= 0x02000000u) return false;
+
+        PpuCallSave saved{};
+        save_volatiles(ctx, &saved);
+
+        const uint64_t new_sp = (old_sp - 0x140ull) & ~0xFull;
+        vm_write64(new_sp, old_sp);
+
+        ctx->gpr[1] = new_sp;
+        ctx->gpr[2] = toc;
+        ctx->gpr[3] = obj_va;
+        ctx->gpr[4] = static_cast<uint64_t>(static_cast<int64_t>(target_row));
+        ctx->lr     = 0x00010000ull;
+        func_004A0CD0(ctx);
+        acv_drain_trampoline(ctx);
+
+        restore_volatiles(ctx, saved);
+        return static_cast<int32_t>(vm_read32(obj_va + 0x34u)) == target_row;
+    }
+
+    if (kind == ListCtrlKind::List2D) {
+        const int32_t tot_c = static_cast<int32_t>(vm_read32(obj_va + 0x50u));
+        const int32_t tot_r = static_cast<int32_t>(vm_read32(obj_va + 0x78u));
+        const int32_t tot_i = static_cast<int32_t>(vm_read32(obj_va + 0x30u));
+        if (tot_c <= 0 || tot_r <= 0) return false;
+        if (target_col < 0 || target_col >= tot_c || target_row < 0 || target_row >= tot_r) return false;
+        if (tot_i > 0 && static_cast<int64_t>(target_row) * tot_c + target_col >= tot_i) return false;
+
+        const uint32_t opd5c = vm_read32(vt + 0x5Cu);
+        if (!valid_opd_ptr(opd5c)) return false;
+        const uint32_t fn5c = vm_read32(opd5c);
+        const uint32_t toc  = vm_read32(opd5c + 4u);
+        if (fn5c < 0x00010000u || fn5c >= 0x01B00000u) return false;
+        if (toc < 0x01C00000u || toc >= 0x02000000u) return false;
+
+        for (int attempt = 0; attempt < 24; attempt++) {
+            const int32_t cur_c = static_cast<int32_t>(vm_read32(obj_va + 0x44u));
+            const int32_t cur_r = static_cast<int32_t>(vm_read32(obj_va + 0x6Cu));
+            if (cur_c == target_col && cur_r == target_row) return true;
+
+            const int32_t dx = target_col - cur_c;
+            const int32_t dy = target_row - cur_r;
+
+            PpuCallSave saved{};
+            save_volatiles(ctx, &saved);
+
+            const uint64_t new_sp      = (old_sp - 0x160ull) & ~0xFull;
+            const uint32_t out_xy_ea   = static_cast<uint32_t>(new_sp + 0x80ull);
+            const uint32_t cur_xy_ea   = static_cast<uint32_t>(new_sp + 0x90ull);
+            const uint32_t delta_xy_ea = static_cast<uint32_t>(new_sp + 0xA0ull);
+            vm_write64(new_sp, old_sp);
+            vm_write32(out_xy_ea + 0u,   0u);
+            vm_write32(out_xy_ea + 4u,   0u);
+            vm_write32(cur_xy_ea + 0u,   static_cast<uint32_t>(cur_c));
+            vm_write32(cur_xy_ea + 4u,   static_cast<uint32_t>(cur_r));
+            vm_write32(delta_xy_ea + 0u, static_cast<uint32_t>(dx));
+            vm_write32(delta_xy_ea + 4u, static_cast<uint32_t>(dy));
+
+            ctx->gpr[1] = new_sp;
+            ctx->gpr[2] = toc;
+            ctx->gpr[3] = out_xy_ea;
+            ctx->gpr[4] = obj_va;
+            ctx->gpr[5] = cur_xy_ea;
+            ctx->gpr[6] = delta_xy_ea;
+            ctx->ctr    = fn5c;
+            ctx->lr     = 0x00010000ull;
+            ps3_indirect_call(ctx);
+            acv_drain_trampoline(ctx);
+
+            restore_volatiles(ctx, saved);
+
+            const int32_t new_c = static_cast<int32_t>(vm_read32(obj_va + 0x44u));
+            const int32_t new_r = static_cast<int32_t>(vm_read32(obj_va + 0x6Cu));
+            if (new_c == target_col && new_r == target_row) return true;
+            if (new_c == cur_c && new_r == cur_r) return false;
+        }
+        return false;
+    }
+
+    return false;
+}
+
 struct UiMouseState {
     std::mutex mtx;
 
@@ -860,6 +1204,29 @@ struct UiMouseState {
     uint32_t       slider_drag_dlg    = 0;
     uint32_t       slider_drag_obj    = 0;
 
+    /* Decoupled mouse viewport anchors (disp_cur locks) for CMenuListCtrl / CMenuGridCtrl.
+     * Lets hovering or scrolling a list preserve visual viewport position without scroll-fighting
+     * while immediately dropping the lock if the user switches to keyboard/gamepad D-Pad. */
+    struct ListViewLock {
+        bool         active         = false;
+        uint32_t     dlg_va         = 0;
+        uint32_t     obj_va         = 0;
+        ListCtrlKind kind           = ListCtrlKind::None;
+        int32_t      disp_x         = 0;
+        int32_t      disp_y         = 0;
+        int32_t      expected_cur_x = 0;
+        int32_t      expected_cur_y = 0;
+        int32_t      total_x        = 0;
+        int32_t      total_y        = 0;
+        uint64_t     last_seen_us   = 0;
+    };
+    static constexpr int kMaxViewLocks = 16;
+    ListViewLock view_locks[kMaxViewLocks]{};
+
+    /* Active Mission Select tactical map (WorldMissionMapDialog, vt=0x01B1ED98). */
+    std::atomic<uint64_t> last_mission_map_us{0};
+    uint32_t              mission_map_dlg = 0;
+
     /* Snapshot for optional HUD debug/hover highlight + cached rects for click hit-testing */
     UiHoverOverlay           hover{};
     std::vector<UiWidgetHit> cached_widgets;
@@ -887,6 +1254,77 @@ struct ThreadSweepState {
 thread_local ThreadSweepState t_sweep;
 
 UiMouseState g_ui_mouse;
+
+void clear_all_view_locks_locked()
+{
+    for (int i = 0; i < UiMouseState::kMaxViewLocks; i++) {
+        g_ui_mouse.view_locks[i] = UiMouseState::ListViewLock{};
+    }
+}
+
+UiMouseState::ListViewLock* find_view_lock_locked(uint32_t obj_va)
+{
+    if (obj_va == 0u) return nullptr;
+    for (int i = 0; i < UiMouseState::kMaxViewLocks; i++) {
+        if (g_ui_mouse.view_locks[i].active && g_ui_mouse.view_locks[i].obj_va == obj_va) {
+            return &g_ui_mouse.view_locks[i];
+        }
+    }
+    return nullptr;
+}
+
+void set_view_lock_locked(uint32_t dlg_va, uint32_t obj_va, ListCtrlKind kind,
+                          int32_t disp_x, int32_t disp_y,
+                          int32_t expected_cur_x, int32_t expected_cur_y,
+                          int32_t total_x, int32_t total_y, uint64_t t_now)
+{
+    UiMouseState::ListViewLock* slot = find_view_lock_locked(obj_va);
+    if (!slot) {
+        int oldest_idx = 0;
+        for (int i = 0; i < UiMouseState::kMaxViewLocks; i++) {
+            if (!g_ui_mouse.view_locks[i].active) {
+                slot = &g_ui_mouse.view_locks[i];
+                break;
+            }
+            if (g_ui_mouse.view_locks[i].last_seen_us < g_ui_mouse.view_locks[oldest_idx].last_seen_us) {
+                oldest_idx = i;
+            }
+        }
+        if (!slot) slot = &g_ui_mouse.view_locks[oldest_idx];
+    }
+    slot->active         = true;
+    slot->dlg_va         = dlg_va;
+    slot->obj_va         = obj_va;
+    slot->kind           = kind;
+    slot->disp_x         = disp_x;
+    slot->disp_y         = disp_y;
+    slot->expected_cur_x = expected_cur_x;
+    slot->expected_cur_y = expected_cur_y;
+    slot->total_x        = total_x;
+    slot->total_y        = total_y;
+    slot->last_seen_us   = t_now;
+}
+
+void prune_stale_view_locks_locked(uint64_t t_now)
+{
+    constexpr uint64_t kViewLockStaleUs = 250000ull;
+    for (int i = 0; i < UiMouseState::kMaxViewLocks; i++) {
+        auto& l = g_ui_mouse.view_locks[i];
+        if (l.active && (t_now < l.last_seen_us || (t_now - l.last_seen_us) > kViewLockStaleUs)) {
+            l = UiMouseState::ListViewLock{};
+        }
+    }
+}
+
+bool has_active_view_lock(uint32_t obj_va, int32_t* out_disp_x = nullptr, int32_t* out_disp_y = nullptr)
+{
+    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+    const auto* l = find_view_lock_locked(obj_va);
+    if (!l) return false;
+    if (out_disp_x) *out_disp_x = l->disp_x;
+    if (out_disp_y) *out_disp_y = l->disp_y;
+    return true;
+}
 
 void clear_pulses_locked()
 {
@@ -930,10 +1368,8 @@ constexpr uint32_t kVtOptionDialog         = 0x01B23B18u;
 constexpr uint32_t kVtSliderCtrl           = 0x01B17918u;
 constexpr uint32_t kVtSubDialogContainer   = 0x01B179E0u;
 constexpr uint32_t kVtSubButton            = 0x01B17A48u;
-constexpr uint32_t kFnList2DGetCursorRect  = 0x0049F978u;
-constexpr uint32_t kFnList1DGetCursorRect  = 0x0049FC78u;
 
-ListAxisInfo read_guest_list_axis(uint32_t axis_va)
+ListAxisInfo read_guest_list_axis(uint32_t axis_va, bool has_view_lock = false)
 {
     ListAxisInfo a{};
     a.cur         = static_cast<int32_t>(vm_read32(axis_va + 0x04u));
@@ -944,20 +1380,9 @@ ListAxisInfo read_guest_list_axis(uint32_t axis_va)
     const float anim = vm_read_f32(axis_va + 0x18u);
     a.anchor_mode = static_cast<int32_t>(vm_read32(axis_va + 0x20u));
     a.scroll_mode = static_cast<int32_t>(vm_read32(axis_va + 0x24u));
-    a.scrolling   = (a.disp_cur != a.cur) || (std::isfinite(anim) && std::fabs(anim) > 0.001f);
+    a.scrolling   = (!has_view_lock && (a.disp_cur != a.cur)) ||
+                    (std::isfinite(anim) && std::fabs(anim) > 0.001f);
     return a;
-}
-
-ListCtrlKind detect_list_ctrl_kind(uint32_t obj_va)
-{
-    const uint32_t ovt = vm_read32(obj_va);
-    if (!valid_vtable_ptr(ovt)) return ListCtrlKind::None;
-    const uint32_t opd44 = vm_read32(ovt + 0x44u);
-    if (!valid_opd_ptr(opd44)) return ListCtrlKind::None;
-    const uint32_t fn44 = vm_read32(opd44);
-    if (fn44 == kFnList2DGetCursorRect) return ListCtrlKind::List2D;
-    if (fn44 == kFnList1DGetCursorRect) return ListCtrlKind::List1D;
-    return ListCtrlKind::None;
 }
 
 DialogAffine dialog_local_to_parent(uint32_t dlg_va)
@@ -1177,9 +1602,15 @@ void collect_dialog_widgets_rec(ppu_context* ctx, uint32_t dlg_va, const DialogA
             ListAxisInfo y_axis{};
             int32_t total_items = 0;
             bool is_hcarousel = false;
+            int32_t lock_dx = 0, lock_dy = 0;
+            const bool view_locked = has_active_view_lock(obj_va, &lock_dx, &lock_dy);
             if (list_kind == ListCtrlKind::List2D) {
-                x_axis      = read_guest_list_axis(obj_va + 0x40u);
-                y_axis      = read_guest_list_axis(obj_va + 0x68u);
+                x_axis      = read_guest_list_axis(obj_va + 0x40u, view_locked);
+                y_axis      = read_guest_list_axis(obj_va + 0x68u, view_locked);
+                if (view_locked) {
+                    x_axis.disp_cur = std::clamp(lock_dx, 0, std::max<int32_t>(0, x_axis.total - 1));
+                    y_axis.disp_cur = std::clamp(lock_dy, 0, std::max<int32_t>(0, y_axis.total - 1));
+                }
                 total_items = static_cast<int32_t>(vm_read32(obj_va + 0x30u));
                 /* Companion unfocused circular horizontal bar (e.g. Assembly/Shop top part
                  * slot strip): do not steal focus from the active vertical parts list; clicks
@@ -1188,11 +1619,15 @@ void collect_dialog_widgets_rec(ppu_context* ctx, uint32_t dlg_va, const DialogA
                                 y_axis.total == 1 && x_axis.total > 1 && x_axis.vis > 1 &&
                                 x_axis.scroll_mode == 1 && x_axis.anchor_mode == 0);
             } else {
-                y_axis      = read_guest_list_axis(obj_va + 0x30u);
+                y_axis      = read_guest_list_axis(obj_va + 0x30u, view_locked);
+                if (view_locked) {
+                    y_axis.disp_cur = std::clamp(lock_dy, 0, std::max<int32_t>(0, y_axis.total - 1));
+                }
                 total_items = y_axis.total;
             }
             if (expand_list_cells(dlg_va, obj_va, obj_id, is_focused, sl, st, sr, sb,
-                                  list_kind, x_axis, y_axis, total_items, out, is_hcarousel)) {
+                                  list_kind, x_axis, y_axis, total_items, out,
+                                  is_hcarousel, view_locked)) {
                 direct_orphan_cand.resize(out.size() - start_count, false);
                 direct_has_subdlg.resize(out.size() - start_count, false);
                 continue;
@@ -1380,6 +1815,7 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
          * wheel ticks never leak into a newly opened screen or popup. */
         if (dialog_changed) {
             clear_pulses_locked();
+            clear_all_view_locks_locked();
         }
         /* Expire confirm focus lock once the Cross pulse has finished draining. */
         if (g_ui_mouse.confirm_active &&
@@ -1508,17 +1944,29 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                 new_nav.steps_left         = std::clamp(target.vis_col + 2, 3, 10);
             }
         } else if (clicked_list_kind != ListCtrlKind::None) {
-            /* Unified closed-loop D-Pad navigation for ALL CMenuListCtrl / CMenuGridCtrl
-             * controls (both Lua Assembly/Shop/Paint lists and C++ Workshop Cust. /
-             * Emblem Settings / AC Data / Mission lists) so native highlight frames,
-             * animations, Lua stats, and 3D previews stay 100% synchronized. */
+            /* Direct single-frame jump (func_004A0CD0 / vt[+0x5C]) preserving the current visual
+             * viewport anchor so clicking any visible row confirms immediately with zero D-Pad
+             * stepping delay. Falls back to closed-loop LuaListNav if a subclass rejects multi-step. */
             if (vm_read32(clicked_dlg_va + 0x74u) != clicked_obj_va) {
                 call_guest_set_focus(ctx, clicked_dlg_va, clicked_obj_va);
             }
             int32_t cur_c = 0, cur_r = 0, tot_c = 1, tot_r = 1, disp_c = 0, disp_r = 0;
             read_live_list_pos(clicked_obj_va, clicked_list_kind,
                                &cur_c, &cur_r, &tot_c, &tot_r, &disp_c, &disp_r);
+            int32_t anchor_c = disp_c;
+            int32_t anchor_r = disp_r;
+            has_active_view_lock(clicked_obj_va, &anchor_c, &anchor_r);
             if (cur_c == clicked_col && cur_r == clicked_row) {
+                direct_pad_bit = kPadCross;
+            } else if (call_guest_list_set_cur(ctx, clicked_dlg_va, clicked_obj_va,
+                                               clicked_list_kind, clicked_col, clicked_row)) {
+                {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    set_view_lock_locked(clicked_dlg_va, clicked_obj_va, clicked_list_kind,
+                                         anchor_c, anchor_r, clicked_col, clicked_row,
+                                         tot_c, tot_r, t_now);
+                }
+                apply_guest_list_disp_cur(clicked_obj_va, clicked_list_kind, anchor_c, anchor_r);
                 direct_pad_bit = kPadCross;
             } else {
                 start_nav                  = true;
@@ -1584,17 +2032,32 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                 call_guest_set_focus(ctx, target_dlg, target.obj_va);
                 cancel_hover_nav = true;
             }
-            /* Only hover-step cells that do NOT shift the list viewport (fixed grids like
-             * Emblem Settings, Paint color swatches, or non-scrolling lists). Center-anchored
-             * or scrolling lists stay rock-steady on hover (never runaway-scroll!), scroll
-             * cleanly via mouse wheel, and clicking any visible row walks ListNav straight
-             * to that row before confirming Cross. */
+            /* Direct PC-style list hover: jump logical selection directly to the hovered cell
+             * (firing native 0x104 callbacks for instant AC/stat/area previews) while locking the
+             * visual viewport anchor (disp_cur) so rows never scroll out from under the cursor,
+             * even on center-anchored or circular lists (Workshop, WorldAreaList, Assembly, Shop). */
             if (target.list_kind != ListCtrlKind::None) {
-                if (should_hover_select_list_cell(target.shifts_view, target.list_scrolling)) {
-                    int32_t cur_c = 0, cur_r = 0, tot_c = 1, tot_r = 1, disp_c = 0, disp_r = 0;
-                    read_live_list_pos(target.obj_va, target.list_kind,
-                                       &cur_c, &cur_r, &tot_c, &tot_r, &disp_c, &disp_r);
-                    if (cur_c != target.cell_col || cur_r != target.cell_row) {
+                int32_t cur_c = 0, cur_r = 0, tot_c = 1, tot_r = 1, disp_c = 0, disp_r = 0;
+                read_live_list_pos(target.obj_va, target.list_kind,
+                                   &cur_c, &cur_r, &tot_c, &tot_r, &disp_c, &disp_r);
+                int32_t anchor_c = disp_c;
+                int32_t anchor_r = disp_r;
+                has_active_view_lock(target.obj_va, &anchor_c, &anchor_r);
+
+                if (cur_c != target.cell_col || cur_r != target.cell_row) {
+                    if (!target.list_scrolling &&
+                        call_guest_list_set_cur(ctx, target_dlg, target.obj_va,
+                                                target.list_kind, target.cell_col, target.cell_row)) {
+                        {
+                            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                            set_view_lock_locked(target_dlg, target.obj_va, target.list_kind,
+                                                 anchor_c, anchor_r,
+                                                 target.cell_col, target.cell_row,
+                                                 tot_c, tot_r, t_now);
+                        }
+                        apply_guest_list_disp_cur(target.obj_va, target.list_kind, anchor_c, anchor_r);
+                        cancel_hover_nav = true;
+                    } else if (should_hover_select_list_cell(target.shifts_view, target.list_scrolling)) {
                         start_nav                  = true;
                         new_nav.active             = true;
                         new_nav.dlg_va             = active_dlg;
@@ -1609,11 +2072,9 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                         new_nav.then_cross         = false;
                         new_nav.steps_left         = 16;
                     } else {
-                        /* Returned to the currently selected cell: abort any prior hover target. */
                         cancel_hover_nav = true;
                     }
-                } else if (target.shifts_view) {
-                    /* Moved onto a view-shifting cell (hover-ineligible): stop any earlier hover nav. */
+                } else {
                     cancel_hover_nav = true;
                 }
             } else {
@@ -1626,27 +2087,91 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
         cancel_hover_nav = true;
     }
 
-    /* Scroll wheel over a horizontal slider or < value > stepper adjusts its value cleanly. */
-    if (wheel != 0 && !did_rclick && !did_lclick && !confirm_in_flight && !nav_click_in_flight &&
-        hit_idx >= 0) {
-        const UiWidgetHit& target = widgets[static_cast<size_t>(hit_idx)];
-        const uint32_t target_dlg = target.dlg_va ? target.dlg_va : active_dlg;
-        if (target.is_slider) {
-            if (vm_read32(target_dlg + 0x74u) != target.obj_va) {
-                call_guest_set_focus(ctx, target_dlg, target.obj_va);
+    /* Scroll wheel over a horizontal slider, < value > stepper, or CMenuListCtrl scrolls cleanly
+     * without injecting synthetic D-Pad ticks that fight selection focus. */
+    if (wheel != 0 && !did_rclick && !did_lclick && !confirm_in_flight && !nav_click_in_flight) {
+        if (hit_idx >= 0) {
+            const UiWidgetHit& target = widgets[static_cast<size_t>(hit_idx)];
+            const uint32_t target_dlg = target.dlg_va ? target.dlg_va : active_dlg;
+            if (target.is_slider) {
+                if (vm_read32(target_dlg + 0x74u) != target.obj_va) {
+                    call_guest_set_focus(ctx, target_dlg, target.obj_va);
+                }
+                const int32_t cur_v = static_cast<int32_t>(vm_read32(target.obj_va + 0x3Cu));
+                const int32_t step  = std::max<int32_t>(1, (target.slider_max - target.slider_min) / 32);
+                call_guest_slider_set_pos(ctx, target.obj_va, cur_v + wheel * step);
+                wheel_consumed   = true;
+                stop_slider_drag = true;
+            } else if (target.is_lr_stepper) {
+                if (vm_read32(target_dlg + 0x74u) != target.obj_va) {
+                    call_guest_set_focus(ctx, target_dlg, target.obj_va);
+                }
+                wheel_is_lr  = true;
+                wheel_lr_dlg = target_dlg;
+                wheel_lr_obj = target.obj_va;
             }
-            const int32_t cur_v = static_cast<int32_t>(vm_read32(target.obj_va + 0x3Cu));
-            const int32_t step  = std::max<int32_t>(1, (target.slider_max - target.slider_min) / 32);
-            call_guest_slider_set_pos(ctx, target.obj_va, cur_v + wheel * step);
-            wheel_consumed   = true;
-            stop_slider_drag = true;
-        } else if (target.is_lr_stepper) {
-            if (vm_read32(target_dlg + 0x74u) != target.obj_va) {
-                call_guest_set_focus(ctx, target_dlg, target.obj_va);
+        }
+
+        if (!wheel_consumed && !wheel_is_lr) {
+            /* Pick the hovered list if any, else fall back to the dialog's focused non-carousel list
+             * so scrolling works even when the pointer rests near a scrollbar or row gap. */
+            uint32_t     scroll_dlg  = 0u;
+            uint32_t     scroll_obj  = 0u;
+            ListCtrlKind scroll_kind = ListCtrlKind::None;
+            if (hit_idx >= 0) {
+                const UiWidgetHit& hw = widgets[static_cast<size_t>(hit_idx)];
+                if (hw.list_kind != ListCtrlKind::None && !hw.is_hcarousel) {
+                    scroll_dlg  = hw.dlg_va ? hw.dlg_va : active_dlg;
+                    scroll_obj  = hw.obj_va;
+                    scroll_kind = hw.list_kind;
+                }
             }
-            wheel_is_lr  = true;
-            wheel_lr_dlg = target_dlg;
-            wheel_lr_obj = target.obj_va;
+            if (scroll_obj == 0u) {
+                for (const auto& w : widgets) {
+                    if (w.list_kind != ListCtrlKind::None && !w.is_hcarousel && w.focused) {
+                        scroll_dlg  = w.dlg_va ? w.dlg_va : active_dlg;
+                        scroll_obj  = w.obj_va;
+                        scroll_kind = w.list_kind;
+                        break;
+                    }
+                }
+            }
+            if (scroll_obj == 0u) {
+                for (const auto& w : widgets) {
+                    if (w.list_kind != ListCtrlKind::None && !w.is_hcarousel) {
+                        scroll_dlg  = w.dlg_va ? w.dlg_va : active_dlg;
+                        scroll_obj  = w.obj_va;
+                        scroll_kind = w.list_kind;
+                        break;
+                    }
+                }
+            }
+            if (scroll_obj != 0u) {
+                int32_t cur_c = 0, cur_r = 0, tot_c = 1, tot_r = 1, disp_c = 0, disp_r = 0;
+                read_live_list_pos(scroll_obj, scroll_kind,
+                                   &cur_c, &cur_r, &tot_c, &tot_r, &disp_c, &disp_r);
+                int32_t anchor_c = disp_c;
+                int32_t anchor_r = disp_r;
+                const bool was_locked = has_active_view_lock(scroll_obj, &anchor_c, &anchor_r);
+                const uint32_t y_va = scroll_obj + (scroll_kind == ListCtrlKind::List2D ? 0x68u : 0x30u);
+                const ListAxisInfo y_ax = read_guest_list_axis(y_va, was_locked);
+                const int32_t delta_rows = -std::clamp(wheel, -6, 6);
+                const int32_t new_disp_r = step_list_disp_for_wheel(
+                    anchor_r, y_ax.vis, y_ax.total, y_ax.anchor_mode, y_ax.scroll_mode, delta_rows);
+                if (new_disp_r != anchor_r) {
+                    {
+                        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                        set_view_lock_locked(scroll_dlg, scroll_obj, scroll_kind,
+                                             anchor_c, new_disp_r, cur_c, cur_r,
+                                             tot_c, tot_r, t_now);
+                    }
+                    apply_guest_list_disp_cur(scroll_obj, scroll_kind, anchor_c, new_disp_r);
+                    const int32_t new_top = compute_list_top_index(
+                        new_disp_r, y_ax.vis, y_ax.total, y_ax.anchor_mode, y_ax.scroll_mode);
+                    call_guest_notify_scrollbar(ctx, scroll_obj, y_ax.total, y_ax.vis, new_top);
+                }
+                wheel_consumed = true;
+            }
         }
     }
 
@@ -1932,6 +2457,11 @@ void on_menu_mgr_tick(ppu_context* ctx, uint32_t mgr_va)
 {
     const uint64_t t_now = now_us();
 
+    {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        prune_stale_view_locks_locked(t_now);
+    }
+
     /* Priority 1: modal override dialog at [mgr + 0x22C] when [mgr + 0x216C] > 0. */
     const int32_t modal_prio = static_cast<int32_t>(vm_read32(mgr_va + 0x216Cu));
     if (modal_prio > 0) {
@@ -1971,7 +2501,10 @@ void on_menu_mgr_tick(ppu_context* ctx, uint32_t mgr_va)
             g_ui_mouse.last_rclick_seq = g_ui_mouse.rclick_seq;
             g_ui_mouse.lbutton_held    = false;
             g_ui_mouse.lbutton_up_seq++;
+            g_ui_mouse.last_mission_map_us.store(0u, std::memory_order_release);
+            g_ui_mouse.mission_map_dlg = 0u;
             clear_pulses_locked();
+            clear_all_view_locks_locked();
             if (trace_enabled() && (g_ui_mouse.last_trace_dlg != 0u || g_ui_mouse.last_trace_cnt != 0)) {
                 g_ui_mouse.last_trace_dlg = 0u;
                 g_ui_mouse.last_trace_cnt = 0;
@@ -2007,6 +2540,267 @@ void acv_menu_mgr_tick_hook(ppu_context* ctx)
     on_menu_mgr_tick(ctx, mgr);
 }
 
+void process_mission_map_pre_update(uint32_t dlg_va)
+{
+    if (!vm_base || !valid_guest_ptr(dlg_va)) return;
+    if (vm_read32(dlg_va) != kVtWorldMissionMapDialog) return;
+
+    const uint64_t t_now    = now_us();
+    const uint64_t modal_us = g_ui_mouse.last_modal_us.load(std::memory_order_acquire);
+    const bool modal_active = (modal_us != 0u && t_now >= modal_us && (t_now - modal_us) < 80000ull);
+    const bool visible      = (vm_read32(dlg_va + 0x9Cu) != 0u);
+    const bool cur_enabled  = (vm_read32(dlg_va + 0x188u) != 0u);
+    const bool cur_visible  = (vm_read32(dlg_va + 0x18Cu) != 0u);
+
+    if (!visible || !cur_enabled || !cur_visible || modal_active) {
+        if (g_ui_mouse.last_mission_map_us.load(std::memory_order_acquire) != 0u) {
+            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+            if (g_ui_mouse.mission_map_dlg == dlg_va) {
+                g_ui_mouse.mission_map_dlg = 0u;
+                g_ui_mouse.last_mission_map_us.store(0u, std::memory_order_release);
+            }
+        }
+        return;
+    }
+
+    const float area_l = vm_read_f32(dlg_va + 0x178u);
+    const float area_t = vm_read_f32(dlg_va + 0x17Cu);
+    const float area_r = vm_read_f32(dlg_va + 0x180u);
+    const float area_b = vm_read_f32(dlg_va + 0x184u);
+
+    MissionMapNode nodes[160]{};
+    int valid_nodes = 0;
+    const int32_t raw_cnt       = static_cast<int32_t>(vm_read32(dlg_va + 0xE5Cu));
+    const int32_t nodes_enabled = static_cast<int32_t>(vm_read32(dlg_va + 0xE60u));
+    if (nodes_enabled != 0 && raw_cnt > 0 && raw_cnt <= 160) {
+        for (int i = 0; i < raw_cnt; i++) {
+            const uint32_t base = dlg_va + 0x45Cu + static_cast<uint32_t>(i) * 0x10u;
+            const int32_t  mid  = static_cast<int32_t>(vm_read32(base + 0x00u));
+            const float    nx   = vm_read_f32(base + 0x04u);
+            const float    ny   = vm_read_f32(base + 0x08u);
+            if (mid < 0 || !std::isfinite(nx) || !std::isfinite(ny)) continue;
+            if (nx < 0.0f || nx > 1280.0f || ny < 0.0f || ny > 720.0f) continue;
+            nodes[valid_nodes++] = MissionMapNode{ mid, nx, ny };
+        }
+    }
+
+    g_ui_mouse.last_widget_us.store(t_now, std::memory_order_release);
+    g_ui_mouse.last_tick_us.store(t_now, std::memory_order_release);
+    g_ui_mouse.last_mission_map_us.store(t_now, std::memory_order_release);
+    g_ui_mouse.menu_active.store(true, std::memory_order_release);
+
+    if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        g_ui_mouse.mission_map_dlg = dlg_va;
+        g_ui_mouse.last_move_seq   = g_ui_mouse.move_seq;
+        g_ui_mouse.last_lclick_seq = g_ui_mouse.lclick_seq;
+        g_ui_mouse.last_rclick_seq = g_ui_mouse.rclick_seq;
+        clear_pulses_locked();
+        return;
+    }
+
+    constexpr float kMapSnapRadiusPx = 24.0f;
+    float    mv_x = -1.0f, mv_y = -1.0f;
+    bool     mv_valid   = false;
+    bool     did_move   = false;
+    bool     did_lclick = false;
+    float    lc_x = -1.0f, lc_y = -1.0f;
+    bool     did_rclick = false;
+    {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        const bool dialog_changed = (g_ui_mouse.last_active_dlg != 0u &&
+                                     g_ui_mouse.last_active_dlg != dlg_va);
+        g_ui_mouse.last_active_dlg = dlg_va;
+        g_ui_mouse.owner_dlg       = dlg_va;
+        g_ui_mouse.owner_last_us   = t_now;
+        g_ui_mouse.owner_is_modal  = false;
+        g_ui_mouse.mission_map_dlg = dlg_va;
+        if (dialog_changed) {
+            clear_pulses_locked();
+            clear_all_view_locks_locked();
+        }
+        mv_x     = g_ui_mouse.mouse_vx;
+        mv_y     = g_ui_mouse.mouse_vy;
+        mv_valid = g_ui_mouse.mouse_valid;
+        if (g_ui_mouse.move_seq != g_ui_mouse.last_move_seq) {
+            g_ui_mouse.last_move_seq = g_ui_mouse.move_seq;
+            did_move = mv_valid;
+        }
+        if (g_ui_mouse.lclick_seq != g_ui_mouse.last_lclick_seq) {
+            g_ui_mouse.last_lclick_seq = g_ui_mouse.lclick_seq;
+            did_lclick = true;
+            lc_x = g_ui_mouse.lclick_vx;
+            lc_y = g_ui_mouse.lclick_vy;
+        }
+        if (g_ui_mouse.rclick_seq != g_ui_mouse.last_rclick_seq) {
+            g_ui_mouse.last_rclick_seq = g_ui_mouse.rclick_seq;
+            did_rclick = true;
+        }
+        g_ui_mouse.wheel_pending = 0;
+
+        /* Expose mission nodes for hover overlay diagnostics. */
+        g_ui_mouse.cached_widgets.clear();
+        g_ui_mouse.cached_widgets.reserve(static_cast<size_t>(valid_nodes));
+        for (int i = 0; i < valid_nodes; i++) {
+            UiWidgetHit h{};
+            h.dlg_va = dlg_va;
+            h.obj_va = dlg_va + 0x45Cu + static_cast<uint32_t>(i) * 0x10u;
+            h.id     = nodes[i].mission_id;
+            h.left   = std::max(0.0f, nodes[i].x - kMapSnapRadiusPx);
+            h.top    = std::max(0.0f, nodes[i].y - kMapSnapRadiusPx);
+            h.right  = std::min(1280.0f, nodes[i].x + kMapSnapRadiusPx);
+            h.bottom = std::min(720.0f, nodes[i].y + kMapSnapRadiusPx);
+            g_ui_mouse.cached_widgets.push_back(h);
+        }
+        g_ui_mouse.hover.active   = true;
+        g_ui_mouse.hover.mouse_vx = mv_x;
+        g_ui_mouse.hover.mouse_vy = mv_y;
+        float htx = 0.0f, hty = 0.0f;
+        const int hov_node = mv_valid
+            ? compute_mission_map_cursor(mv_x, mv_y, area_l, area_t, area_r, area_b,
+                                         nodes, valid_nodes, kMapSnapRadiusPx, &htx, &hty)
+            : -1;
+        if (hov_node >= 0) {
+            g_ui_mouse.hover.has_hit = true;
+            g_ui_mouse.hover.left    = std::max(0.0f, nodes[hov_node].x - kMapSnapRadiusPx);
+            g_ui_mouse.hover.top     = std::max(0.0f, nodes[hov_node].y - kMapSnapRadiusPx);
+            g_ui_mouse.hover.right   = std::min(1280.0f, nodes[hov_node].x + kMapSnapRadiusPx);
+            g_ui_mouse.hover.bottom  = std::min(720.0f, nodes[hov_node].y + kMapSnapRadiusPx);
+        } else {
+            g_ui_mouse.hover.has_hit = false;
+        }
+    }
+
+    if (did_rclick) {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        clear_pulses_locked();
+        g_ui_mouse.pulses.enqueue(kPadCircle, 2, 2);
+        return;
+    }
+
+    if (did_lclick) {
+        float tx = 0.0f, ty = 0.0f;
+        const int hit_node = compute_mission_map_cursor(
+            lc_x, lc_y, area_l, area_t, area_r, area_b,
+            nodes, valid_nodes, kMapSnapRadiusPx, &tx, &ty);
+        vm_write_f32(dlg_va + 0x170u, tx);
+        vm_write_f32(dlg_va + 0x174u, ty);
+        if (hit_node >= 0) {
+            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+            clear_pulses_locked();
+            g_ui_mouse.pulses.enqueue(kPadCross, 2, 2);
+        }
+        return;
+    }
+
+    /* Update reticle ONLY on fresh mouse movement so controller Left Stick stays usable
+     * whenever the mouse is stationary. */
+    if (did_move) {
+        float tx = 0.0f, ty = 0.0f;
+        compute_mission_map_cursor(mv_x, mv_y, area_l, area_t, area_r, area_b,
+                                   nodes, valid_nodes, kMapSnapRadiusPx, &tx, &ty);
+        vm_write_f32(dlg_va + 0x170u, tx);
+        vm_write_f32(dlg_va + 0x174u, ty);
+    }
+}
+
+void maintain_list_view_lock_after_update(uint32_t obj_va)
+{
+    if (!vm_base || !valid_guest_ptr(obj_va)) return;
+
+    UiMouseState::ListViewLock snap{};
+    {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        const auto* l = find_view_lock_locked(obj_va);
+        if (!l) return;
+        snap = *l;
+    }
+
+    if (detect_list_ctrl_kind(obj_va) != snap.kind) {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        if (auto* l = find_view_lock_locked(obj_va)) *l = UiMouseState::ListViewLock{};
+        return;
+    }
+
+    int32_t cur_x = 0, cur_y = 0, tot_x = 1, tot_y = 1;
+    if (snap.kind == ListCtrlKind::List2D) {
+        cur_x = static_cast<int32_t>(vm_read32(obj_va + 0x44u));
+        tot_x = static_cast<int32_t>(vm_read32(obj_va + 0x50u));
+        cur_y = static_cast<int32_t>(vm_read32(obj_va + 0x6Cu));
+        tot_y = static_cast<int32_t>(vm_read32(obj_va + 0x78u));
+    } else {
+        cur_y = static_cast<int32_t>(vm_read32(obj_va + 0x34u));
+        tot_y = static_cast<int32_t>(vm_read32(obj_va + 0x40u));
+    }
+
+    /* If logical selection changed outside our mouse hook (e.g. D-Pad/stick) or list size
+     * changed, release the mouse viewport lock immediately so native scrolling resumes. */
+    if (cur_x != snap.expected_cur_x || cur_y != snap.expected_cur_y ||
+        tot_x != snap.total_x || tot_y != snap.total_y) {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        if (auto* l = find_view_lock_locked(obj_va)) *l = UiMouseState::ListViewLock{};
+        return;
+    }
+
+    apply_guest_list_disp_cur(obj_va, snap.kind, snap.disp_x, snap.disp_y);
+    const uint64_t t_now = now_us();
+    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+    if (auto* l = find_view_lock_locked(obj_va)) {
+        l->last_seen_us = t_now;
+    }
+}
+
+void acv_list2d_get_cursor_rect_hook(ppu_context* ctx)
+{
+    const uint32_t out_ea = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[4]);
+    func_0049F978(ctx);
+    acv_drain_trampoline(ctx);
+
+    if (!vm_base || !valid_guest_out_rect_ptr(out_ea) || !valid_guest_ptr(obj_va)) return;
+    int32_t lock_dx = 0, lock_dy = 0;
+    if (!has_active_view_lock(obj_va, &lock_dx, &lock_dy)) return;
+
+    ListAxisInfo xa = read_guest_list_axis(obj_va + 0x40u, true);
+    ListAxisInfo ya = read_guest_list_axis(obj_va + 0x68u, true);
+    xa.disp_cur = lock_dx;
+    ya.disp_cur = lock_dy;
+    float l = vm_read_f32(out_ea + 0u);
+    float t = vm_read_f32(out_ea + 4u);
+    float r = vm_read_f32(out_ea + 8u);
+    float b = vm_read_f32(out_ea + 12u);
+    adjust_cursor_rect_for_disp_cur(&l, &t, &r, &b, xa, ya, true);
+    vm_write_f32(out_ea + 0u,  l);
+    vm_write_f32(out_ea + 4u,  t);
+    vm_write_f32(out_ea + 8u,  r);
+    vm_write_f32(out_ea + 12u, b);
+}
+
+void acv_list1d_get_cursor_rect_hook(ppu_context* ctx)
+{
+    const uint32_t out_ea = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[4]);
+    func_0049FC78(ctx);
+    acv_drain_trampoline(ctx);
+
+    if (!vm_base || !valid_guest_out_rect_ptr(out_ea) || !valid_guest_ptr(obj_va)) return;
+    int32_t lock_dx = 0, lock_dy = 0;
+    if (!has_active_view_lock(obj_va, &lock_dx, &lock_dy)) return;
+
+    ListAxisInfo xa{};
+    ListAxisInfo ya = read_guest_list_axis(obj_va + 0x30u, true);
+    ya.disp_cur = lock_dy;
+    float l = vm_read_f32(out_ea + 0u);
+    float t = vm_read_f32(out_ea + 4u);
+    float r = vm_read_f32(out_ea + 8u);
+    float b = vm_read_f32(out_ea + 12u);
+    adjust_cursor_rect_for_disp_cur(&l, &t, &r, &b, xa, ya, false);
+    vm_write_f32(out_ea + 0u,  l);
+    vm_write_f32(out_ea + 4u,  t);
+    vm_write_f32(out_ea + 8u,  r);
+    vm_write_f32(out_ea + 12u, b);
+}
+
 template <void (*OrigFn)(ppu_context*)>
 void acv_dlg_update_hook(ppu_context* ctx)
 {
@@ -2014,6 +2808,16 @@ void acv_dlg_update_hook(ppu_context* ctx)
     const uint32_t prev_active = t_sweep.active_dlg_va;
     const bool is_same_super = (prev_active != 0u && prev_active == dlg_va);
     t_sweep.active_dlg_va = dlg_va;
+
+    /* Mission Select tactical map (WorldMissionMapDialog): write mouse reticle coords BEFORE
+     * func_0056F9E8 so node hover-scale, selected reticle, and mission tooltip update same-frame. */
+    if (!is_same_super && vm_base && valid_guest_ptr(dlg_va) &&
+        vm_read32(dlg_va) == kVtWorldMissionMapDialog) {
+        ReentryGuard pre_guard;
+        if (pre_guard.entered) {
+            process_mission_map_pre_update(dlg_va);
+        }
+    }
 
     OrigFn(ctx);
     acv_drain_trampoline(ctx);
@@ -2034,6 +2838,11 @@ void acv_dlgobj_update_hook(ppu_context* ctx)
     acv_drain_trampoline(ctx);
 
     if (!vm_base || !valid_guest_ptr(obj_va)) return;
+
+    /* Preserve active mouse viewport anchor after List1D::Update / List2D::Update overwrite
+     * disp_cur = cur (must run even when parent dialog is already in active_dlg_va). */
+    maintain_list_view_lock_after_update(obj_va);
+
     const uint32_t parent_dlg = vm_read32(obj_va + 0x0Cu);
     if (!valid_guest_ptr(parent_dlg)) return;
     /* Skip if this widget's own parent dialog is already being tracked by acv_dlg_update_hook. */
@@ -2124,6 +2933,8 @@ void ui_mouse_install_hooks()
 {
     ppu_register_function(kAddrMgrTickFunc, acv_menu_mgr_tick_hook);
     ppu_register_function(0x00CF16D0u, acv_locksight_mgr_update_hook);
+    ppu_register_function(kFnList2DGetCursorRect, acv_list2d_get_cursor_rect_hook);
+    ppu_register_function(kFnList1DGetCursorRect, acv_list1d_get_cursor_rect_hook);
 #define ACV_REG_DLG_UPDATE(HEX) ppu_register_function(0x##HEX##u, acv_dlg_update_hook<ACV_LIFTED_FN(HEX)>);
     ACV_CMENUDIALOG_UPDATES(ACV_REG_DLG_UPDATE)
 #undef ACV_REG_DLG_UPDATE
@@ -2139,7 +2950,10 @@ void ui_mouse_set_enabled(bool enabled)
         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
         g_ui_mouse.lbutton_held = false;
         g_ui_mouse.lbutton_up_seq++;
+        g_ui_mouse.last_mission_map_us.store(0u, std::memory_order_release);
+        g_ui_mouse.mission_map_dlg = 0u;
         clear_pulses_locked();
+        clear_all_view_locks_locked();
         g_ui_mouse.hover.active = false;
         g_ui_mouse.hover.has_hit = false;
         g_ui_mouse.cached_widgets.clear();
@@ -2211,10 +3025,14 @@ bool ui_mouse_on_lclick(float wx, float wy)
                 }
                 return true;
         } else {
-            /* Only claim the click when it lands on an actual focusable widget; clicks on empty
-             * viewport areas (e.g. the 3D AC preview in Workshop/Shop) return false so drag-to-rotate
-             * camera control can take over cleanly. */
-            if (hit_test_ui_widgets(g_ui_mouse.cached_widgets.data(),
+            /* Claim clicks inside the active Mission Select tactical map (so clicking empty map
+             * moves the reticle without falling through to Workshop orbit-drag). Elsewhere, only
+             * claim clicks on actual focusable widgets so 3D AC orbit-drag still works. */
+            const uint64_t map_us  = g_ui_mouse.last_mission_map_us.load(std::memory_order_acquire);
+            const uint64_t now_clk = now_us();
+            const bool map_active  = (map_us != 0u && now_clk >= map_us && (now_clk - map_us) <= kActiveTimeoutUs);
+            if (!map_active &&
+                hit_test_ui_widgets(g_ui_mouse.cached_widgets.data(),
                                     static_cast<int>(g_ui_mouse.cached_widgets.size()), vx, vy) < 0) {
                 return false;
             }
