@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -142,6 +143,228 @@ void json_tests() {
     tag = good;
     require(acv::updater_parse_github_release_json(tag, tag, url), "input/output aliasing");
 }
+void phase2_tests() {
+    using namespace acv;
+    auto release = [](const std::string& tag, bool pre = false, bool draft = false) {
+        std::string prefix = "https://github.com/shameless-vibecoder/OveredV/";
+        std::string json = "{\"tag_name\":\"" + tag + "\",\"html_url\":\"" + prefix +
+                           "releases/tag/" + tag + "\",\"prerelease\":" + (pre ? "true" : "false") +
+                           ",\"draft\":" + (draft ? "true" : "false") + ",\"assets\":[";
+        bool comma = false;
+        for (auto name : {"OveredV-x86_64.AppImage", "OveredV-win64.zip", "SHA256SUMS.txt"}) {
+            if (comma)
+                json += ",";
+            comma = true;
+            json += "{\"name\":\"" + std::string(name) + "\",\"browser_download_url\":\"" + prefix +
+                    "releases/download/" + tag + "/" + name + "\"}";
+        }
+        return json + "]}";
+    };
+    ReleaseAssetInfo out;
+    const auto list = "[" + release("v0.2.7-beta", true) + "," + release("v0.2.6") + "," +
+                      release("v9.0.0", false, true) + "]";
+    require(updater_select_best_release_json(list, "v0.2.6-beta", out) && out.tag == "v0.2.7-beta",
+            "beta sees newest beta");
+    require(out.linux_appimage_url.ends_with("/v0.2.7-beta/OveredV-x86_64.AppImage") &&
+                out.win64_zip_url.ends_with("/OveredV-win64.zip") &&
+                out.sha256sums_url.ends_with("/SHA256SUMS.txt"),
+            "exact asset extraction");
+    require(updater_select_best_release_json(list, "v0.2.5", out) && out.tag == "v0.2.6",
+            "stable ignores beta and draft");
+    require(!updater_select_best_release_json(list, "v1.0.0", out) && out.tag.empty(),
+            "no downgrade");
+    require(!updater_select_best_release_json(release("v0.2.6"), "v0.2.6", out),
+            "no equal release");
+    require(updater_select_best_release_json(release("v0.2.6"), "v0.2.5", out),
+            "single release supported");
+    require(updater_select_best_release_json("[" + release("v0.2.6") + "," +
+                                                 release("v0.2.7-beta", true) + "]",
+                                             "v0.2.5-beta", out) &&
+                out.tag == "v0.2.7-beta",
+            "unordered release list");
+    auto malicious = release("v0.2.7");
+    auto at = malicious.find("releases/download/");
+    malicious.replace(at, 18, "releases/download/evil/");
+    require(!updater_select_best_release_json(malicious, "v0.2.6", out), "asset URL mismatch");
+    require(!updater_select_best_release_json("[] trailing", "v0.2.6", out),
+            "list rejects trailing JSON");
+    require(!updater_select_best_release_json(list, "invalid", out), "invalid current refused");
+    require(!updater_select_best_release_json(
+                "[{\"tag_name\":\"v2.0.0\",\"html_url\":\"https://evil.com/\"}]", "v1.0.0", out),
+            "release host check");
+    const std::string empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const std::string abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    require(updater_sha256_bytes(nullptr, 0) == empty, "SHA256 empty");
+    require(updater_sha256_bytes("abc", 3) == abc, "SHA256 abc");
+    std::string multi = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    require(updater_sha256_bytes(multi.data(), multi.size()) ==
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            "SHA256 multiblock");
+    std::string million(1000000, 'a');
+    require(updater_sha256_bytes(million.data(), million.size()) ==
+                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            "SHA256 million a");
+    std::string hex;
+    require(updater_parse_sha256sums(abc + "  OveredV-win64.zip\n", "OveredV-win64.zip", hex) &&
+                hex == abc,
+            "checksum text mode");
+    std::string upper = abc;
+    for (char& c : upper)
+        if (c >= 'a' && c <= 'f')
+            c = static_cast<char>(c - 'a' + 'A');
+    require(updater_parse_sha256sums(upper + " *OveredV-win64.zip\r\n", "OveredV-win64.zip", hex) &&
+                hex == abc,
+            "binary CRLF uppercase checksum");
+    for (auto name : {"../OveredV-win64.zip", "dir/OveredV-win64.zip", "OveredV-win64.zip.exe"})
+        require(!updater_parse_sha256sums(abc + "  " + name + "\n", "OveredV-win64.zip", hex) &&
+                    hex.empty(),
+                "checksum exact filename");
+    require(!updater_parse_sha256sums(abc + "  ../evil\n", "../evil", hex),
+            "checksum traversal filename");
+    require(!updater_parse_sha256sums(abc.substr(1) + "  OveredV-win64.zip\n", "OveredV-win64.zip",
+                                      hex),
+            "truncated checksum");
+    require(
+        !updater_parse_sha256sums(abc + "  OveredV-win64.zip\n" + empty + "  OveredV-win64.zip\n",
+                                  "OveredV-win64.zip", hex),
+        "conflicting checksum");
+    require(!updater_parse_sha256sums("", "OveredV-win64.zip", hex), "missing checksum");
+    for (auto host :
+         {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
+          "github-releases.githubusercontent.com"})
+        require(updater_is_allowed_download_url("https://" + std::string(host) +
+                                                "/x?sp=r&sig=abcdef%2F123"),
+                "download host allowed");
+    for (auto url : {"http://github.com/x", "https://evil.com/x", "https://github.com@evil.com/x",
+                     "https://objects.githubusercontent.com.evil.com/x", "https://github.com:443/x",
+                     "https://github.com/\\x"})
+        require(!updater_is_allowed_download_url(url), "unsafe download URL rejected");
+    for (auto path : {"OveredV.exe", "bin/OveredV-Host.exe", "scripts/overedv_builder.py",
+                      "SDL2.dll", "port/a.cpp", "licenses/MIT"})
+        require(updater_validate_zip_entry_path(path), "zip allowlist");
+    for (auto path : {"../evil",
+                      "C:\\evil",
+                      "overedv_game.dll",
+                      "overedv_game.so",
+                      "gamedata/savedata/GPROG.DAT",
+                      "portable.txt",
+                      "rpcn_account.ini",
+                      "acv_launcher.ini",
+                      "shader_cache/x",
+                      "bin/../evil",
+                      "/OveredV.exe",
+                      "bin//x",
+                      "tools/x",
+                      "work/x",
+                      "bin/./x",
+                      "bin/evil\\x",
+                      "bin/NUL.txt",
+                      "bin/.. /x",
+                      "bin/portable.txt",
+                      "bin/rpcn_account.ini",
+                      "bin/x:stream"})
+        require(!updater_validate_zip_entry_path(path), "zip unsafe entry rejected");
+    require(!updater_validate_zip_entry_path(std::string("bin/a\0b", 7)), "zip NUL rejected");
+#ifndef _WIN32
+    namespace fs = std::filesystem;
+    std::string pattern = (fs::temp_directory_path() / "acv-apply-XXXXXX").string();
+    require(mkdtemp(pattern.data()) != nullptr, "create apply fixture");
+    fs::path root(pattern), target = root / "OveredV.AppImage", stage = root / "stage.tmp";
+    auto write = [](const fs::path& path, const std::string& data) {
+        std::ofstream f(path, std::ios::binary);
+        f << data;
+        require(f.good(), "write fixture");
+    };
+    auto read = [](const fs::path& path) {
+        std::ifstream f(path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)), {});
+    };
+    write(target, "old");
+    write(stage, "abc");
+    write(root / "overedv_game.so", "game");
+    fs::create_directory(root / "gamedata");
+    write(root / "gamedata/save", "save");
+    uint64_t size = 999;
+    require(updater_sha256_file(stage.string(), hex, &size) && hex == abc && size == 3,
+            "SHA256 file");
+    std::string error;
+    require(updater_apply_linux_appimage_staged(stage.string(), target.string(), abc, &error),
+            "atomic AppImage swap");
+    require(read(target) == "abc" && !fs::exists(stage), "swapped contents");
+    require((fs::status(target).permissions() & fs::perms::mask) == fs::perms(0755),
+            "AppImage executable mode");
+    require(read(root / "overedv_game.so") == "game" && read(root / "gamedata/save") == "save",
+            "user data untouched");
+    write(stage, "bad");
+    require(!updater_apply_linux_appimage_staged(stage.string(), target.string(), abc, &error) &&
+                !fs::exists(stage) && read(target) == "abc",
+            "bad hash cleanup preserves target");
+    fs::create_symlink(target, root / "link");
+    write(stage, "new");
+    auto newhash = updater_sha256_bytes("new", 3);
+    require(updater_apply_linux_appimage_staged(stage.string(), (root / "link").string(), newhash,
+                                                &error) &&
+                fs::is_symlink(root / "link") && read(target) == "new",
+            "resolve AppImage symlink");
+    fs::permissions(target, fs::perms(0555));
+    write(stage, "abc");
+    require(!updater_apply_linux_appimage_staged(stage.string(), target.string(), abc, &error) &&
+                read(target) == "new" && !fs::exists(stage),
+            "read-only AppImage refused");
+    fs::permissions(target, fs::perms(0755));
+    write(stage, "abc");
+    fs::permissions(root, fs::perms(0555));
+    require(!updater_apply_linux_appimage_staged(stage.string(), target.string(), abc, &error) &&
+                read(target) == "new",
+            "readonly parent refused");
+    fs::permissions(root, fs::perms(0755));
+    fs::remove(stage);
+    fs::create_symlink(root / "overedv_game.so", stage);
+    require(!updater_apply_linux_appimage_staged(stage.string(), target.string(), abc, &error) &&
+                read(root / "overedv_game.so") == "game",
+            "symlink stage refused without touching referent");
+    require(
+        !updater_apply_linux_appimage_staged(target.string(), target.string(), newhash, &error) &&
+            read(target) == "new",
+        "target alias never deleted");
+    for (const auto& vector : std::vector<std::pair<std::string, std::string>>{
+             {"", empty},
+             {"abc", abc},
+             {multi, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"}}) {
+        write(stage, vector.first);
+        require(updater_sha256_file(stage.string(), hex, &size) && hex == vector.second &&
+                    size == vector.first.size(),
+                "file NIST golden vector");
+    }
+    fs::create_directory(root / "update_stage");
+    auto zip = root / "update_stage/OveredV-win64.zip";
+    auto pending = root / "update_stage/update.pending";
+    write(zip, "abc");
+    write(pending, "tag=v2.0.0-beta\nsha256=" + abc + "\nzip=OveredV-win64.zip\n");
+    std::string pending_tag;
+    require(updater_has_pending_windows_update(root.string(), &pending_tag) &&
+                pending_tag == "v2.0.0-beta",
+            "validated pending update");
+    require(!updater_apply_pending_windows_update(root.string(), &error) && !error.empty(),
+            "extractor hook fails closed");
+    write(zip, "corrupt");
+    require(!updater_has_pending_windows_update(root.string(), &pending_tag) && pending_tag.empty(),
+            "pending ZIP rehashed");
+    write(zip, "abc");
+    write(pending, "tag=v2.0.0-beta\nsha256=" + abc + "\nzip=../evil\n");
+    require(!updater_has_pending_windows_update(root.string()),
+            "pending filename traversal refused");
+    write(stage, million);
+    require(updater_sha256_file(stage.string(), hex, &size) && size == million.size() &&
+                hex == updater_sha256_bytes(million.data(), million.size()),
+            "streaming file hash");
+    require(!updater_sha256_file((root / "missing").string(), hex, &size) && hex.empty() &&
+                size == 0,
+            "missing hash file clears output");
+    fs::remove_all(root);
+#endif
+    require(!updater_start_install("/tmp"), "idle install refused");
+}
 void rejection_tests() {
     require(!acv::open_url_external(nullptr), "reject null URL");
     const std::vector<std::string> unsafe = {
@@ -175,34 +398,125 @@ int fake_tool(int argc, char** argv, bool curl) {
     const std::string mode = env("ACV_UPDATER_TEST_MODE");
     const char* ld = std::getenv("LD_LIBRARY_PATH");
     if (mode == "original") {
-        if (!ld || std::strcmp(ld, "/original/host/libs") != 0) return 90;
+        if (!ld || std::strcmp(ld, "/original/host/libs") != 0)
+            return 90;
     } else if (mode == "untouched") {
-        if (!ld || std::strcmp(ld, "/unchanged/host/libs") != 0) return 91;
-    } else if (ld) return 92;
+        if (!ld || std::strcmp(ld, "/unchanged/host/libs") != 0)
+            return 91;
+    } else if (ld)
+        return 92;
     if (!curl) {
-        if (argc != 2 || std::string_view(argv[1]) != release_url) return 93;
+        if (argc != 2 || std::string_view(argv[1]) != release_url)
+            return 93;
         const int fd = open(env("ACV_UPDATER_TEST_MARKER"), O_WRONLY | O_CREAT, 0600);
-        if (fd < 0) return 94;
+        if (fd < 0)
+            return 94;
         close(fd);
         return 0;
     }
-    const std::array<std::string_view, 11> args = {"curl", "-fsSL", "--connect-timeout", "3",
-        "--max-time", "4", "-A", "OveredV-Updater", "-H", "Accept: application/vnd.github+json",
-        "https://api.github.com/repos/shameless-vibecoder/OveredV/releases/latest"};
-    if (argc != 11) return 95;
-    for (int i = 0; i < argc; ++i)
-        if (std::string_view(argv[i]) != args[static_cast<std::size_t>(i)]) return 96;
-    if (mode == "slow" || mode == "timeout" || mode == "exit") {
-        for (;;) pause();
+    if (mode.starts_with("install-") && argc > 1 &&
+        std::string_view(argv[argc - 1]).find("api.github.com") == std::string_view::npos) {
+        std::string header;
+        bool proto = false, tls = false, redirects = false, cap = false;
+        for (int i = 1; i < argc - 1; ++i) {
+            if (std::string_view(argv[i]) == "-D")
+                header = argv[i + 1];
+            if (std::string_view(argv[i]) == "--proto" && std::string_view(argv[i + 1]) == "=https")
+                proto = true;
+            if (std::string_view(argv[i]) == "--tlsv1.2")
+                tls = true;
+            if (std::string_view(argv[i]) == "--max-redirs" && std::string_view(argv[i + 1]) == "0")
+                redirects = true;
+            if (std::string_view(argv[i]) == "--max-filesize")
+                cap = true;
+        }
+        if (header.empty() || !proto || !tls || !redirects || !cap)
+            return 97;
+        std::string url = argv[argc - 1];
+        std::ofstream headers(header);
+        if (mode == "install-evil" || mode == "install-hop-limit" ||
+            (mode == "install-redirect" && url.starts_with("https://github.com/"))) {
+            std::string host =
+                mode == "install-evil" ? "evil.com" : "objects.githubusercontent.com";
+            headers << "HTTP/1.1 302 Found\r\nLocation: https://" << host << "/"
+                    << (url.ends_with("SHA256SUMS.txt") ? "SHA256SUMS.txt"
+                                                        : "OveredV-x86_64.AppImage")
+                    << "\r\nContent-Length: 0\r\n\r\n";
+            return 0;
+        }
+        std::string payload = "new AppImage payload";
+        bool sums = url.ends_with("SHA256SUMS.txt");
+        std::string body = sums ? acv::updater_sha256_bytes(payload.data(), payload.size()) +
+                                      "  OveredV-x86_64.AppImage\n"
+                                : payload;
+        if (mode == "install-bad-hash" && !sums)
+            body = "corrupt";
+        if (mode == "install-bad-sums" && sums)
+            body = "bad checksum file";
+        if (mode == "install-sums-cap" && sums)
+            body = std::string(65537, 'x');
+        headers << "HTTP/1.1 200 OK\r\nContent-Length: "
+                << ((mode == "install-asset-cap" && !sums) ? 268435457ULL : body.size())
+                << "\r\n\r\n";
+        headers.close();
+        if (mode == "install-cancel" && !sums)
+            for (;;)
+                pause();
+        if (mode == "install-truncated" && !sums)
+            body.pop_back();
+        std::cout << body;
+        return 0;
     }
-    if (mode == "failure") return 22;
-    if (mode == "oversize") std::cout << std::string(128U * 1024U + 1U, ' ');
-    else if (mode == "malformed") std::cout << "{bad}";
-    else if (mode == "invalid-tag") std::cout << release_json("not-a-version");
+    const std::array<std::string_view, 11> args = {
+        "curl",
+        "-fsS",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        "4",
+        "-A",
+        "OveredV-Updater",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "https://api.github.com/repos/shameless-vibecoder/OveredV/"
+        "releases?per_page=5"};
+    if (argc != 11)
+        return 95;
+    for (int i = 0; i < argc; ++i)
+        if (std::string_view(argv[i]) != args[static_cast<std::size_t>(i)])
+            return 96;
+    if (mode == "slow" || mode == "timeout" || mode == "exit") {
+        for (;;)
+            pause();
+    }
+    if (mode == "failure")
+        return 22;
+    if (mode == "oversize")
+        std::cout << std::string(128U * 1024U + 1U, ' ');
+    else if (mode == "malformed")
+        std::cout << "{bad}";
+    else if (mode == "invalid-tag")
+        std::cout << release_json("not-a-version");
     else if (mode == "exact-limit") {
         const auto document = release_json();
         std::cout << document << std::string(128U * 1024U - document.size(), ' ');
-    } else std::cout << release_json();
+    } else if (mode.starts_with("install-")) {
+        std::string json = release_json();
+        json.pop_back();
+        json += ",\"assets\":[";
+        bool comma = false;
+        for (auto name : {"OveredV-x86_64.AppImage", "SHA256SUMS.txt"}) {
+            if (comma)
+                json += ",";
+            comma = true;
+            json += "{\"name\":\"" + std::string(name) +
+                    "\",\"browser_download_url\":\"https://github.com/"
+                    "shameless-vibecoder/OveredV/releases/download/v0.1.10-alpha/" +
+                    name + "\"}";
+        }
+        std::cout << json + "]}";
+    } else
+        std::cout << release_json();
     return 0;
 }
 int scenario(const std::string& mode, const char* directory) {
@@ -212,7 +526,8 @@ int scenario(const std::string& mode, const char* directory) {
     require(setenv("LD_LIBRARY_PATH", "/appimage/bundled/libs", 1) == 0, "set bundled path");
     if (mode == "original") {
         require(setenv("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH", "1", 1) == 0, "original marker");
-        require(setenv("OVEREDV_ORIG_LD_LIBRARY_PATH", "/original/host/libs", 1) == 0, "original path");
+        require(setenv("OVEREDV_ORIG_LD_LIBRARY_PATH", "/original/host/libs", 1) == 0,
+                "original path");
     } else if (mode == "empty-original") {
         require(setenv("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH", "1", 1) == 0, "empty marker");
         require(setenv("OVEREDV_ORIG_LD_LIBRARY_PATH", "", 1) == 0, "empty original");
@@ -235,11 +550,20 @@ int scenario(const std::string& mode, const char* directory) {
         require(setenv("PATH", absent.c_str(), 1) == 0, "missing tool path");
         require(!acv::open_url_external(release_url), "report xdg-open exec failure");
     }
+    std::filesystem::path app = std::filesystem::path(directory) / (mode + ".AppImage");
+    if (mode.starts_with("install-")) {
+        std::ofstream f(app);
+        f << "old AppImage";
+        f.close();
+        require(setenv("APPIMAGE", app.c_str(), 1) == 0, "install AppImage path");
+        if (mode == "install-readonly")
+            std::filesystem::permissions(app, std::filesystem::perms(0555));
+    }
     disabled_tests();
     const auto started = std::chrono::steady_clock::now();
     const bool up_to_date = mode == "current" || mode == "ahead";
-    const char* current = mode == "current" ? "v0.1.10-alpha" :
-                          (mode == "ahead" ? "v1.0.0" : "v0.1.9-alpha");
+    const char* current =
+        mode == "current" ? "v0.1.10-alpha" : (mode == "ahead" ? "v1.0.0" : "v0.1.9-alpha");
     acv::updater_start_check(mode == "null-current" ? nullptr : current, true);
     acv::updater_start_check("v99.0.0", true);
     if (mode == "exit") {
@@ -257,19 +581,100 @@ int scenario(const std::string& mode, const char* directory) {
         while (acv::updater_get_status().state == acv::UpdateStatus::Checking &&
                std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (mode.starts_with("install-")) {
+            auto checked = acv::updater_get_status();
+            require(checked.state == acv::UpdateStatus::UpdateAvailable,
+                    "install release available");
+            if (mode == "install-readonly") {
+                require(!checked.can_self_update && !acv::updater_start_install(directory),
+                        "readonly install disabled");
+            } else {
+                require(checked.can_self_update, "self update capability");
+                auto stage = app.string() + "." + std::to_string(getpid()) + ".update.tmp";
+                if (mode == "install-collision") {
+                    std::ofstream f(stage);
+                    f << "existing file";
+                }
+                if(mode=="install-missing-curl") {
+                    const std::string missing=std::string(directory)+"/absent";
+                    require(setenv("PATH",missing.c_str(),1)==0,"hide curl after release check");
+                }
+                require(acv::updater_start_install(directory), "install started");
+                require(!acv::updater_start_install(directory), "concurrent install refused");
+                if (mode == "install-cancel") {
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    while (acv::updater_get_status().status_detail !=
+                               "Downloading OveredV-x86_64.AppImage" &&
+                           std::chrono::steady_clock::now() < until)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    auto cancel = std::chrono::steady_clock::now();
+                    acv::updater_shutdown();
+                    require(std::chrono::steady_clock::now() - cancel < std::chrono::seconds(2),
+                            "install shutdown prompt");
+                } else {
+                    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    for (;;) {
+                        auto st = acv::updater_get_status();
+                        if (st.state == acv::UpdateStatus::ReadyToRestart ||
+                            st.state == acv::UpdateStatus::Failed ||
+                            std::chrono::steady_clock::now() >= until)
+                            break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                }
+                acv::updater_shutdown();
+                auto installed = acv::updater_get_status();
+                bool good = mode == "install-good" || mode == "install-redirect";
+                if (installed.state !=
+                    (good ? acv::UpdateStatus::ReadyToRestart : acv::UpdateStatus::Failed))
+                    std::cerr << mode << ": " << installed.status_detail << '\n';
+                require(installed.state ==
+                            (good ? acv::UpdateStatus::ReadyToRestart : acv::UpdateStatus::Failed),
+                        "install result");
+                std::ifstream f(app);
+                std::string contents((std::istreambuf_iterator<char>(f)), {});
+                require(contents == (good ? "new AppImage payload" : "old AppImage"),
+                        "install preserves original on failure");
+                require(installed.release_url == release_url, "install browser fallback retained");
+                if(mode=="install-missing-curl") require(installed.status_detail.find("install curl")!=std::string::npos,"missing curl actionable message");
+                if (good)
+                    require(installed.downloaded_bytes == 20 && installed.total_bytes == 20,
+                            "live progress counters");
+                if (mode == "install-collision") {
+                    std::ifstream existing(stage);
+                    std::string value((std::istreambuf_iterator<char>(existing)), {});
+                    require(value == "existing file", "existing staging file preserved");
+                    std::filesystem::remove(stage);
+                } else
+                    require(!std::filesystem::exists(stage), "staging cleaned");
+                require(!std::filesystem::exists(stage + ".sums"), "checksum staging cleaned");
+            }
+            acv::updater_shutdown();
+            std::filesystem::remove(app);
+            int status = 0;
+            errno = 0;
+            require(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD,
+                    "install children reaped");
+            return 0;
+        }
         acv::updater_shutdown();
     }
     const auto result = acv::updater_get_status();
     const bool failure = mode == "failure" || mode == "oversize" || mode == "malformed" ||
                          mode == "invalid-tag" || mode == "slow" || mode == "timeout" ||
                          mode == "null-current" || mode == "missing-tools";
-    require(result.state == (failure ? acv::UpdateStatus::Failed :
-                (up_to_date ? acv::UpdateStatus::UpToDate : acv::UpdateStatus::UpdateAvailable)),
+    require(result.state == (failure ? acv::UpdateStatus::Failed
+                                     : (up_to_date ? acv::UpdateStatus::UpToDate
+                                                   : acv::UpdateStatus::UpdateAvailable)),
             "runtime result state");
     require(result.current_version == (mode == "null-current" ? "" : current), "one-shot check");
-    if (!failure) require(result.latest_version == "v0.1.10-alpha" &&
-                          result.release_url == release_url, "runtime result fields");
-    else require(result.latest_version.empty() && result.release_url.empty(), "failure clears fields");
+    if (!failure)
+        require(result.latest_version == "v0.1.10-alpha" && result.release_url == release_url,
+                "runtime result fields");
+    else
+        require(result.latest_version.empty() && result.release_url.empty(),
+                "failure clears fields");
     acv::updater_shutdown();
     acv::updater_start_check("v99.0.0", true);
     require(acv::updater_get_status().state == result.state, "shutdown is terminal");
@@ -286,10 +691,36 @@ void runtime_tests(const char* executable) {
     const std::filesystem::path directory(temporary);
     std::filesystem::create_symlink(absolute, directory / "curl");
     std::filesystem::create_symlink(absolute, directory / "xdg-open");
-    for (const char* mode : {"available", "current", "ahead", "original", "empty-original",
-                            "untouched", "failure", "oversize", "exact-limit", "malformed",
-                            "invalid-tag", "null-current", "slow", "timeout", "open",
-                            "missing-tools", "exit"}) {
+    for (const char* mode : {"available",
+                             "current",
+                             "ahead",
+                             "original",
+                             "empty-original",
+                             "untouched",
+                             "failure",
+                             "oversize",
+                             "exact-limit",
+                             "malformed",
+                             "invalid-tag",
+                             "null-current",
+                             "slow",
+                             "timeout",
+                             "open",
+                             "missing-tools",
+                             "exit",
+                             "install-good",
+                             "install-bad-hash",
+                             "install-bad-sums",
+                             "install-sums-cap",
+                             "install-asset-cap",
+                             "install-truncated",
+                             "install-evil",
+                             "install-hop-limit",
+                             "install-redirect",
+                             "install-cancel",
+                             "install-collision",
+                             "install-missing-curl",
+                             "install-readonly"}) {
         const pid_t pid = fork();
         require(pid >= 0, "fork isolated runtime test");
         if (pid == 0) {
@@ -303,7 +734,10 @@ void runtime_tests(const char* executable) {
         while ((result = waitpid(pid, &status, WNOHANG)) == 0 &&
                std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (result == 0) { kill(pid, SIGKILL); waitpid(pid, &status, 0); }
+        if (result == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+        }
         if (result != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             std::cerr << "Runtime scenario failed: " << mode << '\n';
             std::filesystem::remove_all(directory);
@@ -318,14 +752,17 @@ void runtime_tests(const char* executable) {
 int main(int argc, char** argv) {
 #ifndef _WIN32
     const std::string name = std::filesystem::path(argv[0]).filename().string();
-    if (name == "curl" || name == "xdg-open") return fake_tool(argc, argv, name == "curl");
-    if (argc == 4 && std::string_view(argv[1]) == "--scenario") return scenario(argv[2], argv[3]);
+    if (name == "curl" || name == "xdg-open")
+        return fake_tool(argc, argv, name == "curl");
+    if (argc == 4 && std::string_view(argv[1]) == "--scenario")
+        return scenario(argv[2], argv[3]);
 #else
     (void)argc;
     (void)argv;
 #endif
     version_tests();
     json_tests();
+    phase2_tests();
     rejection_tests();
     disabled_tests();
 #ifndef _WIN32
