@@ -268,7 +268,7 @@ CameraFloatCache g_fov_cache{};
 
 inline bool valid_guest_ptr(uint32_t ea)
 {
-    return ea >= 0x00010000u && ea < 0xD0000000u && (ea & 3u) == 0u;
+    return ea >= 0x00010000u && ea < 0xE0000000u && (ea & 3u) == 0u;
 }
 
 inline uint32_t float_to_bits(float v)

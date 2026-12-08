@@ -1833,6 +1833,16 @@ void config_apply_env(const LauncherConfig& cfg)
         ps3_setenv("SPURS_ROUND_NOTIFY_SKIP", "40459180,01D7A980,01D7AA00");
     }
 
+    // Match retail PS3 / RPCS3 main_thread stack layout (0xD0001000..0xD0080FFF,
+    // EBOOT PT_PROC_PARAM primary_stacksize = 0x80000) so ACV's raw stack-pointer
+    // P2P FixedString packets (0x00F58880 / 0x00E4354C) never fault in crossplay.
+    if (std::getenv("PS3_MAIN_STACK_LV2") == nullptr) {
+        ps3_setenv("PS3_MAIN_STACK_LV2", "1");
+    }
+    if (std::getenv("PS3_MAIN_STACK_SIZE") == nullptr) {
+        ps3_setenv("PS3_MAIN_STACK_SIZE", "0x80000");
+    }
+
     if (!cfg.user_world_override) {
         if (cfg.world_mode && ep.mode == NetMode::Overed) {
             ps3_setenv("ACV_WORLD_SERVER", "v.overed.link:50017");

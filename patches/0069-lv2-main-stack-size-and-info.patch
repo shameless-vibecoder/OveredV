@@ -1,0 +1,176 @@
+--- a/runtime/syscalls/sys_ppu_thread.h
++++ b/runtime/syscalls/sys_ppu_thread.h
+@@ -77,6 +77,12 @@
+ 
+ /* Stack allocator (shared) */
+ extern vm_stack_alloc g_vm_stack_alloc;
++extern uint32_t g_ppu_main_stack_addr;
++extern uint32_t g_ppu_main_stack_size;
++
++/* Allocate the main guest thread stack in the LV2 0xD0000000 stack region
++ * before any host callback or child thread allocates stacks. Returns stack top (0 on failure). */
++uint32_t sys_ppu_thread_alloc_main_stack(uint32_t size);
+ 
+ /* Callback to invoke recompiled code - must be set by the runtime */
+ extern ppu_thread_entry_fn g_ppu_thread_entry_trampoline;
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -140,6 +140,8 @@
+  * -----------------------------------------------------------------------*/
+ ppu_thread_info       g_ppu_threads[PPU_THREAD_MAX];
+ vm_stack_alloc        g_vm_stack_alloc;
++uint32_t              g_ppu_main_stack_addr = 0;
++uint32_t              g_ppu_main_stack_size = 0;
+ ppu_thread_entry_fn   g_ppu_thread_entry_trampoline = NULL;
+ 
+ /* Simple mutex for thread table access */
+@@ -183,6 +185,26 @@
+     return base ? base + size - 0x100u : 0;
+ }
+ 
++uint32_t sys_ppu_thread_alloc_main_stack(uint32_t size)
++{
++    uint32_t pg = vm_host_page_size();
++    if (size < 0x10000u) size = 0x10000u;
++    if (size > 0x01000000u) size = 0x01000000u;
++    size = VM_ALIGN_UP(size, pg);
++    table_lock();
++    uint32_t base = vm_stack_allocate(&g_vm_stack_alloc, size);
++    if (base) {
++        g_ppu_main_stack_addr = base;
++        g_ppu_main_stack_size = size;
++        if (g_ppu_threads[0].state != PPU_THREAD_STATE_FREE) {
++            g_ppu_threads[0].stack_addr = base;
++            g_ppu_threads[0].stack_size = size;
++        }
++    }
++    table_unlock();
++    return base ? base + size : 0;
++}
++
+ /* Find a free slot. Returns index or -1. Must be called under lock. */
+ static int find_free_slot(void)
+ {
+@@ -376,6 +398,8 @@
+         t->ctx.thread_id = 1;
+         t->state    = PPU_THREAD_STATE_RUNNING;
+         t->joinable = 0;                    /* nobody joins the main thread */
++        t->stack_addr = g_ppu_main_stack_addr ? g_ppu_main_stack_addr : VM_STACK_BASE;
++        t->stack_size = g_ppu_main_stack_size ? g_ppu_main_stack_size : VM_PPU_STACK_SIZE;
+         strncpy(t->name, "main", sizeof(t->name) - 1);
+ #ifdef _WIN32
+         t->finish_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+@@ -1430,8 +1454,8 @@
+             uint32_t* out = (uint32_t*)vm_to_host(out_addr);
+ #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+             /* byteswap both fields */
+-            uint32_t sa = VM_STACK_BASE;
+-            uint32_t ss = VM_PPU_STACK_SIZE;
++            uint32_t sa = g_ppu_main_stack_addr ? g_ppu_main_stack_addr : VM_STACK_BASE;
++            uint32_t ss = g_ppu_main_stack_size ? g_ppu_main_stack_size : VM_PPU_STACK_SIZE;
+             sa = ((sa >> 24) & 0xFF) | ((sa >> 8) & 0xFF00) |
+                  ((sa <<  8) & 0xFF0000) | ((sa << 24) & 0xFF000000u);
+             ss = ((ss >> 24) & 0xFF) | ((ss >> 8) & 0xFF00) |
+@@ -1439,8 +1463,8 @@
+             out[0] = sa;
+             out[1] = ss;
+ #else
+-            out[0] = VM_STACK_BASE;
+-            out[1] = VM_PPU_STACK_SIZE;
++            out[0] = g_ppu_main_stack_addr ? g_ppu_main_stack_addr : VM_STACK_BASE;
++            out[1] = g_ppu_main_stack_size ? g_ppu_main_stack_size : VM_PPU_STACK_SIZE;
+ #endif
+         }
+         return CELL_OK;
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -573,6 +573,7 @@
+  * (ppu_guest_call). The HLE-boundary pump stays as a fallback for a tick this
+  * thread could not deliver (another thread was mid-pump). */
+ extern "C" uint32_t sys_ppu_thread_alloc_host_stack(uint32_t size);
++extern "C" uint32_t sys_ppu_thread_alloc_main_stack(uint32_t size);
+ extern "C" void ppu_guest_call_set_stack(uint32_t sp);
+ extern "C" void ppu_gcm_pump(void);
+ static int vblank_thread_on(void)
+@@ -2530,6 +2531,24 @@
+     fprintf(stderr,"[boot-dbg] before lv2_init_syscalls\n"); fflush(stderr);
+     lv2_init_syscalls();     /* real lv2 syscall table (semaphore/memory/fs/...) */
+ 
++    /* PS3_MAIN_STACK_LV2=1: reserve the main thread's stack FIRST in the
++     * 0xD0000000 LV2 stack region (before vblank_clock or any child thread
++     * allocates stacks). PS3_MAIN_STACK_SIZE overrides the size (e.g. 0x80000
++     * = 512 KB from EBOOT PT_PROC_PARAM -> 0xD0001000..0xD0080FFF, matching
++     * real PS3 / RPCS3). */
++    uint32_t stack_top = STACK_TOP;
++    { const char* ms = getenv("PS3_MAIN_STACK_LV2");
++      if (ms && *ms && *ms != '0') {
++          uint32_t msz = VM_PPU_STACK_SIZE;
++          const char* szs = getenv("PS3_MAIN_STACK_SIZE");
++          if (szs && *szs) {
++              unsigned long v = strtoul(szs, NULL, 0);
++              if (v >= 0x10000ul && v <= 0x01000000ul) msz = (uint32_t)v;
++          }
++          uint32_t top = sys_ppu_thread_alloc_main_stack(msz);
++          if (top) stack_top = top;
++      } }
++
+     /* Two scalars that make a milestone diff interpretable: a lift that found
+      * fewer functions, or a build that registered fewer HLE handlers, explains
+      * a whole run going missing without anyone having to bisect the stream. */
+@@ -2564,20 +2583,6 @@
+ #ifdef _WIN32
+     { extern void ps3_sampler_start(void); ps3_sampler_start(); } /* PS3_SAMPLE=<ms> */
+ #endif
+-    /* PS3_MAIN_STACK_LV2=1: give the main thread its stack where lv2 does, in
+-     * the 0xD0000000 stack region (the first allocation there, which is also
+-     * what sys_ppu_thread_get_stack_information already reports for it).
+-     * Guest code can tell: Tornado Outbreak's SPU memcpy (func_000D60E0) copies
+-     * on the PPU when the destination shares the stack's top nibble, then waits
+-     * for an SPU reply only the SPU path sends -- with the stack at 0x0FF00000,
+-     * every low address "is on the stack" and the boot hangs. Opt-in until the
+-     * regression gate has run with it on. */
+-    uint32_t stack_top = STACK_TOP;
+-    { const char* ms = getenv("PS3_MAIN_STACK_LV2");
+-      if (ms && *ms && *ms != '0') {
+-          uint32_t base = vm_stack_allocate(&g_vm_stack_alloc, VM_PPU_STACK_SIZE);
+-          if (base) stack_top = base + VM_PPU_STACK_SIZE;
+-      } }
+     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n", entry, stack_top);
+ #ifdef _WIN32
+     fprintf(stderr, "[boot] MAIN guest thread tid=%lu\n", (unsigned long)GetCurrentThreadId());
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -95,6 +95,11 @@
+     return s_on;
+ }
+ 
++extern "C" {
++extern uint32_t g_ppu_main_stack_addr;
++extern uint32_t g_ppu_main_stack_size;
++}
++
+ extern "C" void ps3_hle_register(uint32_t nid, const char* name, void* handler)
+ {
+     hle_reg_lock();
+@@ -536,8 +541,19 @@
+         /* Scan the guest stack for words in the lifted code range — saved return
+          * addresses; a lifted func name IS its guest addr. (back-chain LR slots are
+          * 0 under the DRAIN/fragment model, so scan instead of walk.) */
+-        { uint32_t prev=0; int found=0; char b[1600]; int p=snprintf(b,sizeof b,"[exit-chain] codeptrs:");
+-          for(uint32_t a=sp; a<sp+0x3000 && a<0x0FF00000u && found<60; a+=4){ uint32_t v=vm_read32(a);
++        { uint32_t scan_end = sp + 0x3000u;
++          if (scan_end < sp) scan_end = sp;
++          if (sp < 0x0FF00000u) {
++              if (scan_end > 0x0FF00000u) scan_end = 0x0FF00000u;
++          } else if (g_ppu_main_stack_addr && g_ppu_main_stack_size &&
++                     sp >= g_ppu_main_stack_addr && sp < g_ppu_main_stack_addr + g_ppu_main_stack_size) {
++              uint32_t mtop = g_ppu_main_stack_addr + g_ppu_main_stack_size;
++              if (scan_end > mtop) scan_end = mtop;
++          } else {
++              scan_end = sp; /* child thread stack: avoid crossing adjacent guard page */
++          }
++          uint32_t prev=0; int found=0; char b[1600]; int p=snprintf(b,sizeof b,"[exit-chain] codeptrs:");
++          for(uint32_t a=sp; a<scan_end && found<60; a+=4){ uint32_t v=vm_read32(a);
+             if(((v>=0x00010000u&&v<0x00900000u)||(v>=0x30000000u&&v<0x30100000u)) && v!=0x008969A8u){
+               if(v!=prev){ p+=snprintf(b+p,sizeof(b)-p," %08X",v); prev=v; found++; } } }
+           fprintf(stderr,"%s\n",b); }
