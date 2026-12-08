@@ -788,6 +788,11 @@ void test_continuous_orbit_scan_mode_and_chevron_cursor()
         assert(std::fabs(ret_chase.reticle_x - 640.0f) < 0.5f);
         assert(std::fabs(ret_chase.reticle_y - 360.0f) < 0.5f);
 
+        /* Pulling right/down in Chase Scan Mode exposes matching pull vector for caret rotation. */
+        ic.handle_window_msg(fake_hwnd, 0x8053, 30, 15);
+        const auto ret_chase_pull = ic.aim_reticle();
+        assert(ret_chase_pull.scan_mode && ret_chase_pull.pull_x > 10.0f && ret_chase_pull.pull_y > 5.0f);
+
         auto cfg = ic.config();
         cfg.chase_reticle = false;
         ic.set_config(cfg);
@@ -797,6 +802,15 @@ void test_continuous_orbit_scan_mode_and_chevron_cursor()
         assert(ret_direct.visible && ret_direct.scan_mode);
         assert(std::fabs(ret_direct.anchor_x - 640.0f) < 0.5f);
         assert(std::fabs(ret_direct.anchor_y - 360.0f) < 0.5f);
+
+        /* Pulling left/up in Direct Stick Scan Mode keeps caret centered while exposing pull direction. */
+        ic.handle_window_msg(fake_hwnd, 0x8053, -12, -6);
+        g_mock.clock_us += 16000;
+        ic.poll_pad_hook();
+        const auto ret_direct_pull = ic.aim_reticle();
+        assert(ret_direct_pull.visible && ret_direct_pull.scan_mode);
+        assert(std::fabs(ret_direct_pull.x) < 0.01f && std::fabs(ret_direct_pull.y) < 0.01f);
+        assert(ret_direct_pull.pull_x < -10.0f && ret_direct_pull.pull_y < -5.0f);
 
         /* Returning to Combat Mode snaps anchor back to live CLockSightManager sight. */
         cfg.chase_reticle = true;

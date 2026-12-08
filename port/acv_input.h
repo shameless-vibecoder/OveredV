@@ -230,6 +230,8 @@ struct StickBytePair {
 struct AimReticleState {
     float x         = 0.0f;   /* turn-target offset X (vpx) from anchor */
     float y         = 0.0f;   /* turn-target offset Y (vpx) from anchor */
+    float pull_x    = 0.0f;   /* active mouse pull vector X (aim_x in Chase, scaled vel_x in Direct) */
+    float pull_y    = 0.0f;   /* active mouse pull vector Y (aim_y in Chase, scaled vel_y in Direct) */
     float anchor_x  = 640.0f; /* target-cursor base X in 1280x720 virtual space */
     float anchor_y  = 360.0f; /* target-cursor base Y in 1280x720 virtual space */
     float reticle_x = 640.0f; /* live ACV targeting reticle X in 1280x720 */

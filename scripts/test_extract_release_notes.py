@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -73,6 +74,7 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent
         changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
         for tag in (
+            "v0.2.7-beta",
             "v0.2.6-beta",
             "v0.2.5-beta",
             "v0.2.4-beta",
@@ -94,6 +96,38 @@ class ExtractReleaseNotesTests(unittest.TestCase):
             self.assertIsNotNone(sec, f"Missing CHANGELOG.md section for {tag}")
             assert sec is not None
             self.assertGreater(len(sec), 20, f"CHANGELOG.md section too short for {tag}")
+
+    def test_welcome_screen_notes_match_current_version(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        cmake_txt = (repo_root / "port" / "CMakeLists.txt").read_text(encoding="utf-8")
+        m_ver = re.search(r"^\s*VERSION\s+(\d+\.\d+\.\d+)\b", cmake_txt, re.MULTILINE)
+        self.assertIsNotNone(m_ver, "Could not find project VERSION in port/CMakeLists.txt")
+        assert m_ver is not None
+        expected_tag = f"v{m_ver.group(1)}-beta"
+
+        changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIsNotNone(
+            ern.extract_changelog_section(changelog, expected_tag),
+            f"CHANGELOG.md is missing a section for {expected_tag}",
+        )
+
+        welcome_h = (repo_root / "port" / "acv_welcome.h").read_text(encoding="utf-8")
+        m_wver = re.search(r'#define\s+OVEREDV_VERSION_STR\s+"([^"]+)"', welcome_h)
+        m_notes = re.search(r'kWelcomeNotesVersion\s*=\s*"([^"]+)"', welcome_h)
+        self.assertIsNotNone(m_wver, "OVEREDV_VERSION_STR missing from port/acv_welcome.h")
+        self.assertIsNotNone(m_notes, "kWelcomeNotesVersion missing from port/acv_welcome.h")
+        assert m_wver is not None and m_notes is not None
+        self.assertEqual(
+            m_wver.group(1),
+            expected_tag,
+            f"port/acv_welcome.h OVEREDV_VERSION_STR ({m_wver.group(1)}) != {expected_tag}",
+        )
+        self.assertEqual(
+            m_notes.group(1),
+            expected_tag,
+            f"port/acv_welcome.h kWelcomeNotesVersion ({m_notes.group(1)}) != {expected_tag} — "
+            f"update kWelcomeNoticeBodyText release notes for {expected_tag}!",
+        )
 
 
 if __name__ == "__main__":

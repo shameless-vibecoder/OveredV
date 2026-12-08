@@ -153,6 +153,7 @@ int main()
     assert(acv::decode_utf8_bmp(acv::kWelcomeNoticeBodyText, body_units));
     assert(header_units.size() <= 36);
     assert(body_units.size() <= 191);
+    assert(std::string(acv::kWelcomeNotesVersion) == OVEREDV_VERSION_STR);
     assert(std::string(acv::kWelcomeNoticeBodyText).find(OVEREDV_VERSION_STR) != std::string::npos);
     assert(std::string(acv::kWelcomeNoticeBodyText).find(
         "https://github.com/shameless-vibecoder/OveredV") != std::string::npos);

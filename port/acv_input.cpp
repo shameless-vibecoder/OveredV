@@ -638,6 +638,13 @@ AimReticleState InputController::aim_reticle() const
     const float r = std::hypot(aim_x_, aim_y_);
     st.x         = cfg_.chase_reticle ? aim_x_ : 0.0f;
     st.y         = cfg_.chase_reticle ? aim_y_ : 0.0f;
+    if (cfg_.chase_reticle) {
+        st.pull_x = aim_x_;
+        st.pull_y = aim_y_;
+    } else {
+        st.pull_x = vel_x_ * 0.05f;
+        st.pull_y = vel_y_ * 0.05f * (cfg_.invert_y ? -1.0f : 1.0f);
+    }
     st.anchor_x  = cfg_.chase_reticle ? anchor_x_ : reticle_x_;
     st.anchor_y  = cfg_.chase_reticle ? anchor_y_ : reticle_y_;
     st.reticle_x = reticle_x_;

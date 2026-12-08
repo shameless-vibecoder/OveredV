@@ -3725,30 +3725,47 @@ const char* fps_mode_label(const acv::LauncherConfig& cfg)
     return cfg.fps_60 ? "60 FPS" : "30 FPS (Native)";
 }
 
-/* Crisp upward mitered '^' caret (4 non-overlapping triangles, zero double-alpha seam
- * at the apex) centered on the aim point (cx, cy) for Scan Mode optics. */
-void draw_scan_caret_px(AcvUiDraw* ui, float cx, float cy, float s, uint32_t rgba)
+/* Crisp mitered caret (4 non-overlapping triangles, zero double-alpha seam at the
+ * apex) oriented along unit forward vector (fx, fy) and centered on (cx, cy) for
+ * Scan Mode optics. Defaults to upward '^' (0, -1) if (fx, fy) is near zero. */
+void draw_scan_caret_px(AcvUiDraw* ui, float cx, float cy, float s,
+                        float fx, float fy, uint32_t rgba)
 {
+    const float fl = std::hypot(fx, fy);
+    if (fl < 1e-4f) {
+        fx = 0.0f;
+        fy = -1.0f;
+    } else {
+        fx /= fl;
+        fy /= fl;
+    }
+    const float px = -fy;
+    const float py =  fx;
+
     const float hw  = 9.5f * s;
     const float hh  = 8.5f * s;
     const float th  = std::max(1.8f, 2.0f * s);
     const float len = std::hypot(hw, hh);
-    const float nx  = hh / len;
-    const float ny  = hw / len;
     const float vt  = th * (len / hw);
 
-    const float tx  = cx;
-    const float ty  = cy - 1.0f * s;
-    const float bx  = cx;
-    const float by  = ty + vt;
-    const float lox = cx - hw;
-    const float loy = ty + hh;
-    const float lix = lox + nx * th;
-    const float liy = loy + ny * th;
-    const float rox = cx + hw;
-    const float roy = ty + hh;
-    const float rix = rox - nx * th;
-    const float riy = roy + ny * th;
+    /* Apex tip leads 1 vpx along (fx, fy) so the miter spine centers cleanly on (cx, cy). */
+    const float tx  = cx + fx * (1.0f * s);
+    const float ty  = cy + fy * (1.0f * s);
+    const float bx  = tx - fx * vt;
+    const float by  = ty - fy * vt;
+
+    const float lox = tx - fx * hh - px * hw;
+    const float loy = ty - fy * hh - py * hw;
+    const float rox = tx - fx * hh + px * hw;
+    const float roy = ty - fy * hh + py * hw;
+
+    /* Exact inward unit normals of each wing leg (parallel inner edge meets B cleanly). */
+    const float c_f = hw / len;
+    const float c_p = hh / len;
+    const float lix = lox + (-fx * c_f + px * c_p) * th;
+    const float liy = loy + (-fy * c_f + py * c_p) * th;
+    const float rix = rox + (-fx * c_f - px * c_p) * th;
+    const float riy = roy + (-fy * c_f - py * c_p) * th;
 
     acv_ui_tri(ui, tx, ty, lox, loy, lix, liy, rgba);
     acv_ui_tri(ui, tx, ty, lix, liy, bx,  by,  rgba);
@@ -3828,7 +3845,7 @@ void draw_aim_reticle_preview(const DrawCtx& d, float x, float y, float w, float
         d.text(vx + 8.0f, vy + vh - 20.0f, 0.82f, kColTextDim, "Ring = Full-Turn Elasticity Band");
     } else {
         /* Direct Stick mode: centered Scan Mode '^' caret */
-        draw_scan_caret_px(d.ui, d.px(cx), d.py(cy), d.s, arm_rgba);
+        draw_scan_caret_px(d.ui, d.px(cx), d.py(cy), d.s, 0.0f, -1.0f, arm_rgba);
         d.text(vx + 8.0f, vy + vh - 20.0f, 0.82f, kColTextDim, "Direct Stick: fixed velocity (Scan caret shown)");
     }
 
@@ -5404,11 +5421,24 @@ void draw_hud_cursors(AcvUiDraw* ui, unsigned width, unsigned height,
     auto px = [&](float vx) { return pr.ox + vx * sx; };
     auto py = [&](float vy) { return pr.oy + vy * sy; };
 
+    constexpr float kPi     = 3.14159265358979323846f;
+    constexpr float kHalfPi = 1.57079632679489661923f;
+    static float    s_caret_angle = -kHalfPi;
+    static bool     s_caret_rest  = true;
+    static uint64_t s_caret_us    = 0u;
+
+    if (!ret.visible || !ret.scan_mode) {
+        s_caret_angle = -kHalfPi;
+        s_caret_rest  = true;
+        s_caret_us    = 0u;
+    }
+
     if (ret.visible) {
         const float tx = std::clamp(ret.anchor_x + ret.x, 16.0f, 1264.0f);
         const float ty = std::clamp(ret.anchor_y + ret.y, 16.0f, 704.0f);
         const float r_off = std::hypot(ret.x, ret.y);
-        const float pull_fade = std::clamp((r_off - 2.0f) / 10.0f, 0.0f, 1.0f);
+        const float r_pull = std::hypot(ret.pull_x, ret.pull_y);
+        const float pull_fade = std::clamp((std::max(r_off, r_pull) - 2.0f) / 10.0f, 0.0f, 1.0f);
         const float op_scale = std::clamp(
             g_menu.reticle_opacity_fast.load(std::memory_order_acquire), 25, 100) / 100.0f;
         /* In Scan Mode, ACV omits its center '+' crosshair, so keep a crisp resting reticle
@@ -5442,9 +5472,33 @@ void draw_hud_cursors(AcvUiDraw* ui, unsigned width, unsigned height,
         if (arm_a > 0u) {
             const float cx = px(tx);
             const float cy = py(ty);
+
             if (ret.scan_mode) {
-                /* Centered upward '^' caret in Scan Mode instead of '+' crosshair. */
-                draw_scan_caret_px(ui, cx, cy, s, arm_rgba);
+                /* Point the caret smoothly in the direction the mouse is pulling;
+                 * snap immediately on first flick from rest and glide back upright at rest. */
+                const uint64_t now_us = acv::input_now_us();
+                float dt = (s_caret_us != 0u && now_us > s_caret_us)
+                    ? static_cast<float>(now_us - s_caret_us) * 1e-6f
+                    : (1.0f / 60.0f);
+                dt = std::clamp(dt, 0.004f, 0.050f);
+                s_caret_us = now_us;
+
+                const bool pulling = (r_pull >= 2.0f);
+                const float target_angle = pulling ? std::atan2(ret.pull_y, ret.pull_x) : -kHalfPi;
+                if (pulling && s_caret_rest) {
+                    s_caret_angle = target_angle;
+                } else {
+                    float diff = target_angle - s_caret_angle;
+                    while (diff >  kPi) diff -= 2.0f * kPi;
+                    while (diff < -kPi) diff += 2.0f * kPi;
+                    const float tau = pulling ? 0.020f : 0.085f;
+                    s_caret_angle += diff * (1.0f - std::exp(-dt / tau));
+                    while (s_caret_angle >  kPi) s_caret_angle -= 2.0f * kPi;
+                    while (s_caret_angle < -kPi) s_caret_angle += 2.0f * kPi;
+                }
+                s_caret_rest = !pulling;
+                draw_scan_caret_px(ui, cx, cy, s,
+                                   std::cos(s_caret_angle), std::sin(s_caret_angle), arm_rgba);
             } else {
                 /* Translucent customizable '+' crosshair matching ACV's targeting reticle geometry. */
                 const float gap = 6.5f * s;

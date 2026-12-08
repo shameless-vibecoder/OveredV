@@ -14,11 +14,14 @@ namespace acv {
 inline constexpr uint32_t kWelcomeNoticeHeaderId = 8u;
 inline constexpr uint32_t kWelcomeNoticeBodyId   = 1008u;
 
+/* Keep kWelcomeNotesVersion and kWelcomeNoticeBodyText updated on every release
+ * (enforced by test_acv_welcome and scripts/test_extract_release_notes.py; body <= 191 UTF-16 units). */
+inline constexpr const char* kWelcomeNotesVersion     = "v0.2.7-beta";
 inline constexpr const char* kWelcomeNoticeHeaderText = "OveredV - Welcome";
 inline constexpr const char* kWelcomeNoticeBodyText =
     "OveredV " OVEREDV_VERSION_STR "\n"
-    "OVERED crossplay (OveredV + RPCS3), World Mode & overed.link.\n"
-    "Invites never pause gameplay (ESC / L3+R3).\n"
+    "New: blade launcher, tabbed overlay, 1-click auto-updater,\n"
+    "1-World-save/acct, FOV & Scan caret fixes, RPCS3 crossplay.\n"
     "https://github.com/shameless-vibecoder/OveredV";
 
 /* Pure ordered gate. Disabling or any unexpected message fails closed.
