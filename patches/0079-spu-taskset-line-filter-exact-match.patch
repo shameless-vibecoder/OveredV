@@ -1,0 +1,46 @@
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index 5c81f62f..50d8aa58 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -485,6 +485,15 @@ static volatile LONG s_ts_lock;
+  * s_ts_run scan on every PUTLLC. */
+ #define TS_FILTER_N 4096u
+ static volatile uint8_t s_ts_lines[TS_FILTER_N];
++/* The filter alone was not enough: a hot non-taskset line that shares a bucket
++ * with a taskset (ACV's render ring does, at 60 fps about a tenth of that SPU
++ * thread's time) still paid a scan of s_ts_run on every commit. Each bucket
++ * therefore also names the one taskset line that set it, and says whether a
++ * second, different one landed in it. A line that is neither is not a taskset
++ * and returns without looking at the table. Written under ts_lock, before the
++ * entry, like s_ts_lines. */
++static volatile uint32_t s_ts_line_ea[TS_FILTER_N];
++static volatile uint8_t s_ts_line_multi[TS_FILTER_N];
+ static inline uint32_t ts_line_bucket(uint32_t line_ea)
+ {
+     return ((line_ea >> 7) ^ (line_ea >> 19)) & (TS_FILTER_N - 1u);
+@@ -504,7 +513,9 @@ static uint8_t* ts_running(uint32_t taskset_ea)
+     int i = 0;
+     for (; i < TS_TRACK && s_ts_run[i].ea; i++) if (s_ts_run[i].ea == taskset_ea) return s_ts_run[i].running;
+     if (i < TS_TRACK) {
+-        s_ts_lines[ts_line_bucket(taskset_ea)] = 1;   /* before the entry: see above */
++        const uint32_t b = ts_line_bucket(taskset_ea);   /* before the entry: see above */
++        if (!s_ts_lines[b]) { s_ts_line_ea[b] = taskset_ea; s_ts_lines[b] = 1; }
++        else if (s_ts_line_ea[b] != taskset_ea) s_ts_line_multi[b] = 1;
+         s_ts_run[i].ea = taskset_ea; return s_ts_run[i].running;
+     }
+     ts_table_full("running", taskset_ea);
+@@ -810,9 +821,11 @@ void spu_taskset_created(uint32_t taskset_ea)
+ static void spu_taskset_line_written(uint32_t line_ea)
+ {
+     extern uint8_t* vm_base;
+-    if (!s_ts_lines[ts_line_bucket(line_ea)]) return;
+-    int known = 0;
+-    for (int i = 0; i < TS_TRACK && s_ts_run[i].ea; i++) if (s_ts_run[i].ea == line_ea) { known = 1; break; }
++    const uint32_t b = ts_line_bucket(line_ea);
++    if (!s_ts_lines[b]) return;
++    int known = s_ts_line_ea[b] == line_ea;
++    if (!known && !s_ts_line_multi[b]) return;
++    for (int i = 0; !known && i < TS_TRACK && s_ts_run[i].ea; i++) if (s_ts_run[i].ea == line_ea) known = 1;
+     if (!known || !vm_base) return;
+     uint8_t* ts = vm_base + line_ea;
+     uint64_t p[2];
