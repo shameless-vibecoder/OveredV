@@ -3,6 +3,18 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.2.9-beta] - 2026-12-09
+
+### Cutscenes & Co-op/Versus Teammate Emblems in Ultrawide / 16:10
+- **Native 16:9 Cutscenes Across Odd Aspect Ratios (`port/acv_ui_mouse.{h,cpp}`, `port/acv_camera.{h,cpp}`):**
+  - Locked both pre-rendered FMV cinematics and real-time 3D `.mqb` / in-engine cutscenes (including story drop-in sequences and mid-mission cinema bars) to native **16:9** (pillarboxed on `21:9` / `32:9`, letterboxed on `16:10`) with original authored FOV (`fov_offset` suppressed during cutscenes, Sniper Mode, and 16:9 menus/briefings).
+  - Kept edge-to-edge `16:10` Vert+ and `21:9` / `32:9` Hor+ strictly for active 3D combat and in-combat Pause/Result dialogs, snapping cleanly from 16:9 drop-in to full ultrawide the moment Combat Mode engages.
+- **Fixed Floating Co-op & Versus Player Emblems in Ultrawide / 16:10 (`port/acv_camera.{h,cpp}`, `port/acv_game_calls.h`, `port/tests/test_acv_camera.cpp`):**
+  - Fixed Co-op (`MissionFrontend` `0x0060D238`) and Versus (`VsFE_Player` `0x0062F928`) Friend AC emblems, squad numbers, and off-screen arrows floating away from teammate ACs on `21:9`, `32:9`, and `16:10` displays.
+  - Temporarily rebuilds `render_ctx`'s world-to-screen projection (`0x00212EE0`) to native `16:9` (with `camera_hud_projection_fov_rad` handling `16:10` Vert+ un-expansion) across teammate emblem updates so RSX's 2D HUD unstretch cancels out identically to `MapScan` — no `overedv_game.so`/`.dll` rebuild required.
+
+---
+
 ## [v0.2.8-beta] - 2026-12-09
 
 ### Windows CTD Fix (Issues #1 & #2)
