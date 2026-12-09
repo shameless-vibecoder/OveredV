@@ -162,13 +162,19 @@ bool menu_letterbox_policy(bool menu_active, uint64_t menu_active_since_us,
                            uint64_t last_combat_us, uint64_t now_us)
 {
     constexpr uint64_t kCombatGraceUs = 500000ull;
-    if (!menu_active) return false;
+    /* Before entering combat (boot/logos, title, loading, FMV/3D cutscenes, Garage/Workshop):
+     * always present at native 16:9 letterbox/pillarbox. */
     if (last_combat_us == 0u) return true;
-    /* Combat HUD still live under the dialog. */
+    /* Combat HUD is actively ticking -> edge-to-edge 16:10 Vert+ / 21:9 / 32:9 Hor+. */
     if (now_us >= last_combat_us && (now_us - last_combat_us) <= kCombatGraceUs) return false;
-    /* The dialog opened during combat (pause, mission result): keep the edge-to-edge 3D
-     * presentation until that menu session ends. */
-    if (menu_active_since_us <= last_combat_us + kCombatGraceUs) return false;
+    /* Dialog opened directly during live combat (pause menu, mission result): keep the frozen
+     * edge-to-edge 3D combat scene underneath until that menu session ends. */
+    if (menu_active && menu_active_since_us != 0u &&
+        menu_active_since_us <= last_combat_us + kCombatGraceUs) {
+        return false;
+    }
+    /* Everything outside live combat (FMV & real-time 3D cutscenes, briefings, debriefing,
+     * World Menu, Garage, Workshop & View Mode, loading transitions) stays at native 16:9. */
     return true;
 }
 

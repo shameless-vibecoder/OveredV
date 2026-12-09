@@ -116,16 +116,17 @@ void test_virtual_mapping()
         assert(!acv::compute_ui_presentation_rect(0, 800, ar, &ui));
     }
 
-    /* Menu letterbox policy (microseconds). */
+    /* Menu / cutscene / non-combat 16:9 letterbox policy (microseconds). */
     {
         const uint64_t s = 1000000ull;
-        assert(!acv::menu_letterbox_policy(false, 0, 0, 10 * s));          /* no menu */
-        assert(acv::menu_letterbox_policy(true, 5 * s, 0, 10 * s));        /* menu, never in combat */
-        assert(!acv::menu_letterbox_policy(true, 5 * s, 10 * s - 100000ull, 10 * s)); /* HUD live */
+        assert(acv::menu_letterbox_policy(false, 0, 0, 10 * s));           /* boot/FMV/cutscene before combat -> 16:9 */
+        assert(acv::menu_letterbox_policy(true, 5 * s, 0, 10 * s));        /* menu before combat -> 16:9 */
+        assert(!acv::menu_letterbox_policy(false, 0, 10 * s - 100000ull, 10 * s)); /* active 3D combat -> ultrawide/16:10 */
+        assert(!acv::menu_letterbox_policy(true, 5 * s, 10 * s - 100000ull, 10 * s)); /* combat HUD live under overlay */
         assert(!acv::menu_letterbox_policy(true, 8 * s, 8 * s - 50000ull, 60 * s));   /* pause opened in combat */
         assert(!acv::menu_letterbox_policy(true, 8 * s, 8 * s + 200000ull, 60 * s));  /* result dialog at mission end */
-        assert(acv::menu_letterbox_policy(true, 20 * s, 8 * s, 21 * s));   /* garage menu after combat */
-        assert(!acv::menu_letterbox_policy(false, 0, 8 * s, 21 * s));
+        assert(acv::menu_letterbox_policy(true, 20 * s, 8 * s, 21 * s));   /* garage menu after combat -> 16:9 */
+        assert(acv::menu_letterbox_policy(false, 0, 8 * s, 21 * s));       /* cutscene / View Mode after combat -> 16:9 */
     }
 
     /* Degenerate inputs */

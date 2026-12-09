@@ -175,10 +175,11 @@ bool compute_ui_presentation_rect(unsigned win_w, unsigned win_h, float aspect_o
                                   bool ui_letterbox_active = false,
                                   bool ui_unstretch_active = true);
 
-/* Decide whether a full-screen 2D menu should be presented as a 16:9 letterbox on a
- * taller-than-16:9 display (camera_set_menu_letterbox). True for menus outside combat;
- * false with no menu, while the combat HUD is live (last_combat_us within 500 ms), and for
- * a menu session that opened during combat (pause / mission result). Times in microseconds;
+/* Decide whether the frame should be locked to native 16:9 letterbox/pillarbox on non-16:9
+ * displays (16:10, 21:9, 32:9). False ONLY while active 3D combat HUD is live (last_combat_us
+ * within 500 ms) or during a menu session opened directly from live combat (pause / mission
+ * result). True for everything outside active combat (boot/logos, loading, FMV & real-time 3D
+ * cutscenes, briefings, Garage/Workshop menus & View Mode, debriefing). Times in microseconds;
  * last_combat_us == 0 means combat was never seen. */
 bool menu_letterbox_policy(bool menu_active, uint64_t menu_active_since_us,
                            uint64_t last_combat_us, uint64_t now_us);

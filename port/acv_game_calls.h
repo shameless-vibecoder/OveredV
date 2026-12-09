@@ -42,6 +42,8 @@
     X(0049FC78) /* CMenuListCtrl::GetCursorRect */ \
     X(004A0CD0) /* CMenuListCtrl::SetCur */ \
     X(005E4B6C) /* Garage scene GetClearColor virtual (inside func_00A273E0) */ \
+    X(0060D238) /* MissionFrontend Co-op Friend AC Emblem/Arrow Update (vtbl 0x01B22880 +0x08) */ \
+    X(0062F928) /* VsFE_Player Versus Friend AC Emblem/Arrow Update (vtbl 0x01B23168 +0x08) */ \
     X(006DFDAC) /* Boot/Title GameFlow init (resets S+0x98) */ \
     X(006F1538) /* Base scene/dialog Update (called by func_0092CE50) */ \
     X(00825E48) /* WelcomeTips::Init */ \
@@ -111,6 +113,8 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_0049FC78 acv_game_calls::f_0049FC78
 #define func_004A0CD0 acv_game_calls::f_004A0CD0
 #define func_005E4B6C acv_game_calls::f_005E4B6C
+#define func_0060D238 acv_game_calls::f_0060D238
+#define func_0062F928 acv_game_calls::f_0062F928
 #define func_006DFDAC acv_game_calls::f_006DFDAC
 #define func_006F1538 acv_game_calls::f_006F1538
 #define func_00825E48 acv_game_calls::f_00825E48

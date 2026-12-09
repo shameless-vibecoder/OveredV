@@ -395,6 +395,49 @@ static void test_cull_width_scaling()
     std::printf("  [PASS] test_cull_width_scaling\n");
 }
 
+static void test_hud_marker_projection_cancellation()
+{
+    constexpr float k16x9     = 16.0f / 9.0f;
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+
+    /* For every aspect ratio & custom FOV offset, projecting a 3D world point with the
+     * native-16:9 HUD VP (using camera_hud_projection_fov_rad) and then applying RSX's 2D
+     * HUD squeeze must land on the EXACT same physical screen coordinate as the 3D scene! */
+    const float test_aspects[] = { 1.6f, 21.0f / 9.0f, 32.0f / 9.0f, k16x9 };
+    const int   test_fovs[]    = { -5, 0, 15, 25 };
+    const float vx = 7.5f, vy = -3.2f, vz = 25.0f; /* arbitrary off-center teammate AC in view space */
+
+    for (float ar : test_aspects) {
+        for (int fov_off : test_fovs) {
+            const auto proj = acv::camera_compute_projection(k16x9, 45.0f, ar, fov_off);
+            const float fov_3d_rad = proj.fov_y_deg * kDegToRad;
+            const float p11_3d = 1.0f / std::tan(fov_3d_rad * 0.5f);
+            const float p00_3d = p11_3d / proj.aspect;
+            const float ndc_x_3d = (p00_3d * vx) / vz;
+            const float ndc_y_3d = (p11_3d * vy) / vz;
+
+            /* Rebuilt 16:9 HUD projection matrix (used by func_005D9080 inside 0x0060D238/0x0062F928) */
+            const float fov_hud_rad = acv::camera_hud_projection_fov_rad(fov_3d_rad, proj.aspect);
+            const float p11_hud = 1.0f / std::tan(fov_hud_rad * 0.5f);
+            const float p00_hud = p11_hud / k16x9;
+            const float ndc_x_hud = (p00_hud * vx) / vz;
+            const float ndc_y_hud = (p11_hud * vy) / vz;
+
+            /* Apply RSX 2D HUD squeeze (ui_rx horizontally for >16:9, ui_r vertically for <16:9) */
+            const float ui_rx = (ar > k16x9 + 0.01f) ? (k16x9 / ar) : 1.0f;
+            const float ui_ry = (ar < k16x9 - 0.01f) ? (ar / k16x9) : 1.0f;
+            const float final_x = ndc_x_hud * ui_rx;
+            const float final_y = ndc_y_hud * ui_ry;
+
+            assert(nearf(final_x, ndc_x_3d, 1e-4f));
+            assert(nearf(final_y, ndc_y_3d, 1e-4f));
+        }
+    }
+    /* Degenerate inputs pass through safely */
+    assert(nearf(acv::camera_hud_projection_fov_rad(0.0f, 1.6f), 0.0f));
+    std::printf("  [PASS] test_hud_marker_projection_cancellation\n");
+}
+
 int main()
 {
     std::printf("Running ACV camera aspect & FOV unit tests...\n");
@@ -403,6 +446,7 @@ int main()
     test_projection_math();
     test_1610_workshop_and_letterbox();
     test_cull_width_scaling();
+    test_hud_marker_projection_cancellation();
     test_persistent_cache_stability();
     test_render_ctx_multipass_no_compounding();
     std::printf("ALL ACV CAMERA TESTS PASSED!\n");

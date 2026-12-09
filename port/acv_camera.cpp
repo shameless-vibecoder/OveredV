@@ -323,6 +323,20 @@ uint32_t camera_compute_cull_width(uint32_t orig_w, uint32_t orig_h, float targe
     return out_w;
 }
 
+float camera_hud_projection_fov_rad(float cur_fov_rad, float cur_aspect)
+{
+    if (!std::isfinite(cur_fov_rad) || cur_fov_rad <= 0.01f || cur_fov_rad >= 3.10f) {
+        return cur_fov_rad;
+    }
+    if (!std::isfinite(cur_aspect) || cur_aspect < 1.15f || cur_aspect >= kNativeAspect - 0.01f) {
+        /* Hor+ (21:9, 32:9) and native 16:9 preserve vertical FOV unchanged. */
+        return cur_fov_rad;
+    }
+    /* Vert+ (e.g. 16:10): undo tan(fov_3d/2) = tan(fov_16x9/2) * (16/9 / cur_aspect). */
+    const float tan_native = std::tan(cur_fov_rad * 0.5f) * (cur_aspect / kNativeAspect);
+    return std::clamp(2.0f * std::atan(tan_native), 0.02f, 3.05f);
+}
+
 #ifndef ACV_CAMERA_UNIT_TEST
 
 namespace {
@@ -338,6 +352,8 @@ constexpr uint32_t kAddrOccUpdate       = 0x00A2E238u; /* pure virtual: occlusio
 constexpr uint32_t kAddrOccUpdateThunk  = 0x00A2E234u;
 constexpr uint32_t kAddrWorldFrustum    = 0x00A06ED8u; /* pure virtual: IngameWorldImpl + 0x7D0 frustum sync */
 constexpr uint32_t kAddrHudPassDraw     = 0x00A0B950u; /* pure virtual: Ingame HUD & MapScan render pass */
+constexpr uint32_t kAddrFriendEmblemCoop = 0x0060D238u; /* pure virtual: MissionFrontend Friend AC Emblem/Arrow */
+constexpr uint32_t kAddrFriendEmblemVs   = 0x0062F928u; /* pure virtual: VsFE_Player Friend AC Emblem/Arrow */
 constexpr uint32_t kAddrCombatCsmSplit  = 0x00A30070u; /* pure virtual: combat CSM shadow cascade splitter */
 constexpr uint32_t kVtblSniperModeHud   = 0x01B22DF0u; /* ACV_SniperMode: full-screen black scope mask */
 constexpr uint32_t kAddrAuxOccRebuild   = 0x010D3640u; /* pure virtual: auxiliary caller of func_0105D330 */
@@ -355,14 +371,20 @@ std::string g_applied_rsx_spec;
 bool        g_rsx_spec_initialized = false;
 
 std::atomic<float> g_target_aspect{kNativeAspect};
-std::atomic<bool>  g_menu_letterbox{false};
+std::atomic<bool>  g_menu_letterbox{true};
 std::atomic<bool>  g_sniper_letterbox{false};
+std::atomic<bool>  g_cutscene_letterbox{false};
+
+inline bool any_16x9_lock_active()
+{
+    return g_menu_letterbox.load(std::memory_order_acquire) ||
+           g_sniper_letterbox.load(std::memory_order_acquire) ||
+           g_cutscene_letterbox.load(std::memory_order_acquire);
+}
 
 inline void sync_backend_ui_letterbox()
 {
-    const bool want = g_menu_letterbox.load(std::memory_order_acquire) ||
-                      g_sniper_letterbox.load(std::memory_order_acquire);
-    rsx_d3d12_set_ui_letterbox(want ? 1 : 0);
+    rsx_d3d12_set_ui_letterbox(any_16x9_lock_active() ? 1 : 0);
 }
 std::atomic<int>   g_fov_offset{0};
 std::atomic<float> g_last_orig_fov_deg{45.0f};
@@ -509,10 +531,12 @@ void hook_cam_desc_get_view(ppu_context* ctx)
         g_last_orig_fov_deg.store(orig_fv, std::memory_order_release);
     }
 
+    const bool  lock_16x9 = any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0);
     const float target_ar = camera_effective_target_aspect(
         g_target_aspect.load(std::memory_order_acquire),
-        rsx_d3d12_ui_letterbox_active() != 0);
-    const int   fov_off   = g_fov_offset.load(std::memory_order_acquire);
+        lock_16x9);
+    /* Keep authored native FOV during cutscenes, Sniper Mode, and 16:9 menus/briefings. */
+    const int   fov_off   = lock_16x9 ? 0 : g_fov_offset.load(std::memory_order_acquire);
     const auto  res       = camera_compute_projection(orig_ar, orig_fv, target_ar, fov_off);
 
     const uint32_t new_ar_bits = float_to_bits(res.aspect);
@@ -672,7 +696,7 @@ void run_scene_cull_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(
 {
     const float target_ar = camera_effective_target_aspect(
         g_target_aspect.load(std::memory_order_acquire),
-        rsx_d3d12_ui_letterbox_active() != 0);
+        any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
     const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
     const uint32_t occ_mgr    = resolve_occ_mgr_entry(ctx->gpr[2], -1);
 
@@ -732,7 +756,7 @@ void hook_aux_occ_10d3640(ppu_context* ctx)
 {
     const float target_ar = camera_effective_target_aspect(
         g_target_aspect.load(std::memory_order_acquire),
-        rsx_d3d12_ui_letterbox_active() != 0);
+        any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
     const uint32_t this_obj   = static_cast<uint32_t>(ctx->gpr[3]);
     const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
     const uint32_t occ_mgr    = valid_guest_ptr(this_obj) ? vm_read32(this_obj + 0x184u) : 0u;
@@ -749,7 +773,7 @@ void hook_occ_update_a2e238(ppu_context* ctx)
 {
     const float target_ar = camera_effective_target_aspect(
         g_target_aspect.load(std::memory_order_acquire),
-        rsx_d3d12_ui_letterbox_active() != 0);
+        any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
     const int32_t  slot_idx   = static_cast<int32_t>(ctx->gpr[4]);
     const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
     const uint32_t occ_mgr    = resolve_occ_mgr_entry(ctx->gpr[2], slot_idx);
@@ -772,7 +796,7 @@ void hook_world_frustum_a06ed8(ppu_context* ctx)
 
     const float target_ar = camera_effective_target_aspect(
         g_target_aspect.load(std::memory_order_acquire),
-        rsx_d3d12_ui_letterbox_active() != 0);
+        any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
     if (std::fabs(target_ar - kNativeAspect) <= 0.01f || !valid_guest_ptr(world_obj)) return;
 
     const uint32_t frustum = world_obj + 0x7D0u;
@@ -810,7 +834,7 @@ void hook_combat_csm_a30070(ppu_context* ctx)
 {
     const float target_ar = camera_effective_target_aspect(
         g_target_aspect.load(std::memory_order_acquire),
-        rsx_d3d12_ui_letterbox_active() != 0);
+        any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
     const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
     ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + 0x44Cu : 0u,
                                  valid_guest_ptr(render_ctx) ? render_ctx + 0x450u : 0u, target_ar);
@@ -818,25 +842,111 @@ void hook_combat_csm_a30070(ppu_context* ctx)
 }
 
 /* Ingame HUD render pass (pure virtual 0x00A0B950):
- * Detects ACV_SniperMode (vtbl 0x01B22DF0) on MissionFrontend ([hud_ctrl + 0x40]->+0x08)
- * and enables clean 16:9 letterbox/pillarbox so the full-screen black sniper scope mask
- * covers the entire display with zero ultrawide edge light leak. */
+ * 1) Detects ACV_SniperMode (vtbl 0x01B22DF0) on MissionFrontend ([hud_ctrl + 0x40]->+0x08)
+ *    and enables clean 16:9 letterbox/pillarbox so the full-screen black sniper scope mask
+ *    covers the entire display with zero ultrawide edge light leak.
+ * 2) Detects ACV's own real-time 3D cutscene black-letterbox-bar state (func_0060D8C8 checks
+ *    [hud_ctrl + 0x30] == 0 && [hud_ctrl + 0x2C] > 0.0f before drawing cinema bars via
+ *    func_0060D608) so mid-mission / story 3D cutscenes immediately lock to native 16:9 on
+ *    frame 0 with zero stretched framing or cut-off cinema bars. */
 void hook_hud_pass_draw_a0b950(ppu_context* ctx)
 {
     const uint32_t hud_node = static_cast<uint32_t>(ctx->gpr[3]);
-    bool sniper_active = false;
+    bool sniper_active   = false;
+    bool cutscene_active = false;
     if (valid_guest_ptr(hud_node)) {
-        const uint32_t hud_ctrl  = vm_read32(hud_node + 0x08u);
-        const uint32_t fe_mgr    = valid_guest_ptr(hud_ctrl) ? vm_read32(hud_ctrl + 0x40u) : 0u;
-        const uint32_t active_fe = valid_guest_ptr(fe_mgr)   ? vm_read32(fe_mgr + 0x08u) : 0u;
-        if (valid_guest_ptr(active_fe) && vm_read32(active_fe) == kVtblSniperModeHud) {
-            sniper_active = true;
+        const uint32_t hud_ctrl = vm_read32(hud_node + 0x08u);
+        if (valid_guest_ptr(hud_ctrl)) {
+            const uint32_t fe_mgr    = vm_read32(hud_ctrl + 0x40u);
+            const uint32_t active_fe = valid_guest_ptr(fe_mgr) ? vm_read32(fe_mgr + 0x08u) : 0u;
+            if (valid_guest_ptr(active_fe) && vm_read32(active_fe) == kVtblSniperModeHud) {
+                sniper_active = true;
+            }
+            const uint32_t hud_mode = vm_read32(hud_ctrl + 0x30u);
+            const float    bar_t    = bits_to_float(vm_read32(hud_ctrl + 0x2Cu));
+            if (hud_mode == 0u && std::isfinite(bar_t) && bar_t > 0.0f) {
+                cutscene_active = true;
+            }
         }
     }
-    if (g_sniper_letterbox.exchange(sniper_active, std::memory_order_acq_rel) != sniper_active) {
+    const bool s_changed = (g_sniper_letterbox.exchange(sniper_active, std::memory_order_acq_rel) != sniper_active);
+    const bool c_changed = (g_cutscene_letterbox.exchange(cutscene_active, std::memory_order_acq_rel) != cutscene_active);
+    if (s_changed || c_changed) {
         sync_backend_ui_letterbox();
     }
     func_00A0B950(ctx);
+}
+
+/* World-to-screen 2D HUD marker fix for Co-op (0x0060D238) & Versus (0x0062F928) Friend AC
+ * emblems / squad numbers / arrows: both pure virtuals receive render_ctx in r4 and project
+ * the teammate's 3D world position via func_005D9080 ([render_ctx + 0x550] VP). Because RSX
+ * subsequently squeezes the 2D HUD layer into the centered 16:9 band by ui_rx = (16/9)/ar
+ * (on 21:9/32:9) or ui_r = ar/(16/9) (on 16:10), projecting with the stretched 3D VP would
+ * double-squeeze the marker position so the emblem floats off the teammate AC. Temporarily
+ * rebuilding render_ctx's VP to native 16:9 cancels the RSX squeeze identically to MapScan. */
+void run_hud_marker_with_native_aspect(ppu_context* ctx, const char* tag,
+                                       void (*orig)(ppu_context*))
+{
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
+    const float target_ar = camera_effective_target_aspect(
+        g_target_aspect.load(std::memory_order_acquire),
+        any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
+    if (std::fabs(target_ar - kNativeAspect) <= 0.01f || !valid_guest_ptr(render_ctx)) {
+        orig(ctx);
+        return;
+    }
+
+    const float cur_ar  = bits_to_float(vm_read32(render_ctx + 0x4C0u));
+    const float cur_fov = bits_to_float(vm_read32(render_ctx + 0x440u));
+    const float near_z  = bits_to_float(vm_read32(render_ctx + 0x444u));
+    const float far_z   = bits_to_float(vm_read32(render_ctx + 0x448u));
+    if (!std::isfinite(cur_ar) || std::fabs(cur_ar - kNativeAspect) <= 0.02f ||
+        cur_ar < 1.15f || cur_ar > 3.65f ||
+        !std::isfinite(cur_fov) || cur_fov < 0.05f || cur_fov > 2.5f ||
+        !std::isfinite(near_z) || !std::isfinite(far_z) || far_z <= near_z) {
+        orig(ctx);
+        return;
+    }
+
+    uint8_t saved_frustum[0x260];
+    std::memcpy(saved_frustum, vm_base + render_ctx + 0x400u, sizeof(saved_frustum));
+
+    uint32_t cur_h = vm_read32(render_ctx + 0x450u);
+    if (cur_h < 180u || cur_h > 4320u) cur_h = 720u;
+    const uint32_t native_w = static_cast<uint32_t>(
+        std::round(static_cast<double>(cur_h) * static_cast<double>(kNativeAspect)));
+    const float native_fov = camera_hud_projection_fov_rad(cur_fov, cur_ar);
+
+    ppu_context sub = *ctx;
+    sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+    sub.gpr[3] = render_ctx + 0x400u;
+    sub.gpr[4] = render_ctx + 0x400u;
+    sub.gpr[8] = native_w;
+    sub.gpr[9] = cur_h;
+    sub.fpr[1] = static_cast<double>(native_fov);
+    sub.fpr[2] = static_cast<double>(near_z);
+    sub.fpr[3] = static_cast<double>(far_z);
+    sub.fpr[4] = 1.0;
+    vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
+    func_00212EE0(&sub);
+
+    trace_cull_hook(tag, 0u, render_ctx, target_ar, cur_ar,
+                    bits_to_float(vm_read32(render_ctx + 0x4C0u)),
+                    vm_read32(render_ctx + 0x44Cu), native_w);
+
+    orig(ctx);
+
+    std::memcpy(vm_base + render_ctx + 0x400u, saved_frustum, sizeof(saved_frustum));
+}
+
+void hook_friend_emblem_coop_60d238(ppu_context* ctx)
+{
+    run_hud_marker_with_native_aspect(ctx, "60D238", func_0060D238);
+}
+
+void hook_friend_emblem_vs_62f928(ppu_context* ctx)
+{
+    run_hud_marker_with_native_aspect(ctx, "62F928", func_0062F928);
 }
 
 /* func_00A27D7C calls func_00A27BEC immediately before func_00A273E0.
@@ -864,7 +974,7 @@ void run_scene_clear_color_with_aspect(ppu_context* ctx, const char* tag, void (
 
     const float target_ar = camera_effective_target_aspect(
         g_target_aspect.load(std::memory_order_acquire),
-        rsx_d3d12_ui_letterbox_active() != 0);
+        any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
     if (std::fabs(target_ar - kNativeAspect) <= 0.01f) return;
 
     const uint32_t cur_w = vm_read32(render_ctx + 0x44Cu);
@@ -939,8 +1049,11 @@ void camera_install_hooks()
     ppu_register_function(kAddrOccUpdateThunk,   hook_occ_update_a2e238);
     ppu_register_function(kAddrWorldFrustum,     hook_world_frustum_a06ed8);
     ppu_register_function(kAddrHudPassDraw,      hook_hud_pass_draw_a0b950);
+    ppu_register_function(kAddrFriendEmblemCoop, hook_friend_emblem_coop_60d238);
+    ppu_register_function(kAddrFriendEmblemVs,   hook_friend_emblem_vs_62f928);
     ppu_register_function(kAddrCombatCsmSplit,   hook_combat_csm_a30070);
     ppu_register_function(kAddrAuxOccRebuild,    hook_aux_occ_10d3640);
+    sync_backend_ui_letterbox();
 }
 
 void camera_set_config(AspectMode mode, int fov_offset_deg, bool user_rsx_aspect_override)
@@ -974,6 +1087,7 @@ void camera_set_menu_letterbox(bool active)
     const bool prev = g_menu_letterbox.exchange(active, std::memory_order_acq_rel);
     if (active) {
         g_sniper_letterbox.store(false, std::memory_order_release);
+        g_cutscene_letterbox.store(false, std::memory_order_release);
     }
     if (prev == active) return;
     sync_backend_ui_letterbox();

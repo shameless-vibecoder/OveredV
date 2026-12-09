@@ -101,6 +101,15 @@ CameraProjectionResult camera_compute_projection(float orig_aspect, float orig_f
  * [render_ctx + 0x4C0]. Non-widescreen buffers (e.g. 1:1 shadow maps) pass through untouched. */
 uint32_t camera_compute_cull_width(uint32_t orig_w, uint32_t orig_h, float target_aspect);
 
+/* Compute the native 16:9 vertical FOV (radians) matching the active 3D scene camera so that
+ * 2D HUD world-to-screen projectors (func_005D9080: Co-op & Versus Friend AC emblems/arrows)
+ * cancel RSX's 2D HUD squeeze across 16:10 (Vert+), 21:9 (Hor+), and 32:9 (Hor+):
+ *  - Wider than 16:9 (Hor+): vertical FOV is unchanged; rebuilding VP at 16:9 scales P00 by
+ *    target_ar / (16/9) = 1 / ui_rx, cancelling RSX's horizontal ui_rx squeeze.
+ *  - Taller than 16:9 (Vert+, 16:10): un-applies the Vert+ vertical FOV expansion so P11
+ *    scales by (16/9) / target_ar = 1 / ui_r, cancelling RSX's vertical ui_r squeeze. */
+float camera_hud_projection_fov_rad(float cur_fov_rad, float cur_aspect);
+
 /* Runtime hooks & live controls (no-op in ACV_CAMERA_UNIT_TEST builds). */
 void  camera_install_hooks();
 void  camera_set_config(AspectMode mode, int fov_offset_deg, bool user_rsx_aspect_override);
