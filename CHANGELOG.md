@@ -3,6 +3,38 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.2.8-beta] - 2026-12-09
+
+### Windows CTD Fix (Issues #1 & #2)
+- **Fixed Windows Win32 Capture-Reentrancy Crash (`0xE06D7363`, `port/acv_input.cpp`, `port/acv_menu.cpp`, `port/tests/test_acv_input.cpp`):**
+  - Fixed a crash-to-desktop on Windows 10/11 when clicking or releasing the mouse button (`std::system_error: resource_deadlock_would_occur`, exception `0xE06D7363`) caused by Win32 `ReleaseCapture()` / `SetCapture()` synchronously dispatching `WM_CAPTURECHANGED` / `WM_SETCURSOR` back into `WndProc` while holding `g_input_mtx`.
+  - Switched `g_input_mtx` to `std::recursive_mutex`, added lock-free `g_mouse_captured_fast` for `WM_SETCURSOR`, committed capture flags prior to OS capture calls with rollback on failure, and filtered non-input Win32 notifications in `overlay_wndproc()` before acquiring `g_menu.mtx`.
+
+### Wide & Ultrawide (`16:10`, `21:9`, `32:9`, `Auto`) Unstretched UI, HUD & Culling Fixes
+- **Unstretched 2D Menus & Combat HUD Across All Aspect Ratios (`patches/0072-rsx-16x10-ui-unstretch.patch`, `patches/0077-rsx-ultrawide-ui-unstretch.patch`, `port/acv_ui_mouse.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Full-2D & menu screens (Title, Loading, World Menu, Garage, Workshop, Shop, Paint, Decal/Emblem) now cleanly **pillarbox to 16:9** on `21:9` / `32:9` displays and **letterbox to 16:9** on `16:10` displays instead of stretching.
+  - Combat 3D renders full edge-to-edge **Hor+** (`21:9` / `32:9`) and **Vert+** (`16:10`) while keeping 2D HUD elements 1:1 unstretched inside the centered 16:9 band, preserving full-width post-process passes, and keeping mouse menus, Recon markers, and Chase Reticle / Scan caret aligned.
+- **Eliminated 16:10 / Ultrawide Edge-of-Screen Geometry Flicker (`port/acv_camera.{h,cpp}`, `port/acv_game_calls.h`):**
+  - Expanded view-frustum, occlusion-culling, and Combat CSM shadow cascade hooks (`0x00A06ED8`, `0x00A2E238`, `0x00A30070`, `0x00A3CC1C`, `0x00A51A30`, `0x010D3640`) so panning on `16:10` (including Steam Deck preset) and ultrawide no longer pops geometry near screen edges.
+  - Added read-only `ACV_SniperMode` detection (`0x00A0B950`) so sniper scope views pillarbox/letterbox cleanly to `16:9` with no ultrawide edge light leak.
+
+### Display, Graphics, Performance Monitor & Save/Community Tools
+- **Live Perf Monitor Overlay (`port/acv_menu.cpp`, `port/acv_config.{h,cpp}`):**
+  - Added a toggleable in-game Performance Monitor (`Off` / `FPS` / `Compact` / `Full` with frametime sparkline and PPU/SPU/RSX metrics) in **Display & Controls**.
+- **Graphics Presets, Display Extras & Clean Shader Toast (`patches/0071..0076`, `port/acv_config.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Added live **Graphics Presets** (`Steam Deck`, `Balanced`, `High`, `Ultra`), **Monitor Selector**, **Window Mode** (`Windowed` / `Borderless` / `Fullscreen`), **Anisotropic Filtering**, **Shadow Resolution**, **Texture LOD Bias**, **VSync** toggle, and a concise **`COMPILING SHADERS...`** toast.
+- **Save Backup / Restore & AC Schematic Share Codes (`port/acv_save_backup.{h,cpp}`, `port/acv_share_codes.{h,cpp}`):**
+  - Added 1-click ZIP Save Backup / Restore inside Save Profiles and copy/paste **`ACV1-...`** AC Schematic Share Codes.
+
+### Decal Freeze Fix, Controls, UI Mouse & GPU Button Glyphs
+- **Fixed Paint / Decal Apply Freeze (`port/acv_decal_fix.{h,cpp}`, `patches/0071-gcm-tile-info-abi.patch`):**
+  - Fixed a hang/freeze when applying decals (`func_0092CE50` jump-table dispatch & `cellGcmGetTileInfo` ABI).
+- **Controls, Scan Mode Caret, Native UI Mouse & GPU Button Prompts (`port/acv_input.{h,cpp}`, `port/acv_ui_mouse.{h,cpp}`, `port/acv_glyphs.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Centered the Scan Mode cursor and rendered a directional caret that rotates toward mouse pull.
+  - Added custom control schemes (including `IJKL` preset), live 16-button gamepad remapping reflected in the F1 overlay legend, native decoupled UI list hover/scroll/click + Mission Select tactical map cursor, and uncompressed `1024x512` RGBA8 GPU-side button prompt overrides with mipmaps.
+
+---
+
 ## [v0.2.7-beta] - 2026-12-08
 
 ### High-FOV World Geometry Fix
