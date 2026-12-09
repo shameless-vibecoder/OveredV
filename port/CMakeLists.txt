@@ -150,6 +150,7 @@ if(OVEREDV_SPLIT)
         "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c"
         acv_game_host.cpp
         acv_game_title.c
+        acv_jq_native.c
     )
 else()
     if(PORT_ENABLE_SPU)
