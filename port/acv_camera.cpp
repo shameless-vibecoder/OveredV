@@ -306,11 +306,37 @@ CameraProjectionResult camera_compute_projection(float orig_aspect, float orig_f
     return out;
 }
 
+uint32_t camera_compute_cull_width(uint32_t orig_w, uint32_t orig_h, float target_aspect)
+{
+    if (orig_w == 0u || orig_h == 0u) return orig_w;
+    const float orig_ar = static_cast<float>(orig_w) / static_cast<float>(orig_h);
+    /* Only adjust 16:9-class scene/occlusion buffers (e.g. 320x180, 1280x720). */
+    if (orig_ar < 1.55f || orig_ar > 1.95f) return orig_w;
+    const float clamped_target =
+        (std::isfinite(target_aspect) && target_aspect >= 1.25f && target_aspect <= 3.65f)
+            ? target_aspect
+            : kNativeAspect;
+    if (std::fabs(clamped_target - kNativeAspect) <= 0.01f) return orig_w;
+    const float scaled = std::round(static_cast<float>(orig_h) * clamped_target);
+    const uint32_t out_w = static_cast<uint32_t>(std::clamp(scaled, 16.0f, 16384.0f));
+    return out_w;
+}
+
 #ifndef ACV_CAMERA_UNIT_TEST
 
 namespace {
 
 constexpr uint32_t kAddrCamDescGetView  = 0x00DC3BF8u;
+constexpr uint32_t kAddrSceneCullMain   = 0x00A3CC1Cu; /* pure virtual: scene frustum + occ cull + pass setup */
+constexpr uint32_t kAddrSceneDispatch   = 0x00A51A30u; /* pure virtual: combat dispatch -> func_00A3D800 -> func_00A3CC34 */
+constexpr uint32_t kAddrSceneDispatchT1 = 0x00A51BB4u; /* tail-jump thunk -> func_00A51A30 */
+constexpr uint32_t kAddrSceneDispatchT2 = 0x00A51BB8u; /* r5=0 + tail-jump thunk -> func_00A51A30 */
+constexpr uint32_t kAddrSceneClearCombat = 0x009FCAD4u; /* pure virtual: combat GetClearColor inside func_00A273E0 */
+constexpr uint32_t kAddrSceneClearGarage = 0x005E4B6Cu; /* pure virtual: garage GetClearColor inside func_00A273E0 */
+constexpr uint32_t kAddrOccUpdate       = 0x00A2E238u; /* pure virtual: occlusion query buffer rebuild */
+constexpr uint32_t kAddrOccUpdateThunk  = 0x00A2E234u;
+constexpr uint32_t kAddrSceneCullAlt    = 0x005ED5D4u; /* pure virtual: secondary caller of func_00A2DBA4 */
+constexpr uint32_t kAddrAuxOccRebuild   = 0x010D3640u; /* pure virtual: auxiliary caller of func_0105D330 */
 constexpr uint32_t kLrSetNearFarCaller  = 0x0019AD90u; /* func_0019AD40 -> func_00196E40 -> func_0019A738 */
 constexpr uint32_t kCamScratchOffset    = 0x70000u;    /* unused 4 KB page under VM_HLE_INJECT_BASE */
 constexpr uint32_t kCamScratchSlotCount = 32u;
@@ -542,11 +568,304 @@ void hook_cam_desc_get_view(ppu_context* ctx)
     }
 }
 
+/* Resolve ACV's global occlusion-culling slot entry (occ_base + idx * 0x350) from TOC r2.
+ * Returns 0 if TOC or indices are out of valid guest range. */
+uint32_t resolve_occ_mgr_entry(uint64_t r2, int32_t explicit_idx, uint32_t* out_idx = nullptr)
+{
+    const uint32_t toc_ea = static_cast<uint32_t>(r2 - 0x6D40ull);
+    if (!valid_guest_ptr(toc_ea)) return 0u;
+    const uint32_t r30 = vm_read32(toc_ea);
+    if (!valid_guest_ptr(r30)) return 0u;
+    const uint32_t base_ptr_ea = r30 - 0x7F34u;
+    if (!valid_guest_ptr(base_ptr_ea)) return 0u;
+    const uint32_t occ_base = vm_read32(base_ptr_ea);
+    if (!valid_guest_ptr(occ_base)) return 0u;
+
+    uint32_t idx = 0u;
+    if (explicit_idx >= 0) {
+        idx = static_cast<uint32_t>(explicit_idx);
+    } else {
+        const uint32_t idx_ptr_ea = r30 - 0x8000u;
+        if (!valid_guest_ptr(idx_ptr_ea)) return 0u;
+        const uint32_t idx_ptr = vm_read32(idx_ptr_ea);
+        if (!valid_guest_ptr(idx_ptr)) return 0u;
+        idx = vm_read32(idx_ptr);
+    }
+    if (idx > 64u) return 0u;
+    if (out_idx) *out_idx = idx;
+    const uint32_t occ_mgr = occ_base + idx * 0x350u;
+    return valid_guest_ptr(occ_mgr) ? occ_mgr : 0u;
+}
+
+/* Temporarily scale a guest width/height pair so DLFrustum::BuildPerspective (func_00212EE0)
+ * builds its occlusion/frustum projection matrix at the exact effective target aspect instead
+ * of hardcoded 16:9 (320/180 or 1280/720), then restore the original guest width on exit. */
+struct ScopedGuestCullWidth {
+    uint32_t ea     = 0u;
+    uint32_t orig_w = 0u;
+    bool     active = false;
+
+    ScopedGuestCullWidth(uint32_t w_ea, uint32_t h_ea, float target_ar)
+    {
+        if (!valid_guest_ptr(w_ea) || !valid_guest_ptr(h_ea)) return;
+        const uint32_t ow = vm_read32(w_ea);
+        const uint32_t oh = vm_read32(h_ea);
+        const uint32_t nw = camera_compute_cull_width(ow, oh, target_ar);
+        if (nw != ow) {
+            ea     = w_ea;
+            orig_w = ow;
+            active = true;
+            vm_write32(ea, nw);
+        }
+    }
+
+    ~ScopedGuestCullWidth()
+    {
+        if (active) {
+            vm_write32(ea, orig_w);
+        }
+    }
+};
+
+void trace_cull_hook(const char* name, uint32_t occ_mgr, uint32_t render_ctx,
+                     float target_ar, float ar_before, float ar_after,
+                     uint32_t occ_w_orig, uint32_t occ_w_new)
+{
+    if (!camera_trace_enabled()) return;
+    static std::mutex s_mtx;
+    static const char* s_names[8]{};
+    static int s_counts[8]{};
+    static int s_num = 0;
+    std::lock_guard<std::mutex> lk(s_mtx);
+    int slot = -1;
+    for (int i = 0; i < s_num; ++i) {
+        if (s_names[i] == name) { slot = i; break; }
+    }
+    if (slot < 0 && s_num < 8) {
+        slot = s_num++;
+        s_names[slot] = name;
+        s_counts[slot] = 0;
+    }
+    const int c = (slot >= 0) ? s_counts[slot]++ : 0;
+    if (c < 12 || (c % 1000) == 0) {
+        std::printf("[ACV-Camera-Cull] %s #%05d occ=0x%08X rctx=0x%08X target=%.4f occ_w=%u->%u rctx_ar=%.4f->%.4f\n",
+                    name, c, occ_mgr, render_ctx,
+                    static_cast<double>(target_ar), occ_w_orig, occ_w_new,
+                    static_cast<double>(ar_before), static_cast<double>(ar_after));
+        std::fflush(stdout);
+    }
+}
+
+void run_scene_cull_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(ppu_context*))
+{
+    const float target_ar = camera_effective_target_aspect(
+        g_target_aspect.load(std::memory_order_acquire),
+        rsx_d3d12_ui_letterbox_active() != 0);
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t occ_mgr    = resolve_occ_mgr_entry(ctx->gpr[2], -1);
+
+    const bool has_rctx = valid_guest_ptr(render_ctx);
+    const float ar_before = has_rctx ? bits_to_float(vm_read32(render_ctx + 0x4C0u)) : 0.0f;
+    const uint32_t fov_before = has_rctx ? vm_read32(render_ctx + 0x440u) : 0u;
+    const bool need_aspect_fix = (std::fabs(target_ar - kNativeAspect) > 0.01f);
+
+    /* Preserve the full camera projection & frustum block [render_ctx + 0x4C0..+0x65F]
+     * built by func_0019A738 so func_00A27BEC's hardcoded 1280x720 func_00212EE0 call
+     * at the end of func_00A3CC1C/func_00A3CC34 cannot clobber the main camera aspect back to 16:9. */
+    uint8_t saved_proj_block[0x1A0]{};
+    const bool restore_proj = need_aspect_fix && has_rctx &&
+                              std::fabs(ar_before - target_ar) < 0.05f;
+    if (restore_proj) {
+        std::memcpy(saved_proj_block, vm_base + render_ctx + 0x4C0u, sizeof(saved_proj_block));
+    }
+
+    const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
+    {
+        /* Fix BOTH the occlusion depth buffer projection (func_0105D654 reads
+         * [occ_mgr+0x30C]/[+0x310]) AND the copied scene size (func_0105D330 reads
+         * [occ_mgr+0x230]/[+0x234] copied from [render_ctx+0x44C]/[+0x450]). */
+        ScopedGuestCullWidth sc_occ(occ_mgr ? occ_mgr + 0x30Cu : 0u,
+                                    occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
+        ScopedGuestCullWidth sc_rctx(has_rctx ? render_ctx + 0x44Cu : 0u,
+                                     has_rctx ? render_ctx + 0x450u : 0u, target_ar);
+        orig(ctx);
+    }
+
+    const float ar_after = has_rctx ? bits_to_float(vm_read32(render_ctx + 0x4C0u)) : 0.0f;
+    if (restore_proj && vm_read32(render_ctx + 0x440u) == fov_before &&
+        std::fabs(ar_after - target_ar) > 0.02f) {
+        std::memcpy(vm_base + render_ctx + 0x4C0u, saved_proj_block, sizeof(saved_proj_block));
+    }
+    const uint32_t occ_w_new = occ_mgr ? camera_compute_cull_width(occ_w_orig, vm_read32(occ_mgr + 0x310u), target_ar) : 0u;
+    trace_cull_hook(tag, occ_mgr, render_ctx, target_ar, ar_before, ar_after, occ_w_orig, occ_w_new);
+}
+
+void hook_scene_cull_a3cc1c(ppu_context* ctx)
+{
+    run_scene_cull_with_aspect(ctx, "A3CC1C", func_00A3CC1C);
+}
+
+void hook_scene_dispatch_a51a30(ppu_context* ctx)
+{
+    run_scene_cull_with_aspect(ctx, "A51A30", func_00A51A30);
+}
+
+void hook_scene_dispatch_a51bb8(ppu_context* ctx)
+{
+    ctx->gpr[5] = 0;
+    run_scene_cull_with_aspect(ctx, "A51BB8", func_00A51A30);
+}
+
+void hook_aux_occ_10d3640(ppu_context* ctx)
+{
+    const float target_ar = camera_effective_target_aspect(
+        g_target_aspect.load(std::memory_order_acquire),
+        rsx_d3d12_ui_letterbox_active() != 0);
+    const uint32_t this_obj   = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t occ_mgr    = valid_guest_ptr(this_obj) ? vm_read32(this_obj + 0x184u) : 0u;
+    {
+        ScopedGuestCullWidth sc_occ(valid_guest_ptr(occ_mgr) ? occ_mgr + 0x230u : 0u,
+                                    valid_guest_ptr(occ_mgr) ? occ_mgr + 0x234u : 0u, target_ar);
+        ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + 0x44Cu : 0u,
+                                     valid_guest_ptr(render_ctx) ? render_ctx + 0x450u : 0u, target_ar);
+        func_010D3640(ctx);
+    }
+}
+
+void hook_occ_update_a2e238(ppu_context* ctx)
+{
+    const float target_ar = camera_effective_target_aspect(
+        g_target_aspect.load(std::memory_order_acquire),
+        rsx_d3d12_ui_letterbox_active() != 0);
+    const int32_t  slot_idx   = static_cast<int32_t>(ctx->gpr[4]);
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
+    const uint32_t occ_mgr    = resolve_occ_mgr_entry(ctx->gpr[2], slot_idx);
+    const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
+    {
+        ScopedGuestCullWidth sc_occ(occ_mgr ? occ_mgr + 0x30Cu : 0u,
+                                    occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
+        ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + 0x44Cu : 0u,
+                                     valid_guest_ptr(render_ctx) ? render_ctx + 0x450u : 0u, target_ar);
+        func_00A2E238(ctx);
+    }
+    const uint32_t occ_w_new = occ_mgr ? camera_compute_cull_width(occ_w_orig, vm_read32(occ_mgr + 0x310u), target_ar) : 0u;
+    trace_cull_hook("A2E238", occ_mgr, render_ctx, target_ar, 0.0f, 0.0f, occ_w_orig, occ_w_new);
+}
+
+void hook_scene_cull_5ed5d4(ppu_context* ctx)
+{
+    const float target_ar = camera_effective_target_aspect(
+        g_target_aspect.load(std::memory_order_acquire),
+        rsx_d3d12_ui_letterbox_active() != 0);
+    const uint32_t occ_mgr = resolve_occ_mgr_entry(ctx->gpr[2], -1);
+    {
+        ScopedGuestCullWidth sc_occ(occ_mgr ? occ_mgr + 0x30Cu : 0u,
+                                    occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
+        func_005ED5D4(ctx);
+    }
+}
+
+/* func_00A27D7C calls func_00A27BEC immediately before func_00A273E0.
+ * func_00A27BEC invokes DLFrustum::BuildPerspective (func_00212EE0) with hardcoded
+ * r8=1280, r9=720 on render_ctx+0x400, clobbering the main camera's aspect, 6 frustum
+ * planes, projection matrix P (+0x4D0), VP (+0x550), and invVP (+0x590) back to 16:9,
+ * and pushes a 0x60-byte (w=1280, h=720) culling packet into [render_ctx+0x37C]->+0x18.
+ * func_00A273E0 then calls this virtual GetClearColor right before copying render_ctx
+ * +0x400..+0x65F into the active GPU scene camera & frustum culler.
+ * Re-running func_00212EE0 here with camera_compute_cull_width(1280, 720, target_ar)
+ * restores exact aspect/frustum/P/VP alignment across main geometry, frustum culling,
+ * SPU culling, and hardware occlusion on 16:10, 21:9, and 32:9. */
+void run_scene_clear_color_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(ppu_context*))
+{
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[28]);
+    const bool from_a273e0 =
+        (ctx->gpr[18] == ctx->gpr[28] &&
+         valid_guest_ptr(render_ctx) &&
+         static_cast<uint32_t>(ctx->gpr[27]) == static_cast<uint32_t>(render_ctx + 0x4D0u) &&
+         static_cast<uint32_t>(ctx->gpr[3])  == static_cast<uint32_t>(ctx->gpr[1] + 0x70u));
+
+    orig(ctx);
+
+    if (!from_a273e0) return;
+
+    const float target_ar = camera_effective_target_aspect(
+        g_target_aspect.load(std::memory_order_acquire),
+        rsx_d3d12_ui_letterbox_active() != 0);
+    if (std::fabs(target_ar - kNativeAspect) <= 0.01f) return;
+
+    const uint32_t cur_w = vm_read32(render_ctx + 0x44Cu);
+    const uint32_t cur_h = vm_read32(render_ctx + 0x450u);
+    const uint32_t new_w = camera_compute_cull_width(cur_w, cur_h, target_ar);
+    if (new_w == cur_w) return;
+
+    const float ar_before = bits_to_float(vm_read32(render_ctx + 0x4C0u));
+    const uint32_t fov_bits = vm_read32(render_ctx + 0x440u);
+
+    /* Patch the SPU culling camera packet pushed moments earlier by func_00A27BEC. */
+    const uint32_t r27_obj = vm_read32(render_ctx + 0x37Cu);
+    const uint32_t queue   = valid_guest_ptr(r27_obj) ? vm_read32(r27_obj + 0x18u) : 0u;
+    const uint32_t qwords  = valid_guest_ptr(queue) ? vm_read32(queue) : 0u;
+    if (qwords >= 6u && qwords < 0x10000u) {
+        const uint32_t pkt = queue + 0x10u + ((qwords - 6u) << 4);
+        if (valid_guest_ptr(pkt) &&
+            vm_read32(pkt + 0x4Cu) == cur_w &&
+            vm_read32(pkt + 0x50u) == cur_h &&
+            vm_read32(pkt + 0x40u) == fov_bits) {
+            vm_write32(pkt + 0x4Cu, new_w);
+        }
+    }
+
+    /* Rebuild DLFrustum + P + VP + invVP at render_ctx + 0x400 with target aspect. */
+    ppu_context sub = *ctx;
+    sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+    sub.gpr[3] = render_ctx + 0x400u;
+    sub.gpr[4] = render_ctx + 0x400u;
+    sub.gpr[8] = new_w;
+    sub.gpr[9] = cur_h;
+    sub.fpr[1] = static_cast<double>(bits_to_float(fov_bits));
+    sub.fpr[2] = static_cast<double>(bits_to_float(vm_read32(render_ctx + 0x444u)));
+    sub.fpr[3] = static_cast<double>(bits_to_float(vm_read32(render_ctx + 0x448u)));
+    sub.fpr[4] = 1.0;
+    vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
+    func_00212EE0(&sub);
+
+    /* Keep g_aspect_cache in sync with the exact float written to [render_ctx+0x4C0]
+     * so subsequent func_0019A738 calls never misread it as a new base aspect. */
+    const uint32_t written_ar_bits = vm_read32(render_ctx + 0x4C0u);
+    const float ar_after = bits_to_float(written_ar_bits);
+    {
+        std::lock_guard<std::mutex> lk(g_cache_mtx);
+        g_aspect_cache.record_write(render_ctx + 0x4C0u, written_ar_bits, kNativeAspect);
+    }
+    trace_cull_hook(tag, 0u, render_ctx, target_ar, ar_before, ar_after, cur_w, new_w);
+}
+
+void hook_scene_clear_combat(ppu_context* ctx)
+{
+    run_scene_clear_color_with_aspect(ctx, "9FCAD4", func_009FCAD4);
+}
+
+void hook_scene_clear_garage(ppu_context* ctx)
+{
+    run_scene_clear_color_with_aspect(ctx, "5E4B6C", func_005E4B6C);
+}
+
 } // namespace
 
 void camera_install_hooks()
 {
-    ppu_register_function(kAddrCamDescGetView, hook_cam_desc_get_view);
+    ppu_register_function(kAddrCamDescGetView,   hook_cam_desc_get_view);
+    ppu_register_function(kAddrSceneCullMain,    hook_scene_cull_a3cc1c);
+    ppu_register_function(kAddrSceneDispatch,    hook_scene_dispatch_a51a30);
+    ppu_register_function(kAddrSceneDispatchT1,  hook_scene_dispatch_a51a30);
+    ppu_register_function(kAddrSceneDispatchT2,  hook_scene_dispatch_a51bb8);
+    ppu_register_function(kAddrSceneClearCombat, hook_scene_clear_combat);
+    ppu_register_function(kAddrSceneClearGarage, hook_scene_clear_garage);
+    ppu_register_function(kAddrOccUpdate,        hook_occ_update_a2e238);
+    ppu_register_function(kAddrOccUpdateThunk,   hook_occ_update_a2e238);
+    ppu_register_function(kAddrSceneCullAlt,     hook_scene_cull_5ed5d4);
+    ppu_register_function(kAddrAuxOccRebuild,    hook_aux_occ_10d3640);
 }
 
 void camera_set_config(AspectMode mode, int fov_offset_deg, bool user_rsx_aspect_override)

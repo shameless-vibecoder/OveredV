@@ -352,6 +352,43 @@ static void test_1610_workshop_and_letterbox()
     std::printf("  [PASS] test_1610_workshop_and_letterbox\n");
 }
 
+static void test_cull_width_scaling()
+{
+    constexpr float k16x9 = 16.0f / 9.0f;
+    /* Native 16:9 leaves occlusion (320x180, 512x288) and scene (1280x720) widths untouched. */
+    assert(acv::camera_compute_cull_width(320u, 180u, k16x9) == 320u);
+    assert(acv::camera_compute_cull_width(512u, 288u, k16x9) == 512u);
+    assert(acv::camera_compute_cull_width(1280u, 720u, k16x9) == 1280u);
+
+    /* Steam Deck 16:10 -> exact aspect match (288/180 == 1.6, 461/288 ~= 1.6, 1152/720 == 1.6). */
+    assert(acv::camera_compute_cull_width(320u, 180u, 1.6f) == 288u);
+    assert(acv::camera_compute_cull_width(512u, 288u, 1.6f) == 461u);
+    assert(acv::camera_compute_cull_width(1280u, 720u, 1.6f) == 1152u);
+
+    /* 21:9 and 32:9 ultrawide -> exact integer aspect match. */
+    assert(acv::camera_compute_cull_width(320u, 180u, 21.0f / 9.0f) == 420u);
+    assert(acv::camera_compute_cull_width(512u, 288u, 21.0f / 9.0f) == 672u);
+    assert(acv::camera_compute_cull_width(1280u, 720u, 21.0f / 9.0f) == 1680u);
+    assert(acv::camera_compute_cull_width(320u, 180u, 32.0f / 9.0f) == 640u);
+    assert(acv::camera_compute_cull_width(512u, 288u, 32.0f / 9.0f) == 1024u);
+    assert(acv::camera_compute_cull_width(1280u, 720u, 32.0f / 9.0f) == 2560u);
+
+    /* Idempotency under nested/re-entrant scaling: already-scaled widths return themselves. */
+    assert(acv::camera_compute_cull_width(461u, 288u, 1.6f) == 461u);
+    assert(acv::camera_compute_cull_width(1152u, 720u, 1.6f) == 1152u);
+    assert(acv::camera_compute_cull_width(672u, 288u, 21.0f / 9.0f) == 672u);
+    assert(acv::camera_compute_cull_width(1680u, 720u, 21.0f / 9.0f) == 1680u);
+    assert(acv::camera_compute_cull_width(1024u, 288u, 32.0f / 9.0f) == 1024u);
+    assert(acv::camera_compute_cull_width(2560u, 720u, 32.0f / 9.0f) == 2560u);
+
+    /* Square shadow/env maps, Workshop 1280x542, and degenerate inputs pass through untouched. */
+    assert(acv::camera_compute_cull_width(1024u, 1024u, 1.6f) == 1024u);
+    assert(acv::camera_compute_cull_width(1280u, 542u, 1.6f) == 1280u);
+    assert(acv::camera_compute_cull_width(0u, 180u, 1.6f) == 0u);
+    assert(acv::camera_compute_cull_width(320u, 0u, 1.6f) == 320u);
+    std::printf("  [PASS] test_cull_width_scaling\n");
+}
+
 int main()
 {
     std::printf("Running ACV camera aspect & FOV unit tests...\n");
@@ -359,6 +396,7 @@ int main()
     test_resolve_target_aspect();
     test_projection_math();
     test_1610_workshop_and_letterbox();
+    test_cull_width_scaling();
     test_persistent_cache_stability();
     test_render_ctx_multipass_no_compounding();
     std::printf("ALL ACV CAMERA TESTS PASSED!\n");

@@ -1157,11 +1157,42 @@ std::string display_index_label(int index)
     return std::to_string(index + 1);
 }
 
+const char* perf_overlay_label(int level)
+{
+    switch (level) {
+    case kPerfOverlayFps:      return "FPS";
+    case kPerfOverlayCompact:  return "Compact";
+    case kPerfOverlayDetailed: return "Detailed";
+    default:                   return "Off";
+    }
+}
+
+const char* perf_overlay_to_ini(int level)
+{
+    switch (level) {
+    case kPerfOverlayFps:      return "fps";
+    case kPerfOverlayCompact:  return "compact";
+    case kPerfOverlayDetailed: return "detailed";
+    default:                   return "off";
+    }
+}
+
+int perf_overlay_from_ini(const char* s)
+{
+    if (!s || !*s) return kPerfOverlayOff;
+    const std::string lv = to_lower_ascii(trim_ascii(s));
+    if (lv == "1" || lv == "fps" || lv == "minimal" || lv == "simple") return kPerfOverlayFps;
+    if (lv == "2" || lv == "compact" || lv == "medium")                return kPerfOverlayCompact;
+    if (lv == "3" || lv == "detailed" || lv == "full" || lv == "all")  return kPerfOverlayDetailed;
+    return kPerfOverlayOff;
+}
+
 bool valid_window_mode(int mode)       { return mode >= 0 && mode <= 2; }
 bool valid_display_index(int index)    { return index >= -1 && index <= 15; }
 bool valid_shadow_scale(int scale)     { return scale == 50 || scale == 100 || scale == 200; }
 bool valid_mip_bias(int bias)          { return bias >= -100 && bias <= 100 && bias % 25 == 0; }
 bool valid_graphics_preset(int preset) { return preset >= 0 && preset <= 3; }
+bool valid_perf_overlay(int level)     { return level >= kPerfOverlayOff && level <= kPerfOverlayDetailed; }
 
 int config_window_mode(const LauncherConfig& cfg)
 {
@@ -1561,6 +1592,9 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
             int wm = 0;
             if (parse_int_strict(e, wm) && valid_window_mode(wm)) config_set_window_mode(cfg, wm);
         }
+    }
+    if (const char* e = std::getenv("ACV_PERF_OVERLAY"); e && *e) {
+        cfg.perf_overlay = perf_overlay_from_ini(e);
     }
     // Explicit overrides that no longer match the preset make it Custom.
     if (cfg.graphics_preset != kGraphicsPresetCustom &&
@@ -2375,6 +2409,8 @@ bool config_load(LauncherConfig& cfg)
                 cfg.mip_bias = mb;
                 saw_mip_bias = true;
             }
+        } else if (key == "perf_overlay") {
+            cfg.perf_overlay = perf_overlay_from_ini(val.c_str());
         } else if (key == "fps_60" || key == "sp_60fps_test") {
             cfg.fps_60 = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "audio_lag_blocks") {
@@ -2591,6 +2627,7 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     }
     oss << "shadow_scale=" << shadow_scale << "\n";
     oss << "mip_bias=" << mip_bias << "\n";
+    oss << "perf_overlay=" << perf_overlay_to_ini(valid_perf_overlay(cfg.perf_overlay) ? cfg.perf_overlay : kPerfOverlayOff) << "\n";
     oss << "fps_60=" << (cfg.fps_60 ? 1 : 0) << "\n";
     oss << "audio_lag_blocks=" << cfg.audio_lag_blocks << "\n";
     oss << "mute_unfocused=" << (cfg.mute_unfocused ? 1 : 0) << "\n";
@@ -2969,7 +3006,8 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
         << " | Borderless=" << (config_window_mode(cfg) != 0 ? "ON" : "OFF") << "\n";
     oss << "Graphics: Preset=" << graphics_preset_label(cfg.graphics_preset)
         << " | Shadows=" << shadow_scale_label(cfg.shadow_scale)
-        << " | TexLOD=" << mip_bias_label(cfg.mip_bias) << "\n";
+        << " | TexLOD=" << mip_bias_label(cfg.mip_bias)
+        << " | PerfOverlay=" << perf_overlay_label(cfg.perf_overlay) << "\n";
     oss << "Visuals: ScanTint=" << scan_lbl
         << " | Distortion=" << dist_lbl
         << " | AudioLag=" << cfg.audio_lag_blocks

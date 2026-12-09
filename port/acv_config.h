@@ -173,6 +173,7 @@ struct LauncherConfig {
     int         graphics_preset = 3;     // 0=Steam Deck, 1=Balanced, 2=High, 3=Custom (config_init picks Deck/Balanced)
     int         shadow_scale = 100;      // shadow atlas resolution percent: 50, 100, 200
     int         mip_bias = 0;            // texture LOD bias in hundredths: -100..+100 step 25 (+ = blurrier)
+    int         perf_overlay = 0;        // 0=Off, 1=FPS, 2=Compact, 3=Detailed
     bool        fps_60 = false;          // 60 FPS gameplay mode (Offline & Online; default native 30 FPS)
     int         audio_lag_blocks = 2;    // 1..4
     bool        mute_unfocused = false;  // Mute audio when game window loses focus
@@ -296,6 +297,9 @@ const char* graphics_preset_label(int preset);    // "Steam Deck" / "Balanced" /
 const char* shadow_scale_label(int scale);        // "50%" / "100%" / "200%"
 std::string mip_bias_label(int bias);             // "-1.00" .. "0.00" .. "+1.00"
 std::string display_index_label(int index);       // "Auto" / "1" .. "16"
+const char* perf_overlay_label(int level);        // "Off" / "FPS" / "Compact" / "Detailed"
+const char* perf_overlay_to_ini(int level);       // "off" / "fps" / "compact" / "detailed"
+int         perf_overlay_from_ini(const char* s); // accepts label or "0".."3"
 
 // Display / graphics validators (INI + env).
 bool valid_window_mode(int mode);                 // 0..2
@@ -303,6 +307,12 @@ bool valid_display_index(int index);              // -1..15
 bool valid_shadow_scale(int scale);               // 50, 100, 200
 bool valid_mip_bias(int bias);                    // -100..+100 in steps of 25
 bool valid_graphics_preset(int preset);           // 0..3
+bool valid_perf_overlay(int level);               // 0..3
+
+inline constexpr int kPerfOverlayOff      = 0;
+inline constexpr int kPerfOverlayFps      = 1;
+inline constexpr int kPerfOverlayCompact  = 2;
+inline constexpr int kPerfOverlayDetailed = 3;
 
 inline constexpr int kGraphicsPresetSteamDeck = 0;
 inline constexpr int kGraphicsPresetBalanced  = 1;

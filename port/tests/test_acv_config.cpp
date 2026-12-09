@@ -1760,6 +1760,41 @@ static void test_display_and_graphics_settings(const fs::path& tmp)
     unsetenv("SteamDeck");
     clear_net_env();
 
+    /* Performance monitor overlay levels: labels, INI round-trip, env override, bug report. */
+    {
+        assert(acv::valid_perf_overlay(0) && acv::valid_perf_overlay(3));
+        assert(!acv::valid_perf_overlay(-1) && !acv::valid_perf_overlay(4));
+        assert(std::string(acv::perf_overlay_label(0)) == "Off");
+        assert(std::string(acv::perf_overlay_label(1)) == "FPS");
+        assert(std::string(acv::perf_overlay_label(2)) == "Compact");
+        assert(std::string(acv::perf_overlay_label(3)) == "Detailed");
+        for (int lvl = 0; lvl <= 3; ++lvl) {
+            assert(acv::perf_overlay_from_ini(acv::perf_overlay_to_ini(lvl)) == lvl);
+        }
+        assert(acv::perf_overlay_from_ini("bogus") == 0);
+
+        fs::path d = tmp / "perf_mon" / "savedata";
+        fs::create_directories(d);
+        unsetenv("ACV_PERF_OVERLAY");
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, d.string().c_str());
+        assert(cfg.perf_overlay == acv::kPerfOverlayOff);
+        cfg.perf_overlay = acv::kPerfOverlayDetailed;
+        assert(acv::config_save(cfg));
+        const std::string rep = acv::build_bug_report_summary(cfg, "0.2.7");
+        assert(rep.find("PerfOverlay=Detailed") != std::string::npos);
+
+        acv::LauncherConfig reloaded;
+        acv::config_init(reloaded, d.string().c_str());
+        assert(reloaded.perf_overlay == acv::kPerfOverlayDetailed);
+
+        setenv("ACV_PERF_OVERLAY", "compact", 1);
+        acv::LauncherConfig env_cfg;
+        acv::config_init(env_cfg, d.string().c_str());
+        assert(env_cfg.perf_overlay == acv::kPerfOverlayCompact);
+        unsetenv("ACV_PERF_OVERLAY");
+    }
+
     std::printf("  [PASS] test_display_and_graphics_settings\n");
 }
 

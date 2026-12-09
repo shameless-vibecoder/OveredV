@@ -96,6 +96,11 @@ float camera_effective_target_aspect(float target_aspect, bool ui_letterbox_16x9
 CameraProjectionResult camera_compute_projection(float orig_aspect, float orig_fov_deg,
                                                  float target_aspect, int fov_offset_deg);
 
+/* Compute adjusted integer pixel width for ACV's DLFrustum::BuildPerspective (func_00212EE0),
+ * which derives culling/occlusion aspect from float(width)/float(height) instead of reading
+ * [render_ctx + 0x4C0]. Non-widescreen buffers (e.g. 1:1 shadow maps) pass through untouched. */
+uint32_t camera_compute_cull_width(uint32_t orig_w, uint32_t orig_h, float target_aspect);
+
 /* Runtime hooks & live controls (no-op in ACV_CAMERA_UNIT_TEST builds). */
 void  camera_install_hooks();
 void  camera_set_config(AspectMode mode, int fov_offset_deg, bool user_rsx_aspect_override);

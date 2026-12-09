@@ -36,9 +36,39 @@ private:
     Entry* find_or_alloc(uint32_t obj_va);
 };
 
+/* Rolling frame-time & FPS telemetry snapshot for the on-screen performance monitor. */
+struct FpsTelemetry {
+    static constexpr int kGraphSamples = 60;
+    float frametime_ms      = 0.0f; /* rolling ~0.5s average frame time (ms) */
+    float frametime_last_ms = 0.0f; /* most recent frame delta (ms) */
+    float frametime_max_ms  = 0.0f; /* peak frame time in the visible graph window (ms) */
+    float fps               = 0.0f; /* rolling ~0.5s average FPS */
+    float fps_1pct_low      = 0.0f; /* 1% low FPS across recent 120-frame window */
+    float history_ms[kGraphSamples]{}; /* oldest..newest frame times (ms) */
+    int   history_count     = 0;    /* 0..kGraphSamples */
+    bool  valid             = false;
+};
+
+/* Pure deterministic frame-time accumulator (unit-tested standalone). */
+struct FpsTelemetryTracker {
+    static constexpr int kWindowSamples = 120;
+    float    samples_ms[kWindowSamples]{};
+    int      head    = 0; /* next write index */
+    int      count   = 0; /* 0..kWindowSamples */
+    uint64_t last_us = 0;
+
+    void         record(uint64_t now_us);
+    FpsTelemetry snapshot() const;
+    void         reset();
+};
+
 /* Install PPU hooks on DLDefaultFlipController_Ps3Gcm and DLFrameSkipFlipController_Ps3Gcm
  * (SetFlipMode + Flip) via ppu_register_function(). Call from ps3_title_options_init(). */
 void fps_install_hooks();
+
+/* Record one presented frame timestamp (call once per present from the overlay/present path). */
+void         fps_record_present_frame();
+FpsTelemetry fps_get_telemetry();
 
 /* Update 60 FPS mode live (thread-safe; callable from UI thread in both Offline and Online). */
 void fps_set_60fps(bool enabled);

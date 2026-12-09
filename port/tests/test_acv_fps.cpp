@@ -59,6 +59,56 @@ int main()
         assert(natC == 1);
     }
 
+    /* Multi-level performance monitor telemetry tracker (rolling FPS, 1% low, graph history). */
+    {
+        acv::FpsTelemetryTracker tel{};
+        assert(!tel.snapshot().valid);
+
+        /* First timestamp establishes baseline only. */
+        uint64_t t = 1000000ull;
+        tel.record(t);
+        assert(!tel.snapshot().valid);
+
+        /* 100 steady 60 FPS frames (16.667 ms each) */
+        for (int i = 0; i < 100; ++i) {
+            t += 16667ull;
+            tel.record(t);
+        }
+        auto s = tel.snapshot();
+        assert(s.valid);
+        assert(s.fps > 59.5f && s.fps < 60.5f);
+        assert(s.fps_1pct_low > 59.5f && s.fps_1pct_low < 60.5f);
+        assert(s.frametime_ms > 16.5f && s.frametime_ms < 16.8f);
+        assert(s.history_count == acv::FpsTelemetry::kGraphSamples);
+        assert(s.frametime_max_ms > 16.5f && s.frametime_max_ms < 16.8f);
+
+        /* Inject one 50 ms stutter frame -> 1% low drops to ~20 FPS, max tracks 50 ms,
+         * latest graph entry is 50 ms while oldest remains 16.67 ms. */
+        t += 50000ull;
+        tel.record(t);
+        auto s2 = tel.snapshot();
+        assert(s2.valid);
+        assert(s2.fps_1pct_low > 19.5f && s2.fps_1pct_low < 20.5f);
+        assert(s2.frametime_max_ms > 49.5f && s2.frametime_max_ms < 50.5f);
+        assert(s2.history_ms[s2.history_count - 1] > 49.5f);
+        assert(s2.history_ms[0] < 17.0f);
+
+        /* Multi-second pause (>2s) must NOT pollute 1% low or max frametime. */
+        t += 5000000ull;
+        tel.record(t);
+        auto s3 = tel.snapshot();
+        assert(s3.frametime_max_ms < 51.0f);
+        assert(s3.fps_1pct_low > 19.5f);
+
+        /* Backward timestamp is safely ignored without crashing or negative dt. */
+        tel.record(t - 10000ull);
+        auto s4 = tel.snapshot();
+        assert(s4.valid && s4.frametime_ms > 0.0f);
+
+        tel.reset();
+        assert(!tel.snapshot().valid);
+    }
+
     std::printf("ALL acv_fps TESTS PASSED\n");
     return 0;
 }

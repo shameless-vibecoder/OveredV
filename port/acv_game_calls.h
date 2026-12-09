@@ -35,11 +35,14 @@
 
 /* Direct lifted PPU functions hooked or called by port/ */
 #define ACV_DIRECT_GAME_CALLS(X) \
+    X(00212EE0) /* DLFrustum::BuildPerspective (projection + 6 frustum planes + VP) */ \
     X(0046B6A8) /* DecalPartSelect helper Update */ \
     X(004987A0) /* CMenuSliderCtrl::SetPos */ \
     X(0049F978) /* CMenuGridCtrl::GetCursorRect */ \
     X(0049FC78) /* CMenuListCtrl::GetCursorRect */ \
     X(004A0CD0) /* CMenuListCtrl::SetCur */ \
+    X(005E4B6C) /* Garage scene GetClearColor virtual (inside func_00A273E0) */ \
+    X(005ED5D4) /* Garage/scene occlusion cull virtual entrypoint */ \
     X(006DFDAC) /* Boot/Title GameFlow init (resets S+0x98) */ \
     X(006F1538) /* Base scene/dialog Update (called by func_0092CE50) */ \
     X(00825E48) /* WelcomeTips::Init */ \
@@ -48,9 +51,14 @@
     X(0092CBF4) /* DecalPartSelect::SelectPart (tail-called by func_0092CE50) */ \
     X(00986250) /* Boot message task Start */ \
     X(009890A8) /* SetupJob builder (World Mode S+0x98 gate) */ \
+    X(009FCAD4) /* Combat scene GetClearColor virtual (inside func_00A273E0) */ \
+    X(00A2E238) /* Occlusion query buffer update virtual entrypoint */ \
+    X(00A3CC1C) /* Combat scene frustum & occlusion cull virtual entrypoint */ \
+    X(00A51A30) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
     X(00CF16D0) /* CLockSightManager::Update */ \
     X(00DC3BF8) /* CamDesc::GetViewMatrix (camera aspect & FOV hook) */ \
     X(00FCF1E8) /* AcvServerInterface::Initialize */ \
+    X(010D3640) /* Auxiliary occlusion frustum rebuild virtual entrypoint */ \
     X(0117ABE0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \
     X(0117AE68) /* DLDefaultFlipController_Ps3Gcm::SetFlipMode */ \
     X(011ABD60) /* DLFrameSkipFlipController_Ps3Gcm::Flip */ \
@@ -94,11 +102,14 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #undef ACV_GAME_CALL_DECL_
 }
 #define ACV_LIFTED_FN(HEX) acv_game_calls::f_##HEX
+#define func_00212EE0 acv_game_calls::f_00212EE0
 #define func_0046B6A8 acv_game_calls::f_0046B6A8
 #define func_004987A0 acv_game_calls::f_004987A0
 #define func_0049F978 acv_game_calls::f_0049F978
 #define func_0049FC78 acv_game_calls::f_0049FC78
 #define func_004A0CD0 acv_game_calls::f_004A0CD0
+#define func_005E4B6C acv_game_calls::f_005E4B6C
+#define func_005ED5D4 acv_game_calls::f_005ED5D4
 #define func_006DFDAC acv_game_calls::f_006DFDAC
 #define func_006F1538 acv_game_calls::f_006F1538
 #define func_00825E48 acv_game_calls::f_00825E48
@@ -107,9 +118,14 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_0092CBF4 acv_game_calls::f_0092CBF4
 #define func_00986250 acv_game_calls::f_00986250
 #define func_009890A8 acv_game_calls::f_009890A8
+#define func_009FCAD4 acv_game_calls::f_009FCAD4
+#define func_00A2E238 acv_game_calls::f_00A2E238
+#define func_00A3CC1C acv_game_calls::f_00A3CC1C
+#define func_00A51A30 acv_game_calls::f_00A51A30
 #define func_00CF16D0 acv_game_calls::f_00CF16D0
 #define func_00DC3BF8 acv_game_calls::f_00DC3BF8
 #define func_00FCF1E8 acv_game_calls::f_00FCF1E8
+#define func_010D3640 acv_game_calls::f_010D3640
 #define func_0117ABE0 acv_game_calls::f_0117ABE0
 #define func_0117AE68 acv_game_calls::f_0117AE68
 #define func_011ABD60 acv_game_calls::f_011ABD60

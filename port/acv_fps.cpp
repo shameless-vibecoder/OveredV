@@ -1,9 +1,11 @@
 #include "acv_fps.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 
 #ifndef ACV_FPS_UNIT_TEST
 #  include "ps3emu/ppu_lift.h"
@@ -90,6 +92,81 @@ uint32_t FpsControllerTracker::on_flip(uint32_t obj_va, uint32_t current_interva
     return want;
 }
 
+void FpsTelemetryTracker::reset()
+{
+    head    = 0;
+    count   = 0;
+    last_us = 0;
+}
+
+void FpsTelemetryTracker::record(uint64_t now_us)
+{
+    if (last_us == 0 || now_us <= last_us) {
+        last_us = now_us;
+        return;
+    }
+    const uint64_t dt_us = now_us - last_us;
+    last_us = now_us;
+    /* Ignore multi-second pauses (sleep/minimized/modal pause) so 1% low stays meaningful. */
+    if (dt_us > 2000000ull) {
+        return;
+    }
+    const float dt_ms = std::clamp(static_cast<float>(dt_us) * 0.001f, 0.25f, 1000.0f);
+    samples_ms[head] = dt_ms;
+    head = (head + 1) % kWindowSamples;
+    if (count < kWindowSamples) ++count;
+}
+
+FpsTelemetry FpsTelemetryTracker::snapshot() const
+{
+    FpsTelemetry out{};
+    if (count <= 0) return out;
+
+    /* Copy recent samples newest-first for rolling ~500ms FPS and 1% low, plus oldest-first graph. */
+    float sorted_desc[kWindowSamples];
+    double roll_sum_ms = 0.0;
+    int    roll_n      = 0;
+    for (int i = 0; i < count; ++i) {
+        const int idx = (head - 1 - i + kWindowSamples) % kWindowSamples;
+        const float ms = samples_ms[idx];
+        sorted_desc[i] = ms;
+        if (i == 0) out.frametime_last_ms = ms;
+        if (roll_n < 2 || roll_sum_ms < 500.0) {
+            roll_sum_ms += static_cast<double>(ms);
+            ++roll_n;
+        }
+    }
+
+    if (roll_n > 0 && roll_sum_ms > 0.0) {
+        out.frametime_ms = static_cast<float>(roll_sum_ms / static_cast<double>(roll_n));
+        out.fps          = (out.frametime_ms > 0.0f) ? (1000.0f / out.frametime_ms) : 0.0f;
+        out.valid        = true;
+    }
+
+    /* 1% low FPS: average frame time of the slowest max(1, count / 100) frames in the window. */
+    const int slow_n = std::max(1, count / 100);
+    std::nth_element(sorted_desc, sorted_desc + slow_n, sorted_desc + count,
+                     [](float a, float b) { return a > b; });
+    double slow_sum_ms = 0.0;
+    for (int i = 0; i < slow_n; ++i) slow_sum_ms += static_cast<double>(sorted_desc[i]);
+    const float slow_avg_ms = static_cast<float>(slow_sum_ms / static_cast<double>(slow_n));
+    out.fps_1pct_low = (slow_avg_ms > 0.0f) ? (1000.0f / slow_avg_ms) : 0.0f;
+
+    /* Chronological graph history (oldest..newest, up to kGraphSamples). */
+    const int hist_n = std::min(count, FpsTelemetry::kGraphSamples);
+    out.history_count = hist_n;
+    float peak_ms = 0.0f;
+    for (int i = 0; i < hist_n; ++i) {
+        const int age = hist_n - 1 - i;
+        const int idx = (head - 1 - age + kWindowSamples) % kWindowSamples;
+        const float ms = samples_ms[idx];
+        out.history_ms[i] = ms;
+        if (ms > peak_ms) peak_ms = ms;
+    }
+    out.frametime_max_ms = peak_ms;
+    return out;
+}
+
 #ifndef ACV_FPS_UNIT_TEST
 
 namespace {
@@ -106,6 +183,9 @@ std::atomic<int32_t> g_last_native_mode{0};
 /* Flip controllers are mutated strictly on ACV's render/flip PPU thread. */
 FpsControllerTracker g_default_tracker{};
 FpsControllerTracker g_skip_tracker{};
+
+std::mutex          g_telemetry_mtx;
+FpsTelemetryTracker g_present_telemetry{};
 
 uint64_t g_fps_window_start_us = 0;
 uint32_t g_fps_window_frames   = 0;
@@ -230,6 +310,19 @@ void fps_install_hooks()
     ppu_register_function(kAddrSkipSetFlipMode,    hook_skip_set_flip_mode);
 }
 
+void fps_record_present_frame()
+{
+    const uint64_t t = now_us();
+    std::lock_guard<std::mutex> lk(g_telemetry_mtx);
+    g_present_telemetry.record(t);
+}
+
+FpsTelemetry fps_get_telemetry()
+{
+    std::lock_guard<std::mutex> lk(g_telemetry_mtx);
+    return g_present_telemetry.snapshot();
+}
+
 void fps_set_60fps(bool enabled)
 {
     g_60fps_active.store(enabled, std::memory_order_release);
@@ -242,7 +335,11 @@ bool fps_is_60fps_active()
 
 float fps_get_measured_fps()
 {
-    return g_measured_fps.load(std::memory_order_acquire);
+    const float flip_fps = g_measured_fps.load(std::memory_order_acquire);
+    if (flip_fps > 0.1f) return flip_fps;
+    std::lock_guard<std::mutex> lk(g_telemetry_mtx);
+    const FpsTelemetry snap = g_present_telemetry.snapshot();
+    return snap.valid ? snap.fps : 0.0f;
 }
 
 int32_t fps_get_native_mode()
@@ -253,6 +350,8 @@ int32_t fps_get_native_mode()
 #else /* ACV_FPS_UNIT_TEST */
 
 void fps_install_hooks() {}
+void fps_record_present_frame() {}
+FpsTelemetry fps_get_telemetry() { return FpsTelemetry{}; }
 void fps_set_60fps(bool) {}
 bool fps_is_60fps_active() { return false; }
 float fps_get_measured_fps() { return 0.0f; }

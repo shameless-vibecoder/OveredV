@@ -229,6 +229,7 @@ enum ActionId {
     ACT_TOGGLE_CHECK_UPDATES,
     ACT_CYCLE_SCAN_TINT,
     ACT_CYCLE_DISTORTION,
+    ACT_CYCLE_PERF_OVERLAY,
     ACT_TOGGLE_DISCORD_RPC,
     ACT_COPY_BUG_REPORT,
     ACT_OPEN_GITHUB_ISSUES,
@@ -369,6 +370,12 @@ struct MenuState {
     std::atomic<int>    reticle_opacity_fast{65};
     std::atomic<int>    window_focused{1};
     std::atomic<int>    mute_unfocused_fast{0};
+    std::atomic<int>    perf_overlay_fast{0};
+    std::atomic<int>    perf_rsx_scale_fast{100};
+    std::atomic<int>    perf_aspect_fast{0};
+    std::atomic<int>    perf_preset_fast{3};
+    std::atomic<int>    perf_vsync_fast{1};
+    std::atomic<int>    perf_fps60_fast{0};
     bool                launch_requested = false;
     bool                quit_requested = false;
     bool                restart_requested = false;
@@ -585,6 +592,18 @@ bool is_online_mode(const acv::LauncherConfig& cfg)
     return cfg.servers[static_cast<size_t>(sidx)].mode != acv::NetMode::Offline;
 }
 
+void sync_perf_overlay_fast_locked()
+{
+    const int lvl = acv::valid_perf_overlay(g_menu.cfg.perf_overlay)
+                        ? g_menu.cfg.perf_overlay : acv::kPerfOverlayOff;
+    g_menu.perf_overlay_fast.store(lvl, std::memory_order_release);
+    g_menu.perf_rsx_scale_fast.store(g_menu.cfg.rsx_scale, std::memory_order_release);
+    g_menu.perf_aspect_fast.store(std::clamp(g_menu.cfg.aspect_mode, 0, 4), std::memory_order_release);
+    g_menu.perf_preset_fast.store(std::clamp(g_menu.cfg.graphics_preset, 0, 3), std::memory_order_release);
+    g_menu.perf_vsync_fast.store(g_menu.cfg.vsync ? 1 : 0, std::memory_order_release);
+    g_menu.perf_fps60_fast.store(acv::effective_60fps(g_menu.cfg) ? 1 : 0, std::memory_order_release);
+}
+
 void apply_live_settings_locked()
 {
     char buf[16];
@@ -644,6 +663,7 @@ void apply_live_settings_locked()
     g_menu.reticle_opacity_fast.store(std::clamp(g_menu.cfg.reticle_opacity, 25, 100),
                                       std::memory_order_release);
     g_menu.mute_unfocused_fast.store(g_menu.cfg.mute_unfocused ? 1 : 0, std::memory_order_release);
+    sync_perf_overlay_fast_locked();
     cellAudioSetHostMute((g_menu.cfg.mute_unfocused &&
                           g_menu.window_focused.load(std::memory_order_acquire) == 0) ? 1 : 0);
     acv::input_apply_config(g_menu.cfg);
@@ -2441,6 +2461,16 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         save_config_locked();
         const auto m = static_cast<acv::ScreenDistortionMode>(g_menu.cfg.screen_distortion);
         set_status_locked(std::string("Boost Screen Distortion -> ") + acv::distortion_mode_label(m) + " (live)");
+        break;
+    }
+    case ACT_CYCLE_PERF_OVERLAY: {
+        const int dir = (param < 0) ? -1 : 1;
+        const int cur = acv::valid_perf_overlay(g_menu.cfg.perf_overlay)
+                            ? g_menu.cfg.perf_overlay : acv::kPerfOverlayOff;
+        g_menu.cfg.perf_overlay = (cur + 4 + dir) % 4;
+        sync_perf_overlay_fast_locked();
+        save_config_locked();
+        set_status_locked(std::string("Perf Monitor -> ") + acv::perf_overlay_label(g_menu.cfg.perf_overlay) + " (live)");
         break;
     }
     case ACT_TOGGLE_DISCORD_RPC:
@@ -4726,6 +4756,7 @@ void draw_blade_settings(const DrawCtx &d)
         rrow(5, "Texture LOD",  acv::mip_bias_label(c.mip_bias), ACT_CYCLE_MIP_BIAS);
         rrow(6, "Scan Tint",    acv::scan_tint_mode_label(static_cast<acv::ScanTintMode>(c.scan_tint)), ACT_CYCLE_SCAN_TINT);
         rrow(7, "Distortion",   acv::distortion_mode_label(static_cast<acv::ScreenDistortionMode>(c.screen_distortion)), ACT_CYCLE_DISTORTION);
+        rrow(8, "Perf Monitor", acv::perf_overlay_label(c.perf_overlay), ACT_CYCLE_PERF_OVERLAY);
 
         d.text(28, 430, .82f, kOlMuted,
                "Presets tune AF, Shadow Map & Texture LOD live. Window/Monitor/VSync apply immediately.", 632);
@@ -5872,12 +5903,12 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         const float lx = px + 22.0f;
         const float rx = px + 22.0f + col_w + 20.0f;
 
-        /* Left Column: DISPLAY, CAMERA & GRAPHICS (12 compact rows, 24px tall @ 28px pitch) */
+        /* Left Column: DISPLAY, CAMERA & GRAPHICS (13 compact rows, 22px tall @ 26px pitch) */
         d.acv_bracket_group(lx, top_y, col_w, grp_h);
         d.text(lx + 14, top_y + 7, 0.88f, kColTitleOrange, "DISPLAY, CAMERA & GRAPHICS (LIVE)");
         const float r0 = top_y + 26.0f;
-        const float rs = 28.0f;
-        const float rh = 24.0f;
+        const float rs = 26.0f;
+        const float rh = 22.0f;
         const auto ov_aspect = static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4));
         const std::string ov_fov = acv::fov_offset_label(g_menu.cfg.fov_offset);
         const float ov_fov_frac = static_cast<float>(acv::clamp_fov_offset(g_menu.cfg.fov_offset) + 10) / 35.0f;
@@ -5909,6 +5940,8 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
                           acv::window_mode_label(acv::config_window_mode(g_menu.cfg)), ACT_CYCLE_WINDOW_MODE);
         d.acv_setting_row(lx + 12, r0 + rs * 11, col_w - 24, rh, "VSync",
                           ov_vsync.c_str(), ACT_TOGGLE_VSYNC);
+        d.acv_setting_row(lx + 12, r0 + rs * 12, col_w - 24, rh, "Perf Monitor",
+                          acv::perf_overlay_label(g_menu.cfg.perf_overlay), ACT_CYCLE_PERF_OVERLAY);
 
         /* Right Column: MONITOR, AUDIO, CONTROLS, GYRO & CLARITY (12 compact rows) */
         d.acv_bracket_group(rx, top_y, col_w, grp_h);
@@ -5926,7 +5959,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
             }
         }
         const float rr0 = top_y + 26.0f;
-        const float rrs = 28.0f;
+        const float rrs = 26.0f;
         d.acv_setting_row(rx + 12, rr0 + rrs * 0, col_w - 24, rh, "Monitor",
                           ov_disp.c_str(), ACT_CYCLE_DISPLAY);
         d.acv_setting_row(rx + 12, rr0 + rrs * 1, col_w - 24, rh, "Audio Buffer Lag",
@@ -6234,10 +6267,153 @@ void draw_hud_cursors(AcvUiDraw* ui, unsigned width, unsigned height,
     }
 }
 
+void draw_perf_monitor_overlay(AcvUiDraw* ui, unsigned width, unsigned height,
+                               int level, unsigned cold_pso, bool shader_busy)
+{
+    if (!ui || level <= acv::kPerfOverlayOff) return;
+    const float sx = static_cast<float>(width) / 1280.0f;
+    const float sy = static_cast<float>(height) / 720.0f;
+    const float s  = std::min(sx, sy);
+    const float ox = 0.0f;
+    const float oy = 0.0f;
+
+    const acv::FpsTelemetry tel = acv::fps_get_telemetry();
+    const bool fps60 = (g_menu.perf_fps60_fast.load(std::memory_order_acquire) != 0);
+    const float target_fps = fps60 ? 60.0f : 30.0f;
+    const float target_ms  = 1000.0f / target_fps;
+
+    auto fps_color = [&](float v) -> uint32_t {
+        if (!tel.valid || v <= 0.1f) return kColCyanSoft;
+        if (v >= target_fps * 0.92f) return kOlOk;
+        if (v >= target_fps * 0.72f) return kOlOr;
+        return kOlErr;
+    };
+    auto ft_color = [&](float ms) -> uint32_t {
+        if (ms <= target_ms * 1.15f) return kOlOk;
+        if (ms <= target_ms * 1.55f) return kOlOr;
+        return kOlErr;
+    };
+
+    const uint32_t main_col = fps_color(tel.fps);
+    const float bx = ox + 16.0f * s;
+    const float by = oy + 16.0f * s;
+
+    if (level == acv::kPerfOverlayFps) {
+        const float bw = 96.0f * s;
+        const float bh = 26.0f * s;
+        acv_ui_rect(ui, bx, by, bw, bh, 0x080D14CCu);
+        acv_ui_border(ui, bx, by, bw, bh, std::max(1.0f, 1.1f * s), kOlLineHi);
+        acv_ui_rect(ui, bx, by, 3.0f * s, bh, main_col);
+        char buf[32];
+        if (tel.valid) std::snprintf(buf, sizeof(buf), "%3.0f FPS", tel.fps);
+        else           std::snprintf(buf, sizeof(buf), " -- FPS");
+        acv_ui_text_clipped(ui, bx + 10.0f * s, by + 6.0f * s, 0.86f * s, bw - 14.0f * s, main_col, buf);
+        return;
+    }
+
+    auto draw_graph = [&](float gx, float gy, float gw, float gh) {
+        acv_ui_rect(ui, gx, gy, gw, gh, 0x05090FE0u);
+        acv_ui_border(ui, gx, gy, gw, gh, std::max(1.0f, 1.0f * s), kOlLine);
+        const float scale_max = std::max(fps60 ? 36.0f : 50.0f,
+                                         std::min(100.0f, tel.frametime_max_ms * 1.15f));
+        /* Target frame-time reference lines (16.7ms green-dim, 33.3ms amber-dim). */
+        auto draw_ref = [&](float ref_ms, uint32_t col) {
+            if (ref_ms >= scale_max) return;
+            const float ry = gy + gh - (ref_ms / scale_max) * (gh - 2.0f * s) - 1.0f * s;
+            acv_ui_rect(ui, gx + 1.0f * s, ry, gw - 2.0f * s, std::max(1.0f, 1.0f * s), col);
+        };
+        draw_ref(16.67f, 0x4CD97B48u);
+        draw_ref(33.33f, 0xFF8A2A48u);
+
+        if (tel.history_count <= 0) return;
+        const int slots = acv::FpsTelemetry::kGraphSamples;
+        const float inner_w = gw - 4.0f * s;
+        const float inner_h = gh - 4.0f * s;
+        const float step = inner_w / static_cast<float>(slots);
+        const float bar_w = std::max(1.0f, step - std::max(0.5f, 0.6f * s));
+        const int start_slot = slots - tel.history_count;
+        for (int i = 0; i < tel.history_count; ++i) {
+            const float ms = tel.history_ms[i];
+            const float frac = std::clamp(ms / scale_max, 0.04f, 1.0f);
+            const float bh = std::max(1.5f, frac * inner_h);
+            const float rx = gx + 2.0f * s + static_cast<float>(start_slot + i) * step;
+            const float ry = gy + gh - 2.0f * s - bh;
+            acv_ui_rect(ui, rx, ry, bar_w, bh, ft_color(ms));
+        }
+    };
+
+    if (level == acv::kPerfOverlayCompact) {
+        const float bw = 224.0f * s;
+        const float bh = 60.0f * s;
+        acv_ui_rect(ui, bx, by, bw, bh, 0x080D14D0u);
+        acv_ui_border(ui, bx, by, bw, bh, std::max(1.0f, 1.2f * s), kOlLineHi);
+        acv_ui_rect(ui, bx, by, 3.0f * s, bh, main_col);
+
+        char b_fps[24], b_ft[24], b_low[24];
+        if (tel.valid) {
+            std::snprintf(b_fps, sizeof(b_fps), "%4.1f FPS", tel.fps);
+            std::snprintf(b_ft,  sizeof(b_ft),  "%4.1fms", tel.frametime_ms);
+            std::snprintf(b_low, sizeof(b_low), "1%% %2.0f", tel.fps_1pct_low);
+        } else {
+            std::snprintf(b_fps, sizeof(b_fps), "--.- FPS");
+            std::snprintf(b_ft,  sizeof(b_ft),  "--.-ms");
+            std::snprintf(b_low, sizeof(b_low), "1%% --");
+        }
+        acv_ui_text_clipped(ui, bx + 10.0f * s,  by + 7.0f * s, 0.84f * s, 82.0f * s, main_col, b_fps);
+        acv_ui_text_clipped(ui, bx + 98.0f * s,  by + 7.0f * s, 0.80f * s, 58.0f * s, kColCyanSoft, b_ft);
+        acv_ui_text_clipped(ui, bx + 162.0f * s, by + 7.0f * s, 0.80f * s, 56.0f * s,
+                            fps_color(tel.fps_1pct_low), b_low);
+        draw_graph(bx + 10.0f * s, by + 28.0f * s, bw - 18.0f * s, 24.0f * s);
+        return;
+    }
+
+    /* Level 3 (Detailed): FPS, 1% low, avg/max frame time, 60-sample graph, render/shader summary. */
+    const float bw = 296.0f * s;
+    const float bh = 114.0f * s;
+    acv_ui_rect_grad_v(ui, bx, by, bw, bh, 0x0C131CD8u, 0x060A10E0u);
+    acv_ui_border(ui, bx, by, bw, bh, std::max(1.0f, 1.2f * s), kColCyan);
+    acv_ui_rect(ui, bx, by, 4.0f * s, bh, main_col);
+
+    char l_fps[32], l_low[32], l_cap[20], l_ft[64], l_meta[96];
+    if (tel.valid) {
+        std::snprintf(l_fps, sizeof(l_fps), "%4.1f FPS", tel.fps);
+        std::snprintf(l_low, sizeof(l_low), "1%% LOW %4.1f", tel.fps_1pct_low);
+        std::snprintf(l_ft,  sizeof(l_ft),  "FT %4.1fms  MAX %4.1fms  VSYNC %s",
+                      tel.frametime_ms, tel.frametime_max_ms,
+                      g_menu.perf_vsync_fast.load(std::memory_order_acquire) ? "ON" : "OFF");
+    } else {
+        std::snprintf(l_fps, sizeof(l_fps), "--.- FPS");
+        std::snprintf(l_low, sizeof(l_low), "1%% LOW --.-");
+        std::snprintf(l_ft,  sizeof(l_ft),  "FT --.-ms  MAX --.-ms  VSYNC %s",
+                      g_menu.perf_vsync_fast.load(std::memory_order_acquire) ? "ON" : "OFF");
+    }
+    std::snprintf(l_cap, sizeof(l_cap), "CAP %d", fps60 ? 60 : 30);
+
+    const int sc = g_menu.perf_rsx_scale_fast.load(std::memory_order_acquire);
+    const auto am = static_cast<acv::AspectMode>(g_menu.perf_aspect_fast.load(std::memory_order_acquire));
+    const int gp = g_menu.perf_preset_fast.load(std::memory_order_acquire);
+    const char* gp_short = (gp == acv::kGraphicsPresetSteamDeck) ? "DECK"
+                         : (gp == acv::kGraphicsPresetBalanced)  ? "BAL"
+                         : (gp == acv::kGraphicsPresetHigh)      ? "HIGH" : "CUST";
+    std::snprintf(l_meta, sizeof(l_meta), "%d%% | %s | %s | PSO %u%s",
+                  sc, acv::aspect_mode_short_label(am), gp_short, cold_pso,
+                  shader_busy ? " *" : "");
+
+    acv_ui_text_clipped(ui, bx + 12.0f * s,  by + 8.0f * s,  0.96f * s, 96.0f * s, main_col, l_fps);
+    acv_ui_text_clipped(ui, bx + 114.0f * s, by + 10.0f * s, 0.80f * s, 110.0f * s,
+                        fps_color(tel.fps_1pct_low), l_low);
+    acv_ui_text_clipped(ui, bx + 230.0f * s, by + 10.0f * s, 0.78f * s, 58.0f * s, kColTitleOrange, l_cap);
+    acv_ui_text_clipped(ui, bx + 12.0f * s,  by + 30.0f * s, 0.76f * s, bw - 20.0f * s, kOlFg, l_ft);
+    draw_graph(bx + 12.0f * s, by + 48.0f * s, bw - 22.0f * s, 40.0f * s);
+    acv_ui_text_clipped(ui, bx + 12.0f * s,  by + 93.0f * s, 0.74f * s, bw - 20.0f * s,
+                        shader_busy ? kColTitleOrange : kOlMuted, l_meta);
+}
+
 void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
                    unsigned width, unsigned height)
 {
     if (!back_buffer || !width || !height) return;
+    acv::fps_record_present_frame();
     acv::camera_update_window_size(width, height);
 
     /* Clicking both analog sticks (L3 + R3) toggles the in-game overlay on the window thread. */
@@ -6334,9 +6510,11 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
             s_burst_pso    = 0u;
         }
         const bool show_shader_toast = (now_sh < s_shader_until);
+        const int  perf_lvl = g_menu.perf_overlay_fast.load(std::memory_order_acquire);
+        const bool show_perf = (perf_lvl > acv::kPerfOverlayOff);
 
         if (!ret.visible && !(hov.active && hov.has_hit) && !show_welcome_bar &&
-            !show_toast && !show_pip && !show_shader_toast) return;
+            !show_toast && !show_pip && !show_shader_toast && !show_perf) return;
         if (!g_menu.ui) {
             g_menu.ui = acv_ui_create(rsx_d3d12_device(), rsx_d3d12_queue(), rsx_d3d12_back_buffer_count());
             if (!g_menu.ui) return;
@@ -6344,6 +6522,9 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         acv_ui_begin(g_menu.ui, width, height);
         if (ret.visible || (hov.active && hov.has_hit)) {
             draw_hud_cursors(g_menu.ui, width, height, ret, hov);
+        }
+        if (show_perf) {
+            draw_perf_monitor_overlay(g_menu.ui, width, height, perf_lvl, cur_cold, sh_busy);
         }
         if (show_shader_toast) {
             const float sx = static_cast<float>(width) / 1280.0f;
@@ -6353,14 +6534,14 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
             const float oy = (static_cast<float>(height) -  720.0f * s) * 0.5f;
             const float tx = ox + 18.0f * s;
             const float ty = oy + 676.0f * s;
-            const float tw = 316.0f * s;
+            const float tw = 216.0f * s;
             const float th = 28.0f * s;
             acv_ui_rect(g_menu.ui, tx, ty, tw, th, 0x0A1018CCu);
             acv_ui_border(g_menu.ui, tx, ty, tw, th, std::max(1.0f, 1.2f * s), kColCyan);
             acv_ui_rect(g_menu.ui, tx, ty, 4.0f * s, th, kColTitleOrange);
             const char* dots = ((now_sh / 350u) % 3u == 0u) ? "." : (((now_sh / 350u) % 3u == 1u) ? ".." : "...");
             char sbuf[96];
-            std::snprintf(sbuf, sizeof(sbuf), "COMPILING SHADERS%s  (first load)", dots);
+            std::snprintf(sbuf, sizeof(sbuf), "COMPILING SHADERS%s", dots);
             acv_ui_text_clipped(g_menu.ui, tx + 12.0f * s, ty + 7.0f * s, 0.80f * s,
                                 tw - 18.0f * s, kColCyanSoft, sbuf);
         }
@@ -6708,9 +6889,11 @@ extern "C" void acv_launcher_prework(void)
             g_menu.mode = Mode::InGameHidden;
             g_menu.visible_fast.store(0, std::memory_order_release);
             g_menu.mute_unfocused_fast.store(g_menu.cfg.mute_unfocused ? 1 : 0, std::memory_order_release);
+            sync_perf_overlay_fast_locked();
             cellAudioSetHostMute(0);
             apply_runtime_env_and_creds_locked(g_menu.cfg);
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+            sync_perf_overlay_fast_locked();
             acv::camera_set_config(
                 static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
                 g_menu.cfg.fov_offset,
@@ -6741,6 +6924,7 @@ extern "C" void acv_launcher_prework(void)
         g_menu.pad_repeater.arm_suppress_on_next_poll();
         g_menu.visible_fast.store(1, std::memory_order_release);
         g_menu.mute_unfocused_fast.store(g_menu.cfg.mute_unfocused ? 1 : 0, std::memory_order_release);
+        sync_perf_overlay_fast_locked();
         cellAudioSetHostMute(0);
         acv::camera_set_config(
             static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
@@ -6780,6 +6964,7 @@ extern "C" void acv_launcher_prework(void)
             restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
             apply_runtime_env_and_creds_locked(g_menu.cfg);
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+            sync_perf_overlay_fast_locked();
             acv::camera_set_config(
                 static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
                 g_menu.cfg.fov_offset,
