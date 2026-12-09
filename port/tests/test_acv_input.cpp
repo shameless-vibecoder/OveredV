@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 namespace {
@@ -1277,6 +1278,113 @@ static void test_kbm_presets_remapping_zoom_and_gyro()
     std::printf("  [PASS] test_kbm_presets_remapping_zoom_and_gyro\n");
 }
 
+void test_win32_synchronous_capture_reentrancy()
+{
+    /* Regression test for GitHub Issues #1 and #2 (Windows CTD 0xE06D7363):
+     * Win32 ReleaseCapture() / SetCapture() / SetCursorPos() invoked from inside
+     * InputController::handle_window_msg() synchronously dispatch WM_CAPTURECHANGED
+     * and WM_SETCURSOR back into WndProc on the same thread before returning. */
+    static std::recursive_mutex s_reent_mtx;
+    static acv::InputController* s_ic = nullptr;
+    static int s_capture_changed_reentries = 0;
+    static bool s_saw_captured_during_rel_enable = false;
+    static bool s_steal_capture_on_acquire = false;
+    static void* const kHwnd = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1234));
+
+    g_mock = MockHost{};
+    g_mock.clock_us = 3000000;
+    g_mock.wire_lock_sight = true;
+    g_mock.cam.active = false; /* non-3D / Workshop orbit drag screen */
+    g_mock.ui_active = false;
+
+    acv::InputHostOps ops = make_ops();
+    ops.set_drag_capture = [](void* hwnd, int on) -> int {
+        g_mock.drag_capture_calls++;
+        g_mock.drag_capture = on;
+        if (on == 0 || s_steal_capture_on_acquire) {
+            /* Simulate Win32 ReleaseCapture() synchronously firing WM_CAPTURECHANGED (0x0215). */
+            s_capture_changed_reentries++;
+            std::lock_guard<std::recursive_mutex> lk(s_reent_mtx);
+            s_ic->handle_window_msg(hwnd, 0x0215u, 0, 0);
+        }
+        return 0;
+    };
+    ops.set_relative_mouse = [](void* hwnd, int on) -> int {
+        if (on && g_mock.rel_mouse_fail) return -1;
+        g_mock.rel_mouse = on;
+        if (on) {
+            /* Simulate Win32 SetCursorPos() synchronously firing WM_SETCURSOR while
+             * set_capture(true) is still on the stack. */
+            std::lock_guard<std::recursive_mutex> lk(s_reent_mtx);
+            s_saw_captured_during_rel_enable = s_ic->mouse_captured();
+            s_ic->handle_window_msg(hwnd, 0x0020u /* WM_SETCURSOR */, 0, 1);
+        }
+        return 0;
+    };
+
+    acv::InputController ic(ops);
+    s_ic = &ic;
+    s_capture_changed_reentries = 0;
+    s_saw_captured_during_rel_enable = false;
+    s_steal_capture_on_acquire = false;
+
+    acv::MouseLookConfig cfg{};
+    cfg.enabled = true;
+    cfg.mouse_look = true;
+    ic.set_config(cfg);
+
+    /* 1. Start orbit drag on title/workshop screen, drag, then release LMB:
+     *    ReleaseCapture() synchronously re-enters WM_CAPTURECHANGED without deadlocking
+     *    and without recursing back into set_drag_capture(0). */
+    {
+        std::lock_guard<std::recursive_mutex> lk(s_reent_mtx);
+        assert(ic.handle_window_msg(kHwnd, 0x0201u /* WM_LBUTTONDOWN */, 1, (200LL << 16) | 300LL) == 1);
+        assert(g_mock.drag_capture == 1);
+        assert(ic.handle_window_msg(kHwnd, 0x0200u /* WM_MOUSEMOVE */, 1, (200LL << 16) | 420LL) == 1);
+        assert(ic.handle_window_msg(kHwnd, 0x0202u /* WM_LBUTTONUP */, 0, (200LL << 16) | 420LL) == 1);
+    }
+    assert(g_mock.drag_capture == 0);
+    assert(s_capture_changed_reentries == 1);
+    assert(g_mock.drag_capture_calls == 2); /* exactly 1 acquire + 1 release (no re-entrant double-release) */
+
+    /* 2. Even if capture is stolen synchronously during SetCapture(hwnd), orbit_drag_captured_
+     *    must stay false so a subsequent LButtonUp does NOT call ReleaseCapture(). */
+    s_steal_capture_on_acquire = true;
+    g_mock.drag_capture_calls = 0;
+    s_capture_changed_reentries = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(s_reent_mtx);
+        ic.handle_window_msg(kHwnd, 0x0201u, 1, (200LL << 16) | 300LL);
+        ic.handle_window_msg(kHwnd, 0x0202u, 0, (200LL << 16) | 300LL);
+    }
+    assert(s_capture_changed_reentries == 1);
+    assert(g_mock.drag_capture_calls == 1); /* only the initial acquire; LButtonUp did not release */
+    s_steal_capture_on_acquire = false;
+
+    /* 3. Entering relative mouse in 3D combat commits captured_ BEFORE set_relative_mouse(1)
+     *    so synchronous WM_SETCURSOR hides the cursor, and rolls back cleanly on failure. */
+    g_mock.cam.active = true;
+    {
+        std::lock_guard<std::recursive_mutex> lk(s_reent_mtx);
+        assert(ic.handle_window_msg(kHwnd, 0x0201u, 1, (360LL << 16) | 640LL) == 1);
+    }
+    assert(s_saw_captured_during_rel_enable);
+    assert(ic.mouse_captured());
+
+    /* Release capture, then verify failure rollback. */
+    {
+        std::lock_guard<std::recursive_mutex> lk(s_reent_mtx);
+        ic.set_overlay_visible(true, kHwnd);
+        ic.set_overlay_visible(false, kHwnd);
+        g_mock.rel_mouse_fail = 1;
+        ic.handle_window_msg(kHwnd, 0x0201u, 1, (360LL << 16) | 640LL);
+    }
+    assert(!ic.mouse_captured());
+    s_ic = nullptr;
+
+    std::printf("  [PASS] test_win32_synchronous_capture_reentrancy\n");
+}
+
 } // namespace
 
 int main()
@@ -1295,6 +1403,7 @@ int main()
     test_stick_chord_detector();
     test_steam_deck_keys_out_mouse();
     test_kbm_presets_remapping_zoom_and_gyro();
+    test_win32_synchronous_capture_reentrancy();
     std::printf("ALL acv_input TESTS PASSED\n");
     return 0;
 }

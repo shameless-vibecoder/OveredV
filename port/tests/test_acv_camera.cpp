@@ -336,17 +336,23 @@ static void test_1610_workshop_and_letterbox()
         assert(!acv::camera_compute_projection(3.80f, 60.0f, 1.6f, 0).modified);
     }
 
-    /* Menu letterbox: only taller-than-16:9 targets fall back to native 16:9. */
+    /* Menu letterbox / pillarbox: both taller (16:10) and wider (21:9, 32:9) targets fall
+     * back to native 16:9 while a full-screen 2D menu / Garage / Workshop is presented at 16:9. */
     {
         assert(nearf(acv::camera_effective_target_aspect(1.6f, true), k16x9));
         assert(nearf(acv::camera_effective_target_aspect(1.6f, false), 1.6f));
         assert(nearf(acv::camera_effective_target_aspect(k16x9, true), k16x9));
-        assert(nearf(acv::camera_effective_target_aspect(21.0f / 9.0f, true), 21.0f / 9.0f));
-        assert(nearf(acv::camera_effective_target_aspect(32.0f / 9.0f, true), 32.0f / 9.0f));
-        /* With the letterbox active, 16:10 leaves every camera exactly as authored. */
-        const float t = acv::camera_effective_target_aspect(1.6f, true);
-        assert(!acv::camera_compute_projection(kWorkshop, 40.0f, t, 0).modified);
-        assert(!acv::camera_compute_projection(k16x9, 45.0f, t, 0).modified);
+        assert(nearf(acv::camera_effective_target_aspect(21.0f / 9.0f, true), k16x9));
+        assert(nearf(acv::camera_effective_target_aspect(21.0f / 9.0f, false), 21.0f / 9.0f));
+        assert(nearf(acv::camera_effective_target_aspect(32.0f / 9.0f, true), k16x9));
+        assert(nearf(acv::camera_effective_target_aspect(32.0f / 9.0f, false), 32.0f / 9.0f));
+        /* With letterbox/pillarbox active, every camera stays exactly as authored. */
+        const float t_deck = acv::camera_effective_target_aspect(1.6f, true);
+        const float t_wide = acv::camera_effective_target_aspect(32.0f / 9.0f, true);
+        assert(!acv::camera_compute_projection(kWorkshop, 40.0f, t_deck, 0).modified);
+        assert(!acv::camera_compute_projection(k16x9, 45.0f, t_deck, 0).modified);
+        assert(!acv::camera_compute_projection(kWorkshop, 40.0f, t_wide, 0).modified);
+        assert(!acv::camera_compute_projection(k16x9, 45.0f, t_wide, 0).modified);
     }
 
     std::printf("  [PASS] test_1610_workshop_and_letterbox\n");

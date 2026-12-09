@@ -352,8 +352,8 @@ void InputController::set_config(const MouseLookConfig& cfg)
             clear_mouse_state();
             captured_ = false;
             if (os_relative_) {
-                if (ops_.set_relative_mouse) ops_.set_relative_mouse(nullptr, 0);
                 os_relative_ = false;
+                if (ops_.set_relative_mouse) ops_.set_relative_mouse(nullptr, 0);
             }
             if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
         } else if (stick_active_) {
@@ -380,8 +380,9 @@ void InputController::start_orbit_drag(void* hwnd, unsigned btn, int x, int y)
     orbit_cur_x_       = x;
     orbit_cur_y_       = y;
     if (!orbit_drag_captured_ && ops_.set_drag_capture) {
-        if (ops_.set_drag_capture(hwnd, 1) == 0) {
-            orbit_drag_captured_ = true;
+        orbit_drag_captured_ = true;
+        if (ops_.set_drag_capture(hwnd, 1) != 0) {
+            orbit_drag_captured_ = false;
         }
     }
 }
@@ -561,11 +562,16 @@ void InputController::set_capture(void* hwnd, bool on)
             return;
         }
         if (captured_) return;
+        /* Commit capture flags before calling into OS relative-mouse setup so any
+         * synchronous Win32 WM_SETCURSOR fired by SetCursorPos/ClipCursor sees the
+         * captured state immediately and hides the cursor without racing or deadlocking. */
+        captured_ = true;
+        os_relative_ = true;
         if (ops_.set_relative_mouse && ops_.set_relative_mouse(hwnd, 1) != 0) {
+            captured_ = false;
+            os_relative_ = false;
             return;
         }
-        os_relative_ = true;
-        captured_ = true;
         aim_x_ = 0.0f;
         aim_y_ = 0.0f;
         last_chase_input_us_ = 0;
@@ -1740,8 +1746,12 @@ void generate_chevron_cursor_rgba(uint8_t* out_rgba, int size)
 
 namespace {
 
-std::mutex g_input_mtx;
+/* Recursive because Win32 ReleaseCapture()/SetCapture()/ClipCursor()/SetCursorPos()
+ * invoked on the window thread synchronously dispatch WM_CAPTURECHANGED / WM_SETCURSOR
+ * back into WndProc -> input_handle_window_msg() on the same thread before returning. */
+std::recursive_mutex g_input_mtx;
 InputController* g_input = nullptr;
+std::atomic<bool> g_mouse_captured_fast{false};
 
 uint64_t host_now_us()
 {
@@ -1812,11 +1822,20 @@ int host_set_relative_mouse_impl(void* hwnd, int on)
 
 int host_set_relative_mouse(void* hwnd, int on)
 {
+    if (on) {
+        g_mouse_captured_fast.store(true, std::memory_order_release);
+    } else {
+        g_mouse_captured_fast.store(false, std::memory_order_release);
+    }
     if (!on_window_thread()) {
         rsx_d3d12_post_message(kMsgAcvSyncRelativeMouse, 0ull, on ? 1LL : 0LL);
         return 0;
     }
-    return host_set_relative_mouse_impl(hwnd, on);
+    const int rc = host_set_relative_mouse_impl(hwnd, on);
+    if (on && rc != 0) {
+        g_mouse_captured_fast.store(false, std::memory_order_release);
+    }
+    return rc;
 }
 
 int host_set_drag_capture_impl(void* hwnd, int on)
@@ -2046,8 +2065,10 @@ unsigned acv_pad_title_hook_cb()
 {
     unsigned bits = 0u;
     {
-        std::lock_guard<std::mutex> lk(g_input_mtx);
+        std::lock_guard<std::recursive_mutex> lk(g_input_mtx);
         bits = g_input ? g_input->poll_pad_hook() : 0u;
+        g_mouse_captured_fast.store(g_input ? g_input->mouse_captured() : false,
+                                    std::memory_order_release);
     }
     if (auto cb = g_pad_release_guard_hook.load(std::memory_order_acquire)) {
         cb();
@@ -2265,38 +2286,40 @@ static void sync_glyphs_from_config(const LauncherConfig& cfg)
 
 void input_init(const LauncherConfig& cfg)
 {
-    std::lock_guard<std::mutex> lk(g_input_mtx);
+    std::lock_guard<std::recursive_mutex> lk(g_input_mtx);
     ensure_input_locked();
     ui_mouse_set_enabled(cfg.kbm_enabled && cfg.mouse_menus);
     sync_glyphs_from_config(cfg);
     g_input->set_config(make_mouselook_cfg(cfg));
+    g_mouse_captured_fast.store(g_input->mouse_captured(), std::memory_order_release);
 }
 
 void input_apply_config(const LauncherConfig& cfg)
 {
-    std::lock_guard<std::mutex> lk(g_input_mtx);
+    std::lock_guard<std::recursive_mutex> lk(g_input_mtx);
     ensure_input_locked();
     ui_mouse_set_enabled(cfg.kbm_enabled && cfg.mouse_menus);
     sync_glyphs_from_config(cfg);
     g_input->set_config(make_mouselook_cfg(cfg));
+    g_mouse_captured_fast.store(g_input->mouse_captured(), std::memory_order_release);
 }
 
 void input_set_overlay_visible(bool visible, void* hwnd)
 {
-    std::lock_guard<std::mutex> lk(g_input_mtx);
+    std::lock_guard<std::recursive_mutex> lk(g_input_mtx);
     ensure_input_locked();
     g_input->set_overlay_visible(visible, hwnd);
+    g_mouse_captured_fast.store(g_input->mouse_captured(), std::memory_order_release);
 }
 
 bool input_is_mouse_captured()
 {
-    std::lock_guard<std::mutex> lk(g_input_mtx);
-    return g_input ? g_input->mouse_captured() : false;
+    return g_mouse_captured_fast.load(std::memory_order_acquire);
 }
 
 AimReticleState input_get_aim_reticle()
 {
-    std::lock_guard<std::mutex> lk(g_input_mtx);
+    std::lock_guard<std::recursive_mutex> lk(g_input_mtx);
     return g_input ? g_input->aim_reticle() : AimReticleState{};
 }
 
@@ -2305,7 +2328,7 @@ int input_handle_window_msg(void* hwnd, unsigned msg, unsigned long long wp, lon
     bool notify_kbm = false;
     int rc = 0;
     {
-        std::lock_guard<std::mutex> lk(g_input_mtx);
+        std::lock_guard<std::recursive_mutex> lk(g_input_mtx);
         ensure_input_locked();
         if (!g_input->overlay_visible() && !host_no_user_input()) {
             if (msg == kMsgKeyDown || msg == kMsgLButtonDown || msg == kMsgRButtonDown ||
@@ -2314,6 +2337,7 @@ int input_handle_window_msg(void* hwnd, unsigned msg, unsigned long long wp, lon
             }
         }
         rc = g_input->handle_window_msg(hwnd, msg, wp, lp);
+        g_mouse_captured_fast.store(g_input->mouse_captured(), std::memory_order_release);
     }
     if (notify_kbm) {
         glyphs_notify_kbm_activity();

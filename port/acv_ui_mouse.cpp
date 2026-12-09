@@ -118,8 +118,10 @@ bool compute_ui_presentation_rect(unsigned win_w, unsigned win_h, float aspect_o
     if (!out_rect) return false;
     constexpr float kNative = 16.0f / 9.0f;
     const bool tall = ui_unstretch_active && aspect_override > 0.0f && aspect_override < kNative - 0.01f;
-    if (tall && ui_letterbox_active) {
-        /* Whole-frame 16:9 letterbox: backend blit_to_window presents at native 16:9 (ar = 0). */
+    const bool wide = ui_unstretch_active && aspect_override > kNative + 0.01f;
+    if ((tall || wide) && ui_letterbox_active) {
+        /* Whole-frame 16:9 letterbox (16:10) or pillarbox (21:9 / 32:9):
+         * backend blit_to_window presents at native 16:9 (ar = 0). */
         return compute_presentation_rect(win_w, win_h, 0.0f, out_rect);
     }
     PresentationRect pr{};
@@ -129,8 +131,13 @@ bool compute_ui_presentation_rect(unsigned win_w, unsigned win_h, float aspect_o
         const float ui_vh = pr.vh * (aspect_override / kNative);
         pr.oy += (pr.vh - ui_vh) * 0.5f;
         pr.vh  = ui_vh;
+    } else if (wide) {
+        /* Combat HUD squeeze on wider-than-16:9 displays: centered 16:9 sub-rect inside pr. */
+        const float ui_vw = pr.vw * (kNative / aspect_override);
+        pr.ox += (pr.vw - ui_vw) * 0.5f;
+        pr.vw  = ui_vw;
     }
-    if (pr.vh < 1.0f) return false;
+    if (pr.vw < 1.0f || pr.vh < 1.0f) return false;
     *out_rect = pr;
     return true;
 }

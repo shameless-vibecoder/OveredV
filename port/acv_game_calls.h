@@ -42,7 +42,6 @@
     X(0049FC78) /* CMenuListCtrl::GetCursorRect */ \
     X(004A0CD0) /* CMenuListCtrl::SetCur */ \
     X(005E4B6C) /* Garage scene GetClearColor virtual (inside func_00A273E0) */ \
-    X(005ED5D4) /* Garage/scene occlusion cull virtual entrypoint */ \
     X(006DFDAC) /* Boot/Title GameFlow init (resets S+0x98) */ \
     X(006F1538) /* Base scene/dialog Update (called by func_0092CE50) */ \
     X(00825E48) /* WelcomeTips::Init */ \
@@ -52,7 +51,10 @@
     X(00986250) /* Boot message task Start */ \
     X(009890A8) /* SetupJob builder (World Mode S+0x98 gate) */ \
     X(009FCAD4) /* Combat scene GetClearColor virtual (inside func_00A273E0) */ \
+    X(00A06ED8) /* IngameWorldImpl frustum sync virtual (vtbl 0x01B4D8D0 +0x18) */ \
+    X(00A0B950) /* Ingame HUD render pass pure virtual (ACV_SniperMode detection) */ \
     X(00A2E238) /* Occlusion query buffer update virtual entrypoint */ \
+    X(00A30070) /* Combat CSM shadow cascade splitter virtual (vtbl 0x01B4E8D0 +0x00) */ \
     X(00A3CC1C) /* Combat scene frustum & occlusion cull virtual entrypoint */ \
     X(00A51A30) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
     X(00CF16D0) /* CLockSightManager::Update */ \
@@ -109,7 +111,6 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_0049FC78 acv_game_calls::f_0049FC78
 #define func_004A0CD0 acv_game_calls::f_004A0CD0
 #define func_005E4B6C acv_game_calls::f_005E4B6C
-#define func_005ED5D4 acv_game_calls::f_005ED5D4
 #define func_006DFDAC acv_game_calls::f_006DFDAC
 #define func_006F1538 acv_game_calls::f_006F1538
 #define func_00825E48 acv_game_calls::f_00825E48
@@ -119,7 +120,10 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00986250 acv_game_calls::f_00986250
 #define func_009890A8 acv_game_calls::f_009890A8
 #define func_009FCAD4 acv_game_calls::f_009FCAD4
+#define func_00A06ED8 acv_game_calls::f_00A06ED8
+#define func_00A0B950 acv_game_calls::f_00A0B950
 #define func_00A2E238 acv_game_calls::f_00A2E238
+#define func_00A30070 acv_game_calls::f_00A30070
 #define func_00A3CC1C acv_game_calls::f_00A3CC1C
 #define func_00A51A30 acv_game_calls::f_00A51A30
 #define func_00CF16D0 acv_game_calls::f_00CF16D0

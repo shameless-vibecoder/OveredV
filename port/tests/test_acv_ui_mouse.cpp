@@ -75,13 +75,42 @@ void test_virtual_mapping()
         assert(std::fabs(ui.ox - 64.0f) < 0.01f && std::fabs(ui.oy - 0.0f) < 0.01f &&
                std::fabs(ui.vw - 1152.0f) < 0.01f && std::fabs(ui.vh - 720.0f) < 0.01f);
 
-        /* 16:9, 21:9, 32:9 and no override: UI rect == presentation rect. */
-        const float others[] = { 0.0f, 16.0f / 9.0f, 21.0f / 9.0f, 32.0f / 9.0f };
-        const unsigned dims[][2] = { {1280, 720}, {1920, 1080}, {2560, 1080}, {3840, 1080} };
-        for (int i = 0; i < 4; i++) {
+        /* 16:9 and no override: UI rect == presentation rect. */
+        const float others[] = { 0.0f, 16.0f / 9.0f };
+        const unsigned dims[][2] = { {1280, 720}, {1920, 1080} };
+        for (int i = 0; i < 2; i++) {
             assert(acv::compute_presentation_rect(dims[i][0], dims[i][1], others[i], &full));
-            assert(acv::compute_ui_presentation_rect(dims[i][0], dims[i][1], others[i], &ui));
+            assert(acv::compute_ui_presentation_rect(dims[i][0], dims[i][1], others[i], &ui, false, true));
             assert(ui.ox == full.ox && ui.oy == full.oy && ui.vw == full.vw && ui.vh == full.vh);
+        }
+        /* 21:9 and 32:9: both whole-frame menu pillarbox (lb=true) AND combat HUD horizontal
+         * squeeze (lb=false, un=true) place the 2D UI layer in the centered 16:9 band. */
+        {
+            const float ar21 = acv::parse_rsx_aspect("21:9");
+            const float ar32 = acv::parse_rsx_aspect("32:9");
+            for (int lb = 0; lb <= 1; lb++) {
+                const bool lbf = (lb != 0);
+                /* 2560x1080 with 21:9 aspect override (2560/1080 = 2.3704 vs 21/9 = 2.3333 -> 2520x1080 frame,
+                 * centered 16:9 band inside 2520x1080 is 1920x1080 at ox=320). */
+                assert(acv::compute_ui_presentation_rect(2560, 1080, ar21, &ui, lbf, true));
+                assert(std::fabs(ui.ox - 320.0f) < 1.0f && std::fabs(ui.oy) < 0.5f &&
+                       std::fabs(ui.vw - 1920.0f) < 1.0f && std::fabs(ui.vh - 1080.0f) < 0.5f);
+                assert(!acv::map_window_to_virtual_1280x720(100.0f, 540.0f, 2560, 1080, &vx, &vy, ar21, lbf, true));
+                assert(acv::map_window_to_virtual_1280x720(320.0f, 0.0f, 2560, 1080, &vx, &vy, ar21, lbf, true));
+                assert(std::fabs(vx) < 0.5f && std::fabs(vy) < 0.5f);
+
+                assert(acv::compute_ui_presentation_rect(3840, 1080, ar32, &ui, lbf, true));
+                assert(std::fabs(ui.ox - 960.0f) < 0.5f && std::fabs(ui.oy) < 0.5f &&
+                       std::fabs(ui.vw - 1920.0f) < 0.5f && std::fabs(ui.vh - 1080.0f) < 0.5f);
+                assert(!acv::map_window_to_virtual_1280x720(400.0f, 540.0f, 3840, 1080, &vx, &vy, ar32, lbf, true));
+                assert(acv::map_window_to_virtual_1280x720(1920.0f, 540.0f, 3840, 1080, &vx, &vy, ar32, lbf, true));
+                assert(std::fabs(vx - 640.0f) < 0.5f && std::fabs(vy - 360.0f) < 0.5f);
+            }
+            /* RSX_UI_UNSTRETCH=0 falls back to full wide presentation rect. */
+            assert(acv::compute_ui_presentation_rect(3840, 1080, ar32, &ui, true, false));
+            assert(std::fabs(ui.ox) < 0.5f && std::fabs(ui.vw - 3840.0f) < 0.5f);
+            assert(acv::compute_ui_presentation_rect(3840, 1080, ar32, &ui, false, false));
+            assert(std::fabs(ui.ox) < 0.5f && std::fabs(ui.vw - 3840.0f) < 0.5f);
         }
         assert(!acv::compute_ui_presentation_rect(1280, 800, ar, nullptr));
         assert(!acv::compute_ui_presentation_rect(0, 800, ar, &ui));
@@ -115,14 +144,19 @@ void test_virtual_mapping()
     assert(acv::parse_rsx_aspect("0.2") == 0.0f);
     assert(acv::parse_rsx_aspect("9.5") == 0.0f);
 
-    /* Ultrawide 2560x1080 with RSX_ASPECT=2560x1080 fills full width (no pillarbox) */
+    /* Ultrawide 2560x1080 with RSX_ASPECT=2560x1080 fills full width (no pillarbox);
+     * with ui_unstretch_active=true the 2D UI layer sits in the centered 16:9 band (x=320..2240),
+     * while with ui_unstretch_active=false it spans the full 2560x1080 rect. */
     const float ar_uw = acv::parse_rsx_aspect("2560x1080");
     acv::PresentationRect pr{};
     assert(acv::compute_presentation_rect(2560, 1080, ar_uw, &pr));
     assert(std::fabs(pr.ox) < 0.5f && std::fabs(pr.oy) < 0.5f &&
            std::fabs(pr.vw - 2560.0f) < 1.0f && std::fabs(pr.vh - 1080.0f) < 1.0f);
-    assert(acv::map_window_to_virtual_1280x720(128.0f, 540.0f, 2560, 1080, &vx, &vy, ar_uw));
+    assert(acv::map_window_to_virtual_1280x720(128.0f, 540.0f, 2560, 1080, &vx, &vy, ar_uw, false, false));
     assert(std::fabs(vx - 64.0f) < 0.5f && std::fabs(vy - 360.0f) < 0.5f);
+    assert(!acv::map_window_to_virtual_1280x720(128.0f, 540.0f, 2560, 1080, &vx, &vy, ar_uw, false, true));
+    assert(acv::map_window_to_virtual_1280x720(1280.0f, 540.0f, 2560, 1080, &vx, &vy, ar_uw, false, true));
+    assert(std::fabs(vx - 640.0f) < 0.5f && std::fabs(vy - 360.0f) < 0.5f);
 
     /* 4:3 override on 1920x1080 pillarboxes to 1440x1080 centered at ox=240 */
     const float ar_43 = acv::parse_rsx_aspect("4:3");

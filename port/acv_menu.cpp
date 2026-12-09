@@ -3567,6 +3567,28 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
         return acv::input_handle_window_msg(hwnd, msg, wp, lp);
     }
 
+    /* Ignore non-input window notifications (e.g. WM_CAPTURECHANGED, WM_WINDOWPOSCHANGED,
+     * WM_SIZE, WM_PAINT) without acquiring g_menu.mtx so synchronous Win32 notifications
+     * dispatched while an overlay action holds g_menu.mtx (e.g. input_apply_config ->
+     * ReleaseCapture) can never re-enter and deadlock on Windows. */
+    switch (msg) {
+    case kMsgMouseMove:
+    case kMsgLButtonDown:
+    case kMsgLButtonUp:
+    case kMsgRButtonDown:
+    case kMsgRButtonUp:
+    case kMsgMButtonDown:
+    case kMsgMButtonUp:
+    case kMsgXButtonDown:
+    case kMsgMouseWheel:
+    case kMsgChar:
+    case kMsgKeyDown:
+    case kMsgKeyUp:
+        break;
+    default:
+        return 0;
+    }
+
     bool need_restart = false;
     bool restart_clear_pad_keys = false;
     bool resume_overlay_req = false;
@@ -6154,7 +6176,9 @@ void draw_hud_cursors(AcvUiDraw* ui, unsigned width, unsigned height,
 {
     acv::PresentationRect pr{};
     const float ar = acv::parse_rsx_aspect(std::getenv("RSX_ASPECT"));
-    if (!acv::compute_presentation_rect(width, height, ar, &pr)) return;
+    const bool lb = (rsx_d3d12_ui_letterbox_active() != 0);
+    const bool un = (rsx_d3d12_ui_unstretch_active() != 0);
+    if (!acv::compute_ui_presentation_rect(width, height, ar, &pr, lb, un)) return;
     const float sx = pr.vw / 1280.0f;
     const float sy = pr.vh / 720.0f;
     const float s  = std::min(sx, sy);

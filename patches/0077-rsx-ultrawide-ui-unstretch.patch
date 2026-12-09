@@ -1,0 +1,280 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 47e6329d..ec300ef1 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2593,46 +2593,49 @@ static void blit_srvs_write(void)
+ static void off_rt_transition(int slot, D3D12_RESOURCE_STATES to);
+ 
+ /* ---------------------------------------------------------------------------
+- * A display taller than the frame (RSX_ASPECT below the display buffer's own
+- * shape: 16:10 for a 16:9 title, a Steam Deck's 1280x800)
++ * A display whose shape differs from the frame's own (RSX_ASPECT != 16:9,
++ * e.g. 16:10 on a Steam Deck or 21:9 / 32:9 on an ultrawide monitor)
+  *
+- * RSX_ASPECT stretches the whole frame to its shape. The title's port widens
+- * its 3D cameras' vertical view to match, so the 3D comes out right; the 2D
+- * the game draws over it (HUD, menus, title and loading screens) knows
+- * nothing of it and came out 11% too tall at 16:10. Two answers, a frame at
+- * a time (ui_tall_batch):
++ * RSX_ASPECT stretches the whole frame to its shape. The title's port adjusts
++ * its 3D cameras to match (Vert+ on 16:10, Hor+ on 21:9/32:9), so the 3D comes
++ * out right; full-frame 2D screens (title, loading, menus, Garage, Workshop,
++ * Decal/Emblem editor) know nothing of it and would stretch if presented at
++ * RSX_ASPECT. Two answers, a frame at a time (ui_tall_batch):
+  *
+- *   letterbox  The frame is shown at its own shape, black above and below
+- *              (blit_to_window), and nothing else changes. For a frame that
+- *              is all 2D: one with no 3D scene (after UI_NO3D_FRAMES of them
+- *              in a row, so a single odd batch between 3D frames does not
+- *              flicker the bars), and whenever the port says a full-screen
+- *              menu is up (rsx_d3d12_set_ui_letterbox), whose 2D frame and
+- *              3D cut-outs are laid out for the frame's own shape. The port
+- *              keeps its cameras at the native shape while this is in effect
++ *   letterbox / pillarbox
++ *              The frame is shown at its own shape (16:9), black above/below
++ *              on taller displays (16:10) or left/right on wider displays
++ *              (21:9, 32:9) (blit_to_window), and nothing else changes. For a
++ *              frame that is all 2D: one with no 3D scene (after UI_NO3D_FRAMES
++ *              of them in a row, so a single odd batch between 3D frames does
++ *              not flicker the bars), and whenever the port says a full-screen
++ *              menu is up (rsx_d3d12_set_ui_letterbox), whose 2D frame and 3D
++ *              cut-outs are laid out for the frame's own shape. The port keeps
++ *              its cameras at the native shape while this is in effect
+  *              (rsx_d3d12_ui_letterbox_active).
+  *
+- *   HUD        The frame fills the display, 3D edge to edge, and each draw
+- *              of the 2D layer has its viewport and scissor squeezed
+- *              vertically into the centred band of the frame's own shape:
+- *              with r = RSX_ASPECT / (width / height),
+- *              y' = H (1 - r) / 2 + y r and h' = h r (H the target's height),
++ *   HUD (taller 16:10 or wider 21:9 / 32:9 displays)
++ *              The frame fills the display, 3D edge to edge, and each draw
++ *              of the 2D layer (after the last depth-tested 3D draw and not
++ *              sampling a render target or depth buffer) has its viewport
++ *              and scissor squeezed into the centred band of the frame's own
++ *              16:9 shape:
++ *                taller (a < own): r = a / own,
++ *                  y' = H (1 - r) / 2 + y r, h' = h r
++ *                wider  (a > own): r = own / a,
++ *                  x' = W (1 - r) / 2 + x r, w' = w r
+  *              which the stretch at present turns back into square pixels.
+- *              The 2D layer is what RSX_AA's pass is placed before
+- *              (aa_pick): the ops after the scene's last post pass that draw
+- *              into the scene target or the display buffer with no depth
+- *              test and no render target or depth surface as a texture (so
+- *              the display copy, a bloom composite and 3D drawn late keep
+- *              the full frame).
++ *              Post-process / glow-composite / scene-copy passes sample a
++ *              render target or depth surface (ui_samples_target), so they
++ *              stay edge-to-edge.
+  *
+  * RSX_UI_UNSTRETCH=0 (live, default 1) turns both off: the frame is
+- * stretched whole, as before. Nothing here applies at the frame's own shape
+- * or a wider one (16:9, 21:9, 32:9). */
++ * stretched whole, as before. */
+ #define UI_NO3D_FRAMES 3
+ static volatile LONG s_ui_full_frame_16x9;   /* rsx_d3d12_set_ui_letterbox */
+ static volatile LONG s_ui_letterbox = 1;     /* in effect for the frame shown; a run starts on its 2D screens */
+ static volatile LONG s_ui_lb_active;         /* published atomically by render thread for any-thread getter */
+-static volatile LONG s_ui_tall_active;       /* 1 when ui_tall_ratio() > 0 on the render thread */
++static volatile LONG s_ui_tall_active;       /* 1 when ui_aspect_differs() on the render thread */
+ static int           s_ui_no3d = UI_NO3D_FRAMES;   /* shown frames in a row without a 3D scene (render thread) */
+ 
+ static int knob_ui_unstretch(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_UI_UNSTRETCH", 1) != 0); return v; }
+@@ -2647,6 +2650,26 @@ static float ui_tall_ratio(void)
+     return a < own - 0.01f ? a / own : 0.0f;
+ }
+ 
++/* The display buffer's own shape over RSX_ASPECT when RSX_ASPECT is wider
++ * than that (16/21 = 0.7619 at 21:9, 0.5 at 32:9 for a 1280x720 buffer), else 0. */
++static float ui_wide_ratio(void)
++{
++    const float a = rsx_aspect();
++    if (a <= 0.0f || !s_d3d.width || !s_d3d.height || !knob_ui_unstretch()) return 0.0f;
++    const float own = (float)s_d3d.width / (float)s_d3d.height;
++    return a > own + 0.01f ? own / a : 0.0f;
++}
++
++/* 1 when RSX_ASPECT differs from the display buffer's own shape (taller 16:10
++ * or wider 21:9 / 32:9) and RSX_UI_UNSTRETCH is enabled. */
++static int ui_aspect_differs(void)
++{
++    const float a = rsx_aspect();
++    if (a <= 0.0f || !s_d3d.width || !s_d3d.height || !knob_ui_unstretch()) return 0;
++    const float own = (float)s_d3d.width / (float)s_d3d.height;
++    return fabsf(a - own) > 0.01f ? 1 : 0;
++}
++
+ /* Records the scale of the game's frame fi into the window's buffer fi: the
+  * largest rectangle with the frame's aspect ratio (RSX_ASPECT's, when set),
+  * centred, black around it. Both resources are in PRESENT before and after. */
+@@ -2671,11 +2694,11 @@ static void blit_to_window(u32 fi)
+ 
+     const float ww = (float)s_d3d.win_w, wh = (float)s_d3d.win_h;
+     const float gh = (float)s_d3d.height;
+-    /* (A 2D frame on a taller display keeps its own shape: see ui_tall_ratio.) */
+-    const int tall_now = ui_tall_ratio() > 0.0f ? 1 : 0;
+-    const int lb_now   = tall_now && s_ui_letterbox ? 1 : 0;
+-    if (tall_now != (int)s_ui_tall_active) InterlockedExchange(&s_ui_tall_active, tall_now);
+-    if (lb_now   != (int)s_ui_lb_active)   InterlockedExchange(&s_ui_lb_active, lb_now);
++    /* (A 2D/menu frame on a non-16:9 display keeps its own 16:9 shape: see ui_aspect_differs.) */
++    const int un_now = ui_aspect_differs();
++    const int lb_now = un_now && s_ui_letterbox ? 1 : 0;
++    if (un_now != (int)s_ui_tall_active) InterlockedExchange(&s_ui_tall_active, un_now);
++    if (lb_now != (int)s_ui_lb_active)   InterlockedExchange(&s_ui_lb_active, lb_now);
+     const float ar = lb_now ? 0.0f : rsx_aspect();
+     const float gw = ar > 0.0f ? gh * ar : (float)s_d3d.width;   /* RSX_ASPECT: stretched to that shape */
+     const float k = ww / gw < wh / gh ? ww / gw : wh / gh;
+@@ -13500,18 +13523,22 @@ static int ui_samples_target(const D3D12DrawRecord* dr)
+     return 0;
+ }
+ 
+-/* A display taller than the frame (see ui_tall_ratio), once a batch, after
+- * the pre-pass: settles how the frame this batch presents is shown and
+- * returns the ratio its 2D layer is squeezed by, with *t the scene target's
+- * slot and *from the layer's first op, or 0 when nothing is (a letterboxed
+- * frame, no 3D scene found, a batch that presents nothing, or a display that
+- * is not taller). */
+-static float ui_tall_batch(int* t, u32* from)
++/* A display whose shape differs from the frame's own (16:10 taller, or
++ * 21:9 / 32:9 wider), once a batch, after the pre-pass: settles how the frame
++ * this batch presents is shown and returns the vertical squeeze ratio (for
++ * taller displays) while writing the horizontal squeeze ratio into *rx_out
++ * (for wider displays), with *t the scene target's slot and *from the layer's
++ * first op; both ratios are 0 when nothing is squeezed (letterboxed/pillarboxed
++ * frame, no 3D scene found, a batch that presents nothing, or native 16:9). */
++static float ui_tall_batch(int* t, u32* from, float* rx_out)
+ {
+     static int said_lb = -1, said_n;
+-    const float r = ui_tall_ratio();
++    const int un = ui_aspect_differs();
++    const float r  = ui_tall_ratio();
++    const float rx = ui_wide_ratio();
+     *t = -1; *from = 0;
+-    if (r <= 0.0f) {
++    if (rx_out) *rx_out = 0.0f;
++    if (!un) {
+         s_ui_no3d = UI_NO3D_FRAMES;
+         if (!s_ui_letterbox) InterlockedExchange(&s_ui_letterbox, 1);   /* (as a run starts, for the next time) */
+         if (s_ui_lb_active) InterlockedExchange(&s_ui_lb_active, 0);
+@@ -13543,14 +13570,29 @@ static float ui_tall_batch(int* t, u32* from)
+     if (lb != said_lb && said_n < 40) {
+         said_n++;
+         said_lb = lb;
+-        if (lb) printf("[D3D12] taller display: 2D frame letterboxed at its own shape (%s)\n",
+-                       s_ui_full_frame_16x9 ? "the port's menu" : "no 3D scene");
+-        else    printf("[D3D12] taller display: 3D edge to edge, the 2D layer (from op %u of %u) squeezed by %.4f\n",
+-                       *from, s_d3d.draw_count, (double)r);
++        if (lb) {
++            printf("[D3D12] %s display: 2D frame %s at its own shape (%s)\n",
++                   r > 0.0f ? "taller" : "wider",
++                   r > 0.0f ? "letterboxed" : "pillarboxed",
++                   s_ui_full_frame_16x9 ? "the port's menu" : "no 3D scene");
++        } else if (r > 0.0f) {
++            printf("[D3D12] taller display: 3D edge to edge, the 2D layer (from op %u of %u) squeezed vertically by %.4f\n",
++                   *from, s_d3d.draw_count, (double)r);
++        } else {
++            printf("[D3D12] wider display: 3D edge to edge, the 2D layer (from op %u of %u) squeezed horizontally by %.4f\n",
++                   *from, s_d3d.draw_count, (double)rx);
++        }
+     }
+     if (lb || !has_3d) return 0.0f;
+-    *t = 0;
+-    return r;
++    if (r > 0.0f) {
++        *t = 0;
++        return r;
++    }
++    if (rx > 0.0f) {
++        *t = 0;
++        if (rx_out) *rx_out = rx;
++    }
++    return 0.0f;
+ }
+ 
+ static int s_vp_topo_strip;   /* the VP pass's topology is TRIANGLESTRIP */
+@@ -14669,10 +14711,11 @@ rtt_dump_done:;
+                 aa_t = aa_pick(&aa_before, &why);
+                 aa_log(aa_t, aa_before, why);
+             }
+-            /* A display taller than the frame: this batch's 2D layer, squeezed (ui_tall_batch). */
++            /* A non-16:9 display: this batch's 2D layer, squeezed into the centred 16:9 band (ui_tall_batch). */
+             int ui_t = -1;
+             u32 ui_from = 0;
+-            const float ui_r = ui_tall_batch(&ui_t, &ui_from);
++            float ui_rx = 0.0f;
++            const float ui_r = ui_tall_batch(&ui_t, &ui_from, &ui_rx);
+             (void)ui_t;
+             for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {
+                 const D3D12DrawRecord* dr = &s_d3d.draws[d];
+@@ -15042,16 +15085,26 @@ rtt_dump_done:;
+                         if (dsc.right < dsc.left) dsc.right = dsc.left;
+                         if (dsc.bottom < dsc.top) dsc.bottom = dsc.top;
+                     }
+-                    if (ui_r > 0.0f && d >= ui_from && !cur_nocol && !(dr->depth & 1u) &&
++                    if ((ui_r > 0.0f || ui_rx > 0.0f) && d >= ui_from && !cur_nocol && !(dr->depth & 1u) &&
+                         !ui_samples_target(dr) && th > 0.0f &&
+                         fabsf((tw / th) - ((float)s_d3d.width / (float)s_d3d.height)) < 0.05f) {
+-                        /* the 2D layer on a taller display: into the centred band of the frame's own shape */
+-                        const float band = th * tgt_sy * (1.0f - ui_r) * 0.5f;
+-                        dvp.TopLeftY = band + dvp.TopLeftY * ui_r;
+-                        dvp.Height  *= ui_r;
+-                        dsc.top    = lroundf(band + (float)dsc.top * ui_r);
+-                        dsc.bottom = lroundf(band + (float)dsc.bottom * ui_r);
+-                        if (dsc.bottom < dsc.top) dsc.bottom = dsc.top;
++                        if (ui_r > 0.0f) {
++                            /* the 2D layer on a taller display: into the centred vertical band of the frame's own shape */
++                            const float band = th * tgt_sy * (1.0f - ui_r) * 0.5f;
++                            dvp.TopLeftY = band + dvp.TopLeftY * ui_r;
++                            dvp.Height  *= ui_r;
++                            dsc.top    = lroundf(band + (float)dsc.top * ui_r);
++                            dsc.bottom = lroundf(band + (float)dsc.bottom * ui_r);
++                            if (dsc.bottom < dsc.top) dsc.bottom = dsc.top;
++                        } else {
++                            /* the 2D layer on a wider display: into the centred horizontal band of the frame's own shape */
++                            const float band = tw * tgt_sx * (1.0f - ui_rx) * 0.5f;
++                            dvp.TopLeftX = band + dvp.TopLeftX * ui_rx;
++                            dvp.Width   *= ui_rx;
++                            dsc.left  = lroundf(band + (float)dsc.left  * ui_rx);
++                            dsc.right = lroundf(band + (float)dsc.right * ui_rx);
++                            if (dsc.right < dsc.left) dsc.right = dsc.left;
++                        }
+                     }
+                     if (!state_dedup || !cur_vp_valid ||
+                         dvp.TopLeftX != cur_dvp.TopLeftX || dvp.TopLeftY != cur_dvp.TopLeftY ||
+diff --git a/libs/video/rsx_d3d12_backend.h b/libs/video/rsx_d3d12_backend.h
+index fad072f2..db2f447d 100644
+--- a/libs/video/rsx_d3d12_backend.h
++++ b/libs/video/rsx_d3d12_backend.h
+@@ -178,20 +178,17 @@ int      rsx_d3d12_display_name(int index, char* buf, int cap);
+ /* 1 when RSX_VSYNC=0 presents at once on this swap chain (tearing is
+  * supported), 0 when it would still be paced by the compositor. */
+ int      rsx_d3d12_tearing_supported(void);
+-/* A display taller than the frame (RSX_ASPECT below the display buffer's own
+- * shape: 16:10 for a 16:9 title). The game's 2D is then kept from stretching:
+- * a frame with a 3D scene fills the display and has its 2D layer (the HUD)
+- * squeezed into the centred band of the frame's own shape; a frame without
+- * one (title, loading, plain menus) is letterboxed at its own shape instead.
+- * rsx_d3d12_set_ui_letterbox(1) asks for the letterbox whatever the frame
+- * holds, for a full-screen menu whose 2D and 3D are laid out together for
+- * the frame's own shape (0, the default, leaves it to the frame). Any thread.
+- * rsx_d3d12_ui_letterbox_active is 1 while frames are being letterboxed for
+- * either reason: a port that widens its 3D cameras for RSX_ASPECT keeps them
+- * at the native shape meanwhile. Both do nothing, and the second reads 0, at
+- * the frame's own shape or a wider one, and with RSX_UI_UNSTRETCH=0. In both
+- * cases the 2D layer's 1280x720 space maps to the centred band, which is
+- * where a port's mouse mapping should put it. */
++/* A display whose shape differs from the frame's own (RSX_ASPECT != 16:9:
++ * taller 16:10 or wider 21:9 / 32:9). Full-frame 2D screens without a 3D scene
++ * (title, loading, plain menus) and full-screen menus flagged by the port
++ * (rsx_d3d12_set_ui_letterbox(1)) are presented at native 16:9 (letterboxed
++ * top/bottom on taller displays, pillarboxed left/right on wider displays)
++ * while rsx_d3d12_ui_letterbox_active reads 1 so the port keeps its 3D cameras
++ * at native 16:9. On a 3D frame, the 3D scene fills the display edge-to-edge
++ * while non-RT-sampling 2D HUD draws are squeezed into the centred 16:9 band
++ * (vertically on taller displays, horizontally on wider displays) so 2D UI
++ * elements present at 1:1 square pixels and 1280x720 mouse picking maps to
++ * that centred 16:9 band. Both do nothing at native 16:9 or RSX_UI_UNSTRETCH=0. */
+ void     rsx_d3d12_set_ui_letterbox(int full_frame_16x9);
+ int      rsx_d3d12_ui_letterbox_active(void);
+ int      rsx_d3d12_ui_unstretch_active(void);

@@ -81,8 +81,8 @@ float camera_resolve_target_aspect(AspectMode mode, unsigned win_w, unsigned win
                                    std::string* out_rsx_aspect_spec = nullptr);
 
 /* Target aspect the 3D cameras must use. While the backend presents the frame as a clean
- * 16:9 letterbox on a taller-than-16:9 display (full-screen 2D menus / Workshop / title and
- * loading screens on 16:10), the cameras stay at native 16:9; otherwise `target_aspect`. */
+ * native 16:9 letterbox (16:10) or pillarbox (21:9, 32:9) for full-screen 2D menus, Garage,
+ * Workshop, title, and loading screens, the cameras stay at native 16:9; otherwise `target_aspect`. */
 float camera_effective_target_aspect(float target_aspect, bool ui_letterbox_16x9);
 
 /* Compute adjusted 3D perspective aspect and vertical FOV (degrees).
@@ -108,9 +108,8 @@ void  camera_update_window_size(unsigned win_w, unsigned win_h);
 float camera_get_last_orig_fov_deg();
 
 /* Full-screen 2D menu / Workshop / Paint / Decal / Emblem screen is open outside combat:
- * on a taller-than-16:9 display the frame is presented as a pixel-aligned 16:9 letterbox
- * (rsx_d3d12_set_ui_letterbox) and the 3D cameras stay at native 16:9. No effect on
- * 16:9, 21:9 or 32:9. */
+ * on non-16:9 displays (16:10, 21:9, 32:9) the frame is presented as a pixel-aligned 16:9
+ * letterbox/pillarbox (rsx_d3d12_set_ui_letterbox) and the 3D cameras stay at native 16:9. */
 void  camera_set_menu_letterbox(bool active);
 bool  camera_get_menu_letterbox();
 

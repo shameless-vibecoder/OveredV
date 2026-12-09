@@ -163,10 +163,13 @@ bool compute_presentation_rect(unsigned win_w, unsigned win_h, float aspect_over
 
 /* Rectangle the game's 2D UI layer (1280x720 virtual space) occupies inside the window.
  * Same as compute_presentation_rect(), except when ui_unstretch_active is true and
- * aspect_override is taller than 16:9 (16:10):
- *  - ui_letterbox_active == true  (2D/menu letterbox): native 16:9 presentation inside the window.
- *  - ui_letterbox_active == false (combat HUD squeeze): centered 16:9 sub-rect inside the
- *    aspect_override frame (y = 40..760 on 1280x800). */
+ * aspect_override differs from 16:9:
+ *  - ui_letterbox_active == true  (2D/menu letterbox on 16:10 or pillarbox on 21:9/32:9):
+ *    native 16:9 presentation inside the window.
+ *  - ui_letterbox_active == false on taller-than-16:9 (16:10 combat HUD squeeze):
+ *    centered 16:9 sub-rect inside the aspect_override frame (y = 40..760 on 1280x800).
+ *  - ui_letterbox_active == false on wider-than-16:9 (21:9/32:9 combat HUD/pause squeeze):
+ *    centered 16:9 sub-rect inside the aspect_override frame (x = 320..2240 on 2560x1080). */
 bool compute_ui_presentation_rect(unsigned win_w, unsigned win_h, float aspect_override,
                                   PresentationRect* out_rect,
                                   bool ui_letterbox_active = false,
