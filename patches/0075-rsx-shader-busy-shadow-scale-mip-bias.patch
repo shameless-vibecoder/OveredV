@@ -1,0 +1,333 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index da608093..9f1c88dc 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -5317,10 +5317,22 @@ static void pso_lib_tick(void)
+         if (t) CloseHandle(t); else InterlockedExchange(&s_pso_lib_saving, 0);
+     }
+ }
++/* First-run shader work, for a host's "compiling shaders" notice
++ * (rsx_d3d12_shader_busy, rsx_d3d12_shader_cold_compiles). busy is 1 while
++ * the render thread waits on a batch of guest pipelines (psj_finish) or
++ * builds one in line; cold counts every guest pipeline that cost a real
++ * compile: a fragment shader that was not in the disk cache, or a pipeline
++ * that was not in the pipeline library (on vkd3d there is none, so every new
++ * pipeline counts: it still costs the SPIR-V and Vulkan pipeline builds with
++ * the DXBC cached). A pipeline counts once. */
++static volatile LONG s_shader_busy, s_shader_cold;
++
++/* *created: 1 when CreateGraphicsPipelineState ran (not a pipeline library hit). */
+ static HRESULT pso_create_cached(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+-                                 ID3D12PipelineState** out)
++                                 ID3D12PipelineState** out, int* created)
+ {
+     *out = NULL;
++    *created = 1;
+     if (!s_pso_lib)
+         return s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+             s_d3d.device, pd, &IID_ID3D12PipelineState, (void**)out);
+@@ -5331,7 +5343,7 @@ static HRESULT pso_create_cached(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+     HRESULT hr = s_pso_lib->lpVtbl->LoadGraphicsPipeline(s_pso_lib, name, pd,
+                      &IID_ID3D12PipelineState, (void**)out);
+     ReleaseSRWLockExclusive(&s_pso_lib_lock);
+-    if (SUCCEEDED(hr)) { InterlockedIncrement(&s_pso_lib_hits); return S_OK; }
++    if (SUCCEEDED(hr)) { InterlockedIncrement(&s_pso_lib_hits); *created = 0; return S_OK; }
+     *out = NULL;
+     InterlockedIncrement(&s_pso_lib_live);
+     hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+@@ -6046,11 +6058,13 @@ static void psj_take(LONG n, int worker_id)
+ {
+     for (LONG i; (i = InterlockedIncrement(&s_psj_next) - 1) < n; ) {
+         PsjJob* j = &s_psj[i];
++        int cold = 0;
+         if (j->ps_hlsl) {
+             ID3DBlob* err = NULL;
+             HRESULT chr = shader_compile_cached_ex(j->ps_hlsl, j->ps_hlsl_len, "guest_fp",
+                                                    "ps_5_0", &j->ps, &err,
+                                                    &j->fxc_sec, &j->sc_hit);
++            if (!j->sc_hit) cold = 1;   /* not in the disk cache: D3DCompile ran */
+             if (FAILED(chr) || !j->ps) {
+                 static volatile LONG _pe2 = 0;
+                 if (InterlockedIncrement(&_pe2) <= 16)
+@@ -6067,11 +6081,14 @@ static void psj_take(LONG n, int worker_id)
+             j->ps_hlsl = NULL;
+         }
+         if (j->ps) {
+-            if (FAILED(pso_create_cached(&j->pd, &j->pso))) j->pso = NULL;
++            int created = 0;
++            if (FAILED(pso_create_cached(&j->pd, &j->pso, &created))) j->pso = NULL;
++            cold |= created;
+             if (j->pso) vkd3d_prebake_pso(worker_id, j->pso, &j->pd, j->topo_mask, j->zro_mask);
+         } else {
+             j->pso = NULL;
+         }
++        if (cold) InterlockedIncrement(&s_shader_cold);
+         if (InterlockedDecrement(&s_psj_left) == 0) {
+             AcquireSRWLockExclusive(&s_psjp.lk);   /* the render thread waits or has not looked yet */
+             ReleaseSRWLockExclusive(&s_psjp.lk);
+@@ -6137,6 +6154,7 @@ static void psj_finish(void)
+ {
+     const LONG n = s_psj_n;
+     if (!n) { s_psj_fix_n = 0; return; }
++    InterlockedExchange(&s_shader_busy, 1);   /* until the batch is built, below */
+     const double t0 = perf_now();
+     int use = psj_threads();
+     if (use > n - 1) use = n - 1;           /* the render thread builds one too */
+@@ -6167,6 +6185,7 @@ static void psj_finish(void)
+     AcquireSRWLockExclusive(&s_psjp.lk);
+     while (s_psj_left > 0) SleepConditionVariableSRW(&s_psjp.done, &s_psjp.lk, INFINITE, 0);
+     ReleaseSRWLockExclusive(&s_psjp.lk);
++    InterlockedExchange(&s_shader_busy, 0);
+     int failed = 0;
+     for (LONG i = 0; i < n; i++) {
+         PsjJob* j = &s_psj[i];
+@@ -7549,8 +7568,11 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+         }
+     }
+     HRESULT hr = S_OK;
++    int cold_inline = 0;   /* this call compiled its shader (see s_shader_cold) */
+     if (!defer_compile && !pb) {
+-        hr = shader_compile_cached(hlsl, hlsl_len, "guest_fp", "ps_5_0", &pb, &e);
++        int sc_hit = 0;
++        hr = shader_compile_cached_ex(hlsl, hlsl_len, "guest_fp", "ps_5_0", &pb, &e, NULL, &sc_hit);
++        cold_inline = !sc_hit;
+         if (FAILED(hr) || !pb) {
+             static int _e2=0; if (_e2 < 16 && ++_e2)
+                 printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
+@@ -7576,16 +7598,20 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+      * (psj_finish), which has pb (or deferred_hlsl) from here. */
+     if (s_psj_defer && (s_psj_last = psj_add(&pd, il, vsb, pb, deferred_hlsl, hlsl_len, fp_addr, gsb, &key)) >= 0)
+         return NULL;
++    InterlockedExchange(&s_shader_busy, 1);   /* built in line, on the render thread */
+     if (deferred_hlsl) {
+         /* psj batch full or cache grow failed: compile synchronously now */
+         free(deferred_hlsl);
+         deferred_hlsl = NULL;
++        cold_inline = 1;   /* (shader_cache_try_load missed above) */
+         hr = shader_compile_cached(hlsl, hlsl_len, "guest_fp", "ps_5_0", &pb, &e);
+         if (FAILED(hr) || !pb) {
+             static int _e2b=0; if (_e2b < 16 && ++_e2b)
+                 printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
+                        e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "?");
+             if (e) e->lpVtbl->Release(e);
++            InterlockedIncrement(&s_shader_cold);
++            InterlockedExchange(&s_shader_busy, 0);
+             return vp_fp_insert(&key);
+         }
+         if (e) e->lpVtbl->Release(e);
+@@ -7594,7 +7620,10 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     }
+     ID3D12PipelineState* pso = NULL;
+     const double cp_t0 = perf_on() ? perf_now() : 0.0;
+-    hr = pso_create_cached(&pd, &pso);
++    int pso_created = 0;
++    hr = pso_create_cached(&pd, &pso, &pso_created);
++    if (cold_inline || pso_created) InterlockedIncrement(&s_shader_cold);
++    InterlockedExchange(&s_shader_busy, 0);
+     if (perf_on()) { s_perf_cpso += perf_now() - cp_t0; s_perf_cpso_n++; }
+     pb->lpVtbl->Release(pb);
+     if (FAILED(hr)) {
+@@ -9673,12 +9702,26 @@ static D3D12_TEXTURE_ADDRESS_MODE rsx_wrap_to_d3d(u32 m)
+  * as RPCS3 does), 1-16 replaces it. It applies to mipmapped units whose min
+  * and mag filters are linear, and never to depth comparison. The key's low
+  * five bits carry the level, so a change makes new tables and the old ones
+- * age out. */
++ * age out.
++ *
++ * RSX_MIP_BIAS (live, default 0): the samplers' mip LOD bias in hundredths,
++ * -100 to 100 (-1.0 to +1.0; outside that it is clamped). Positive picks
++ * blurrier mips (less texture bandwidth, a handheld's GPU), negative sharper
++ * ones (more shimmer without anisotropy). Mipmapped units only, never depth
++ * comparison. The bias is part of the key too (bits 8-15), so a change takes
++ * effect on the next draw, with no pipeline rebuilt. It moves texture detail
++ * only: how far the game draws its geometry is the game's own. */
++static int rsx_mip_bias_env(void)
++{
++    const int b = ps3_env_int("RSX_MIP_BIAS", 0);
++    return b < -100 ? -100 : b > 100 ? 100 : b;
++}
+ static u32 tex_filter_key(u32 filt, int shadow)
+ {
+-    static int force = -1, aniso = -1;
++    static int force = -1, aniso = -1, bias = 0;
+     PS3_KNOB(force, ps3_env_int("RSX_TEXFILTER", 0));
+     PS3_KNOB(aniso, ps3_env_int("RSX_ANISO", 0));
++    PS3_KNOB(bias, rsx_mip_bias_env());
+     u32 minf = (filt >> 16) & 7, magf = (filt >> 24) & 7;
+     const int mipped = minf >= 3 && minf <= 6;
+     if (mipped && !shadow && force >= 1 && force <= 3) {
+@@ -9688,7 +9731,9 @@ static u32 tex_filter_key(u32 filt, int shadow)
+     static const u8 guest_level[8] = {1, 2, 4, 6, 8, 10, 12, 16};
+     u32 level = aniso > 0 ? (u32)(aniso > 16 ? 16 : aniso) : guest_level[(filt >> 20) & 7];
+     if (shadow || !(minf == 4 || minf == 6) || magf != 2) level = 1;
+-    return (magf << 24) | (minf << 16) | level | (shadow ? 0x80000000u : 0u);
++    /* RSX_MIP_BIAS in bits 8-15 (signed hundredths) of a mipmapped unit that is not a depth comparison. */
++    const u32 mb = mipped && !shadow ? ((u32)(bias & 0xFF) << 8) : 0u;
++    return (magf << 24) | (minf << 16) | mb | level | (shadow ? 0x80000000u : 0u);
+ }
+ 
+ /* A unit addresses with a border (TEXTURE_ADDRESS wrap 4 on S, T or R), so
+@@ -9824,6 +9869,7 @@ static u32 vp_sampler_table(const D3D12DrawRecord* dr)
+         sd.BorderColor[1] = (float)((bc >> 8) & 0xFF) / 255.0f;
+         sd.BorderColor[2] = (float)(bc & 0xFF) / 255.0f;
+         sd.BorderColor[3] = (float)(bc >> 24) / 255.0f;
++        if (!(f & 0x80000000u)) sd.MipLODBias = (float)(s8)((f >> 8) & 0xFFu) / 100.0f;   /* RSX_MIP_BIAS (tex_filter_key) */
+         sd.MinLOD = 0.0f;
+         sd.MaxLOD = (minf == 1 || minf == 2) ? 0.0f : D3D12_FLOAT32_MAX;  /* no mipmapping */
+         D3D12_CPU_DESCRIPTOR_HANDLE hs = h;
+@@ -10052,7 +10098,56 @@ static void zeta_transition(int slot, D3D12_RESOURCE_STATES to)
+ /* Ensure a depth surface for this zeta offset at least w x h. A larger clip
+  * recreates it (content lost once); a smaller one reuses it, since a pass may
+  * render a sub-rectangle of the same surface. New surfaces start cleared. */
+-static int zeta_get(u32 off, u32 w, u32 h)
++/* RSX_SHADOW_SCALE=<percent> (live; 50, 100 or 200, default 100, anything
++ * else is 100): the size of the game's shadow atlases next to what RSX_SCALE
++ * gives them. An atlas is a square 1024 or 2048 depth surface drawn with no
++ * colour target; the shaders sample it by normalized coordinates and every
++ * viewport into it scales by its host size (render_frame), so only its
++ * resolution changes. Above 100% a side stops at 4096 (or at RSX_SCALE's own
++ * size where that is already larger): 2048 at RSX_SCALE=300 and 200% would be
++ * 12288 a side. A depth surface of those sizes that is also drawn with a
++ * colour target (an environment map's) keeps the colour target's size, as
++ * the two must match: its offset is remembered (s_zeta_color_off) and it is
++ * made again unscaled the first time that is seen.
++ * Read at the start of a batch (rsx_shadow_scale_apply), which drops the
++ * atlases when it changed so they are made again at the new size. */
++static u32 s_shadow_pct = 100;
++static u32 s_zeta_color_off[16];
++static int s_zeta_color_n;
++static u32 rsx_shadow_scale_wanted(void)
++{
++    static int p = -1;
++    PS3_KNOB(p, ps3_env_int("RSX_SHADOW_SCALE", 100));
++    return p == 50 || p == 200 ? (u32)p : 100u;
++}
++static int zeta_is_atlas(u32 w, u32 h) { return w == h && (w == 1024 || w == 2048); }
++static int zeta_color_seen(u32 off)
++{
++    for (int i = 0; i < s_zeta_color_n; i++) if (s_zeta_color_off[i] == off) return 1;
++    return 0;
++}
++static u32 shadow_host_dim(u32 host)
++{
++    if (s_shadow_pct == 100) return host;
++    u64 v = ((u64)host * s_shadow_pct + 50) / 100;
++    if (v > 4096) v = host > 4096 ? host : 4096;
++    return (u32)(v < 1 ? 1 : v);
++}
++static void rsx_shadow_scale_apply(void)
++{
++    const u32 want = rsx_shadow_scale_wanted();
++    if (want == s_shadow_pct) return;
++    s_shadow_pct = want;
++    printf("[D3D12] RSX_SHADOW_SCALE: shadow atlases at %u%%%c", want, 10);
++    for (int i = 0; i < MAX_ZETA; i++) {
++        if (!s_zeta[i].res || !zeta_is_atlas(s_zeta[i].w, s_zeta[i].h)) continue;
++        off_rt_defer_release(s_zeta[i].res); s_zeta[i].res = NULL; s_zeta[i].used = 0;
++        s_zeta[i].c2d_synced_gen = 0;
++    }
++}
++
++/* depth_only: the draw that asks has no colour target (see RSX_SHADOW_SCALE). */
++static int zeta_get(u32 off, u32 w, u32 h, int depth_only)
+ {
+     if (!w) w = s_d3d.width;
+     if (!h) h = s_d3d.height;
+@@ -10065,10 +10160,27 @@ static int zeta_get(u32 off, u32 w, u32 h)
+             return -1;
+     }
+     int slot = zeta_find_exact(off, w, h);
+-    if (slot >= 0) {
++    const int atlas = zeta_is_atlas(w, h);
++    if (atlas && !depth_only) {
++        /* Drawn with a colour target after all: its size from now on is the target's.
++         * Check host dimensions on every color-backed request so a second atlas size
++         * sharing the same offset is also recreated unscaled. */
++        if (!zeta_color_seen(off) &&
++            s_zeta_color_n < (int)(sizeof s_zeta_color_off / sizeof s_zeta_color_off[0]))
++            s_zeta_color_off[s_zeta_color_n++] = off;
++        const u32 want_hw = rt_host_dim(w, h, w), want_hh = rt_host_dim(w, h, h);
++        if (slot >= 0 && (s_zeta[slot].hw != want_hw || s_zeta[slot].hh != want_hh)) {
++            off_rt_defer_release(s_zeta[slot].res); s_zeta[slot].res = NULL;
++            s_zeta[slot].c2d_synced_gen = 0;
++        } else if (slot >= 0) {
++            s_zeta[slot].used = 1;
++            return slot;
++        }
++    } else if (slot >= 0) {
+         s_zeta[slot].used = 1;
+         return slot;
+-    } else {
++    }
++    if (slot < 0) {
+         for (int i = 0; i < MAX_ZETA; i++)
+             if (!s_zeta[i].res) { slot = i; break; }
+         if (slot < 0) {
+@@ -10083,6 +10195,10 @@ static int zeta_get(u32 off, u32 w, u32 h)
+     D3D12_RESOURCE_DESC td = {0};
+     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+     td.Width = rt_host_dim(w, h, w); td.Height = rt_host_dim(w, h, h);
++    if (atlas && depth_only && !zeta_color_seen(off)) {   /* RSX_SHADOW_SCALE */
++        td.Width = shadow_host_dim((u32)td.Width);
++        td.Height = shadow_host_dim((u32)td.Height);
++    }
+     td.DepthOrArraySize = 1; td.MipLevels = 1;
+     td.Format = DXGI_FORMAT_R24G8_TYPELESS; td.SampleDesc.Count = 1;
+     td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+@@ -13380,6 +13496,7 @@ static void render_frame(void)
+       s_fl_wait_ms  = (double)(_w1.QuadPart - _w0.QuadPart) * 1000.0 / (double)_f.QuadPart;
+       s_fl_store_ms = (double)(_w2.QuadPart - _w1.QuadPart) * 1000.0 / (double)_f.QuadPart; }
+     rsx_scale_apply();
++    rsx_shadow_scale_apply();    /* RSX_SHADOW_SCALE changed: the shadow atlases are made again */
+     hdr_batch_start();           /* the targets HDR promotes in this batch */
+     off_rt_release_deferred();   /* RT resources the previous frame dropped */
+     tex_stage_frame();           /* this frame's texture uploads start over */
+@@ -13737,7 +13854,7 @@ rtt_dump_done:;
+             }
+         }
+         if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u)))
+-            dr->z_slot = zeta_get(dr->zeta, _zw, dr->rt_h);
++            dr->z_slot = zeta_get(dr->zeta, _zw, dr->rt_h, dr->ctgt == 0);
+     }
+ 
+     /* Per-frame VP textures + guest-FP pipelines: for each VP draw, upload the
+@@ -19516,6 +19633,8 @@ int rsx_d3d12_display_name(int index, char* buf, int cap)
+     return len;
+ }
+ int rsx_d3d12_tearing_supported(void) { return s_d3d.swap_chain && s_d3d.tearing ? 1 : 0; }
++int      rsx_d3d12_shader_busy(void)          { return s_shader_busy != 0; }
++unsigned rsx_d3d12_shader_cold_compiles(void) { return (unsigned)s_shader_cold; }
+ int      rsx_d3d12_borderless(void)   { return s_borderless; }
+ void*    rsx_d3d12_device(void)       { return s_d3d.device; }
+ long     rsx_d3d12_device_lost(long long* qpc)
+@@ -19812,6 +19931,8 @@ void     rsx_d3d12_set_display(int display_index) { (void)display_index; }
+ int      rsx_d3d12_display_count(void) { return 0; }
+ int      rsx_d3d12_display_name(int index, char* buf, int cap) { (void)index; if (buf && cap > 0) buf[0] = 0; return 0; }
+ int      rsx_d3d12_tearing_supported(void) { return 0; }
++int      rsx_d3d12_shader_busy(void) { return 0; }
++unsigned rsx_d3d12_shader_cold_compiles(void) { return 0; }
+ long long rsx_d3d12_display_timing(long long* vblank) { *vblank = 0; return 0; }
+ int      rsx_d3d12_display_refresh_mhz(void) { return 0; }
+ int      rsx_d3d12_display_mode_mhz(void) { return 0; }
+diff --git a/libs/video/rsx_d3d12_backend.h b/libs/video/rsx_d3d12_backend.h
+index 24898e02..cc3c9899 100644
+--- a/libs/video/rsx_d3d12_backend.h
++++ b/libs/video/rsx_d3d12_backend.h
+@@ -178,6 +178,17 @@ int      rsx_d3d12_display_name(int index, char* buf, int cap);
+ /* 1 when RSX_VSYNC=0 presents at once on this swap chain (tearing is
+  * supported), 0 when it would still be paced by the compositor. */
+ int      rsx_d3d12_tearing_supported(void);
++/* First-run shader work, for a "compiling shaders" notice. Any thread.
++ * rsx_d3d12_shader_busy: 1 while the render thread is held building guest
++ * pipelines (the hitch itself), 0 otherwise. The overlay's frame hook runs on
++ * that thread after the build, so it never sees 1: it should latch on the
++ * counter instead. rsx_d3d12_shader_cold_compiles: how many guest pipelines
++ * have cost a real compile since the start (a fragment shader not in the disk
++ * shader cache, or a pipeline not in the pipeline library; on vkd3d every new
++ * pipeline). It only rises: a notice shows while it moved in the last second
++ * or so, and a warm run leaves it at rest. */
++int      rsx_d3d12_shader_busy(void);
++unsigned rsx_d3d12_shader_cold_compiles(void);
+ /* The display the window is on: its refresh period in performance counter
+  * ticks (0 when not known) and, in *vblank, the time of one of its vblanks
+  * (0 when only the period is known). From the swap chain's statistics, the

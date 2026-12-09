@@ -34,6 +34,71 @@ void test_virtual_mapping()
     assert(acv::map_window_to_virtual_1280x720(640.0f, 40.0f, 1280, 800, &vx, &vy));
     assert(std::fabs(vx - 640.0f) < 0.01f && std::fabs(vy - 0.0f) < 0.01f);
 
+    /* 16:10 with RSX_ASPECT=16:10 (Steam Deck 1280x800): the frame fills the window, but the
+     * 2D UI layer sits unstretched in the centered 16:9 sub-rect y=40..760. */
+    {
+        const float ar = acv::parse_rsx_aspect("16:10");
+        acv::PresentationRect full{}, ui{};
+        assert(acv::compute_presentation_rect(1280, 800, ar, &full));
+        assert(std::fabs(full.oy) < 0.01f && std::fabs(full.vh - 800.0f) < 0.01f);
+        assert(acv::compute_ui_presentation_rect(1280, 800, ar, &ui));
+        assert(std::fabs(ui.ox) < 0.01f && std::fabs(ui.vw - 1280.0f) < 0.01f);
+        assert(std::fabs(ui.oy - 40.0f) < 0.01f && std::fabs(ui.vh - 720.0f) < 0.01f);
+
+        assert(!acv::map_window_to_virtual_1280x720(640.0f, 39.0f, 1280, 800, &vx, &vy, ar));
+        assert(!acv::map_window_to_virtual_1280x720(640.0f, 761.0f, 1280, 800, &vx, &vy, ar));
+        assert(acv::map_window_to_virtual_1280x720(640.0f, 40.0f, 1280, 800, &vx, &vy, ar));
+        assert(std::fabs(vx - 640.0f) < 0.01f && std::fabs(vy - 0.0f) < 0.01f);
+        assert(acv::map_window_to_virtual_1280x720(320.0f, 400.0f, 1280, 800, &vx, &vy, ar));
+        assert(std::fabs(vx - 320.0f) < 0.01f && std::fabs(vy - 360.0f) < 0.01f);
+        assert(acv::map_window_to_virtual_1280x720(1280.0f, 760.0f, 1280, 800, &vx, &vy, ar));
+        assert(std::fabs(vx - 1280.0f) < 0.01f && std::fabs(vy - 720.0f) < 0.01f);
+        /* 1 window px == 1 virtual px on both axes (no 11.1% vertical stretch). */
+        float vx2 = 0.0f, vy2 = 0.0f;
+        assert(acv::map_window_to_virtual_1280x720(100.0f, 140.0f, 1280, 800, &vx, &vy, ar));
+        assert(acv::map_window_to_virtual_1280x720(200.0f, 240.0f, 1280, 800, &vx2, &vy2, ar));
+        assert(std::fabs((vx2 - vx) - 100.0f) < 0.01f && std::fabs((vy2 - vy) - 100.0f) < 0.01f);
+
+        /* Scaled 16:10 (2560x1600): sub-rect y=80..1520, scale 2. */
+        assert(acv::compute_ui_presentation_rect(2560, 1600, ar, &ui));
+        assert(std::fabs(ui.oy - 80.0f) < 0.01f && std::fabs(ui.vh - 1440.0f) < 0.01f);
+        assert(acv::map_window_to_virtual_1280x720(1280.0f, 800.0f, 2560, 1600, &vx, &vy, ar));
+        assert(std::fabs(vx - 640.0f) < 0.01f && std::fabs(vy - 360.0f) < 0.01f);
+
+        /* Non-16:10 window (1280x720) with RSX_ASPECT=16:10:
+         * - whole-frame 16:9 letterbox (Workshop/menus) presents at full 1280x720;
+         * - RSX_UI_UNSTRETCH=0 falls back to compute_presentation_rect (64,0,1152,720). */
+        assert(acv::compute_ui_presentation_rect(1280, 720, ar, &ui, true, true));
+        assert(std::fabs(ui.ox - 0.0f) < 0.01f && std::fabs(ui.oy - 0.0f) < 0.01f &&
+               std::fabs(ui.vw - 1280.0f) < 0.01f && std::fabs(ui.vh - 720.0f) < 0.01f);
+        assert(acv::compute_ui_presentation_rect(1280, 720, ar, &ui, false, false));
+        assert(std::fabs(ui.ox - 64.0f) < 0.01f && std::fabs(ui.oy - 0.0f) < 0.01f &&
+               std::fabs(ui.vw - 1152.0f) < 0.01f && std::fabs(ui.vh - 720.0f) < 0.01f);
+
+        /* 16:9, 21:9, 32:9 and no override: UI rect == presentation rect. */
+        const float others[] = { 0.0f, 16.0f / 9.0f, 21.0f / 9.0f, 32.0f / 9.0f };
+        const unsigned dims[][2] = { {1280, 720}, {1920, 1080}, {2560, 1080}, {3840, 1080} };
+        for (int i = 0; i < 4; i++) {
+            assert(acv::compute_presentation_rect(dims[i][0], dims[i][1], others[i], &full));
+            assert(acv::compute_ui_presentation_rect(dims[i][0], dims[i][1], others[i], &ui));
+            assert(ui.ox == full.ox && ui.oy == full.oy && ui.vw == full.vw && ui.vh == full.vh);
+        }
+        assert(!acv::compute_ui_presentation_rect(1280, 800, ar, nullptr));
+        assert(!acv::compute_ui_presentation_rect(0, 800, ar, &ui));
+    }
+
+    /* Menu letterbox policy (microseconds). */
+    {
+        const uint64_t s = 1000000ull;
+        assert(!acv::menu_letterbox_policy(false, 0, 0, 10 * s));          /* no menu */
+        assert(acv::menu_letterbox_policy(true, 5 * s, 0, 10 * s));        /* menu, never in combat */
+        assert(!acv::menu_letterbox_policy(true, 5 * s, 10 * s - 100000ull, 10 * s)); /* HUD live */
+        assert(!acv::menu_letterbox_policy(true, 8 * s, 8 * s - 50000ull, 60 * s));   /* pause opened in combat */
+        assert(!acv::menu_letterbox_policy(true, 8 * s, 8 * s + 200000ull, 60 * s));  /* result dialog at mission end */
+        assert(acv::menu_letterbox_policy(true, 20 * s, 8 * s, 21 * s));   /* garage menu after combat */
+        assert(!acv::menu_letterbox_policy(false, 0, 8 * s, 21 * s));
+    }
+
     /* Degenerate inputs */
     assert(!acv::map_window_to_virtual_1280x720(10.0f, 10.0f, 0, 720, &vx, &vy));
     assert(!acv::map_window_to_virtual_1280x720(10.0f, 10.0f, 1280, 0, &vx, &vy));

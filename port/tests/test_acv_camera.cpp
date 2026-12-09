@@ -261,12 +261,104 @@ static void test_render_ctx_multipass_no_compounding()
     std::printf("  [PASS] test_render_ctx_multipass_no_compounding\n");
 }
 
+/* 16:10 (Steam Deck 1280x800): Workshop's 1280x542 3D AC sub-viewport, gameplay Vert+,
+ * FOV-offset gating, and the 16:9 menu letterbox target. */
+static void test_1610_workshop_and_letterbox()
+{
+    constexpr float k16x9     = 16.0f / 9.0f;
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    constexpr float kWorkshop = 1280.0f / 542.0f; /* 2.3616 */
+
+    /* Workshop sub-viewport on 16:10: aspect scales by 0.9 and Vert+ keeps the authored
+     * horizontal FOV, so the AC is no longer stretched 11.1% vertically. */
+    {
+        auto r = acv::camera_compute_projection(kWorkshop, 40.0f, 1.6f, 0);
+        assert(r.modified);
+        assert(nearf(r.aspect, kWorkshop * 0.9f, 1e-4f));
+        const float t0 = std::tan(0.5f * 40.0f * kDegToRad);
+        const float t1 = std::tan(0.5f * r.fov_y_deg * kDegToRad);
+        assert(nearf(t1, t0 * (k16x9 / 1.6f), 1e-4f));
+        /* Horizontal FOV preserved exactly. */
+        assert(nearf(r.aspect * t1, kWorkshop * t0, 1e-4f));
+        /* Pixels come out square once the 1280x720 frame is shown on 1280x800:
+         * x scale = 1/(aspect*t) per 640 px, y scale = 1/t per 271 px * (800/720). */
+        const float px_x = 640.0f / (r.aspect * t1);
+        const float px_y = (271.0f / t1) * (800.0f / 720.0f);
+        assert(nearf(px_x, px_y, 0.05f));
+    }
+
+    /* Gameplay 1.7778 on 16:10 is unchanged from before: aspect 1.6, Vert+. */
+    {
+        auto r = acv::camera_compute_projection(k16x9, 45.0f, 1.6f, 0);
+        assert(r.modified);
+        assert(nearf(r.aspect, 1.6f, 1e-4f));
+        const float orig_tan_x = k16x9 * std::tan(0.5f * 45.0f * kDegToRad);
+        const float new_tan_x  = r.aspect * std::tan(0.5f * r.fov_y_deg * kDegToRad);
+        assert(nearf(new_tan_x, orig_tan_x, 1e-4f));
+    }
+
+    /* Workshop sub-viewport at native 16:9: untouched, with or without a gameplay FOV offset. */
+    {
+        auto r0 = acv::camera_compute_projection(kWorkshop, 40.0f, k16x9, 0);
+        assert(!r0.modified);
+        auto r1 = acv::camera_compute_projection(kWorkshop, 40.0f, k16x9, 25);
+        assert(!r1.modified);
+        assert(nearf(r1.aspect, kWorkshop) && nearf(r1.fov_y_deg, 40.0f));
+    }
+
+    /* FOV offset gating: the offset moves the main camera but not the Workshop sub-viewport,
+     * which still gets the identical aspect unstretch on 16:10. */
+    {
+        auto base = acv::camera_compute_projection(kWorkshop, 40.0f, 1.6f, 0);
+        auto off  = acv::camera_compute_projection(kWorkshop, 40.0f, 1.6f, 20);
+        assert(off.modified);
+        assert(nearf(off.aspect, base.aspect, 1e-5f));
+        assert(nearf(off.fov_y_deg, base.fov_y_deg, 1e-4f));
+
+        auto main0 = acv::camera_compute_projection(k16x9, 45.0f, 1.6f, 0);
+        auto main1 = acv::camera_compute_projection(k16x9, 45.0f, 1.6f, 20);
+        assert(nearf(main1.fov_y_deg, main0.fov_y_deg + 20.0f, 1e-3f));
+        assert(nearf(main1.aspect, 1.6f, 1e-4f));
+    }
+
+    /* Hor+ on 21:9 also reaches the Workshop sub-viewport (vertical FOV constant). */
+    {
+        auto r = acv::camera_compute_projection(kWorkshop, 40.0f, 21.0f / 9.0f, 0);
+        assert(r.modified);
+        assert(nearf(r.aspect, kWorkshop * (21.0f / 9.0f) / k16x9, 1e-4f));
+        assert(nearf(r.fov_y_deg, 40.0f));
+    }
+
+    /* Square and near-square auxiliary cameras stay untouched on 16:10. */
+    {
+        assert(!acv::camera_compute_projection(1.0f, 90.0f, 1.6f, 20).modified);
+        assert(!acv::camera_compute_projection(1.10f, 60.0f, 1.6f, 0).modified);
+        assert(!acv::camera_compute_projection(3.80f, 60.0f, 1.6f, 0).modified);
+    }
+
+    /* Menu letterbox: only taller-than-16:9 targets fall back to native 16:9. */
+    {
+        assert(nearf(acv::camera_effective_target_aspect(1.6f, true), k16x9));
+        assert(nearf(acv::camera_effective_target_aspect(1.6f, false), 1.6f));
+        assert(nearf(acv::camera_effective_target_aspect(k16x9, true), k16x9));
+        assert(nearf(acv::camera_effective_target_aspect(21.0f / 9.0f, true), 21.0f / 9.0f));
+        assert(nearf(acv::camera_effective_target_aspect(32.0f / 9.0f, true), 32.0f / 9.0f));
+        /* With the letterbox active, 16:10 leaves every camera exactly as authored. */
+        const float t = acv::camera_effective_target_aspect(1.6f, true);
+        assert(!acv::camera_compute_projection(kWorkshop, 40.0f, t, 0).modified);
+        assert(!acv::camera_compute_projection(k16x9, 45.0f, t, 0).modified);
+    }
+
+    std::printf("  [PASS] test_1610_workshop_and_letterbox\n");
+}
+
 int main()
 {
     std::printf("Running ACV camera aspect & FOV unit tests...\n");
     test_labels_and_ini();
     test_resolve_target_aspect();
     test_projection_math();
+    test_1610_workshop_and_letterbox();
     test_persistent_cache_stability();
     test_render_ctx_multipass_no_compounding();
     std::printf("ALL ACV CAMERA TESTS PASSED!\n");

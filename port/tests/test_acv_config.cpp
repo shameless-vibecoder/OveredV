@@ -63,6 +63,12 @@ static void clear_net_env()
     unsetenv("RSX_ANISO");
     unsetenv("RSX_ASPECT");
     unsetenv("ACV_LAUNCHER_ASPECT");
+    unsetenv("RSX_VSYNC");
+    unsetenv("RSX_DISPLAY");
+    unsetenv("RSX_WINDOW_MODE");
+    unsetenv("RSX_SHADOW_SCALE");
+    unsetenv("RSX_MIP_BIAS");
+    unsetenv("ACV_LAUNCHER_GFX");
     unsetenv("ACV_60FPS");
     unsetenv("ACV_SP_60FPS");
     unsetenv("AUDIO_LAG_BLOCKS");
@@ -1472,6 +1478,291 @@ void test_custom_control_schemes_and_pad_map(const fs::path& tmp)
     std::printf("  [PASS] test_custom_control_schemes_and_pad_map\n");
 }
 
+static std::string read_text_file(const std::string& path)
+{
+    std::ifstream f(path);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+static void test_display_and_graphics_settings(const fs::path& tmp)
+{
+    clear_net_env();
+    unsetenv("SteamDeck");
+    unsetenv("STEAM_DECK");
+    unsetenv("SteamGamepadUI");
+    unsetenv("GAMESCOPE_WAYLAND_DISPLAY");
+    const bool host_is_deck = acv::is_steam_deck_env(); /* real Deck hardware running the tests */
+
+    /* Validators and labels */
+    assert(acv::valid_window_mode(0) && acv::valid_window_mode(2));
+    assert(!acv::valid_window_mode(-1) && !acv::valid_window_mode(3));
+    assert(acv::valid_display_index(-1) && acv::valid_display_index(0) && acv::valid_display_index(15));
+    assert(!acv::valid_display_index(-2) && !acv::valid_display_index(16));
+    assert(acv::valid_shadow_scale(50) && acv::valid_shadow_scale(100) && acv::valid_shadow_scale(200));
+    assert(!acv::valid_shadow_scale(0) && !acv::valid_shadow_scale(150) && !acv::valid_shadow_scale(400));
+    assert(acv::valid_mip_bias(-100) && acv::valid_mip_bias(-25) && acv::valid_mip_bias(0) &&
+           acv::valid_mip_bias(50) && acv::valid_mip_bias(100));
+    assert(!acv::valid_mip_bias(-125) && !acv::valid_mip_bias(10) && !acv::valid_mip_bias(101));
+    assert(acv::valid_graphics_preset(0) && acv::valid_graphics_preset(3) && !acv::valid_graphics_preset(4));
+    assert(std::string(acv::window_mode_label(0)) == "Windowed");
+    assert(std::string(acv::window_mode_label(1)) == "Borderless");
+    assert(std::string(acv::window_mode_label(2)) == "Fullscreen");
+    assert(std::string(acv::graphics_preset_label(0)) == "Steam Deck");
+    assert(std::string(acv::graphics_preset_label(1)) == "Balanced");
+    assert(std::string(acv::graphics_preset_label(2)) == "High");
+    assert(std::string(acv::graphics_preset_label(3)) == "Custom");
+    assert(std::string(acv::shadow_scale_label(50)) == "50%");
+    assert(std::string(acv::shadow_scale_label(200)) == "200%");
+    assert(acv::mip_bias_label(0) == "0.00");
+    assert(acv::mip_bias_label(50) == "+0.50");
+    assert(acv::mip_bias_label(-25) == "-0.25");
+    assert(acv::mip_bias_label(-100) == "-1.00");
+    assert(acv::display_index_label(-1) == "Auto");
+    assert(acv::display_index_label(1) == "2");
+
+    /* Presets: apply + detect */
+    {
+        acv::LauncherConfig c;
+        assert(c.window_mode == 0 && c.display_index == -1 && c.vsync == 1);
+        assert(c.shadow_scale == 100 && c.mip_bias == 0);
+        acv::apply_graphics_preset(c, acv::kGraphicsPresetSteamDeck);
+        assert(c.graphics_preset == 0 && c.rsx_aniso == 4 && c.shadow_scale == 100 && c.mip_bias == 50);
+        assert(acv::detect_graphics_preset(c) == 0);
+        acv::apply_graphics_preset(c, acv::kGraphicsPresetBalanced);
+        assert(c.graphics_preset == 1 && c.rsx_aniso == 8 && c.shadow_scale == 100 && c.mip_bias == 0);
+        assert(acv::detect_graphics_preset(c) == 1);
+        acv::apply_graphics_preset(c, acv::kGraphicsPresetHigh);
+        assert(c.graphics_preset == 2 && c.rsx_aniso == 16 && c.shadow_scale == 200 && c.mip_bias == -50);
+        assert(acv::detect_graphics_preset(c) == 2);
+        /* Custom keeps the individual values */
+        acv::apply_graphics_preset(c, acv::kGraphicsPresetCustom);
+        assert(c.graphics_preset == 3 && c.rsx_aniso == 16 && c.shadow_scale == 200 && c.mip_bias == -50);
+        c.mip_bias = 25;
+        assert(acv::detect_graphics_preset(c) == acv::kGraphicsPresetCustom);
+        acv::apply_graphics_preset(c, 99);
+        assert(c.graphics_preset == 3 && c.mip_bias == 25);
+    }
+
+    /* Window mode <-> legacy borderless mirror */
+    {
+        acv::LauncherConfig c;
+        acv::config_set_window_mode(c, 2);
+        assert(c.window_mode == 2 && c.borderless && acv::config_window_mode(c) == 2);
+        acv::config_set_window_mode(c, 7);
+        assert(c.window_mode == 2);
+        c.borderless = false; /* legacy code toggled the bool only */
+        assert(acv::config_window_mode(c) == 0);
+        acv::config_set_window_mode(c, 0);
+        c.borderless = true;
+        assert(acv::config_window_mode(c) == 1);
+    }
+
+    /* Fresh config: Balanced preset on desktop (Steam Deck preset on Deck hardware) */
+    fs::path save_dir = tmp / "gfxtest" / "savedata";
+    fs::create_directories(save_dir);
+    {
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        const int want = host_is_deck && cfg.graphics_preset == 0 ? 0 : 1;
+        assert(cfg.graphics_preset == want);
+        assert(acv::detect_graphics_preset(cfg) == want);
+        assert(cfg.window_mode == 0 && !cfg.borderless);
+        assert(cfg.display_index == -1 && cfg.vsync == 1);
+
+        /* Round trip of every new key */
+        acv::config_set_window_mode(cfg, 2);
+        cfg.display_index = 1;
+        cfg.vsync = 0;
+        acv::apply_graphics_preset(cfg, acv::kGraphicsPresetHigh);
+        assert(acv::config_save(cfg));
+        const std::string ini = read_text_file(cfg.ini_path);
+        assert(ini.find("window_mode=fullscreen\n") != std::string::npos);
+        assert(ini.find("borderless=1\n") != std::string::npos); /* backward compat */
+        assert(ini.find("display_index=1\n") != std::string::npos);
+        assert(ini.find("vsync=0\n") != std::string::npos);
+        assert(ini.find("graphics_preset=high\n") != std::string::npos);
+        assert(ini.find("shadow_scale=200\n") != std::string::npos);
+        assert(ini.find("mip_bias=-50\n") != std::string::npos);
+    }
+    {
+        g_set_env.clear();
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        assert(cfg.window_mode == 2 && cfg.borderless);
+        assert(cfg.display_index == 1);
+        assert(cfg.vsync == 0);
+        assert(cfg.graphics_preset == acv::kGraphicsPresetHigh);
+        assert(cfg.rsx_aniso == 16 && cfg.shadow_scale == 200 && cfg.mip_bias == -50);
+        acv::config_apply_env(cfg);
+        assert(g_set_env["RSX_VSYNC"] == "0");
+        assert(g_set_env["RSX_DISPLAY"] == "1");
+        assert(g_set_env["RSX_WINDOW_MODE"] == (host_is_deck ? "1" : "2"));
+        assert(g_set_env["RSX_SHADOW_SCALE"] == "200");
+        assert(g_set_env["RSX_MIP_BIAS"] == "-50");
+        assert(g_set_env["RSX_ANISO"] == "16");
+        assert(g_set_env["ACV_LAUNCHER_GFX"] == "1");
+
+        /* Launcher-owned exports are not read back as CLI overrides: the INI stays authoritative. */
+        cfg.vsync = 1;
+        cfg.display_index = -1;
+        acv::config_set_window_mode(cfg, 1);
+        cfg.mip_bias = 75; /* hand-tuned: preset becomes Custom on save */
+        assert(acv::config_save(cfg));
+        assert(read_text_file(cfg.ini_path).find("graphics_preset=custom\n") != std::string::npos);
+        acv::LauncherConfig re;
+        acv::config_init(re, save_dir.string().c_str());
+        assert(re.vsync == 1 && re.display_index == -1 && re.window_mode == 1 && re.borderless);
+        assert(re.graphics_preset == acv::kGraphicsPresetCustom);
+        assert(re.rsx_aniso == 16 && re.shadow_scale == 200 && re.mip_bias == 75);
+    }
+    clear_net_env();
+
+    /* Explicit CLI env overrides (no launcher sentinel) win over the INI; preset -> Custom */
+    setenv("RSX_SHADOW_SCALE", "50", 1);
+    setenv("RSX_MIP_BIAS", "-25", 1);
+    setenv("RSX_VSYNC", "0", 1);
+    setenv("RSX_DISPLAY", "3", 1);
+    setenv("RSX_WINDOW_MODE", "0", 1);
+    {
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        assert(cfg.shadow_scale == 50 && cfg.mip_bias == -25);
+        assert(cfg.vsync == 0 && cfg.display_index == 3);
+        assert(cfg.window_mode == 0 && !cfg.borderless);
+        assert(cfg.graphics_preset == acv::kGraphicsPresetCustom);
+    }
+    /* Invalid env values are ignored */
+    setenv("RSX_SHADOW_SCALE", "75", 1);
+    setenv("RSX_MIP_BIAS", "30", 1);
+    setenv("RSX_DISPLAY", "99", 1);
+    setenv("RSX_WINDOW_MODE", "5", 1);
+    unsetenv("RSX_VSYNC");
+    {
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        assert(cfg.shadow_scale == 200 && cfg.mip_bias == 75);
+        assert(cfg.display_index == -1 && cfg.window_mode == 1);
+    }
+    clear_net_env();
+
+    /* RSX_VSYNC=2..4 (hold n refreshes) survives while VSync is On, and Off still wins */
+    setenv("RSX_VSYNC", "3", 1);
+    {
+        g_set_env.clear();
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, save_dir.string().c_str());
+        assert(cfg.vsync == 1);
+        acv::config_apply_env(cfg);
+        assert(g_set_env.find("RSX_VSYNC") == g_set_env.end());
+        assert(std::string(getenv("RSX_VSYNC")) == "3");
+        cfg.vsync = 0;
+        acv::config_apply_env(cfg);
+        assert(g_set_env["RSX_VSYNC"] == "0");
+    }
+    clear_net_env();
+
+    /* Legacy INI: only `borderless`, no window_mode / preset keys */
+    auto write_ini = [&](const fs::path& dir, const char* body) {
+        fs::create_directories(dir);
+        acv::LauncherConfig probe;
+        acv::config_init(probe, dir.string().c_str());
+        std::ofstream f(probe.ini_path);
+        f << body;
+    };
+    {
+        fs::path d = tmp / "gfx_legacy1" / "savedata";
+        write_ini(d, "[launcher]\nborderless=1\nrsx_aniso=16\n");
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, d.string().c_str());
+        assert(cfg.borderless && cfg.window_mode == 1);
+        /* Pre-preset INI keeps its own values: neutral shadow / LOD, labelled Custom */
+        assert(cfg.rsx_aniso == 16 && cfg.shadow_scale == 100 && cfg.mip_bias == 0);
+        assert(cfg.graphics_preset == acv::kGraphicsPresetCustom);
+        /* Saving migrates: both keys written */
+        assert(acv::config_save(cfg));
+        const std::string ini = read_text_file(cfg.ini_path);
+        assert(ini.find("window_mode=borderless\n") != std::string::npos);
+        assert(ini.find("borderless=1\n") != std::string::npos);
+    }
+    {
+        fs::path d = tmp / "gfx_legacy0" / "savedata";
+        write_ini(d, "[launcher]\nborderless=0\nrsx_aniso=8\n");
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, d.string().c_str());
+        assert(!cfg.borderless && cfg.window_mode == 0);
+        assert(cfg.graphics_preset == acv::kGraphicsPresetBalanced); /* aniso 8 + neutral == Balanced */
+    }
+    /* window_mode wins over a contradicting borderless key, in either order; numeric form accepted */
+    {
+        fs::path d = tmp / "gfx_both" / "savedata";
+        write_ini(d, "[launcher]\nwindow_mode=2\nborderless=0\n");
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, d.string().c_str());
+        assert(cfg.window_mode == 2 && cfg.borderless);
+        write_ini(d, "[launcher]\nborderless=1\nwindow_mode=windowed\n");
+        acv::LauncherConfig cfg2;
+        acv::config_init(cfg2, d.string().c_str());
+        assert(cfg2.window_mode == 0 && !cfg2.borderless);
+    }
+    /* Invalid INI values fall back to defaults; a named preset overrides stale values */
+    {
+        fs::path d = tmp / "gfx_bad" / "savedata";
+        write_ini(d, "[launcher]\nwindow_mode=sideways\ndisplay_index=42\nvsync=maybe\n"
+                     "shadow_scale=300\nmip_bias=33\ngraphics_preset=ultra\n");
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, d.string().c_str());
+        assert(cfg.window_mode == 0 && !cfg.borderless);
+        assert(cfg.display_index == -1 && cfg.vsync == 1);
+        assert(cfg.shadow_scale == 100 && cfg.mip_bias == 0);
+        write_ini(d, "[launcher]\ngraphics_preset=high\nrsx_aniso=4\nshadow_scale=50\ndisplay_index=auto\nvsync=off\n");
+        acv::LauncherConfig cfg2;
+        acv::config_init(cfg2, d.string().c_str());
+        assert(cfg2.graphics_preset == acv::kGraphicsPresetHigh);
+        assert(cfg2.rsx_aniso == 16 && cfg2.shadow_scale == 200 && cfg2.mip_bias == -50);
+        assert(cfg2.display_index == -1 && cfg2.vsync == 0);
+    }
+    /* Legacy code path: only cfg.borderless toggled before a save */
+    {
+        fs::path d = tmp / "gfx_toggle" / "savedata";
+        fs::create_directories(d);
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, d.string().c_str());
+        cfg.borderless = true;
+        assert(acv::config_save(cfg));
+        acv::LauncherConfig re;
+        acv::config_init(re, d.string().c_str());
+        assert(re.window_mode == 1 && re.borderless);
+    }
+
+    /* Explicit Steam Deck: Deck preset by default, exclusive fullscreen maps to borderless, and
+     * Auto aspect no longer forces RSX_ASPECT=16:10 (the camera derives it from the window). */
+    setenv("SteamDeck", "1", 1);
+    {
+        fs::path d = tmp / "gfx_deck" / "savedata";
+        fs::create_directories(d);
+        g_set_env.clear();
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, d.string().c_str());
+        assert(cfg.graphics_preset == acv::kGraphicsPresetSteamDeck);
+        assert(cfg.rsx_aniso == 4 && cfg.shadow_scale == 100 && cfg.mip_bias == 50);
+        acv::config_set_window_mode(cfg, 2);
+        assert(acv::config_window_mode(cfg) == 2);
+        assert(acv::runtime_window_mode(cfg) == 1);
+        assert(cfg.aspect_mode == 0);
+        acv::config_apply_env(cfg);
+        assert(g_set_env["RSX_WINDOW_MODE"] == "1");
+        assert(g_set_env["RSX_MIP_BIAS"] == "50");
+        assert(g_set_env["RSX_ASPECT"] == "");
+        cfg.aspect_mode = 2;
+        acv::config_apply_env(cfg);
+        assert(g_set_env["RSX_ASPECT"] == "16:10");
+    }
+    unsetenv("SteamDeck");
+    clear_net_env();
+
+    std::printf("  [PASS] test_display_and_graphics_settings\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
@@ -1491,6 +1782,7 @@ int main()
     test_world_mode_config(tmp);
     test_pilot_names_world_sync_and_ascii_ui(tmp);
     test_mute_unfocused_and_bug_report_summary(tmp);
+    test_display_and_graphics_settings(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

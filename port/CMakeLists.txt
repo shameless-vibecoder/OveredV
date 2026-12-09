@@ -227,6 +227,8 @@ add_executable(${PROJECT_NAME}
     acv_social.cpp
     acv_menu.cpp
     acv_save_pvp.cpp
+    acv_save_backup.cpp
+    acv_share_codes.cpp
     acv_overlay_d3d12.c
     ${ACV_SPLIT_HOST_SOURCES}
     ${ACV_SPU_HOOK_SOURCES}

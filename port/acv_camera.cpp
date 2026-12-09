@@ -19,6 +19,8 @@
 extern "C" {
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 void ps3_setenv(const char* name, const char* value);
+void rsx_d3d12_set_ui_letterbox(int full_frame_16x9);
+int  rsx_d3d12_ui_letterbox_active(void);
 }
 #endif
 
@@ -237,6 +239,16 @@ float camera_resolve_target_aspect(AspectMode mode, unsigned win_w, unsigned win
     }
 }
 
+float camera_effective_target_aspect(float target_aspect, bool ui_letterbox_16x9)
+{
+    /* Only taller-than-16:9 targets (16:10) letterbox their full-frame 2D screens to 16:9;
+     * 16:9, 21:9 and 32:9 are never affected. */
+    if (ui_letterbox_16x9 && std::isfinite(target_aspect) && target_aspect < kNativeAspect - 0.01f) {
+        return kNativeAspect;
+    }
+    return target_aspect;
+}
+
 CameraProjectionResult camera_compute_projection(float orig_aspect, float orig_fov_deg,
                                                  float target_aspect, int fov_offset_deg)
 {
@@ -246,32 +258,37 @@ CameraProjectionResult camera_compute_projection(float orig_aspect, float orig_f
     out.modified  = false;
 
     if (!std::isfinite(orig_aspect) || !std::isfinite(orig_fov_deg)) return out;
-    /* Only touch main 16:9 widescreen 3D scene cameras; leave 1:1 shadow/env/cube maps untouched. */
-    if (orig_aspect < 1.55f || orig_aspect > 1.95f) return out;
+    /* Touch every non-square 3D scene camera: the main 16:9 view and wide sub-viewports
+     * such as Workshop's 1280x542 (2.3616) AC preview. 1:1 shadow/env/cube maps stay untouched. */
+    if (orig_aspect < 1.15f || orig_aspect > 3.50f) return out;
     if (orig_fov_deg < 3.0f || orig_fov_deg > 140.0f) return out;
 
     const float clamped_target =
         (std::isfinite(target_aspect) && target_aspect >= 1.25f && target_aspect <= 3.65f)
             ? target_aspect
-            : orig_aspect;
+            : kNativeAspect;
     const int clamped_off = clamp_fov_offset(fov_offset_deg);
+    /* Main full-screen widescreen gameplay cameras (the only ones the custom FOV offset applies to). */
+    const bool main_camera = (orig_aspect >= 1.55f && orig_aspect <= 1.95f);
 
     float eff_aspect = orig_aspect;
     float eff_fov    = orig_fov_deg;
 
-    if (std::fabs(clamped_target - orig_aspect) > 0.01f) {
-        eff_aspect = clamped_target;
-        if (clamped_target < orig_aspect) {
+    /* The whole 1280x720 frame is presented at clamped_target instead of 16:9, so every
+     * camera's aspect scales by the same factor (reduces to clamped_target for a 16:9 camera). */
+    if (std::fabs(clamped_target - kNativeAspect) > 0.01f) {
+        eff_aspect = orig_aspect * (clamped_target / kNativeAspect);
+        if (clamped_target < kNativeAspect) {
             /* Vert+ for taller-than-16:9 displays (e.g. Steam Deck 16:10):
-             * preserve full 16:9 horizontal FOV so nothing is cropped on left/right. */
+             * preserve the full authored horizontal FOV so nothing is cropped on left/right. */
             const float half_orig = 0.5f * orig_fov_deg * kDegToRad;
-            const float tan_new   = std::tan(half_orig) * (orig_aspect / clamped_target);
+            const float tan_new   = std::tan(half_orig) * (kNativeAspect / clamped_target);
             eff_fov = 2.0f * std::atan(tan_new) * kRadToDeg;
         }
         /* For wider-than-16:9 (21:9, 32:9): Hor+ keeps eff_fov unchanged and widens horizontal FOV. */
     }
 
-    if (clamped_off != 0) {
+    if (clamped_off != 0 && main_camera) {
         /* Taper custom FOV offset smoothly below 35 deg so Sniper/Scope zooms preserve magnification. */
         const float zoom_t = std::clamp((orig_fov_deg - 20.0f) / 15.0f, 0.0f, 1.0f);
         eff_fov += static_cast<float>(clamped_off) * zoom_t;
@@ -308,6 +325,7 @@ std::string g_applied_rsx_spec;
 bool        g_rsx_spec_initialized = false;
 
 std::atomic<float> g_target_aspect{kNativeAspect};
+std::atomic<bool>  g_menu_letterbox{false};
 std::atomic<int>   g_fov_offset{0};
 std::atomic<float> g_last_orig_fov_deg{45.0f};
 
@@ -453,7 +471,9 @@ void hook_cam_desc_get_view(ppu_context* ctx)
         g_last_orig_fov_deg.store(orig_fv, std::memory_order_release);
     }
 
-    const float target_ar = g_target_aspect.load(std::memory_order_acquire);
+    const float target_ar = camera_effective_target_aspect(
+        g_target_aspect.load(std::memory_order_acquire),
+        rsx_d3d12_ui_letterbox_active() != 0);
     const int   fov_off   = g_fov_offset.load(std::memory_order_acquire);
     const auto  res       = camera_compute_projection(orig_ar, orig_fv, target_ar, fov_off);
 
@@ -555,12 +575,25 @@ float camera_get_last_orig_fov_deg()
     return g_last_orig_fov_deg.load(std::memory_order_acquire);
 }
 
+void camera_set_menu_letterbox(bool active)
+{
+    if (g_menu_letterbox.exchange(active, std::memory_order_acq_rel) == active) return;
+    rsx_d3d12_set_ui_letterbox(active ? 1 : 0);
+}
+
+bool camera_get_menu_letterbox()
+{
+    return g_menu_letterbox.load(std::memory_order_acquire);
+}
+
 #else
 
 void  camera_install_hooks() {}
 void  camera_set_config(AspectMode, int, bool) {}
 void  camera_update_window_size(unsigned, unsigned) {}
 float camera_get_last_orig_fov_deg() { return 45.0f; }
+void  camera_set_menu_letterbox(bool) {}
+bool  camera_get_menu_letterbox() { return false; }
 
 #endif /* ACV_CAMERA_UNIT_TEST */
 

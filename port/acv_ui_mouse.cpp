@@ -12,6 +12,7 @@
 
 #ifndef ACV_UI_MOUSE_UNIT_TEST
 #  include "ps3emu/ppu_lift.h"
+#  include "acv_camera.h"
 #  include "acv_updater.h"
 #  include "acv_visual_clarity.h"
 #  include "acv_welcome.h"
@@ -109,17 +110,58 @@ bool compute_presentation_rect(unsigned win_w, unsigned win_h, float aspect_over
     return true;
 }
 
+bool compute_ui_presentation_rect(unsigned win_w, unsigned win_h, float aspect_override,
+                                  PresentationRect* out_rect,
+                                  bool ui_letterbox_active,
+                                  bool ui_unstretch_active)
+{
+    if (!out_rect) return false;
+    constexpr float kNative = 16.0f / 9.0f;
+    const bool tall = ui_unstretch_active && aspect_override > 0.0f && aspect_override < kNative - 0.01f;
+    if (tall && ui_letterbox_active) {
+        /* Whole-frame 16:9 letterbox: backend blit_to_window presents at native 16:9 (ar = 0). */
+        return compute_presentation_rect(win_w, win_h, 0.0f, out_rect);
+    }
+    PresentationRect pr{};
+    if (!compute_presentation_rect(win_w, win_h, aspect_override, &pr)) return false;
+    if (tall) {
+        /* Combat HUD squeeze on taller-than-16:9 displays: centered 16:9 sub-rect inside pr. */
+        const float ui_vh = pr.vh * (aspect_override / kNative);
+        pr.oy += (pr.vh - ui_vh) * 0.5f;
+        pr.vh  = ui_vh;
+    }
+    if (pr.vh < 1.0f) return false;
+    *out_rect = pr;
+    return true;
+}
+
 bool map_window_to_virtual_1280x720(float wx, float wy, unsigned win_w, unsigned win_h,
-                                    float* out_vx, float* out_vy, float aspect_override)
+                                    float* out_vx, float* out_vy, float aspect_override,
+                                    bool ui_letterbox_active, bool ui_unstretch_active)
 {
     if (!out_vx || !out_vy) return false;
     PresentationRect pr{};
-    if (!compute_presentation_rect(win_w, win_h, aspect_override, &pr)) return false;
+    if (!compute_ui_presentation_rect(win_w, win_h, aspect_override, &pr,
+                                      ui_letterbox_active, ui_unstretch_active)) return false;
     const float vx = (wx - pr.ox) * (1280.0f / pr.vw);
     const float vy = (wy - pr.oy) * (720.0f / pr.vh);
     if (vx < 0.0f || vx > 1280.0f || vy < 0.0f || vy > 720.0f) return false;
     *out_vx = vx;
     *out_vy = vy;
+    return true;
+}
+
+bool menu_letterbox_policy(bool menu_active, uint64_t menu_active_since_us,
+                           uint64_t last_combat_us, uint64_t now_us)
+{
+    constexpr uint64_t kCombatGraceUs = 500000ull;
+    if (!menu_active) return false;
+    if (last_combat_us == 0u) return true;
+    /* Combat HUD still live under the dialog. */
+    if (now_us >= last_combat_us && (now_us - last_combat_us) <= kCombatGraceUs) return false;
+    /* The dialog opened during combat (pause, mission result): keep the edge-to-edge 3D
+     * presentation until that menu session ends. */
+    if (menu_active_since_us <= last_combat_us + kCombatGraceUs) return false;
     return true;
 }
 
@@ -1225,6 +1267,8 @@ struct UiMouseState {
 
     /* Active Mission Select tactical map (WorldMissionMapDialog, vt=0x01B1ED98). */
     std::atomic<uint64_t> last_mission_map_us{0};
+    std::atomic<uint64_t> last_combat_us{0};     /* last CLockSightManager::Update (live 3D combat) */
+    std::atomic<uint64_t> menu_since_us{0};      /* start of the current menu_active session, 0 = none */
     uint32_t              mission_map_dlg = 0;
 
     /* Snapshot for optional HUD debug/hover highlight + cached rects for click hit-testing */
@@ -1254,6 +1298,29 @@ struct ThreadSweepState {
 thread_local ThreadSweepState t_sweep;
 
 UiMouseState g_ui_mouse;
+
+/* Keeps the 16:9 menu letterbox for taller-than-16:9 displays in step with the menu state
+ * (see menu_letterbox_policy). ACV_MENU_LETTERBOX=0 leaves it to other callers. */
+void update_menu_letterbox(uint64_t t_now)
+{
+    static int s_auto = -1;
+    if (s_auto < 0) {
+        const char* e = std::getenv("ACV_MENU_LETTERBOX");
+        s_auto = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (!s_auto) return;
+    const bool active = g_ui_mouse.menu_active.load(std::memory_order_acquire);
+    uint64_t since = g_ui_mouse.menu_since_us.load(std::memory_order_acquire);
+    if (!active) {
+        if (since != 0u) g_ui_mouse.menu_since_us.store(0u, std::memory_order_release);
+        since = 0u;
+    } else if (since == 0u) {
+        since = t_now ? t_now : 1u;
+        g_ui_mouse.menu_since_us.store(since, std::memory_order_release);
+    }
+    acv::camera_set_menu_letterbox(menu_letterbox_policy(
+        active, since, g_ui_mouse.last_combat_us.load(std::memory_order_acquire), t_now));
+}
 
 void clear_all_view_locks_locked()
 {
@@ -2477,6 +2544,8 @@ void on_menu_mgr_tick(ppu_context* ctx, uint32_t mgr_va)
 {
     const uint64_t t_now = now_us();
 
+    update_menu_letterbox(t_now);
+
     {
         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
         prune_stale_view_locks_locked(t_now);
@@ -2929,6 +2998,9 @@ void acv_locksight_mgr_update_hook(ppu_context* ctx)
     const float ppd = std::clamp(640.0f * abs_m00 * (3.14159265358979323846f / 180.0f), 4.0f, 350.0f);
     const uint64_t t_now = now_us();
 
+    g_ui_mouse.last_combat_us.store(t_now, std::memory_order_release);
+    update_menu_letterbox(t_now);
+
     const bool scan_now = acv::visual_clarity_is_scan_mode_active();
     {
         std::lock_guard<std::mutex> lk(g_lock_sight.mtx);
@@ -3010,12 +3082,17 @@ void ui_mouse_update_viewport(unsigned win_w, unsigned win_h)
     g_ui_mouse.win_h = win_h;
 }
 
+extern "C" int rsx_d3d12_ui_letterbox_active(void);
+extern "C" int rsx_d3d12_ui_unstretch_active(void);
+
 void ui_mouse_on_move(float wx, float wy)
 {
     const float ar = parse_rsx_aspect(std::getenv("RSX_ASPECT"));
+    const bool lb = (rsx_d3d12_ui_letterbox_active() != 0);
+    const bool un = (rsx_d3d12_ui_unstretch_active() != 0);
     std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
     float vx = 0.0f, vy = 0.0f;
-    if (map_window_to_virtual_1280x720(wx, wy, g_ui_mouse.win_w, g_ui_mouse.win_h, &vx, &vy, ar)) {
+    if (map_window_to_virtual_1280x720(wx, wy, g_ui_mouse.win_w, g_ui_mouse.win_h, &vx, &vy, ar, lb, un)) {
         g_ui_mouse.mouse_vx    = vx;
         g_ui_mouse.mouse_vy    = vy;
         g_ui_mouse.mouse_valid = true;
@@ -3029,10 +3106,12 @@ bool ui_mouse_on_lclick(float wx, float wy)
 {
     if (!ui_mouse_is_active()) return false;
     const float ar = parse_rsx_aspect(std::getenv("RSX_ASPECT"));
+    const bool lb = (rsx_d3d12_ui_letterbox_active() != 0);
+    const bool un = (rsx_d3d12_ui_unstretch_active() != 0);
     {
         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
         float vx = 0.0f, vy = 0.0f;
-        if (!map_window_to_virtual_1280x720(wx, wy, g_ui_mouse.win_w, g_ui_mouse.win_h, &vx, &vy, ar)) {
+        if (!map_window_to_virtual_1280x720(wx, wy, g_ui_mouse.win_w, g_ui_mouse.win_h, &vx, &vy, ar, lb, un)) {
             return false;
         }
         g_ui_mouse.mouse_vx    = vx;

@@ -1105,6 +1105,137 @@ const char* rsx_aniso_label(int aniso)
     }
 }
 
+const char* window_mode_label(int mode)
+{
+    switch (mode) {
+    case 1:  return "Borderless";
+    case 2:  return "Fullscreen";
+    default: return "Windowed";
+    }
+}
+
+const char* window_mode_to_ini(int mode)
+{
+    switch (mode) {
+    case 1:  return "borderless";
+    case 2:  return "fullscreen";
+    default: return "windowed";
+    }
+}
+
+const char* graphics_preset_label(int preset)
+{
+    switch (preset) {
+    case kGraphicsPresetSteamDeck: return "Steam Deck";
+    case kGraphicsPresetBalanced:  return "Balanced";
+    case kGraphicsPresetHigh:      return "High";
+    default:                       return "Custom";
+    }
+}
+
+const char* shadow_scale_label(int scale)
+{
+    switch (scale) {
+    case 50:  return "50%";
+    case 200: return "200%";
+    default:  return "100%";
+    }
+}
+
+std::string mip_bias_label(int bias)
+{
+    const int b = std::clamp(bias, -100, 100);
+    char buf[16];
+    if (b == 0) return "0.00";
+    std::snprintf(buf, sizeof(buf), "%c%d.%02d", b < 0 ? '-' : '+', std::abs(b) / 100, std::abs(b) % 100);
+    return buf;
+}
+
+std::string display_index_label(int index)
+{
+    if (!valid_display_index(index) || index < 0) return "Auto";
+    return std::to_string(index + 1);
+}
+
+bool valid_window_mode(int mode)       { return mode >= 0 && mode <= 2; }
+bool valid_display_index(int index)    { return index >= -1 && index <= 15; }
+bool valid_shadow_scale(int scale)     { return scale == 50 || scale == 100 || scale == 200; }
+bool valid_mip_bias(int bias)          { return bias >= -100 && bias <= 100 && bias % 25 == 0; }
+bool valid_graphics_preset(int preset) { return preset >= 0 && preset <= 3; }
+
+int config_window_mode(const LauncherConfig& cfg)
+{
+    const int mode = valid_window_mode(cfg.window_mode) ? cfg.window_mode : 0;
+    if (cfg.borderless != (mode != 0)) return cfg.borderless ? 1 : 0;
+    return mode;
+}
+
+void config_set_window_mode(LauncherConfig& cfg, int mode)
+{
+    cfg.window_mode = std::clamp(mode, 0, 2);
+    cfg.borderless  = (cfg.window_mode != 0);
+}
+
+int runtime_window_mode(const LauncherConfig& cfg)
+{
+    const int mode = config_window_mode(cfg);
+    return (mode == 2 && is_steam_deck_env()) ? 1 : mode;
+}
+
+namespace {
+struct GraphicsPresetValues { int aniso; int shadow; int mip; };
+constexpr GraphicsPresetValues kGraphicsPresets[3] = {
+    { 4,  100,  50 },  // Steam Deck
+    { 8,  100,   0 },  // Balanced
+    { 16, 200, -50 },  // High
+};
+
+int detect_graphics_preset_values(int aniso, int shadow, int mip)
+{
+    for (int i = kGraphicsPresetSteamDeck; i <= kGraphicsPresetHigh; i++) {
+        const GraphicsPresetValues& v = kGraphicsPresets[i];
+        if (aniso == v.aniso && shadow == v.shadow && mip == v.mip) return i;
+    }
+    return kGraphicsPresetCustom;
+}
+
+// Strict signed decimal integer: optional '-' or '+', digits only, no whitespace or junk.
+bool parse_int_strict(const char* s, int& out)
+{
+    if (!s || !*s) return false;
+    const char* p = s;
+    const bool neg = (*p == '-');
+    if (*p == '-' || *p == '+') ++p;
+    if (!*p) return false;
+    long v = 0;
+    for (; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10 + (*p - '0');
+        if (v > 1000000) return false;
+    }
+    out = static_cast<int>(neg ? -v : v);
+    return true;
+}
+} // namespace
+
+void apply_graphics_preset(LauncherConfig& cfg, int preset)
+{
+    if (preset < kGraphicsPresetSteamDeck || preset > kGraphicsPresetHigh) {
+        cfg.graphics_preset = kGraphicsPresetCustom;
+        return;
+    }
+    const GraphicsPresetValues& v = kGraphicsPresets[preset];
+    cfg.rsx_aniso       = v.aniso;
+    cfg.shadow_scale    = v.shadow;
+    cfg.mip_bias        = v.mip;
+    cfg.graphics_preset = preset;
+}
+
+int detect_graphics_preset(const LauncherConfig& cfg)
+{
+    return detect_graphics_preset_values(cfg.rsx_aniso, cfg.shadow_scale, cfg.mip_bias);
+}
+
 const char* reticle_color_label(ReticleColor c)
 {
     switch (c) {
@@ -1383,6 +1514,9 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
         cfg.kbm_enabled = false;
         cfg.button_glyphs = ButtonGlyphMode::SteamDeck;
     }
+    // Fresh configs start on a graphics preset (a saved acv_launcher.ini wins).
+    apply_graphics_preset(cfg, is_explicit_steam_deck_env() ? kGraphicsPresetSteamDeck
+                                                            : kGraphicsPresetBalanced);
     config_load(cfg);
 
     // Explicit CLI overrides not defaulted by run.sh win over saved INI values.
@@ -1398,9 +1532,40 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
         int f = std::atoi(e);
         if (f >= 0 && f <= 3) cfg.rsx_outfilter = f;
     }
-    if (const char* e = std::getenv("RSX_ANISO"); e && *e) {
-        int an = std::atoi(e);
-        if (an == 0 || an == 4 || an == 8 || an == 16) cfg.rsx_aniso = an;
+    // Display / graphics knobs this launcher exported itself (ACV_LAUNCHER_GFX=1, e.g. across a
+    // relaunch) are not user overrides: the saved INI stays authoritative for them.
+    const char* gfx_owned = std::getenv("ACV_LAUNCHER_GFX");
+    if (!(gfx_owned && std::strcmp(gfx_owned, "1") == 0)) {
+        if (const char* e = std::getenv("RSX_ANISO"); e && *e) {
+            int an = std::atoi(e);
+            if (an == 0 || an == 4 || an == 8 || an == 16) cfg.rsx_aniso = an;
+        }
+        if (const char* e = std::getenv("RSX_SHADOW_SCALE"); e && *e) {
+            int ss = std::atoi(e);
+            if (valid_shadow_scale(ss)) cfg.shadow_scale = ss;
+        }
+        if (const char* e = std::getenv("RSX_MIP_BIAS"); e && *e) {
+            int mb = 0;
+            if (parse_int_strict(e, mb) && valid_mip_bias(mb)) cfg.mip_bias = mb;
+        }
+        if (const char* e = std::getenv("RSX_VSYNC"); e && *e) {
+            // 2..4 (hold n refreshes, native DXGI only) stay an env-only override; see config_apply_env.
+            int vs = std::atoi(e);
+            if (vs == 0 || vs == 1) cfg.vsync = vs;
+        }
+        if (const char* e = std::getenv("RSX_DISPLAY"); e && *e) {
+            int di = 0;
+            if (parse_int_strict(e, di) && valid_display_index(di)) cfg.display_index = di;
+        }
+        if (const char* e = std::getenv("RSX_WINDOW_MODE"); e && *e) {
+            int wm = 0;
+            if (parse_int_strict(e, wm) && valid_window_mode(wm)) config_set_window_mode(cfg, wm);
+        }
+    }
+    // Explicit overrides that no longer match the preset make it Custom.
+    if (cfg.graphics_preset != kGraphicsPresetCustom &&
+        detect_graphics_preset(cfg) != cfg.graphics_preset) {
+        cfg.graphics_preset = kGraphicsPresetCustom;
     }
     if (const char* e = std::getenv("ACV_60FPS"); e && *e) {
         cfg.fps_60 = (std::strcmp(e, "1") == 0 || to_lower_ascii(e) == "true");
@@ -2034,6 +2199,11 @@ bool config_load(LauncherConfig& cfg)
     if (!in.is_open()) return false;
 
     bool saw_net_mode = false;
+    bool saw_window_mode = false;
+    bool saw_borderless = false;
+    bool saw_graphics_preset = false;
+    bool saw_shadow_scale = false;
+    bool saw_mip_bias = false;
     bool saw_active_scheme = false;
     bool migrated_from_local = false;
     std::string legacy_local_host = "127.0.0.1";
@@ -2169,6 +2339,42 @@ bool config_load(LauncherConfig& cfg)
             if (fv >= -10 && fv <= 25) cfg.fov_offset = fv;
         } else if (key == "borderless") {
             cfg.borderless = (val == "1" || to_lower_ascii(val) == "true");
+            saw_borderless = true;
+        } else if (key == "window_mode") {
+            const std::string lv = to_lower_ascii(val);
+            int wm = -1;
+            if (lv == "windowed" || lv == "0") wm = 0;
+            else if (lv == "borderless" || lv == "1") wm = 1;
+            else if (lv == "fullscreen" || lv == "exclusive" || lv == "2") wm = 2;
+            if (wm >= 0) { cfg.window_mode = wm; saw_window_mode = true; }
+        } else if (key == "display_index") {
+            int di = 0;
+            if (to_lower_ascii(val) == "auto") cfg.display_index = -1;
+            else if (parse_int_strict(val.c_str(), di) && valid_display_index(di)) cfg.display_index = di;
+        } else if (key == "vsync") {
+            const std::string lv = to_lower_ascii(val);
+            if (lv == "1" || lv == "true" || lv == "on") cfg.vsync = 1;
+            else if (lv == "0" || lv == "false" || lv == "off") cfg.vsync = 0;
+        } else if (key == "graphics_preset") {
+            const std::string lv = to_lower_ascii(val);
+            int gp = -1;
+            if (lv == "deck" || lv == "steamdeck" || lv == "steam_deck" || lv == "0") gp = kGraphicsPresetSteamDeck;
+            else if (lv == "balanced" || lv == "1") gp = kGraphicsPresetBalanced;
+            else if (lv == "high" || lv == "2") gp = kGraphicsPresetHigh;
+            else if (lv == "custom" || lv == "3") gp = kGraphicsPresetCustom;
+            if (gp >= 0) { cfg.graphics_preset = gp; saw_graphics_preset = true; }
+        } else if (key == "shadow_scale") {
+            int ss = 0;
+            if (parse_int_strict(val.c_str(), ss) && valid_shadow_scale(ss)) {
+                cfg.shadow_scale = ss;
+                saw_shadow_scale = true;
+            }
+        } else if (key == "mip_bias") {
+            int mb = 0;
+            if (parse_int_strict(val.c_str(), mb) && valid_mip_bias(mb)) {
+                cfg.mip_bias = mb;
+                saw_mip_bias = true;
+            }
         } else if (key == "fps_60" || key == "sp_60fps_test") {
             cfg.fps_60 = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "audio_lag_blocks") {
@@ -2289,6 +2495,25 @@ bool config_load(LauncherConfig& cfg)
             cfg.active_server_idx = static_cast<int>(NetMode::Custom);
         }
     }
+    // window_mode is authoritative; a legacy INI with only `borderless` migrates to 1 / 0.
+    if (saw_window_mode) {
+        cfg.borderless = (cfg.window_mode != 0);
+    } else if (saw_borderless) {
+        cfg.window_mode = cfg.borderless ? 1 : 0;
+    } else {
+        config_set_window_mode(cfg, config_window_mode(cfg));
+    }
+    // An INI from before graphics presets keeps exactly what it had (neutral shadow / LOD
+    // unless present) and is labelled by whichever preset its values happen to match.
+    if (!saw_graphics_preset) {
+        if (!saw_shadow_scale) cfg.shadow_scale = 100;
+        if (!saw_mip_bias) cfg.mip_bias = 0;
+        cfg.graphics_preset = detect_graphics_preset(cfg);
+    } else if (cfg.graphics_preset != kGraphicsPresetCustom &&
+               detect_graphics_preset(cfg) != cfg.graphics_preset) {
+        // The named preset is authoritative over stale or hand-edited individual values.
+        apply_graphics_preset(cfg, cfg.graphics_preset);
+    }
     sync_custom_server_preset(cfg);
     // Migrate legacy v0.2.x kbm_preset + pad_keys_custom cleanly into named control schemes.
     if (!saw_active_scheme) {
@@ -2349,7 +2574,23 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     else if (cfg.aspect_mode == 4) ar_str = "32:9";
     oss << "aspect_mode=" << ar_str << "\n";
     oss << "fov_offset=" << std::clamp(cfg.fov_offset, -10, 25) << "\n";
-    oss << "borderless=" << (cfg.borderless ? 1 : 0) << "\n";
+    const int window_mode = config_window_mode(cfg);
+    oss << "borderless=" << (window_mode != 0 ? 1 : 0) << "\n";   // read by builds before window_mode
+    oss << "window_mode=" << window_mode_to_ini(window_mode) << "\n";
+    oss << "display_index=" << (valid_display_index(cfg.display_index) ? cfg.display_index : -1) << "\n";
+    oss << "vsync=" << (cfg.vsync ? 1 : 0) << "\n";
+    const int shadow_scale = valid_shadow_scale(cfg.shadow_scale) ? cfg.shadow_scale : 100;
+    const int mip_bias     = valid_mip_bias(cfg.mip_bias) ? cfg.mip_bias : 0;
+    {
+        // Values changed by hand since the preset was chosen make it Custom.
+        const int detected = detect_graphics_preset_values(cfg.rsx_aniso, shadow_scale, mip_bias);
+        const int preset = (valid_graphics_preset(cfg.graphics_preset) && cfg.graphics_preset == detected)
+            ? cfg.graphics_preset : detected;
+        static const char* const kPresetIni[4] = { "deck", "balanced", "high", "custom" };
+        oss << "graphics_preset=" << kPresetIni[preset] << "\n";
+    }
+    oss << "shadow_scale=" << shadow_scale << "\n";
+    oss << "mip_bias=" << mip_bias << "\n";
     oss << "fps_60=" << (cfg.fps_60 ? 1 : 0) << "\n";
     oss << "audio_lag_blocks=" << cfg.audio_lag_blocks << "\n";
     oss << "mute_unfocused=" << (cfg.mute_unfocused ? 1 : 0) << "\n";
@@ -2530,12 +2771,36 @@ void config_apply_env(const LauncherConfig& cfg)
     std::snprintf(num, sizeof(num), "%d", cfg.rsx_aniso);
     ps3_setenv("RSX_ANISO", num);
 
+    std::snprintf(num, sizeof(num), "%d", valid_shadow_scale(cfg.shadow_scale) ? cfg.shadow_scale : 100);
+    ps3_setenv("RSX_SHADOW_SCALE", num);
+
+    std::snprintf(num, sizeof(num), "%d", valid_mip_bias(cfg.mip_bias) ? cfg.mip_bias : 0);
+    ps3_setenv("RSX_MIP_BIAS", num);
+
+    {
+        // RSX_VSYNC=2..4 (hold n refreshes) is an env-only override of "On": keep it.
+        const char* cur = std::getenv("RSX_VSYNC");
+        const int cur_v = (cur && *cur) ? std::atoi(cur) : 1;
+        if (!(cfg.vsync != 0 && cur_v >= 2 && cur_v <= 4)) {
+            ps3_setenv("RSX_VSYNC", cfg.vsync ? "1" : "0");
+        }
+    }
+
+    std::snprintf(num, sizeof(num), "%d", valid_display_index(cfg.display_index) ? cfg.display_index : -1);
+    ps3_setenv("RSX_DISPLAY", num);
+
+    std::snprintf(num, sizeof(num), "%d", runtime_window_mode(cfg));
+    ps3_setenv("RSX_WINDOW_MODE", num);
+    ps3_setenv("ACV_LAUNCHER_GFX", "1");
+
     if (!cfg.user_rsx_aspect_override) {
+        // Auto exports no shape here, on Steam Deck too: the camera module owns RSX_ASPECT in
+        // Auto and derives it from the real window size (camera_resolve_target_aspect), so the
+        // presentation and the 3D projection can never disagree about 16:10.
         const char* rsx_ar = "";
         if (cfg.aspect_mode == 2) rsx_ar = "16:10";
         else if (cfg.aspect_mode == 3) rsx_ar = "21:9";
         else if (cfg.aspect_mode == 4) rsx_ar = "32:9";
-        else if (cfg.aspect_mode == 0 && is_steam_deck_env()) rsx_ar = "16:10";
         ps3_setenv("RSX_ASPECT", rsx_ar);
         ps3_setenv("ACV_LAUNCHER_ASPECT", "1");
     }
@@ -2698,7 +2963,13 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
         << " | Filter=" << rsx_outfilter_label(cfg.rsx_outfilter)
         << " | AF=" << rsx_aniso_label(cfg.rsx_aniso)
         << " | FPS=" << (effective_60fps(cfg) ? "60" : "30")
-        << " | Borderless=" << (cfg.borderless ? "ON" : "OFF") << "\n";
+        << " | Window=" << window_mode_label(config_window_mode(cfg))
+        << " | Monitor=" << display_index_label(cfg.display_index)
+        << " | VSync=" << (cfg.vsync ? "ON" : "OFF")
+        << " | Borderless=" << (config_window_mode(cfg) != 0 ? "ON" : "OFF") << "\n";
+    oss << "Graphics: Preset=" << graphics_preset_label(cfg.graphics_preset)
+        << " | Shadows=" << shadow_scale_label(cfg.shadow_scale)
+        << " | TexLOD=" << mip_bias_label(cfg.mip_bias) << "\n";
     oss << "Visuals: ScanTint=" << scan_lbl
         << " | Distortion=" << dist_lbl
         << " | AudioLag=" << cfg.audio_lag_blocks

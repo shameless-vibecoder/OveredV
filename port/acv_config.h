@@ -166,7 +166,13 @@ struct LauncherConfig {
     int         rsx_aniso = 0;           // 0=Auto, 4=4x, 8=8x, 16=16x
     int         aspect_mode = 0;         // 0=Auto(Window), 1=16:9, 2=16:10(Deck), 3=21:9, 4=32:9
     int         fov_offset = 0;          // -10..+25 degrees (step 5, 0=Vanilla)
-    bool        borderless = false;
+    bool        borderless = false;      // legacy mirror of window_mode != 0 (see config_window_mode)
+    int         window_mode = 0;         // 0=Windowed, 1=Borderless, 2=Fullscreen (exclusive)
+    int         display_index = -1;      // -1=Auto (primary), 0..15=specific monitor
+    int         vsync = 1;               // 0=Off, 1=On
+    int         graphics_preset = 3;     // 0=Steam Deck, 1=Balanced, 2=High, 3=Custom (config_init picks Deck/Balanced)
+    int         shadow_scale = 100;      // shadow atlas resolution percent: 50, 100, 200
+    int         mip_bias = 0;            // texture LOD bias in hundredths: -100..+100 step 25 (+ = blurrier)
     bool        fps_60 = false;          // 60 FPS gameplay mode (Offline & Online; default native 30 FPS)
     int         audio_lag_blocks = 2;    // 1..4
     bool        mute_unfocused = false;  // Mute audio when game window loses focus
@@ -284,6 +290,40 @@ const char* rsx_scale_label(int scale);
 const char* rsx_aa_label(int aa);
 const char* rsx_outfilter_label(int filter);
 const char* rsx_aniso_label(int aniso);
+const char* window_mode_label(int mode);          // "Windowed" / "Borderless" / "Fullscreen"
+const char* window_mode_to_ini(int mode);         // "windowed" / "borderless" / "fullscreen"
+const char* graphics_preset_label(int preset);    // "Steam Deck" / "Balanced" / "High" / "Custom"
+const char* shadow_scale_label(int scale);        // "50%" / "100%" / "200%"
+std::string mip_bias_label(int bias);             // "-1.00" .. "0.00" .. "+1.00"
+std::string display_index_label(int index);       // "Auto" / "1" .. "16"
+
+// Display / graphics validators (INI + env).
+bool valid_window_mode(int mode);                 // 0..2
+bool valid_display_index(int index);              // -1..15
+bool valid_shadow_scale(int scale);               // 50, 100, 200
+bool valid_mip_bias(int bias);                    // -100..+100 in steps of 25
+bool valid_graphics_preset(int preset);           // 0..3
+
+inline constexpr int kGraphicsPresetSteamDeck = 0;
+inline constexpr int kGraphicsPresetBalanced  = 1;
+inline constexpr int kGraphicsPresetHigh      = 2;
+inline constexpr int kGraphicsPresetCustom    = 3;
+
+// Window mode with the legacy `borderless` bool reconciled: code that still toggles
+// cfg.borderless directly (without touching window_mode) wins and maps to 1 / 0.
+int  config_window_mode(const LauncherConfig& cfg);
+// Set window_mode (clamped to 0..2) and keep the legacy `borderless` mirror in sync.
+void config_set_window_mode(LauncherConfig& cfg, int mode);
+// Mode to hand to rsx_d3d12_set_window_mode: config_window_mode(), with exclusive
+// fullscreen mapped to borderless on Steam Deck / Gamescope (already the compositor).
+int  runtime_window_mode(const LauncherConfig& cfg);
+
+// Apply a graphics preset (Steam Deck: aniso 4, shadow 100, mip +50; Balanced: aniso 8,
+// shadow 100, mip 0; High: aniso 16, shadow 200, mip -50). Custom (or an invalid value)
+// only sets cfg.graphics_preset = Custom and leaves the individual values alone.
+void apply_graphics_preset(LauncherConfig& cfg, int preset);
+// Preset whose values match cfg's aniso / shadow scale / mip bias exactly, else Custom.
+int  detect_graphics_preset(const LauncherConfig& cfg);
 const char* reticle_color_label(ReticleColor c);
 const char* virtual_keyboard_mode_label(VirtualKeyboardMode mode);
 const char* chase_elasticity_desc(int pct);

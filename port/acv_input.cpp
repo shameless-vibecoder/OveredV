@@ -2975,9 +2975,10 @@ bool linux_exec_clipboard_read(const char* const argv[], std::string& out)
     }
     close(pfd[1]);
 
-    char buf[512];
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-    while (out.size() < 4096) {
+    constexpr size_t kMaxClipboardRead = 65536;
+    char buf[1024];
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (out.size() < kMaxClipboardRead) {
         auto now = std::chrono::steady_clock::now();
         if (now >= deadline) break;
         int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
@@ -2985,7 +2986,7 @@ bool linux_exec_clipboard_read(const char* const argv[], std::string& out)
         int pr = poll(&fds, 1, ms > 0 ? ms : 1);
         if (pr < 0 && errno == EINTR) continue;
         if (pr <= 0) break;
-        ssize_t n = read(pfd[0], buf, std::min(sizeof(buf), 4096 - out.size()));
+        ssize_t n = read(pfd[0], buf, std::min(sizeof(buf), kMaxClipboardRead - out.size()));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         out.append(buf, static_cast<size_t>(n));
@@ -3059,7 +3060,7 @@ std::string input_get_clipboard_text()
     if (on_sdl_window_thread()) {
         char* raw = SDL_GetClipboardText();
         if (raw) {
-            size_t n = strnlen(raw, 4096);
+            size_t n = strnlen(raw, 65536);
             std::string out(raw, n);
             SDL_free(raw);
             if (!out.empty()) return out;
@@ -3089,13 +3090,13 @@ std::string input_get_clipboard_text()
     if (hdata) {
         const wchar_t* wstr = static_cast<const wchar_t*>(GlobalLock(hdata));
         if (wstr) {
-            size_t wlen = wcsnlen(wstr, 4096);
+            size_t wlen = wcsnlen(wstr, 65536);
             if (wlen > 0) {
                 int n = WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(wlen), nullptr, 0, nullptr, nullptr);
                 if (n > 0) {
                     out.resize(static_cast<size_t>(n));
                     WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(wlen), out.data(), n, nullptr, nullptr);
-                    if (out.size() > 4096) out.resize(4096);
+                    if (out.size() > 65536) out.resize(65536);
                 }
             }
             GlobalUnlock(hdata);

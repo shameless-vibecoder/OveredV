@@ -161,12 +161,34 @@ float parse_rsx_aspect(const char* spec);
 bool compute_presentation_rect(unsigned win_w, unsigned win_h, float aspect_override,
                                PresentationRect* out_rect);
 
+/* Rectangle the game's 2D UI layer (1280x720 virtual space) occupies inside the window.
+ * Same as compute_presentation_rect(), except when ui_unstretch_active is true and
+ * aspect_override is taller than 16:9 (16:10):
+ *  - ui_letterbox_active == true  (2D/menu letterbox): native 16:9 presentation inside the window.
+ *  - ui_letterbox_active == false (combat HUD squeeze): centered 16:9 sub-rect inside the
+ *    aspect_override frame (y = 40..760 on 1280x800). */
+bool compute_ui_presentation_rect(unsigned win_w, unsigned win_h, float aspect_override,
+                                  PresentationRect* out_rect,
+                                  bool ui_letterbox_active = false,
+                                  bool ui_unstretch_active = true);
+
+/* Decide whether a full-screen 2D menu should be presented as a 16:9 letterbox on a
+ * taller-than-16:9 display (camera_set_menu_letterbox). True for menus outside combat;
+ * false with no menu, while the combat HUD is live (last_combat_us within 500 ms), and for
+ * a menu session that opened during combat (pause / mission result). Times in microseconds;
+ * last_combat_us == 0 means combat was never seen. */
+bool menu_letterbox_policy(bool menu_active, uint64_t menu_active_since_us,
+                           uint64_t last_combat_us, uint64_t now_us);
+
 /* Map host window client coordinates (wx, wy) inside (win_w x win_h) into ACV's
- * 1280x720 virtual UI coordinate space, respecting optional RSX_ASPECT override.
- * Returns false if outside the presented game viewport or if window dimensions are zero. */
+ * 1280x720 virtual UI coordinate space, respecting optional RSX_ASPECT override
+ * (via compute_ui_presentation_rect).
+ * Returns false if outside the presented UI rectangle or if window dimensions are zero. */
 bool map_window_to_virtual_1280x720(float wx, float wy, unsigned win_w, unsigned win_h,
                                     float* out_vx, float* out_vy,
-                                    float aspect_override = 0.0f);
+                                    float aspect_override = 0.0f,
+                                    bool ui_letterbox_active = false,
+                                    bool ui_unstretch_active = true);
 
 /* Hit-test (vx, vy) in 1280x720 virtual space against a list of focusable widgets.
  * Ignores degenerate or full-screen backdrop rects and prefers the smallest-area

@@ -1,0 +1,757 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 79d19fde..da608093 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -903,6 +903,42 @@ static volatile LONG s_win_req;
+  * again (hdr_display_check). */
+ static volatile LONG s_hdr_requery = 1;
+ 
++/* Window mode and display (rsx_d3d12_set_window_mode, rsx_d3d12_set_display).
++ * The window thread applies both; other threads post it the request.
++ *   mode 0 windowed, 1 borderless (the window covers its display), 2 exclusive
++ *   fullscreen. RSX_WINDOW_MODE (read once, at window creation) is the first
++ *   mode when no call came before the window opened.
++ *   display -1 the primary (and, later, "leave the window where it is"),
++ *   0..RSX_DISPLAY_MAX-1 one display, primary first. RSX_DISPLAY (read once,
++ *   at window creation) is the first display in the same way.
++ * s_disp_name is the list of displays as of window creation and each display
++ * change since, for a host's monitor picker (rsx_d3d12_display_name). */
++#define RSX_DISPLAY_MAX 16
++static volatile LONG s_window_mode;            /* the mode in effect: 0, 1 or 2 */
++static volatile LONG s_mode_req = -1;          /* rsx_d3d12_set_window_mode's last, -1 none yet */
++static volatile LONG s_display_req = -2;       /* rsx_d3d12_set_display's last, -2 none yet */
++static SRWLOCK       s_disp_lock = SRWLOCK_INIT;
++static char          s_disp_name[RSX_DISPLAY_MAX][64];
++static int           s_disp_n;
++/* Exclusive fullscreen is the swap chain's state, so the render thread enters
++ * and leaves it between frames (fse_apply, Windows only): want is what the
++ * window thread asks for, on what the swap chain is in. */
++static volatile LONG s_fse_want, s_fse_on, s_fse_failed;
++static volatile LONG s_swap_force_resize;      /* ResizeBuffers at the next swap_resize whatever the size */
++
++static int window_mode_first(void)
++{
++    const LONG r = s_mode_req;
++    const int m = r >= 0 ? (int)r : ps3_env_int("RSX_WINDOW_MODE", 0);
++    return m < 0 ? 0 : m > 2 ? 2 : m;
++}
++static int display_first(void)
++{
++    const LONG r = s_display_req;
++    const int d = r > -2 ? (int)r : ps3_env_int("RSX_DISPLAY", -1);
++    return d < -1 || d >= RSX_DISPLAY_MAX ? -1 : d;
++}
++
+ #ifdef _WIN32
+ /* Borderless fullscreen (Alt+Enter, rsx_d3d12_set_borderless): the window
+  * covers its monitor, no frame. A window, not exclusive fullscreen, so alt-tab
+@@ -914,27 +950,38 @@ static volatile LONG s_hdr_requery = 1;
+  * was: maximized, or at the user's own size. (Not Get/SetWindowPlacement: the
+  * window would still have to be restored first, and the saved rect and style
+  * already cover the rest.) */
+-#define WM_RSX_BORDERLESS (WM_APP + 0x52)
++#define WM_RSX_BORDERLESS  (WM_APP + 0x52)
++#define WM_RSX_WINDOW_MODE (WM_APP + 0x53)   /* wParam the mode, or -1: apply the current one again */
++#define WM_RSX_DISPLAY     (WM_APP + 0x54)   /* wParam the display */
+ static int   s_borderless;
+ static RECT  s_windowed_rect;
+ static LONG  s_windowed_style;
+ static int   s_windowed_maximized;
++static int   s_windowed_saved;
++static int   s_mode_target;      /* the mode asked for (the one in effect is s_window_mode) */
++static int   s_display_pending;  /* a move to s_display_req waits for exclusive fullscreen to end */
+ 
+-static void set_borderless(HWND hwnd, int on)
++/* force: put the window's style and rect back as the state has them even when
++ * the state does not change (leaving exclusive fullscreen, DXGI restores the
++ * window as it was when it entered). */
++static void set_borderless(HWND hwnd, int on, int force)
+ {
+-    if (!!on == s_borderless) return;
++    if (!!on == s_borderless && !force) return;
+     if (on) {
+         MONITORINFO mi = {sizeof mi};
+         if (!GetMonitorInfoA(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;   /* where it is now */
+-        s_windowed_maximized = IsZoomed(hwnd) != 0;
+-        if (s_windowed_maximized) ShowWindow(hwnd, ps3_no_user_input() ? SW_SHOWNOACTIVATE : SW_RESTORE);
+-        GetWindowRect(hwnd, &s_windowed_rect);
+-        s_windowed_style = GetWindowLongA(hwnd, GWL_STYLE);
++        if (!s_borderless) {
++            s_windowed_maximized = IsZoomed(hwnd) != 0;
++            if (s_windowed_maximized) ShowWindow(hwnd, ps3_no_user_input() ? SW_SHOWNOACTIVATE : SW_RESTORE);
++            GetWindowRect(hwnd, &s_windowed_rect);
++            s_windowed_style = GetWindowLongA(hwnd, GWL_STYLE);
++            s_windowed_saved = 1;
++        }
+         SetWindowLongA(hwnd, GWL_STYLE, (s_windowed_style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+         SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                      mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                      SWP_FRAMECHANGED | SWP_NOOWNERZORDER | (ps3_no_user_input() ? SWP_NOACTIVATE : 0));
+-    } else {
++    } else if (s_windowed_saved) {
+         SetWindowLongA(hwnd, GWL_STYLE, s_windowed_style);
+         SetWindowPos(hwnd, NULL, s_windowed_rect.left, s_windowed_rect.top,
+                      s_windowed_rect.right - s_windowed_rect.left, s_windowed_rect.bottom - s_windowed_rect.top,
+@@ -944,6 +991,120 @@ static void set_borderless(HWND hwnd, int on)
+     s_borderless = !!on;
+ }
+ 
++/* The displays, the primary first and the rest as Windows enumerates them
++ * (the order SDL gives them in). */
++typedef struct { HMONITOR mon[RSX_DISPLAY_MAX]; int n; } display_list;
++static BOOL CALLBACK display_enum_cb(HMONITOR m, HDC dc, LPRECT r, LPARAM p)
++{
++    display_list* l = (display_list*)p;
++    (void)dc; (void)r;
++    if (l->n < RSX_DISPLAY_MAX) l->mon[l->n++] = m;
++    return TRUE;
++}
++static void display_enum(display_list* l)
++{
++    l->n = 0;
++    EnumDisplayMonitors(NULL, NULL, display_enum_cb, (LPARAM)l);
++    for (int i = 1; i < l->n; i++) {
++        MONITORINFO mi = {sizeof mi};
++        if (GetMonitorInfoA(l->mon[i], &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY)) {
++            const HMONITOR pm = l->mon[i];
++            memmove(&l->mon[1], &l->mon[0], (size_t)i * sizeof l->mon[0]);
++            l->mon[0] = pm;
++            break;
++        }
++    }
++}
++/* Display i, or the primary for -1 and for one that is not there. */
++static HMONITOR display_monitor(int i)
++{
++    display_list l;
++    display_enum(&l);
++    if (i >= 0 && i < l.n) return l.mon[i];
++    const POINT origin = {0, 0};
++    return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
++}
++static void display_snapshot(void)
++{
++    display_list l;
++    char name[RSX_DISPLAY_MAX][64];
++    display_enum(&l);
++    for (int i = 0; i < l.n; i++) {
++        MONITORINFOEXA mi;
++        DISPLAY_DEVICEA dd;
++        memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi;
++        memset(&dd, 0, sizeof dd); dd.cb = sizeof dd;
++        name[i][0] = 0;
++        if (!GetMonitorInfoA(l.mon[i], (MONITORINFO*)&mi)) { snprintf(name[i], sizeof name[i], "Display %d", i + 1); continue; }
++        const int w = (int)(mi.rcMonitor.right - mi.rcMonitor.left), h = (int)(mi.rcMonitor.bottom - mi.rcMonitor.top);
++        const char* model = EnumDisplayDevicesA(mi.szDevice, 0, &dd, 0) && dd.DeviceString[0] ? dd.DeviceString : mi.szDevice;
++        snprintf(name[i], sizeof name[i], "%.32s (%dx%d)", model, w, h);
++    }
++    AcquireSRWLockExclusive(&s_disp_lock);
++    memcpy(s_disp_name, name, sizeof s_disp_name);
++    s_disp_n = l.n;
++    ReleaseSRWLockExclusive(&s_disp_lock);
++}
++
++/* The window, centred on display i's work area at its windowed size (made
++ * smaller if it does not fit). A borderless window then covers that display.
++ * Moving to a display of another scale sends WM_DPICHANGED, which resizes it. */
++static void move_to_display(HWND hwnd, int i)
++{
++    if (i < 0) return;   /* (-1 after creation: where it is) */
++    display_list l;
++    display_enum(&l);
++    if (i >= l.n) {
++        printf("[D3D12] RSX_DISPLAY: there is no display %d (%d found); the window stays where it is\n", i, l.n);
++        return;
++    }
++    MONITORINFO mi = {sizeof mi};
++    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == l.mon[i] || !GetMonitorInfoA(l.mon[i], &mi)) return;
++    const int was_borderless = s_borderless;
++    if (was_borderless) set_borderless(hwnd, 0, 0);
++    const int maximized = IsZoomed(hwnd) != 0;
++    if (maximized) ShowWindow(hwnd, ps3_no_user_input() ? SW_SHOWNOACTIVATE : SW_RESTORE);
++    RECT wr;
++    GetWindowRect(hwnd, &wr);
++    const int aw = mi.rcWork.right - mi.rcWork.left, ah = mi.rcWork.bottom - mi.rcWork.top;
++    int w = wr.right - wr.left, h = wr.bottom - wr.top;
++    if (w > aw) w = aw;
++    if (h > ah) h = ah;
++    SetWindowPos(hwnd, NULL, mi.rcWork.left + (aw - w) / 2, mi.rcWork.top + (ah - h) / 2, w, h,
++                 SWP_NOZORDER | SWP_NOOWNERZORDER | (ps3_no_user_input() ? SWP_NOACTIVATE : 0));
++    if (maximized) ShowWindow(hwnd, SW_MAXIMIZE);
++    if (was_borderless) set_borderless(hwnd, 1, 0);
++}
++
++/* Applies s_mode_target (and a pending move to another display). Exclusive
++ * fullscreen sits on top of the borderless window: the render thread enters
++ * it once the window covers its display (fse_apply), and if that fails, or
++ * Windows drops it (alt-tab), the borderless window is what remains. It is
++ * left before the window changes: fse_apply posts WM_RSX_WINDOW_MODE(-1) once
++ * it is out, and this runs again. */
++static void window_mode_apply(HWND hwnd, int force)
++{
++    const int m = s_mode_target;
++    if (m != 2 || s_display_pending) {
++        InterlockedExchange(&s_fse_want, 0);
++        if (s_fse_on) return;
++    }
++    if (s_display_pending) {
++        s_display_pending = 0;
++        move_to_display(hwnd, (int)s_display_req);
++    }
++    set_borderless(hwnd, m != 0, force);
++    const int excl = m == 2 && s_borderless && !s_fse_failed;
++    InterlockedExchange(&s_fse_want, excl);
++    InterlockedExchange(&s_window_mode, !s_borderless ? 0 : excl ? 2 : 1);
++}
++static void set_window_mode(HWND hwnd, int mode)
++{
++    s_mode_target = mode < 0 ? 0 : mode > 2 ? 2 : mode;
++    if (s_mode_target == 2) InterlockedExchange(&s_fse_failed, 0);   /* asked for again: try again */
++    window_mode_apply(hwnd, 0);
++}
++
+ static int window_dpi(HWND hwnd);
+ 
+ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+@@ -960,10 +1121,21 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+             InterlockedExchange(&s_win_req, (LONG)(((u32)LOWORD(lp) << 16) | HIWORD(lp)));
+         break;
+     case WM_RSX_BORDERLESS:
+-        set_borderless(hwnd, (int)wp);
++        set_window_mode(hwnd, wp ? 1 : 0);
++        return 0;
++    case WM_RSX_WINDOW_MODE:
++        if ((int)wp < 0) window_mode_apply(hwnd, 1);
++        else set_window_mode(hwnd, (int)wp);
++        return 0;
++    case WM_RSX_DISPLAY:
++        s_display_pending = 1;
++        window_mode_apply(hwnd, 0);
+         return 0;
+-    case WM_ACTIVATE:
+     case WM_DISPLAYCHANGE:   /* HDR switched, or the SDR white level moved meanwhile (hdr_display_check) */
++        display_snapshot();  /* and a display may have come or gone */
++        InterlockedExchange(&s_hdr_requery, 1);
++        break;
++    case WM_ACTIVATE:
+         InterlockedExchange(&s_hdr_requery, 1);
+         break;
+     case WM_GETMINMAXINFO: {   /* a client area of at least 640x360 (at the display's scale): below that an overlay's text overlaps */
+@@ -982,7 +1154,7 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     }
+     case WM_SYSKEYDOWN:
+         if (wp == VK_RETURN && (lp & (1 << 29)) && !(lp & (1 << 30))) {   /* Alt+Enter, not repeat */
+-            set_borderless(hwnd, !s_borderless);
++            set_window_mode(hwnd, s_borderless ? 0 : 1);
+             return 0;
+         }
+         break;
+@@ -1045,6 +1217,7 @@ typedef BOOL (WINAPI *set_dpi_ctx_fn)(HANDLE);
+ typedef UINT (WINAPI *dpi_fn)(HWND);
+ typedef UINT (WINAPI *sys_dpi_fn)(void);
+ typedef HRESULT (WINAPI *dwm_attr_fn)(HWND, DWORD, LPCVOID, DWORD);
++typedef HRESULT (WINAPI *mon_dpi_fn)(HMONITOR, int, UINT*, UINT*);
+ 
+ static int window_dpi(HWND hwnd)
+ {
+@@ -1065,6 +1238,23 @@ static int dpi_aware(void)
+     return dpi ? (int)dpi : 96;
+ }
+ 
++/* A display's scale (GetDpiForMonitor, MDT_EFFECTIVE_DPI; shcore.dll, Windows
++ * 8.1 and later), or dflt. The window's first size is at the scale of the
++ * display it opens on, which is not always the primary's (RSX_DISPLAY). */
++static int monitor_dpi(HMONITOR mon, int dflt)
++{
++    static int loaded;
++    static mon_dpi_fn get;
++    if (!loaded) {
++        loaded = 1;
++        HMODULE sh = LoadLibraryExA("shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
++        if (sh) get = (mon_dpi_fn)(void*)GetProcAddress(sh, "GetDpiForMonitor");
++    }
++    UINT dx = 0, dy = 0;
++    if (get && mon && SUCCEEDED(get(mon, 0, &dx, &dy)) && dx) return (int)dx;
++    return dflt;
++}
++
+ /* A dark title bar, as dark-themed programs have (RSX_DARK_TITLE=0: the
+  * system's). DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Windows 10 20H1 and later). */
+ static void dark_title(HWND hwnd)
+@@ -1124,7 +1314,10 @@ static HICON game_icon(int size)
+  * PS3_NO_USER_INPUT=1: a window shown maximized always takes the focus. */
+ static HWND create_window(u32 width, u32 height, const char* title)
+ {
+-    const int dpi = dpi_aware();
++    const int sys_dpi = dpi_aware();
++    display_snapshot();
++    const HMONITOR mon = display_monitor(display_first());
++    const int dpi = monitor_dpi(mon, sys_dpi);
+     WNDCLASSEXA wc = {0};
+     wc.cbSize = sizeof(wc);
+     wc.style = CS_HREDRAW | CS_VREDRAW;
+@@ -1146,11 +1339,10 @@ static HWND create_window(u32 width, u32 height, const char* title)
+ 
+     if (rsx_aspect() > 0.0f) width = (u32)((float)height * rsx_aspect() + 0.5f);   /* the shape the frame is shown at */
+     int cw = MulDiv((int)width, dpi, 96), ch = MulDiv((int)height, dpi, 96);
+-    /* Centred in the primary display's work area, and made smaller (same
+-     * shape) if it would not fit there. */
++    /* Centred in its display's work area (the primary's, or RSX_DISPLAY's),
++     * and made smaller (same shape) if it would not fit there. */
+     MONITORINFO mi = {sizeof mi};
+-    const POINT origin = {0, 0};
+-    const int have_area = GetMonitorInfoA(MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY), &mi);
++    const int have_area = GetMonitorInfoA(mon, &mi);
+     RECT wr = {0, 0, cw, ch};
+     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+     if (have_area) {
+@@ -1187,6 +1379,7 @@ static HWND create_window(u32 width, u32 height, const char* title)
+     if (hwnd) {   /* the title bar's colour before the window first shows */
+         dark_title(hwnd);
+         ShowWindow(hwnd, maximized ? SW_SHOWMAXIMIZED : no_user_input ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
++        if (window_mode_first()) set_window_mode(hwnd, window_mode_first());   /* RSX_WINDOW_MODE */
+     }
+     return hwnd;
+ }
+@@ -1243,7 +1436,7 @@ static HWND open_window(u32 width, u32 height, const char* title)
+  * the close at shutdown. */
+ static SDL_Window* s_sdl_window;
+ static Uint32      s_sdl_mail;            /* the event type win_post sends (SDL_RegisterEvents) */
+-enum { WIN_MAIL_TITLE, WIN_MAIL_BORDERLESS, WIN_MAIL_CLOSE };
++enum { WIN_MAIL_TITLE, WIN_MAIL_BORDERLESS, WIN_MAIL_CLOSE, WIN_MAIL_WINDOW_MODE, WIN_MAIL_DISPLAY };
+ static SRWLOCK     s_win_title_lock;
+ static char        s_win_title[320];
+ static volatile LONG s_refresh_hz;        /* the window's display, 0 until known */
+@@ -1271,11 +1464,103 @@ static void win_set_title(const char* t)
+     win_post(WIN_MAIL_TITLE, 0);
+ }
+ 
++/* Under Gamescope (Steam Deck's Gaming Mode, or any nested session of it) the
++ * compositor already shows the window fullscreen and owns the display's mode:
++ * exclusive fullscreen there is borderless. */
++static int compositor_owns_fullscreen(void)
++{
++    const char* e;
++    if ((e = getenv("GAMESCOPE_WAYLAND_DISPLAY")) && *e) return 1;
++    if ((e = getenv("SteamDeck")) && !strcmp(e, "1")) return 1;
++    if ((e = getenv("XDG_CURRENT_DESKTOP")) && !strcmp(e, "gamescope")) return 1;
++    return 0;
++}
++
++/* 0 windowed, 1 SDL's desktop fullscreen, 2 SDL's real fullscreen at the
++ * desktop's own mode (no mode switch). 2 falls back to 1 under Gamescope and
++ * when SDL refuses it, said once. */
++static void set_window_mode(SDL_Window* w, int mode)
++{
++    mode = mode < 0 ? 0 : mode > 2 ? 2 : mode;
++    if (mode == (int)s_window_mode && mode != 2) return;
++    int got = mode;
++    if (mode == 2) {
++        static int said;
++        if ((int)s_window_mode == 2) return;
++        if (compositor_owns_fullscreen()) {
++            if (!said++) printf("[D3D12] window mode: exclusive fullscreen is the compositor's here (Gamescope); using borderless\n");
++            got = 1;
++        } else {
++            SDL_DisplayMode dm;
++            const int d = SDL_GetWindowDisplayIndex(w);
++            if (d >= 0 && SDL_GetDesktopDisplayMode(d, &dm) == 0) SDL_SetWindowDisplayMode(w, &dm);
++            if (SDL_SetWindowFullscreen(w, SDL_WINDOW_FULLSCREEN) != 0) {
++                if (!said++) printf("[D3D12] window mode: exclusive fullscreen failed (%s); using borderless\n", SDL_GetError());
++                got = 1;
++            }
++        }
++    }
++    if (got != 2 && SDL_SetWindowFullscreen(w, got ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) != 0 && got) {
++        printf("[D3D12] window mode: borderless failed (%s)\n", SDL_GetError());
++        got = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) ? (int)s_window_mode : 0;
++    }
++    s_borderless = got != 0;
++    InterlockedExchange(&s_window_mode, got);
++}
++static int s_mode_target;   /* the mode asked for (the one in effect is s_window_mode) */
+ static void set_borderless(HWND hwnd, int on)
+ {
+-    if (!!on == s_borderless) return;
+-    SDL_SetWindowFullscreen((SDL_Window*)hwnd, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+-    s_borderless = !!on;
++    s_mode_target = on ? 1 : 0;
++    set_window_mode((SDL_Window*)hwnd, s_mode_target);
++}
++
++/* The displays, for rsx_d3d12_display_name. Window thread (SDL's video calls
++ * belong to the thread that made the window). */
++static void display_snapshot(void)
++{
++    char name[RSX_DISPLAY_MAX][64];
++    int n = SDL_GetNumVideoDisplays();
++    if (n < 0) n = 0;
++    if (n > RSX_DISPLAY_MAX) n = RSX_DISPLAY_MAX;
++    for (int i = 0; i < n; i++) {
++        const char* dn = SDL_GetDisplayName(i);
++        SDL_Rect b;
++        if (SDL_GetDisplayBounds(i, &b) == 0 && b.w > 0 && b.h > 0)
++            snprintf(name[i], sizeof name[i], "%.32s (%dx%d)", dn && *dn ? dn : "Display", b.w, b.h);
++        else
++            snprintf(name[i], sizeof name[i], "%.32s", dn && *dn ? dn : "Display");
++    }
++    AcquireSRWLockExclusive(&s_disp_lock);
++    memcpy(s_disp_name, name, sizeof s_disp_name);
++    s_disp_n = n;
++    ReleaseSRWLockExclusive(&s_disp_lock);
++}
++
++static void win_refresh_note(void);
++
++/* The window to display i: a fullscreen window leaves fullscreen, moves and
++ * enters it again there (SDL picks a fullscreen window's display from where
++ * the window is). A compositor may keep a window where it put it (Wayland
++ * lets no window place itself): said once, and the window stays. */
++static void move_to_display(SDL_Window* w, int i)
++{
++    if (i < 0) return;   /* (-1 after creation: where it is) */
++    const int n = SDL_GetNumVideoDisplays();
++    if (i >= n) {
++        printf("[D3D12] RSX_DISPLAY: there is no display %d (%d found); the window stays where it is\n", i, n);
++        return;
++    }
++    if (SDL_GetWindowDisplayIndex(w) == i) return;
++    const int mode = s_mode_target;
++    if (s_window_mode) set_window_mode(w, 0);
++    SDL_SetWindowPosition(w, SDL_WINDOWPOS_CENTERED_DISPLAY(i), SDL_WINDOWPOS_CENTERED_DISPLAY(i));
++    if (mode) set_window_mode(w, mode);
++    if (SDL_GetWindowDisplayIndex(w) != i) {
++        static int said;
++        if (!said++) printf("[D3D12] RSX_DISPLAY: the window could not be moved to display %d; the compositor"
++                            " keeps it on display %d\n", i, SDL_GetWindowDisplayIndex(w));
++    }
++    win_refresh_note();
+ }
+ 
+ /* The drawable's size for swap_resize, as WM_SIZE gives it on Windows. */
+@@ -1434,8 +1719,25 @@ static int win_overlay_event(const SDL_Event* e)
+     case SDL_MOUSEMOTION:
+         if (!input) return 0;
+         win_overlay(WM_MOUSEMOVE, 0, win_xy(e->motion.x, e->motion.y));
+-        if (e->motion.xrel || e->motion.yrel)
+-            win_overlay(WM_RSX_MOUSE_MOTION, (unsigned long long)(long long)e->motion.xrel, (long long)e->motion.yrel);
++        if (e->motion.xrel || e->motion.yrel) {
++            /* SDL's relative motion is in the window's logical units. On a
++             * HiDPI display the drawable has more pixels than that, and the
++             * overlay and the mouse-look work in pixels, as on Windows: scaled
++             * by drawable / window, the remainder carried to the next event. */
++            static int rem_x, rem_y;
++            int ww = 0, wh = 0, dw = 0, dh = 0;
++            long long rx = e->motion.xrel, ry = e->motion.yrel;
++            SDL_GetWindowSize(s_sdl_window, &ww, &wh);
++            SDL_Vulkan_GetDrawableSize(s_sdl_window, &dw, &dh);
++            if (ww > 0 && wh > 0 && dw > 0 && dh > 0 && (dw != ww || dh != wh)) {
++                const long long nx = rx * dw + rem_x, ny = ry * dh + rem_y;
++                rx = nx / ww; rem_x = (int)(nx - rx * ww);
++                ry = ny / wh; rem_y = (int)(ny - ry * wh);
++            } else {
++                rem_x = rem_y = 0;
++            }
++            if (rx || ry) win_overlay(WM_RSX_MOUSE_MOTION, (unsigned long long)rx, ry);
++        }
+         return 0;
+     case SDL_MOUSEBUTTONDOWN:
+     case SDL_MOUSEBUTTONUP: {
+@@ -1488,7 +1790,7 @@ static int win_overlay_event(const SDL_Event* e)
+ static int win_alt_enter(const SDL_KeyboardEvent* k)
+ {
+     if (ps3_no_user_input() || k->keysym.sym != SDLK_RETURN || !(k->keysym.mod & KMOD_ALT)) return 0;
+-    if (!k->repeat) set_borderless(s_sdl_window, !s_borderless);
++    if (!k->repeat) set_borderless(s_sdl_window, !s_borderless);   /* windowed <-> borderless, as on Windows */
+     return 1;
+ }
+ 
+@@ -1509,7 +1811,7 @@ static void win_key(const SDL_KeyboardEvent* k)
+ }
+ 
+ /* Its first size is the title's, made smaller (same shape) if it would not
+- * fit the primary display's usable area. RSX_MAXIMIZED=1 (default 0; read
++ * fit its display's usable area (the primary's, or RSX_DISPLAY's). RSX_MAXIMIZED=1 (default 0; read
+  * once, here): it opens maximized, that size the one it restores to; not with
+  * PS3_NO_USER_INPUT=1, as on Windows. The window manager may maximize it only
+  * after it shows: the SIZE_CHANGED that follows resizes the swap chain. */
+@@ -1518,7 +1820,13 @@ static SDL_Window* create_window(u32 width, u32 height, const char* title)
+     if (rsx_aspect() > 0.0f) width = (u32)((float)height * rsx_aspect() + 0.5f);   /* the shape the frame is shown at */
+     int cw = (int)width, ch = (int)height;
+     SDL_Rect area;
+-    if (SDL_GetDisplayUsableBounds(0, &area) == 0 && area.w > 0 && area.h > 0 && (cw > area.w || ch > area.h)) {
++    int disp = display_first();
++    if (disp < 0) disp = 0;
++    if (disp >= SDL_GetNumVideoDisplays()) {
++        printf("[D3D12] RSX_DISPLAY: there is no display %d (%d found); using the primary\n", disp, SDL_GetNumVideoDisplays());
++        disp = 0;
++    }
++    if (SDL_GetDisplayUsableBounds(disp, &area) == 0 && area.w > 0 && area.h > 0 && (cw > area.w || ch > area.h)) {
+         if ((long long)area.w * ch < (long long)area.h * cw) { ch = (int)((long long)ch * area.w / cw); cw = area.w; }
+         else { cw = (int)((long long)cw * area.h / ch); ch = area.h; }
+     }
+@@ -1533,8 +1841,8 @@ static SDL_Window* create_window(u32 width, u32 height, const char* title)
+     SDL_SetHint("SDL_QUIT_ON_LAST_WINDOW_CLOSE", "0");
+ #endif
+     const Uint32 maximized = ps3_env_int("RSX_MAXIMIZED", 0) && !ps3_no_user_input() ? SDL_WINDOW_MAXIMIZED : 0;
+-    SDL_Window* w = SDL_CreateWindow(title ? title : "ps3recomp (D3D12)", SDL_WINDOWPOS_CENTERED,
+-                                     SDL_WINDOWPOS_CENTERED, cw, ch,
++    SDL_Window* w = SDL_CreateWindow(title ? title : "ps3recomp (D3D12)", SDL_WINDOWPOS_CENTERED_DISPLAY(disp),
++                                     SDL_WINDOWPOS_CENTERED_DISPLAY(disp), cw, ch,
+                                      SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | maximized);
+     if (w) SDL_SetWindowMinimumSize(w, 640, 360);   /* below that an overlay's text overlaps */
+     rsx_window_icon_sdl(w);   /* the game's own icon (rsx_window_icon.h) */
+@@ -1558,6 +1866,11 @@ static DWORD WINAPI window_thread(LPVOID p)
+     s_sdl_window = w;
+     s_d3d.hwnd = w;
+     if (w) {
++        display_snapshot();
++        if (window_mode_first()) {   /* RSX_WINDOW_MODE */
++            s_mode_target = window_mode_first();
++            set_window_mode(w, s_mode_target);
++        }
+         win_size_note();
+         win_refresh_note();
+     }
+@@ -1581,6 +1894,16 @@ static DWORD WINAPI window_thread(LPVOID p)
+             }
+             if (e.user.code == WIN_MAIL_CLOSE) break;
+             if (e.user.code == WIN_MAIL_BORDERLESS) set_borderless(w, (int)(intptr_t)e.user.data1);
++            if (e.user.code == WIN_MAIL_WINDOW_MODE) {
++                const int m = (int)(intptr_t)e.user.data1;
++                s_mode_target = m < 0 ? 0 : m > 2 ? 2 : m;
++                set_window_mode(w, s_mode_target);
++                win_size_note();
++            }
++            if (e.user.code == WIN_MAIL_DISPLAY) {
++                move_to_display(w, (int)(intptr_t)e.user.data1);
++                win_size_note();
++            }
+             if (e.user.code == WIN_MAIL_TITLE) {
+                 char t[sizeof s_win_title];
+                 AcquireSRWLockExclusive(&s_win_title_lock);
+@@ -1589,6 +1912,9 @@ static DWORD WINAPI window_thread(LPVOID p)
+                 SDL_SetWindowTitle(w, t);
+             }
+         } else {
++#if SDL_VERSION_ATLEAST(2, 0, 14)
++            if (e.type == SDL_DISPLAYEVENT) display_snapshot();   /* a display came, went or changed */
++#endif
+             if (e.type == SDL_WINDOWEVENT) {
+                 const Uint8 ev = e.window.event;
+                 if (ev == SDL_WINDOWEVENT_SIZE_CHANGED) win_size_note();
+@@ -2594,7 +2920,9 @@ static void swap_present(int game_frame)
+     }
+     const int tear = !vsync && s_d3d.tearing;
+     const UINT interval = tear ? 0 : vsync <= 1 || !game_frame ? 1 : vsync > 4 ? 4 : (UINT)vsync;
+-    const HRESULT hr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, interval, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);
++    /* (In exclusive fullscreen an interval of 0 tears by itself, and the flag is not allowed.) */
++    const HRESULT hr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, interval,
++                                                         tear && !s_fse_on ? DXGI_PRESENT_ALLOW_TEARING : 0);
+     if (FAILED(hr)) check_device("present");
+     LARGE_INTEGER q;
+     QueryPerformanceCounter(&q);
+@@ -2604,6 +2932,53 @@ static void swap_present(int game_frame)
+ 
+ static void wait_for_gpu(void);
+ 
++/* Between frames, on the render thread, before swap_resize: exclusive
++ * fullscreen follows what the window thread asks for (window_mode_apply).
++ * Here and not there: SetFullscreenState sends the window messages, so the
++ * thread that pumps them must not be the one waiting in it while this thread
++ * presents. A flip-model swap chain must resize its buffers after either
++ * change, so the next swap_resize does, whatever the size. Entering can be
++ * refused (the output is in use, a remote session): the borderless window
++ * stays, said once. Windows also leaves it on its own (alt-tab, a display
++ * change): the swap chain is asked, and the mode then reads borderless. */
++#ifdef _WIN32
++static void fse_apply(void)
++{
++    if (!s_d3d.swap_chain || !s_d3d.hwnd) return;
++    if (s_fse_on) {
++        BOOL fs = FALSE;
++        if (SUCCEEDED(s_d3d.swap_chain->lpVtbl->GetFullscreenState(s_d3d.swap_chain, &fs, NULL)) && !fs) {
++            InterlockedExchange(&s_fse_on, 0);
++            if (InterlockedExchange(&s_fse_want, 0)) {   /* not asked to leave: Windows did */
++                InterlockedExchange(&s_window_mode, 1);
++                printf("[D3D12] window mode: exclusive fullscreen ended (focus or display change); now borderless\n");
++            } else {
++                PostMessageA(s_d3d.hwnd, WM_RSX_WINDOW_MODE, (WPARAM)-1, 0);
++            }
++            InterlockedExchange(&s_swap_force_resize, 1);
++            return;
++        }
++    }
++    const LONG want = s_fse_want;
++    if (want == s_fse_on) return;
++    wait_for_gpu();
++    const HRESULT hr = s_d3d.swap_chain->lpVtbl->SetFullscreenState(s_d3d.swap_chain, want ? TRUE : FALSE, NULL);
++    if (want && FAILED(hr)) {
++        printf("[D3D12] window mode: exclusive fullscreen was refused (0x%08lX); staying borderless\n", (unsigned long)hr);
++        InterlockedExchange(&s_fse_failed, 1);
++        InterlockedExchange(&s_fse_want, 0);
++        InterlockedExchange(&s_window_mode, 1);
++        return;
++    }
++    InterlockedExchange(&s_fse_on, want);
++    InterlockedExchange(&s_swap_force_resize, 1);
++    /* Out: the window thread puts the window as its mode has it (DXGI restored it as it entered). */
++    if (!want) PostMessageA(s_d3d.hwnd, WM_RSX_WINDOW_MODE, (WPARAM)-1, 0);
++}
++#else
++static void fse_apply(void) {}   /* (SDL's fullscreen is the window's, set by its thread) */
++#endif
++
+ /* Between frames, on the render thread: the swap chain follows the window's
+  * client size (s_win_req). The GPU is idled first and the overlay drops its
+  * views of the old buffers, or ResizeBuffers fails on the references. */
+@@ -2613,7 +2988,8 @@ static void swap_resize(void)
+     u32 w = (u32)req >> 16, h = (u32)req & 0xFFFF;
+     if (!w || !h) { w = s_d3d.win_w; h = s_d3d.win_h; }
+     const int hdr = hdr_want();   /* and its format follows RSX_HDR (see HDR output) */
+-    if (w == s_d3d.win_w && h == s_d3d.win_h && hdr == s_hdr.active) return;
++    const int force = InterlockedExchange(&s_swap_force_resize, 0) != 0;   /* fse_apply */
++    if (w == s_d3d.win_w && h == s_d3d.win_h && hdr == s_hdr.active && !force) return;
+     wait_for_gpu();
+     if (s_overlay_on && s_overlay.release) s_overlay.release(s_overlay.user);
+     for (u32 i = 0; i < FRAME_COUNT; i++)
+@@ -15267,6 +15643,7 @@ skip_dump_consider: ;
+     }
+ 
+     move_to_next_frame();
++    fse_apply();
+     swap_resize();
+ 
+     s_d3d.frame_count++;
+@@ -18788,6 +19165,14 @@ void rsx_d3d12_backend_shutdown(void)
+     s_c2d_seq = 0;
+     s_off_rt_bloom = 0;
+     srv_win_cache_reset();
++#ifdef _WIN32
++    /* A swap chain must leave exclusive fullscreen before its last release. */
++    if (s_d3d.swap_chain && s_fse_on) {
++        s_d3d.swap_chain->lpVtbl->SetFullscreenState(s_d3d.swap_chain, FALSE, NULL);
++        InterlockedExchange(&s_fse_on, 0);
++        InterlockedExchange(&s_fse_want, 0);
++    }
++#endif
+     if (s_d3d.swap_chain) s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain);
+     if (s_d3d.cmd_queue) s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue);
+     if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
+@@ -19057,6 +19442,7 @@ void rsx_d3d12_overlay_tick(void)
+     swap_present(0);
+     s_repaints++;
+     move_to_next_frame();
++    fse_apply();
+     swap_resize();
+ }
+ 
+@@ -19082,17 +19468,54 @@ void rsx_d3d12_set_tex_override_cb(rsx_d3d12_tex_override_cb cb, void* user)
+     s_tex_ov_user = user;
+     if (cb) InterlockedExchange(&s_tex_ov_on, 1);
+ }
+-void rsx_d3d12_set_borderless(int on)
++void rsx_d3d12_set_window_mode(int mode)
+ {
++    mode = mode < 0 ? 0 : mode > 2 ? 2 : mode;
++    InterlockedExchange(&s_mode_req, mode);   /* before the window opens: its first mode */
+ #ifdef _WIN32
+     if (s_d3d.hwnd) {
+-        if (s_window_thread) PostMessageA(s_d3d.hwnd, WM_RSX_BORDERLESS, (WPARAM)!!on, 0);
+-        else set_borderless(s_d3d.hwnd, on);
++        if (s_window_thread) PostMessageA(s_d3d.hwnd, WM_RSX_WINDOW_MODE, (WPARAM)mode, 0);
++        else set_window_mode(s_d3d.hwnd, mode);
+     }
+ #else
+-    if (s_d3d.hwnd) win_post(WIN_MAIL_BORDERLESS, !!on);
++    if (s_d3d.hwnd) win_post(WIN_MAIL_WINDOW_MODE, mode);
+ #endif
+ }
++void rsx_d3d12_set_borderless(int on) { rsx_d3d12_set_window_mode(on ? 1 : 0); }
++int  rsx_d3d12_window_mode(void)      { return (int)s_window_mode; }
++void rsx_d3d12_set_display(int display_index)
++{
++    if (display_index < -1 || display_index >= RSX_DISPLAY_MAX) display_index = -1;
++    InterlockedExchange(&s_display_req, display_index);   /* before the window opens: its first display */
++#ifdef _WIN32
++    if (s_d3d.hwnd) {
++        if (s_window_thread) PostMessageA(s_d3d.hwnd, WM_RSX_DISPLAY, (WPARAM)display_index, 0);
++        else { s_display_pending = 1; window_mode_apply(s_d3d.hwnd, 0); }
++    }
++#else
++    if (s_d3d.hwnd) win_post(WIN_MAIL_DISPLAY, display_index);
++#endif
++}
++int rsx_d3d12_display_count(void)
++{
++    AcquireSRWLockShared(&s_disp_lock);
++    const int n = s_disp_n;
++    ReleaseSRWLockShared(&s_disp_lock);
++    return n;
++}
++int rsx_d3d12_display_name(int index, char* buf, int cap)
++{
++    int len = 0;
++    if (buf && cap > 0) buf[0] = 0;
++    AcquireSRWLockShared(&s_disp_lock);
++    if (index >= 0 && index < s_disp_n) {
++        len = (int)strlen(s_disp_name[index]);
++        if (buf && cap > 0) snprintf(buf, (size_t)cap, "%s", s_disp_name[index]);
++    }
++    ReleaseSRWLockShared(&s_disp_lock);
++    return len;
++}
++int rsx_d3d12_tearing_supported(void) { return s_d3d.swap_chain && s_d3d.tearing ? 1 : 0; }
+ int      rsx_d3d12_borderless(void)   { return s_borderless; }
+ void*    rsx_d3d12_device(void)       { return s_d3d.device; }
+ long     rsx_d3d12_device_lost(long long* qpc)
+@@ -19383,6 +19806,12 @@ unsigned rsx_d3d12_back_buffer_format(void) { return 0; }
+ int      rsx_d3d12_hdr(float* ui_scale, int* srgb) { if (ui_scale) *ui_scale = 1.0f; if (srgb) *srgb = 0; return 0; }
+ void     rsx_d3d12_set_borderless(int on) { (void)on; }
+ int      rsx_d3d12_borderless(void) { return 0; }
++void     rsx_d3d12_set_window_mode(int mode) { (void)mode; }
++int      rsx_d3d12_window_mode(void) { return 0; }
++void     rsx_d3d12_set_display(int display_index) { (void)display_index; }
++int      rsx_d3d12_display_count(void) { return 0; }
++int      rsx_d3d12_display_name(int index, char* buf, int cap) { (void)index; if (buf && cap > 0) buf[0] = 0; return 0; }
++int      rsx_d3d12_tearing_supported(void) { return 0; }
+ long long rsx_d3d12_display_timing(long long* vblank) { *vblank = 0; return 0; }
+ int      rsx_d3d12_display_refresh_mhz(void) { return 0; }
+ int      rsx_d3d12_display_mode_mhz(void) { return 0; }
+diff --git a/libs/video/rsx_d3d12_backend.h b/libs/video/rsx_d3d12_backend.h
+index 961a8a0e..24898e02 100644
+--- a/libs/video/rsx_d3d12_backend.h
++++ b/libs/video/rsx_d3d12_backend.h
+@@ -152,6 +152,32 @@ int      rsx_d3d12_hdr(float* ui_scale, int* srgb);
+  * maximized or not (0). Alt+Enter toggles it too. Any thread. */
+ void     rsx_d3d12_set_borderless(int on);
+ int      rsx_d3d12_borderless(void);
++/* The window's mode: 0 windowed, 1 borderless (as rsx_d3d12_set_borderless),
++ * 2 exclusive fullscreen at the desktop's own mode. Any thread; before the
++ * window opens it sets the mode it opens in (else RSX_WINDOW_MODE, default 0).
++ * Exclusive fullscreen falls back to borderless where it cannot be had: under
++ * Gamescope (Steam Deck), when SDL or DXGI refuses it, and after Windows drops
++ * it (alt-tab). rsx_d3d12_window_mode is the mode in effect. Alt+Enter keeps
++ * toggling windowed and borderless. */
++void     rsx_d3d12_set_window_mode(int mode);
++int      rsx_d3d12_window_mode(void);
++/* The display the window is on: 0..n-1 (the primary first, as SDL and
++ * rsx_d3d12_display_name number them) moves it there, keeping its mode; -1
++ * leaves it where it is. Any thread; before the window opens it sets the
++ * display it opens on (else RSX_DISPLAY, default -1: the primary). A display
++ * that is not there, or a compositor that places windows itself (Wayland), is
++ * said once and the window stays. */
++void     rsx_d3d12_set_display(int display_index);
++/* The displays, for a monitor picker: their count, and display index's name
++ * ("<model> (<w>x<h>)") copied to buf (cap bytes, always terminated); returns
++ * the name's length, 0 for an index out of range. A snapshot taken when the
++ * window opens and at each display change, so any thread may ask; 0 displays
++ * before the window opens. */
++int      rsx_d3d12_display_count(void);
++int      rsx_d3d12_display_name(int index, char* buf, int cap);
++/* 1 when RSX_VSYNC=0 presents at once on this swap chain (tearing is
++ * supported), 0 when it would still be paced by the compositor. */
++int      rsx_d3d12_tearing_supported(void);
+ /* The display the window is on: its refresh period in performance counter
+  * ticks (0 when not known) and, in *vblank, the time of one of its vblanks
+  * (0 when only the period is known). From the swap chain's statistics, the
