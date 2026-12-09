@@ -1,0 +1,645 @@
+diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+index 4a3db9f8..0510fbf4 100644
+--- a/libs/network/rpcn/np_rpcn.c
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -18,7 +18,19 @@
+ static SRWLOCK s_rlock = SRWLOCK_INIT;
+ #  define RLOCK()   AcquireSRWLockExclusive(&s_rlock)
+ #  define RUNLOCK() ReleaseSRWLockExclusive(&s_rlock)
+-static uint64_t r_now_ms(void) { return GetTickCount64(); }
++/* GetTickCount64 only ticks every 10-16 ms, too coarse for a ping readout. */
++static uint64_t r_raw_ms(void)
++{
++    LARGE_INTEGER f, c;
++    if (QueryPerformanceFrequency(&f) && f.QuadPart > 0 && QueryPerformanceCounter(&c)) {
++        return (uint64_t)(c.QuadPart / f.QuadPart) * 1000ull +
++               (uint64_t)(c.QuadPart % f.QuadPart) * 1000ull / (uint64_t)f.QuadPart;
++    }
++    return GetTickCount64();
++}
++/* Both Windows clocks keep counting across sleep, so a resume shows up as a pump stall
++ * (RPCN_PUMP_GAP_MS) rather than as a difference between the two. */
++static uint64_t r_raw_wall_ms(void) { return r_raw_ms(); }
+ static uint64_t r_now_us(void) { return GetTickCount64() * 1000ull; }
+ static void r_sleep_ms(int ms) { Sleep((DWORD)ms); }
+ #else
+@@ -29,12 +41,23 @@ static void r_sleep_ms(int ms) { Sleep((DWORD)ms); }
+ static pthread_mutex_t s_rlock = PTHREAD_MUTEX_INITIALIZER;
+ #  define RLOCK()   pthread_mutex_lock(&s_rlock)
+ #  define RUNLOCK() pthread_mutex_unlock(&s_rlock)
+-static uint64_t r_now_ms(void)
++static uint64_t r_raw_ms(void)
+ {
+     struct timespec ts;
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+ }
++/* CLOCK_MONOTONIC stops while the machine is suspended; CLOCK_BOOTTIME does not. The
++ * difference between the two is how a resume from sleep is recognised. */
++static uint64_t r_raw_wall_ms(void)
++{
++    struct timespec ts;
++#  ifdef CLOCK_BOOTTIME
++    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0)
++#  endif
++        clock_gettime(CLOCK_REALTIME, &ts);
++    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
++}
+ static uint64_t r_now_us(void)
+ {
+     struct timespec ts;
+@@ -50,6 +73,12 @@ static void r_sleep_ms(int ms)
+ }
+ #endif
+ 
++/* Unit tests advance these instead of sleeping (always 0 in the shipped build). */
++static uint64_t s_test_skew_ms = 0;      /* both clocks: time passing normally */
++static uint64_t s_test_suspend_ms = 0;   /* wall clock only: time spent suspended */
++static uint64_t r_now_ms(void)  { return r_raw_ms() + s_test_skew_ms; }
++static uint64_t r_wall_ms(void) { return r_raw_wall_ms() + s_test_skew_ms + s_test_suspend_ms; }
++
+ #include "np_rpcn.h"
+ #include "rpcn_pb.h"
+ #include "ps3emu/ps3_net.h"
+@@ -90,6 +119,19 @@ static void r_sleep_ms(int ms)
+ #define OVRL_DEFAULT_PORT     36100u
+ 
+ #define RPCN_RECONNECT_COOLDOWN_MS 3000ull
++
++/* Link health. The TLS session gives no sign of a dead path (after sleep, a Wi-Fi roam or
++ * a NAT rebind recv just reports "nothing yet" forever), so the client asks the server a
++ * cheap question whenever the session has been silent and drops the session if no answer
++ * comes back. A dropped session is re-established in the background. */
++#define RPCN_PROBE_INTERVAL_MS     5000ull   /* UDP 3657 probe period once answered (also the RTT sample rate) */
++#define RPCN_LIVE_IDLE_MS          20000ull  /* TCP silence before a liveness request is sent */
++#define RPCN_LIVE_TIMEOUT_MS       10000ull  /* wait for its reply */
++#define RPCN_LIVE_RESUME_TIMEOUT_MS 5000ull  /* shorter wait right after a resume from sleep */
++#define RPCN_PUMP_GAP_MS           10000ull  /* pump stalled this long: treat like a resume */
++#define RPCN_SUSPEND_SLACK_MS      5000ull   /* wall clock ran this far ahead of monotonic: resumed */
++#define RPCN_AUTO_RECONNECT_MAX    40        /* attempts before giving up until the game reconnects */
++#define RPCN_RTT_SAMPLES           4
+ #define RPCN_DIRECT_PUNCH_COUNT    24
+ #define RPCN_DIRECT_PUNCH_MS       250ull
+ #define RPCN_RELAY_FALLBACK_MS     1000ull
+@@ -189,6 +231,31 @@ static int               s_ext_ip_valid = 0;
+ static uint64_t          s_sig_rl_window_ms = 0;
+ static int               s_sig_rl_count = 0;
+ 
++/* Link health, RTT and automatic reconnect (protected by RLOCK) */
++static uint16_t          s_server_id = 1;
++static uint64_t          s_probe_sent_ms = 0;       /* newest unanswered UDP probe, 0 = none */
++static uint64_t          s_probe_reply_ms = 0;      /* last UDP probe reply */
++static int               s_rtt_ring[RPCN_RTT_SAMPLES];
++static int               s_rtt_count = 0;
++static int               s_rtt_next = 0;
++static int               s_rtt_last_ms = -1;
++static uint64_t          s_last_tcp_rx_ms = 0;
++static uint64_t          s_live_pkt_id = 0;         /* outstanding liveness request, 0 = none */
++static uint64_t          s_live_sent_ms = 0;
++static uint64_t          s_live_timeout_ms = RPCN_LIVE_TIMEOUT_MS;
++static uint64_t          s_live_swallow_id = 0;     /* liveness reply still to be discarded */
++static uint64_t          s_last_pump_ms = 0;
++static uint64_t          s_last_pump_wall_ms = 0;
++static int               s_auto_reconnect = 0;      /* session was lost, bring it back */
++static int               s_reconnect_attempts = 0;
++static uint64_t          s_next_reconnect_ms = 0;
++static uint32_t          s_conn_gen = 0;            /* bumped by np_rpcn_disconnect() */
++static uint32_t          s_drop_count = 0;
++static uint64_t          s_kick_q[RPCN_MAX_ROOMS];  /* rooms that died with the session */
++static int               s_kick_count = 0;
++static r_pending         s_dead_pend[RPCN_PENDING_MAX]; /* requests that died with it */
++static int               s_dead_count = 0;
++
+ /* OVRL v1 relay client state (protected by RLOCK) */
+ static int               s_ovrl_state = 0; /* -1=disabled, 0=init, 1=tkt_pending, 2=reg_pending, 3=ready */
+ static uint64_t          s_ovrl_token = 0;
+@@ -992,6 +1059,171 @@ static void req_recv_remove_locked(const char* npid)
+ 
+ /* ---- Public API ---- */
+ 
++static void link_health_reset_locked(void)
++{
++    s_probe_sent_ms = 0;
++    s_probe_reply_ms = 0;
++    s_rtt_count = 0;
++    s_rtt_next = 0;
++    s_rtt_last_ms = -1;
++    s_live_pkt_id = 0;
++    s_live_sent_ms = 0;
++    s_live_swallow_id = 0;
++    s_live_timeout_ms = RPCN_LIVE_TIMEOUT_MS;
++}
++
++/* Common state reset for a session that died underneath us (not a requested disconnect).
++ * Remembers the rooms that went with it so the title is told, and arms auto-reconnect. */
++static void session_lost_locked(const char* why)
++{
++    printf("[rpcn] connection lost (%s); reconnecting in the background\n", why ? why : "closed");
++    if (s_cli) {
++        rpcn_close(s_cli);
++        s_cli = NULL;
++    }
++    s_connecting = 0;
++    s_last_connect_fail_ms = 0;
++    for (int i = 0; i < RPCN_MAX_ROOMS; i++) {
++        if (!s_rooms[i].in_use) continue;
++        int dup = 0;
++        for (int k = 0; k < s_kick_count; k++) {
++            if (s_kick_q[k] == s_rooms[i].room_id) { dup = 1; break; }
++        }
++        if (!dup && s_kick_count < RPCN_MAX_ROOMS) s_kick_q[s_kick_count++] = s_rooms[i].room_id;
++    }
++    memset(s_rooms, 0, sizeof(s_rooms));
++    memset(s_peers, 0, sizeof(s_peers));
++    s_peer_count = 0;
++    s_owner_member_id = 0;
++    s_probed_ok = 0;
++    s_ext_ip_valid = 0;
++    memset(s_ext_ip, 0, sizeof(s_ext_ip));
++    ovrl_reset_locked();
++    defer_clear_locked();
++    link_health_reset_locked();
++    /* Every request still waiting is dead. Their handlers run from the next pump (outside
++     * the lock); nothing may stay in s_pend, because packet IDs restart on the next
++     * session and a stale slot would swallow somebody else's reply. */
++    if (s_tkt_pkt_id != 0) ticket_complete_locked(NULL);
++    for (int i = 0; i < RPCN_PENDING_MAX; i++) {
++        if (!s_pend[i].pkt_id) continue;
++        if (s_dead_count < RPCN_PENDING_MAX) s_dead_pend[s_dead_count++] = s_pend[i];
++        memset(&s_pend[i], 0, sizeof(s_pend[i]));
++    }
++    s_conn_gen++; /* a connect still in flight belongs to the session that just died */
++    s_drop_count++;
++    s_auto_reconnect = 1;
++    s_reconnect_attempts = 0;
++    s_next_reconnect_ms = r_now_ms() + 1000ull;
++    snprintf(s_last_err, sizeof(s_last_err), "Connection lost; reconnecting");
++}
++
++/* Run the handlers of requests that died with a lost session. Call without the lock. */
++static void flush_dead_pending(void)
++{
++    for (;;) {
++        r_pending p;
++        RLOCK();
++        if (s_dead_count <= 0) { RUNLOCK(); return; }
++        p = s_dead_pend[--s_dead_count];
++        RUNLOCK();
++        if (p.fn) {
++            psnr_msg dead;
++            memset(&dead, 0, sizeof(dead));
++            p.fn(p.user, &dead);
++        }
++    }
++}
++
++static uint64_t reconnect_backoff_ms(int attempt)
++{
++    /* Starts above RPCN_RECONNECT_COOLDOWN_MS so no attempt is swallowed by the cooldown. */
++    uint64_t d = 4000ull;
++    for (int i = 0; i < attempt && d < 30000ull; i++) d *= 2ull;
++    return d > 30000ull ? 30000ull : d;
++}
++
++#ifdef NP_RPCN_UNIT_TEST
++static void reconnect_spawn(void) { (void)np_rpcn_connect(NULL); }
++#elif defined(_WIN32)
++static DWORD WINAPI reconnect_thread(LPVOID arg) { (void)arg; (void)np_rpcn_connect(NULL); return 0; }
++static void reconnect_spawn(void)
++{
++    HANDLE h = CreateThread(NULL, 0, reconnect_thread, NULL, 0, NULL);
++    if (h) CloseHandle(h);
++}
++#else
++static void* reconnect_thread(void* arg) { (void)arg; (void)np_rpcn_connect(NULL); return NULL; }
++static void reconnect_spawn(void)
++{
++    pthread_t th;
++    pthread_attr_t at;
++    if (pthread_attr_init(&at) != 0) return;
++    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
++    (void)pthread_create(&th, &at, reconnect_thread, NULL);
++    pthread_attr_destroy(&at);
++}
++#endif
++
++/* A connect attempt ended without a session. Only the newest attempt may report: an older
++ * one (superseded by a disconnect, a loss or a later connect) must not clear the flags or
++ * the error of whatever replaced it. */
++static void connect_failed(uint32_t gen, const char* err)
++{
++    RLOCK();
++    if (gen == s_conn_gen) {
++        uint64_t t = r_now_ms();
++        s_connecting = 0;
++        s_last_connect_fail_ms = t;
++        if (err) snprintf(s_last_err, sizeof(s_last_err), "%s", err);
++        if (s_auto_reconnect) {
++            /* Back off from the failure, not from the spawn: a slow dial must not eat
++             * the whole delay and land the next attempt inside the cooldown. */
++            int prev = s_reconnect_attempts > 0 ? s_reconnect_attempts - 1 : 0;
++            s_next_reconnect_ms = t + reconnect_backoff_ms(prev);
++        }
++    }
++    RUNLOCK();
++}
++
++void np_rpcn_get_net_status(np_rpcn_net_status* out)
++{
++    if (!out) return;
++    memset(out, 0, sizeof(*out));
++    uint64_t now = r_now_ms();
++    RLOCK();
++    out->connected = (s_cli != NULL);
++    out->reconnecting = (!s_cli && s_auto_reconnect);
++    out->reconnect_attempts = s_reconnect_attempts;
++    out->drops = s_drop_count;
++    out->rtt_ms = -1;
++    out->rtt_last_ms = -1;
++    out->reply_age_ms = -1;
++    if (s_cli) {
++        out->rtt_last_ms = s_rtt_last_ms;
++        /* The smallest recent sample: scheduling delay only ever adds to a round trip. */
++        for (int i = 0; i < s_rtt_count; i++) {
++            if (out->rtt_ms < 0 || s_rtt_ring[i] < out->rtt_ms) out->rtt_ms = s_rtt_ring[i];
++        }
++        if (s_probe_reply_ms && now >= s_probe_reply_ms) {
++            uint64_t age = now - s_probe_reply_ms;
++            out->reply_age_ms = age > 0x7fffffffull ? 0x7fffffff : (int)age;
++        }
++        out->link_suspect = (s_live_pkt_id != 0);
++    }
++    out->relay_state = (s_ovrl_state == 3) ? 1 : (s_ovrl_state < 0 ? -1 : 0);
++    char self[17];
++    memcpy(self, s_self_npid, sizeof(self));
++    for (int i = 0; i < s_peer_count; i++) {
++        const r_peer* pe = &s_peers[i];
++        if (self[0] && eq_ci(pe->npid, self)) continue;
++        if (!pe->connected) continue;
++        if (pe->direct_connected && !pe->use_relay) out->direct_peers++;
++        else out->relayed_peers++;
++    }
++    RUNLOCK();
++}
++
+ int np_rpcn_enabled(void)
+ {
+     const char* s = getenv("RPCN_SERVER");
+@@ -1070,6 +1302,13 @@ void np_rpcn_disconnect(void)
+     }
+     s_connecting = 0;
+     s_last_connect_fail_ms = 0;
++    /* A requested disconnect is final: no background reconnect, and a connect still in
++     * flight on another thread must not install its session afterwards. */
++    s_auto_reconnect = 0;
++    s_reconnect_attempts = 0;
++    s_conn_gen++;
++    s_kick_count = 0;
++    link_health_reset_locked();
+     memset(s_rooms, 0, sizeof(s_rooms));
+     memset(s_peers, 0, sizeof(s_peers));
+     s_peer_count = 0;
+@@ -1112,7 +1351,19 @@ int np_rpcn_connect(const char* comm_id)
+         RUNLOCK();
+         return -1;
+     }
++    if (!comm_id && !s_auto_reconnect) {
++        /* Background reconnect that was cancelled (signed out) before it got going. */
++        RUNLOCK();
++        return -1;
++    }
+     s_connecting = 1;
++    const uint32_t gen = ++s_conn_gen;
++    char comm_buf[13];
++    if (!comm_id) {
++        /* Background reconnect: same communication ID as the session that was lost. */
++        memcpy(comm_buf, s_comm_id, sizeof(comm_buf));
++        comm_id = comm_buf;
++    }
+     char user_buf[32] = {0}, pass_buf[96] = {0}, tok_buf[96] = {0};
+     if (s_cred_set) {
+         memcpy(user_buf, s_cred_user, sizeof(user_buf));
+@@ -1125,10 +1376,7 @@ int np_rpcn_connect(const char* comm_id)
+     if (!srv || !*srv) {
+         rpcn_secure_zero(pass_buf, sizeof(pass_buf));
+         rpcn_secure_zero(tok_buf, sizeof(tok_buf));
+-        RLOCK();
+-        s_connecting = 0;
+-        s_last_connect_fail_ms = r_now_ms();
+-        RUNLOCK();
++        connect_failed(gen, NULL);
+         return -1;
+     }
+     char host[256] = {0};
+@@ -1142,11 +1390,7 @@ int np_rpcn_connect(const char* comm_id)
+         if (endp == colon + 1 || *endp != '\0' || pv < 1 || pv > 65535) {
+             rpcn_secure_zero(pass_buf, sizeof(pass_buf));
+             rpcn_secure_zero(tok_buf, sizeof(tok_buf));
+-            RLOCK();
+-            s_connecting = 0;
+-            s_last_connect_fail_ms = r_now_ms();
+-            snprintf(s_last_err, sizeof(s_last_err), "Invalid RPCN server port");
+-            RUNLOCK();
++            connect_failed(gen, "Invalid RPCN server port");
+             return -1;
+         }
+         port = (uint16_t)pv;
+@@ -1170,11 +1414,7 @@ int np_rpcn_connect(const char* comm_id)
+     if (!user_buf[0] || !pass_buf[0]) {
+         rpcn_secure_zero(pass_buf, sizeof(pass_buf));
+         rpcn_secure_zero(tok_buf, sizeof(tok_buf));
+-        RLOCK();
+-        s_connecting = 0;
+-        s_last_connect_fail_ms = r_now_ms();
+-        snprintf(s_last_err, sizeof(s_last_err), "RPCN username and password not configured");
+-        RUNLOCK();
++        connect_failed(gen, "RPCN username and password not configured");
+         printf("[rpcn] cannot connect to %s:%u: username/password not set\n", host, port);
+         return -1;
+     }
+@@ -1186,11 +1426,7 @@ int np_rpcn_connect(const char* comm_id)
+     rpcn_secure_zero(pass_buf, sizeof(pass_buf));
+     rpcn_secure_zero(tok_buf, sizeof(tok_buf));
+     if (!cli) {
+-        RLOCK();
+-        s_connecting = 0;
+-        s_last_connect_fail_ms = r_now_ms();
+-        snprintf(s_last_err, sizeof(s_last_err), "%s", err);
+-        RUNLOCK();
++        connect_failed(gen, err);
+         printf("[rpcn] login to %s:%u failed: %s\n", host, port, err);
+         return -1;
+     }
+@@ -1250,9 +1486,20 @@ int np_rpcn_connect(const char* comm_id)
+     }
+ 
+     RLOCK();
++    if (gen != s_conn_gen || s_cli) {
++        /* np_rpcn_disconnect() ran (or another connect won) while this one was in flight. */
++        RUNLOCK();
++        rpcn_close(cli);
++        return -1;
++    }
+     s_cli = cli;
+     s_connecting = 0;
+     s_last_connect_fail_ms = 0;
++    s_server_id = sid;
++    s_auto_reconnect = 0;
++    s_reconnect_attempts = 0;
++    link_health_reset_locked();
++    s_last_tcp_rx_ms = r_now_ms();
+     memcpy(s_comm_id, cid, 13);
+     snprintf(s_self_npid, sizeof(s_self_npid), "%s", info.npid);
+     s_world_count = nworlds;
+@@ -2221,6 +2468,81 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
+     uint64_t now = r_now_ms();
+     uint16_t rport = ovrl_relay_port();
+ 
++    /* Link health: resume detection, TCP liveness and background reconnect. */
++    {
++        uint64_t kicked[RPCN_MAX_ROOMS];
++        int nkicked = 0;
++        int spawn = 0;
++        uint64_t wall = r_wall_ms();
++        RLOCK();
++        int resumed = 0;
++        if (s_last_pump_ms) {
++            uint64_t dm = now - s_last_pump_ms;
++            uint64_t dw = wall >= s_last_pump_wall_ms ? wall - s_last_pump_wall_ms : 0;
++            if (dm > RPCN_PUMP_GAP_MS || dw > dm + RPCN_SUSPEND_SLACK_MS) resumed = 1;
++        }
++        s_last_pump_ms = now;
++        s_last_pump_wall_ms = wall;
++
++        if (s_cli && !ps3_net_locked_offline()) {
++            if (!s_last_tcp_rx_ms) s_last_tcp_rx_ms = now;
++            if (resumed) {
++                /* Whatever was measured or in flight before the gap is stale. */
++                printf("[rpcn] resume or long stall detected; checking the connection\n");
++                s_next_probe_ms = 0;
++                s_probe_sent_ms = 0;
++                s_rtt_count = 0;
++                s_rtt_next = 0;
++                s_rtt_last_ms = -1;
++                s_live_pkt_id = 0;
++            }
++            /* A liveness request already outstanding is judged at the end of this pump,
++             * after the socket has been read: its reply may be sitting in the buffer. */
++            if (!s_live_pkt_id && (resumed || now - s_last_tcp_rx_ms > RPCN_LIVE_IDLE_MS)) {
++                uint8_t wl[14];
++                memcpy(wl, s_comm_id, 12);
++                rpcn_put16(wl + 12, s_server_id);
++                uint64_t pid = rpcn_send(s_cli, RPCN_CMD_GET_WORLD_LIST, wl, sizeof(wl));
++                if (pid) {
++                    s_live_pkt_id = pid;
++                    s_live_swallow_id = pid;
++                    s_live_sent_ms = now;
++                    s_live_timeout_ms = resumed ? RPCN_LIVE_RESUME_TIMEOUT_MS : RPCN_LIVE_TIMEOUT_MS;
++                } else {
++                    session_lost_locked("send failed");
++                }
++            }
++        }
++
++        if (!s_cli && s_auto_reconnect && !s_connecting && now >= s_next_reconnect_ms) {
++            if (ps3_net_locked_offline() || s_reconnect_attempts >= RPCN_AUTO_RECONNECT_MAX) {
++                s_auto_reconnect = 0;
++                snprintf(s_last_err, sizeof(s_last_err), "Connection lost");
++            } else {
++                s_next_reconnect_ms = now + reconnect_backoff_ms(s_reconnect_attempts);
++                s_reconnect_attempts++;
++                spawn = 1;
++            }
++        }
++
++        if (push_fn && s_kick_count > 0) {
++            nkicked = s_kick_count;
++            memcpy(kicked, s_kick_q, sizeof(uint64_t) * (size_t)nkicked);
++            s_kick_count = 0;
++        }
++        RUNLOCK();
++
++        /* Tell the title its rooms are gone, exactly as for a server-side RoomDestroyed. */
++        for (int i = 0; i < nkicked; i++) {
++            uint8_t buf[8];
++            psnr_put64(buf, kicked[i]);
++            psnr_msg pm = { PSNR_KICKED, 0, buf, 8 };
++            push_fn(&pm);
++        }
++        flush_dead_pending();
++        if (spawn) reconnect_spawn();
++    }
++
+     /* Expire stale unanswered pending slots (>30s) so table can never wedge. */
+     {
+         r_pending expired[RPCN_PENDING_MAX];
+@@ -2290,7 +2612,10 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
+             rpcn_server_ipv4(s_cli, sip);
+             if (now >= s_next_probe_ms) {
+                 rpcn_probe_packet(s_cli, probe);
+-                s_next_probe_ms = now + (s_probed_ok ? 15000ull : 1000ull);
++                s_next_probe_ms = now + (s_probed_ok ? RPCN_PROBE_INTERVAL_MS : 1000ull);
++                /* Only steady-state probes are timed: during the 1 s retry phase a reply
++                 * cannot be matched to the probe that caused it. */
++                s_probe_sent_ms = s_probed_ok ? r_now_ms() : 0;
+                 do_probe = 1;
+             }
+             if (rport != 0 && !ip_is_zero(sip)) {
+@@ -2439,39 +2764,33 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
+             r = ps3_net_locked_offline() ? -1 : rpcn_poll(s_cli, &m);
+         }
+         if (r < 0) {
+-            printf("[rpcn] connection lost\n");
+-            rpcn_close(s_cli);
+-            s_cli = NULL;
+-            s_connecting = 0;
+-            s_last_connect_fail_ms = 0;
+-            memset(s_rooms, 0, sizeof(s_rooms));
+-            memset(s_peers, 0, sizeof(s_peers));
+-            s_peer_count = 0;
+-            s_owner_member_id = 0;
+-            s_probed_ok = 0;
+-            s_ext_ip_valid = 0;
+-            memset(s_ext_ip, 0, sizeof(s_ext_ip));
+-            ovrl_reset_locked();
+-            defer_clear_locked();
+-            if (s_tkt_pkt_id != 0) {
+-                ticket_complete_locked(NULL);
+-            }
+-            for (int i = 0; i < RPCN_PENDING_MAX; i++) {
+-                if (s_pend[i].pkt_id) {
+-                    r_pending p = s_pend[i];
+-                    memset(&s_pend[i], 0, sizeof(s_pend[i]));
+-                    RUNLOCK();
+-                    if (p.fn) {
+-                        psnr_msg dead; memset(&dead, 0, sizeof(dead));
+-                        p.fn(p.user, &dead);
+-                    }
+-                    RLOCK();
+-                }
++            session_lost_locked("closed by peer or transport error");
++            RUNLOCK();
++            flush_dead_pending();
++            return;
++        }
++        if (r == 0) {
++            /* Socket fully read and still nothing: now an overdue liveness reply counts. */
++            int lost = 0;
++            if (s_live_pkt_id && r_now_ms() - s_live_sent_ms > s_live_timeout_ms) {
++                session_lost_locked("no reply from server");
++                lost = 1;
+             }
+             RUNLOCK();
++            if (lost) flush_dead_pending();
+             return;
+         }
+-        if (r == 0) { RUNLOCK(); return; }
++
++
++        /* Anything received proves the session is alive. */
++        s_last_tcp_rx_ms = r_now_ms();
++        s_live_pkt_id = 0;
++        if (m.pkt_type == RPCN_PKT_REPLY && s_live_swallow_id != 0 && m.pkt_id == s_live_swallow_id) {
++            s_live_swallow_id = 0;
++            RUNLOCK();
++            rpcn_msg_free(&m);
++            continue;
++        }
+ 
+         r_pending found;
+         int has_pend = 0;
+@@ -2602,6 +2921,18 @@ int np_rpcn_p2p_filter_rw(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t
+             s_ext_ip_valid = 1;
+         }
+         if (!s_probed_ok) { s_probed_ok = 1; first = 1; }
++        {
++            uint64_t tnow = r_now_ms();
++            s_probe_reply_ms = tnow;
++            if (s_probe_sent_ms && tnow >= s_probe_sent_ms && tnow - s_probe_sent_ms < 5000ull) {
++                int rtt = (int)(tnow - s_probe_sent_ms);
++                s_rtt_last_ms = rtt;
++                s_rtt_ring[s_rtt_next] = rtt;
++                s_rtt_next = (s_rtt_next + 1) % RPCN_RTT_SAMPLES;
++                if (s_rtt_count < RPCN_RTT_SAMPLES) s_rtt_count++;
++            }
++            s_probe_sent_ms = 0; /* one sample per probe; duplicates and strays are ignored */
++        }
+         RUNLOCK();
+         if (first) {
+             printf("[rpcn] UDP 3657 signaling ready\n");
+@@ -3001,6 +3332,7 @@ void np_rpcn_send_probe_now(np_rpcn_p2p_send_fn p2p_send)
+         rpcn_probe_packet(s_cli, probe);
+         rpcn_server_ipv4(s_cli, sip);
+         s_next_probe_ms = r_now_ms() + 1000ull;
++        s_probe_sent_ms = 0; /* untimed probe: its reply must not be read as an RTT sample */
+         ok = 1;
+     }
+     RUNLOCK();
+@@ -3209,7 +3541,17 @@ int np_rpcn_request_ticket(const char* service_id, const uint8_t* cookie, uint32
+ 
+     if (!np_rpcn_enabled() || ps3_net_locked_offline()) return -1;
+     if (!np_rpcn_connected()) {
+-        if (np_rpcn_connect("NPWR03050_00") != 0) return -1;
++        /* A background reconnect may already be in flight: give it a moment to land
++         * instead of failing the title's login outright. */
++        uint64_t wait_until = r_now_ms() + 6000ull;
++        for (;;) {
++            RLOCK();
++            int busy = s_connecting && !s_cli;
++            RUNLOCK();
++            if (!busy || r_now_ms() >= wait_until) break;
++            r_sleep_ms(20);
++        }
++        if (!np_rpcn_connected() && np_rpcn_connect("NPWR03050_00") != 0) return -1;
+     }
+ 
+     const char* svc = (service_id && service_id[0]) ? service_id : "UP0700-BLUS30516_00";
+@@ -3259,20 +3601,7 @@ int np_rpcn_request_ticket(const char* service_id, const uint8_t* cookie, uint32
+         } else {
+             int r = rpcn_poll(s_cli, &m);
+             if (r < 0) {
+-                printf("[rpcn] connection lost while waiting for ticket\n");
+-                rpcn_close(s_cli);
+-                s_cli = NULL;
+-                s_connecting = 0;
+-                s_last_connect_fail_ms = 0;
+-                memset(s_rooms, 0, sizeof(s_rooms));
+-                memset(s_peers, 0, sizeof(s_peers));
+-                s_peer_count = 0;
+-                s_owner_member_id = 0;
+-                s_probed_ok = 0;
+-                s_ext_ip_valid = 0;
+-                memset(s_ext_ip, 0, sizeof(s_ext_ip));
+-                ovrl_reset_locked();
+-                defer_clear_locked();
++                session_lost_locked("while waiting for ticket");
+                 ticket_complete_locked(NULL);
+                 done = 1;
+             } else if (r > 0) {
+diff --git a/libs/network/rpcn/np_rpcn.h b/libs/network/rpcn/np_rpcn.h
+index 053e2493..0e2b97e5 100644
+--- a/libs/network/rpcn/np_rpcn.h
++++ b/libs/network/rpcn/np_rpcn.h
+@@ -20,6 +20,22 @@ typedef void (*np_rpcn_reply_fn)(void* user, const psnr_msg* reply);
+ typedef void (*np_rpcn_push_fn)(const psnr_msg* push);
+ typedef void (*np_rpcn_p2p_send_fn)(const void* data, size_t len, const uint8_t ip[4], uint16_t port);
+ 
++/* Live link health for an in-game network indicator. */
++typedef struct {
++    int      connected;          /* TLS session to the RPCN server is up */
++    int      reconnecting;       /* session was lost and is being re-established */
++    int      reconnect_attempts; /* background attempts made since the loss */
++    int      link_suspect;       /* liveness request outstanding (server silent) */
++    int      rtt_ms;             /* best recent UDP round trip to the server, -1 = unknown */
++    int      rtt_last_ms;        /* newest sample, -1 = unknown */
++    int      reply_age_ms;       /* since the last UDP probe reply, -1 = never */
++    int      relay_state;        /* OVRL relay: -1 unavailable, 0 not ready, 1 ready */
++    int      direct_peers;       /* connected peers on direct P2P */
++    int      relayed_peers;      /* connected peers routed through the relay */
++    uint32_t drops;              /* sessions lost since launch */
++} np_rpcn_net_status;
++void        np_rpcn_get_net_status(np_rpcn_net_status* out);
++
+ int         np_rpcn_enabled(void);
+ int         np_rpcn_connected(void);
+ const char* np_rpcn_online_id(void);

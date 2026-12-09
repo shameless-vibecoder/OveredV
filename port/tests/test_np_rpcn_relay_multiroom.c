@@ -8,6 +8,7 @@
  *   - RPCN_CMD_REQUEST_SIGNALING_INFOS refresh & SignalingHelper live endpoint update
  */
 #include "ps3emu/ps3_tls.h"
+#define NP_RPCN_UNIT_TEST 1 /* background reconnect runs inline so tests stay deterministic */
 #include "rpcn/np_rpcn.c"
 
 #include <assert.h>
@@ -34,6 +35,8 @@ static uint8_t  g_local_ip[4]  = { 192, 168, 8, 50 };
 static uint8_t  g_server_ip[4] = { 198, 51, 100, 10 };
 static int      g_dummy_cli    = 1;
 static int      g_login_calls  = 0;
+static int      g_login_ok     = 0; /* 1 = rpcn_connect_login succeeds */
+static int      g_login_disconnects = 0; /* 1 = np_rpcn_disconnect() races the login */
 static uint64_t g_next_pkt_id  = 100;
 
 typedef struct {
@@ -112,8 +115,15 @@ rpcn_client* rpcn_connect_login(const char* host, uint16_t port,
                                 const char* u, const char* p, const char* t,
                                 int insec, rpcn_login_info* out, char* err, size_t ecap)
 {
-    (void)host; (void)port; (void)u; (void)p; (void)t; (void)insec; (void)out;
+    (void)host; (void)port; (void)p; (void)t; (void)insec;
     g_login_calls++;
+    if (g_login_disconnects) np_rpcn_disconnect();
+    if (g_login_ok) {
+        memset(out, 0, sizeof(*out));
+        out->user_id = 42;
+        snprintf(out->npid, sizeof(out->npid), "%s", u);
+        return (rpcn_client*)&g_dummy_cli;
+    }
     if (err && ecap) snprintf(err, ecap, "simulated offline");
     return NULL;
 }
@@ -194,7 +204,12 @@ static void reset_all(const char* self_name)
     g_cmd_count = 0;
     g_udp_count = 0;
     g_login_calls = 0;
+    g_login_ok = 0;
+    g_login_disconnects = 0;
     g_force_poll_err = 0;
+    s_last_tcp_rx_ms = r_now_ms();
+    s_last_pump_ms = 0;
+    s_drop_count = 0;
     unsetenv("RPCN_RELAY_PORT");
 }
 
@@ -646,6 +661,374 @@ static void test_relay_inheritance_scoring_and_owner_migration(void)
     printf("  [PASS] test_relay_inheritance_scoring_and_owner_migration\n");
 }
 
+/* ---- Link health: RTT, liveness, resume detection, auto-reconnect ---- */
+
+static uint64_t g_kicked[8];
+static int      g_kicked_count = 0;
+static void capture_push(const psnr_msg* m)
+{
+    if (m->type == PSNR_KICKED && m->len == 8 && g_kicked_count < 8) {
+        g_kicked[g_kicked_count++] = psnr_get64(m->data);
+    }
+}
+
+/* Advance time in steps small enough that the pump never sees a stall. */
+static void run_for(uint64_t ms, np_rpcn_push_fn push)
+{
+    while (ms > 0) {
+        uint64_t step = ms > 4000ull ? 4000ull : ms;
+        s_test_skew_ms += step;
+        ms -= step;
+        np_rpcn_pump(push, NULL, mock_p2p_send);
+    }
+}
+
+/* Pump in small steps until the next UDP 3657 probe goes out; returns the time waited. */
+static uint64_t wait_next_probe(void)
+{
+    int before = g_udp_count;
+    uint64_t waited = 0;
+    while (g_udp_count == before) {
+        assert(waited < 20000ull);
+        s_test_skew_ms += 250ull;
+        waited += 250ull;
+        np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    }
+    return waited;
+}
+
+static void feed_probe_reply(void)
+{
+    uint8_t rep[9] = { 0, 0, 0, 203, 0, 113, 7, 0x0E, 0x4A };
+    uint8_t from[4];
+    uint32_t len = sizeof(rep);
+    uint16_t port = RPCN_SIGNALING_PORT;
+    memcpy(from, g_server_ip, 4);
+    assert(np_rpcn_p2p_filter_rw(rep, &len, from, &port, mock_p2p_send) == 1);
+}
+
+static int count_cmd(uint16_t cmd)
+{
+    int n = 0;
+    for (int i = 0; i < g_cmd_count; i++) if (g_cmds[i].cmd == cmd) n++;
+    return n;
+}
+
+static void test_rtt_from_udp_probe(void)
+{
+    reset_all("Gilgamesh");
+    setenv("RPCN_RELAY_PORT", "0", 1);
+    np_rpcn_net_status st;
+    np_rpcn_get_net_status(&st);
+    assert(st.connected && st.rtt_ms == -1 && st.rtt_last_ms == -1 && st.reply_age_ms == -1);
+
+    /* Probes on the 1 s retry schedule (server not heard yet) are not timed: a reply
+     * cannot be matched to the probe that caused it. */
+    s_next_probe_ms = 0;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(g_udp_count == 1 && g_udps[0].port == RPCN_SIGNALING_PORT && g_udps[0].data[0] == 0xAA);
+    s_test_skew_ms += 900;
+    feed_probe_reply();
+    np_rpcn_get_net_status(&st);
+    assert(s_probed_ok == 1 && st.rtt_ms == -1 && st.rtt_last_ms == -1);
+    assert(st.reply_age_ms >= 0 && st.reply_age_ms < 50);
+
+    /* An untimed immediate probe (np_rpcn_send_probe_now) is not a sample either. */
+    np_rpcn_send_probe_now(mock_p2p_send);
+    s_test_skew_ms += 700;
+    feed_probe_reply();
+    np_rpcn_get_net_status(&st);
+    assert(st.rtt_ms == -1);
+
+    /* First steady-state probe: the reply lands 37 ms later. */
+    (void)wait_next_probe();
+    s_test_skew_ms += 37;
+    feed_probe_reply();
+    np_rpcn_get_net_status(&st);
+    assert(st.rtt_last_ms >= 37 && st.rtt_last_ms < 80 && st.rtt_ms == st.rtt_last_ms);
+
+    /* A stray duplicate reply is not a new sample. */
+    s_test_skew_ms += 400;
+    feed_probe_reply();
+    np_rpcn_get_net_status(&st);
+    assert(st.rtt_last_ms < 80 && s_rtt_count == 1);
+
+    /* A slow sample raises "last" but the reported RTT stays the best recent one. */
+    (void)wait_next_probe();
+    s_test_skew_ms += 180;
+    feed_probe_reply();
+    np_rpcn_get_net_status(&st);
+    assert(st.rtt_last_ms >= 180 && st.rtt_last_ms < 230 && st.rtt_ms < 80 && s_rtt_count == 2);
+
+    /* Four slow samples push the fast one out of the window. */
+    for (int i = 0; i < RPCN_RTT_SAMPLES; i++) {
+        /* Once answered, probes settle on RPCN_PROBE_INTERVAL_MS (the RTT sample rate). */
+        uint64_t waited = wait_next_probe();
+        assert(waited + 400ull >= RPCN_PROBE_INTERVAL_MS && waited <= RPCN_PROBE_INTERVAL_MS);
+        s_test_skew_ms += 150;
+        feed_probe_reply();
+    }
+    np_rpcn_get_net_status(&st);
+    assert(st.rtt_ms >= 150 && st.rtt_ms < 200);
+    unsetenv("RPCN_RELAY_PORT");
+    printf("  [PASS] test_rtt_from_udp_probe\n");
+}
+
+static void test_liveness_check_and_silent_link_drop(void)
+{
+    reset_all("Gilgamesh");
+    setenv("RPCN_RELAY_PORT", "0", 1);
+    np_rpcn_net_status st;
+
+    /* Quiet but recent: nothing is sent. */
+    run_for(RPCN_LIVE_IDLE_MS - 4000ull, NULL);
+    assert(count_cmd(RPCN_CMD_GET_WORLD_LIST) == 0);
+
+    /* Silent past the idle limit: exactly one liveness request, link marked suspect. */
+    run_for(8000ull, NULL);
+    assert(count_cmd(RPCN_CMD_GET_WORLD_LIST) == 1);
+    np_rpcn_get_net_status(&st);
+    assert(st.connected && st.link_suspect && !st.reconnecting);
+
+    /* The reply clears suspicion and is swallowed (no handler ever sees it). */
+    uint8_t wl[8] = { 0, 0, 0, 1, 0, 1, 0, 1 };
+    push_poll_msg(RPCN_PKT_REPLY, RPCN_CMD_GET_WORLD_LIST, s_live_pkt_id, 0, wl, sizeof(wl));
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    np_rpcn_get_net_status(&st);
+    assert(st.connected && !st.link_suspect && s_live_swallow_id == 0 && g_poll_count == 0);
+
+    /* Silent again and this time no reply: the session is dropped after the timeout. */
+    g_cmd_count = 0;
+    run_for(RPCN_LIVE_IDLE_MS + 2000ull, NULL);
+    assert(count_cmd(RPCN_CMD_GET_WORLD_LIST) == 1 && s_cli != NULL);
+    run_for(RPCN_LIVE_TIMEOUT_MS - 4000ull, NULL);
+    assert(s_cli != NULL);
+    run_for(8000ull, NULL);
+    np_rpcn_get_net_status(&st);
+    assert(s_cli == NULL && !st.connected && st.reconnecting && st.drops == 1 && st.rtt_ms == -1);
+    np_rpcn_disconnect();
+    unsetenv("RPCN_RELAY_PORT");
+    printf("  [PASS] test_liveness_check_and_silent_link_drop\n");
+}
+
+static int g_dead_replies = 0;
+static void count_dead_reply(void* user, const psnr_msg* reply)
+{
+    (void)user;
+    if (reply && reply->type == 0 && reply->len == 0) g_dead_replies++;
+}
+
+static void test_stall_with_reply_waiting_keeps_session(void)
+{
+    reset_all("Gilgamesh");
+    setenv("RPCN_RELAY_PORT", "0", 1);
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+
+    /* A long load stalls the pump: the link is checked with the short resume timeout. */
+    s_test_skew_ms += RPCN_PUMP_GAP_MS + 1000ull;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(count_cmd(RPCN_CMD_GET_WORLD_LIST) == 1 && s_live_pkt_id != 0);
+
+    /* The server answers at once, but a second hitch keeps the pump away for longer than
+     * that timeout. The reply waiting in the socket must win over the stale clock. */
+    uint8_t wl[8] = { 0, 0, 0, 1, 0, 1, 0, 1 };
+    push_poll_msg(RPCN_PKT_REPLY, RPCN_CMD_GET_WORLD_LIST, s_live_pkt_id, 0, wl, sizeof(wl));
+    s_test_skew_ms += RPCN_LIVE_RESUME_TIMEOUT_MS + 1000ull;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    np_rpcn_net_status st;
+    np_rpcn_get_net_status(&st);
+    assert(s_cli != NULL && st.connected && st.drops == 0 && !st.link_suspect);
+    np_rpcn_disconnect();
+    unsetenv("RPCN_RELAY_PORT");
+    printf("  [PASS] test_stall_with_reply_waiting_keeps_session\n");
+}
+
+static void test_silent_drop_fails_pending_requests_and_kicks_rooms(void)
+{
+    reset_all("Gilgamesh");
+    setenv("RPCN_RELAY_PORT", "0", 1);
+    g_kicked_count = 0;
+    g_dead_replies = 0;
+
+    /* In a room with two requests in flight when the link goes silently dead. */
+    RLOCK();
+    room_upsert_locked(0x3333ull, 1, 1);
+    assert(alloc_pend_locked(7001, PSNR_LEAVE_ROOM, count_dead_reply, NULL, NULL) >= 0);
+    assert(alloc_pend_locked(7002, PSNR_LEAVE_ROOM, count_dead_reply, NULL, NULL) >= 0);
+    RUNLOCK();
+    run_for(RPCN_LIVE_IDLE_MS + 2000ull, capture_push);
+    assert(s_cli != NULL && g_dead_replies == 0);
+    run_for(RPCN_LIVE_TIMEOUT_MS + 4000ull, capture_push);
+    assert(s_cli == NULL);
+
+    /* Both requests fail promptly (not after the 30 s expiry), nothing stays in the table
+     * for a later session's packet IDs to collide with, and the room is reported gone. */
+    np_rpcn_pump(capture_push, NULL, mock_p2p_send);
+    assert(g_dead_replies == 2 && s_dead_count == 0);
+    for (int i = 0; i < RPCN_PENDING_MAX; i++) assert(s_pend[i].pkt_id == 0);
+    assert(g_kicked_count == 1 && g_kicked[0] == 0x3333ull);
+    np_rpcn_disconnect();
+    unsetenv("RPCN_RELAY_PORT");
+    printf("  [PASS] test_silent_drop_fails_pending_requests_and_kicks_rooms\n");
+}
+
+static void test_resume_from_sleep_checks_link_immediately(void)
+{
+    reset_all("Gilgamesh");
+    setenv("RPCN_RELAY_PORT", "0", 1);
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(count_cmd(RPCN_CMD_GET_WORLD_LIST) == 0);
+
+    /* Machine suspended for 10 minutes: the monotonic clock barely moves, the wall clock jumps. */
+    s_test_suspend_ms += 600000ull;
+    s_test_skew_ms += 16;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(count_cmd(RPCN_CMD_GET_WORLD_LIST) == 1);
+    assert(s_live_timeout_ms == RPCN_LIVE_RESUME_TIMEOUT_MS && s_cli != NULL);
+
+    /* A second pump right after must not see another "resume". */
+    s_test_skew_ms += 16;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(count_cmd(RPCN_CMD_GET_WORLD_LIST) == 1);
+
+    /* Dead link: dropped after the short resume timeout rather than 20 s + 10 s. */
+    run_for(RPCN_LIVE_RESUME_TIMEOUT_MS + 1000ull, NULL);
+    assert(s_cli == NULL && s_auto_reconnect == 1);
+    np_rpcn_disconnect();
+
+    /* A long pump stall (no suspend) is treated the same way. */
+    reset_all("Gilgamesh");
+    setenv("RPCN_RELAY_PORT", "0", 1);
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    s_test_skew_ms += RPCN_PUMP_GAP_MS + 500ull;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(count_cmd(RPCN_CMD_GET_WORLD_LIST) == 1 && s_cli != NULL);
+    np_rpcn_disconnect();
+    unsetenv("RPCN_RELAY_PORT");
+    printf("  [PASS] test_resume_from_sleep_checks_link_immediately\n");
+}
+
+static void test_drop_kicks_rooms_and_reconnects_in_background(void)
+{
+    reset_all("Gilgamesh");
+    setenv("RPCN_RELAY_PORT", "0", 1);
+    setenv("PS3_NET_ONLINE", "1", 1);
+    setenv("RPCN_SERVER", "198.51.100.10:31313", 1);
+    np_rpcn_set_credentials("Gilgamesh", "secret", "");
+    g_kicked_count = 0;
+    np_rpcn_net_status st;
+
+    /* In a Team Room and a Sortie Room when the transport dies. */
+    RLOCK();
+    room_upsert_locked(0x1111ull, 1, 1);
+    room_upsert_locked(0x2222ull, 2, 1);
+    RUNLOCK();
+    g_force_poll_err = 1;
+    np_rpcn_pump(capture_push, NULL, mock_p2p_send);
+    np_rpcn_get_net_status(&st);
+    assert(s_cli == NULL && st.reconnecting && st.drops == 1);
+
+    /* The title hears about both rooms exactly once. */
+    np_rpcn_pump(capture_push, NULL, mock_p2p_send);
+    np_rpcn_pump(capture_push, NULL, mock_p2p_send);
+    assert(g_kicked_count == 2);
+    assert((g_kicked[0] == 0x1111ull && g_kicked[1] == 0x2222ull) ||
+           (g_kicked[0] == 0x2222ull && g_kicked[1] == 0x1111ull));
+
+    /* Server unreachable: attempts back off (4 s, 8 s, ...) and never storm. */
+    assert(g_login_calls == 0);
+    run_for(1200ull, capture_push);
+    assert(g_login_calls == 1);
+    run_for(3000ull, capture_push);
+    assert(g_login_calls == 1);
+    run_for(1500ull, capture_push);
+    assert(g_login_calls == 2);
+    run_for(7000ull, capture_push);
+    assert(g_login_calls == 2);
+    np_rpcn_get_net_status(&st);
+    assert(st.reconnecting && st.reconnect_attempts == 2 && !st.connected);
+
+    /* Server back: the next attempt lands and everything is clean again. */
+    g_login_ok = 1;
+    run_for(2000ull, capture_push);
+    np_rpcn_get_net_status(&st);
+    assert(g_login_calls == 3 && st.connected && !st.reconnecting && st.reconnect_attempts == 0);
+    assert(strcmp(s_self_npid, "Gilgamesh") == 0 && s_peer_count == 0 && g_kicked_count == 2);
+    char err[64];
+    np_rpcn_last_error(err, sizeof(err));
+    assert(err[0] == '\0');
+
+    /* No further logins once connected. */
+    run_for(12000ull, capture_push);
+    assert(g_login_calls == 3);
+
+    np_rpcn_disconnect();
+    unsetenv("RPCN_SERVER");
+    unsetenv("PS3_NET_ONLINE");
+    unsetenv("RPCN_RELAY_PORT");
+    printf("  [PASS] test_drop_kicks_rooms_and_reconnects_in_background\n");
+}
+
+static void test_requested_disconnect_is_final(void)
+{
+    reset_all("Gilgamesh");
+    setenv("RPCN_RELAY_PORT", "0", 1);
+    setenv("PS3_NET_ONLINE", "1", 1);
+    setenv("RPCN_SERVER", "198.51.100.10:31313", 1);
+    np_rpcn_set_credentials("Gilgamesh", "secret", "");
+    np_rpcn_net_status st;
+
+    /* Lost, then the user signs out: no background reconnect afterwards. */
+    g_force_poll_err = 1;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    assert(s_auto_reconnect == 1);
+    np_rpcn_disconnect();
+    g_login_ok = 1;
+    run_for(40000ull, NULL);
+    np_rpcn_get_net_status(&st);
+    assert(g_login_calls == 0 && !st.connected && !st.reconnecting);
+
+    /* A disconnect that lands while a connect is in flight wins: the late session is discarded. */
+    g_login_disconnects = 1;
+    assert(np_rpcn_connect("NPWR03050_00") == -1);
+    assert(g_login_calls == 1 && s_cli == NULL && s_auto_reconnect == 0);
+    g_login_disconnects = 0;
+
+    /* A background reconnect that only gets going after the sign-out does nothing. */
+    assert(np_rpcn_connect(NULL) == -1 && g_login_calls == 1 && s_connecting == 0);
+
+    /* A superseded connect that then FAILS must not touch the newer state: no cooldown,
+     * no error text, and it must not clear another attempt's "connecting" flag. */
+    g_login_ok = 0;
+    g_login_disconnects = 1;
+    s_last_connect_fail_ms = 0;
+    s_last_err[0] = '\0';
+    assert(np_rpcn_connect("NPWR03050_00") == -1);
+    assert(g_login_calls == 2 && s_last_connect_fail_ms == 0 && s_last_err[0] == '\0');
+    g_login_disconnects = 0;
+    g_login_ok = 1;
+
+    /* After giving up (attempt cap), auto-reconnect stops but a title-driven connect still works. */
+    g_login_ok = 0;
+    s_cli = (rpcn_client*)&g_dummy_cli;
+    s_last_tcp_rx_ms = r_now_ms();
+    g_force_poll_err = 1;
+    np_rpcn_pump(NULL, NULL, mock_p2p_send);
+    g_login_calls = 0;
+    run_for((uint64_t)(RPCN_AUTO_RECONNECT_MAX + 4) * 30000ull, NULL);
+    np_rpcn_get_net_status(&st);
+    assert(g_login_calls == RPCN_AUTO_RECONNECT_MAX && !st.reconnecting && !st.connected);
+    g_login_ok = 1;
+    s_last_connect_fail_ms = 0;
+    assert(np_rpcn_connect("NPWR03050_00") == 0);
+    np_rpcn_disconnect();
+
+    unsetenv("RPCN_SERVER");
+    unsetenv("PS3_NET_ONLINE");
+    unsetenv("RPCN_RELAY_PORT");
+    printf("  [PASS] test_requested_disconnect_is_final\n");
+}
+
 int main(void)
 {
     printf("Running RPCN multi-room, reconnect & OVRL v1 relay unit tests...\n");
@@ -653,6 +1036,13 @@ int main(void)
     test_multiroom_team_plus_sortie_isolation();
     test_reconnect_cooldown_and_drop_recovery();
     test_relay_inheritance_scoring_and_owner_migration();
+    test_rtt_from_udp_probe();
+    test_liveness_check_and_silent_link_drop();
+    test_resume_from_sleep_checks_link_immediately();
+    test_stall_with_reply_waiting_keeps_session();
+    test_silent_drop_fails_pending_requests_and_kicks_rooms();
+    test_drop_kicks_rooms_and_reconnects_in_background();
+    test_requested_disconnect_is_final();
     printf("ALL RPCN MULTI-ROOM & OVRL RELAY TESTS PASSED!\n");
     return 0;
 }

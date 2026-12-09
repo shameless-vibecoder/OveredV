@@ -5788,11 +5788,20 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
         }
         uint32_t srv_col = snap.psnr_connected ? 0x4CE88CFFu : kColTextDim;
         const bool world_on = acv::world_is_enabled();
+        np_rpcn_net_status net_st{};
+        net_st.rtt_ms = -1;
+        if (ep.protocol == acv::ServerProtocol::Rpcn) np_rpcn_get_net_status(&net_st);
         if (snap.psnr_connected) {
-            std::snprintf(srv_line, sizeof(srv_line), "ONLINE [%s%s]: %s @ %s:%d (%s)",
+            char ping[24] = {0};
+            if (net_st.rtt_ms >= 0) std::snprintf(ping, sizeof(ping), "  PING %d ms", net_st.rtt_ms);
+            std::snprintf(srv_line, sizeof(srv_line), "ONLINE [%s%s]: %s @ %s:%d (%s)%s",
                           ep.mode_tag.c_str(), world_on ? "+WORLD" : "",
                           self_id.c_str(), ep.host.c_str(), ep.port,
-                          ep.protocol == acv::ServerProtocol::Rpcn ? "Own RPCN" : "Forced Relay");
+                          ep.protocol == acv::ServerProtocol::Rpcn ? "Own RPCN" : "Forced Relay", ping);
+        } else if (net_st.reconnecting) {
+            srv_col = kColTitleOrange;
+            std::snprintf(srv_line, sizeof(srv_line), "CONNECTION LOST [%s]: reconnecting to %s (attempt %d)...",
+                          ep.mode_tag.c_str(), ep.host.c_str(), net_st.reconnect_attempts + 1);
         } else if (ep.mode == acv::NetMode::Offline) {
             std::snprintf(srv_line, sizeof(srv_line), "OFFLINE MODE  (Switch to OVERED or INDEPENDENT in Pre-Boot Menu)");
         } else if (rpcn_err_buf[0]) {
@@ -6291,6 +6300,41 @@ void draw_hud_cursors(AcvUiDraw* ui, unsigned width, unsigned height,
     }
 }
 
+/* One-line live network summary for the Perf Monitor (OVERED / own-RPCN sessions only):
+ * round trip to the server, whether peers are direct or relayed, and link trouble. */
+struct NetHudLine {
+    bool     show = false;
+    uint32_t col  = 0;
+    char     text[48] = {0};
+};
+
+NetHudLine net_hud_line()
+{
+    NetHudLine out;
+    if (!np_rpcn_enabled()) return out;
+    np_rpcn_net_status st;
+    np_rpcn_get_net_status(&st);
+    if (st.reconnecting) {
+        out.show = true;
+        out.col  = kOlErr;
+        std::snprintf(out.text, sizeof(out.text), "NET  RECONNECTING...");
+        return out;
+    }
+    if (!st.connected) return out;
+    out.show = true;
+    const char* route = (st.relayed_peers > 0) ? "RELAY" : (st.direct_peers > 0) ? "P2P" : "";
+    if (st.rtt_ms < 0) {
+        out.col = kOlMuted;
+        std::snprintf(out.text, sizeof(out.text), "NET  -- ms  %s", route);
+        return out;
+    }
+    /* No answer for three probe periods, or the server has gone quiet: the number is stale. */
+    const bool stale = st.link_suspect || st.reply_age_ms > 16000;
+    out.col = stale ? kOlOr : (st.rtt_ms < 90) ? kOlOk : (st.rtt_ms < 180) ? kOlOr : kOlErr;
+    std::snprintf(out.text, sizeof(out.text), "NET  %d ms%s  %s", st.rtt_ms, stale ? " ?" : "", route);
+    return out;
+}
+
 void draw_perf_monitor_overlay(AcvUiDraw* ui, unsigned width, unsigned height,
                                int level, unsigned cold_pso, bool shader_busy)
 {
@@ -6366,9 +6410,11 @@ void draw_perf_monitor_overlay(AcvUiDraw* ui, unsigned width, unsigned height,
         }
     };
 
+    const NetHudLine net = net_hud_line();
+
     if (level == acv::kPerfOverlayCompact) {
         const float bw = 224.0f * s;
-        const float bh = 60.0f * s;
+        const float bh = (net.show ? 76.0f : 60.0f) * s;
         acv_ui_rect(ui, bx, by, bw, bh, 0x080D14D0u);
         acv_ui_border(ui, bx, by, bw, bh, std::max(1.0f, 1.2f * s), kOlLineHi);
         acv_ui_rect(ui, bx, by, 3.0f * s, bh, main_col);
@@ -6388,12 +6434,15 @@ void draw_perf_monitor_overlay(AcvUiDraw* ui, unsigned width, unsigned height,
         acv_ui_text_clipped(ui, bx + 162.0f * s, by + 7.0f * s, 0.80f * s, 56.0f * s,
                             fps_color(tel.fps_1pct_low), b_low);
         draw_graph(bx + 10.0f * s, by + 28.0f * s, bw - 18.0f * s, 24.0f * s);
+        if (net.show) {
+            acv_ui_text_clipped(ui, bx + 10.0f * s, by + 57.0f * s, 0.74f * s, bw - 18.0f * s, net.col, net.text);
+        }
         return;
     }
 
     /* Level 3 (Detailed): FPS, 1% low, avg/max frame time, 60-sample graph, render/shader summary. */
     const float bw = 296.0f * s;
-    const float bh = 114.0f * s;
+    const float bh = (net.show ? 131.0f : 114.0f) * s;
     acv_ui_rect_grad_v(ui, bx, by, bw, bh, 0x0C131CD8u, 0x060A10E0u);
     acv_ui_border(ui, bx, by, bw, bh, std::max(1.0f, 1.2f * s), kColCyan);
     acv_ui_rect(ui, bx, by, 4.0f * s, bh, main_col);
@@ -6431,6 +6480,9 @@ void draw_perf_monitor_overlay(AcvUiDraw* ui, unsigned width, unsigned height,
     draw_graph(bx + 12.0f * s, by + 48.0f * s, bw - 22.0f * s, 40.0f * s);
     acv_ui_text_clipped(ui, bx + 12.0f * s,  by + 93.0f * s, 0.74f * s, bw - 20.0f * s,
                         shader_busy ? kColTitleOrange : kOlMuted, l_meta);
+    if (net.show) {
+        acv_ui_text_clipped(ui, bx + 12.0f * s, by + 110.0f * s, 0.74f * s, bw - 20.0f * s, net.col, net.text);
+    }
 }
 
 void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
