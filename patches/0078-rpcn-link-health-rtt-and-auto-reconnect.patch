@@ -1,5 +1,5 @@
 diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
-index 4a3db9f8..0510fbf4 100644
+index 4a3db9f8..d4e89880 100644
 --- a/libs/network/rpcn/np_rpcn.c
 +++ b/libs/network/rpcn/np_rpcn.c
 @@ -18,7 +18,19 @@
@@ -73,7 +73,7 @@ index 4a3db9f8..0510fbf4 100644
 +#define RPCN_PROBE_INTERVAL_MS     5000ull   /* UDP 3657 probe period once answered (also the RTT sample rate) */
 +#define RPCN_LIVE_IDLE_MS          20000ull  /* TCP silence before a liveness request is sent */
 +#define RPCN_LIVE_TIMEOUT_MS       10000ull  /* wait for its reply */
-+#define RPCN_LIVE_RESUME_TIMEOUT_MS 5000ull  /* shorter wait right after a resume from sleep */
++#define RPCN_LIVE_RESUME_TIMEOUT_MS 10000ull  /* same as idle: slow links answer in seconds */
 +#define RPCN_PUMP_GAP_MS           10000ull  /* pump stalled this long: treat like a resume */
 +#define RPCN_SUSPEND_SLACK_MS      5000ull   /* wall clock ran this far ahead of monotonic: resumed */
 +#define RPCN_AUTO_RECONNECT_MAX    40        /* attempts before giving up until the game reconnects */
