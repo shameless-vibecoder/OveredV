@@ -3,6 +3,21 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.2.10-beta] - 2026-12-09
+
+### Live Ping Indicator & Automatic Reconnect After Sleep / Wi-Fi Drops
+- **Live Network / Ping Indicator (`patches/0078-rpcn-link-health-rtt-and-auto-reconnect.patch`, `port/acv_menu.cpp`):**
+  - The Perf Monitor (**Compact** and **Detailed**) now shows a `NET` line with the live round-trip time to the server, `RELAY` / `P2P` while in a room, a `?` when the reading is stale, and `RECONNECTING...` while the session is being restored, so network lag can be told apart from FPS drops.
+  - The in-game overlay's session line shows `PING N ms` and the reconnect state.
+- **Sleep/Wake & Disconnect Recovery (`patches/0078-rpcn-link-health-rtt-and-auto-reconnect.patch`, `port/tests/test_np_rpcn_relay_multiroom.c`):**
+  - A server session that silently died (Steam Deck sleep/resume, Wi-Fi drop or roam) is now detected within about 30 seconds, or right after waking, instead of leaving the game half-connected.
+  - The session is re-established automatically in the background with back-off, without stalling the game. Signing out cancels it.
+  - Rooms lost with the session are reported to the game instead of being silently dropped, and requests in flight fail at once.
+  - Verified on Linux, Steam Deck (real sleep/wake and Wi-Fi toggles) and the Windows build under Wine; no `overedv_game.so`/`.dll` rebuild required.
+- **Server (`v.overed.link`):** vanished connections are now released after about 30 seconds instead of 150, so reconnecting players are no longer refused with "already logged in elsewhere".
+
+---
+
 ## [v0.2.9-beta] - 2026-12-09
 
 ### Cutscenes & Co-op/Versus Teammate Emblems in Ultrawide / 16:10
