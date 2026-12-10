@@ -257,12 +257,9 @@ static inline int acv_jq_trysync_would_eagain(const uint8_t* p)
 
 int acv_hook_jq_trysync(spu_context* ctx)
 {
-    if (!acv_jq_backoff_on() || !vm_base) return 0;
-    if (g_spu_ch_diag_gen != ps3_env_gen || g_spu_ch_diag || g_yz_lockstep_on) return 0;
-    const uint32_t eah = ctx->gpr[3]._u32[0], eal = ctx->gpr[3]._u32[1];
-    if (eah != 0u || eal < 0x10000u || (eal & 127u) != 0u) return 0;
+    /* Native jobs are part of what the caller is waiting for, and Sony's TrySync below cannot
+     * see them, so this comes before every other way out of the hook. */
     if (acv_jq_native_on() && acv_jqn_outstanding() > 0) {
-        /* The native jobs this port pushed are part of what the caller is waiting for. */
         unsigned spin = 16u;
         for (int i = 0; i < 4096; i++) {
             for (unsigned k = 0; k < spin; k++) ACV_PAUSE();
@@ -275,6 +272,10 @@ int acv_hook_jq_trysync(spu_context* ctx)
             return 1;
         }
     }
+    if (!acv_jq_backoff_on() || !vm_base) return 0;
+    if (g_spu_ch_diag_gen != ps3_env_gen || g_spu_ch_diag || g_yz_lockstep_on) return 0;
+    const uint32_t eah = ctx->gpr[3]._u32[0], eal = ctx->gpr[3]._u32[1];
+    if (eah != 0u || eal < 0x10000u || (eal & 127u) != 0u) return 0;
     if (!spu_coh_is_reserved(eal)) return 0; /* guarantees line is committed & live */
 
     const uint8_t* p = vm_base + eal;

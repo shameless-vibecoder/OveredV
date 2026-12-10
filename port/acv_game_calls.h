@@ -93,7 +93,8 @@
     X(acv_host_mono_ms) \
     X(acv_host_malloc) \
     X(acv_jqn_submit) \
-    X(acv_jqn_outstanding)
+    X(acv_jqn_outstanding) \
+    X(acv_jqn_rsx_parked)
 
 #if defined(__cplusplus) && !defined(PS3_GAME_MODULE)
 #ifndef PS3_GAME_SPLIT

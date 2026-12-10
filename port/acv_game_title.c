@@ -57,6 +57,7 @@ extern void spu_call_invoke(void);
 extern void spu_depth_sample(void);
 extern void acv_jqn_submit(void);       /* acv_jq_native.c */
 extern void acv_jqn_outstanding(void);
+extern void acv_jqn_rsx_parked(void);
 
 void* ps3_game_title_fn(const char* name)
 {
