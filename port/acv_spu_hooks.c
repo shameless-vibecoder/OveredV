@@ -236,6 +236,11 @@ static int acv_jq_backoff_on(void)
  * and never enter the JobQueue. */
 int acv_jqn_submit(const uint8_t* desc, uint32_t size);
 int acv_jqn_outstanding(void);
+/* Sleep until the native queue has room / is empty, or usec have passed. 1 = it is. A feeder
+ * that spins on a full queue takes a core from the jobs it is waiting for: on a 4-core
+ * Steam Deck that spin was half a core. */
+int acv_jqn_wait_space(unsigned usec);
+int acv_jqn_wait_drained(unsigned usec);
 static int acv_jq_native_on(void)
 {
     static int on = -1;
@@ -260,14 +265,8 @@ int acv_hook_jq_trysync(spu_context* ctx)
     /* Native jobs are part of what the caller is waiting for, and Sony's TrySync below cannot
      * see them, so this comes before every other way out of the hook. */
     if (acv_jq_native_on() && acv_jqn_outstanding() > 0) {
-        unsigned spin = 16u;
-        for (int i = 0; i < 4096; i++) {
-            for (unsigned k = 0; k < spin; k++) ACV_PAUSE();
-            if (acv_jqn_outstanding() <= 0) break;
-            if (spin < 256u) spin <<= 1;
-            else if ((i & 7) == 7) ACV_YIELD();
-        }
-        if (acv_jqn_outstanding() > 0) {
+        for (int k = 0; k < 64 && acv_jqn_outstanding() > 0; k++) ACV_PAUSE();
+        if (acv_jqn_outstanding() > 0 && !acv_jqn_wait_drained(4000u)) {
             ctx->gpr[3] = spu_splat_u32(0x80410A01u);
             return 1;
         }
@@ -332,12 +331,10 @@ int acv_hook_jq_push(spu_context* ctx)
     if (acv_jq_native_on() && size == 256u && job_ls <= SPU_LS_SIZE - 256u) {
         /* 1 = taken, 2 = the native queue is at its depth: wait a little, as below, then EAGAIN. */
         int r = acv_jqn_submit(ctx->ls + job_ls, size);
-        unsigned spin = 16u;
-        for (int i = 0; r == 2 && i < 64; i++) {
-            for (unsigned k = 0; k < spin; k++) ACV_PAUSE();
+        if (r == 2) {
+            for (int k = 0; k < 64; k++) ACV_PAUSE();
             r = acv_jqn_submit(ctx->ls + job_ls, size);
-            if (spin < 256u) spin <<= 1;
-            else if ((i & 7) == 7) ACV_YIELD();
+            if (r == 2 && acv_jqn_wait_space(500u)) r = acv_jqn_submit(ctx->ls + job_ls, size);
         }
         if (r) {
             ctx->gpr[3] = spu_splat_u32(r == 1 ? 0u : 0x80410A01u);

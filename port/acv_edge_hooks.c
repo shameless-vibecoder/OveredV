@@ -1740,7 +1740,13 @@ static int edge_ring_wait_impl(spu_context* ctx)
             return 1;
         }
     }
-    for (int k = 0; k < 256; k++) _mm_pause();
+    /* Waiting for the RSX thread: let it have the core. */
+    for (int k = 0; k < 32; k++) _mm_pause();
+#ifdef PS3_GAME_FREESTANDING
+    { extern void acv_host_yield(void); acv_host_yield(); }
+#elif !defined(_WIN32)
+    { extern int sched_yield(void); sched_yield(); }
+#endif
     r[4] = spu_il(2400);
     r[5] = spu_il(2400);
     return 1;
