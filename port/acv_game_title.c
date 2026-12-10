@@ -59,6 +59,7 @@ extern void acv_jqn_submit(void);       /* acv_jq_native.c */
 extern void acv_jqn_outstanding(void);
 extern void acv_jqn_rsx_parked(void);
 extern void acv_jqn_alloc_gate(void);
+extern void acv_jqn_alloc_done(void);
 
 void* ps3_game_title_fn(const char* name)
 {

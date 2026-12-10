@@ -246,7 +246,8 @@
     "0x34380"
    ],
    "native_hooks": {
-    "0x0428": "acv_hook_edge_alloc_gate_{slot}",
+    "0x1F28": "acv_hook_edge_alloc_gate_{slot}",
+    "0x2008": "acv_hook_edge_alloc_done_{slot}",
     "0x0B60": "acv_hook_edge_norm_{slot}",
     "0x45E0": "acv_hook_edge_xform_{slot}",
     "0x49C0": "acv_hook_edge_cull_{slot}",

@@ -1689,7 +1689,7 @@ int acv_hook_edge_decomp_v_b(spu_context* ctx) { return edge_decomp_v_impl(ctx, 
  * The block is the delay in the allocator's "ring is full" loop: 2400 reads of the
  * decrementer, then another look at the RSX label.
  * ===========================================================================*/
-int acv_jqn_rsx_parked(spu_context* ctx, uint32_t ea, uint32_t* bound);   /* host, acv_jq_native.c */
+int acv_jqn_rsx_parked(spu_context* ctx);   /* host, acv_jq_native.c */
 
 /* The wait. Two things the lifted loop cannot do, both needed once the ring is full often:
  *  - It goes on testing the write position it had when the caller took the record, while
@@ -1698,11 +1698,9 @@ int acv_jqn_rsx_parked(spu_context* ctx, uint32_t ea, uint32_t* bound);   /* hos
  *  - When the RSX is parked on this very job's hole, the label cannot move until the job is
  *    done, and of what the label still counts as in use, the output of every earlier job
  *    has been drawn. A label that ends a little ahead of the write position then reads as a
- *    full ring for ever (seen: 0x100 ahead). What has NOT been drawn is the output of later
- *    jobs that overtook this one (the runner lets a few), so the ring is counted as in use
- *    from the write position at this job's start, which the host recorded, and free before
- *    it. (Counting it as empty, as this first did, let the job write over those jobs'
- *    output: stray polygons on a Steam Deck, where the RSX parks far more often.) Runner
+ *    full ring for ever (seen: 0x100 ahead). Runner jobs take ring space in push order
+ *    (acv_jqn_alloc_gate), so no later job has output in the ring yet either: count the
+ *    ring as empty. Runner
  *    jobs only: the host knows their holes. ACV_EDGE_RING_WAIT=0 runs the lifted loop. */
 static inline uint32_t edge_vm_be32(uint32_t ea)
 {
@@ -1727,12 +1725,8 @@ static int edge_ring_wait_impl(spu_context* ctx)
             r[13] = spu_make_preferred_u32(cur);
             r[10] = spu_make_preferred_u32(cur + size);
         }
-        uint32_t bound = 0;
-        const int parked = acv_jqn_rsx_parked(ctx, ea, &bound);
-        /* 2: a job that started before the record was known (the first time the ring fills,
-         * or a new record). Nothing better than the old answer for that one. */
-        if (parked == 2) bound = r[13]._u32[0];
-        if (parked && bound >= start && bound <= end) {
+        if (acv_jqn_rsx_parked(ctx)) {
+            const uint32_t bound = r[13]._u32[0];
             static unsigned long long n;
             static int say = -1;
             if (say < 0) say = getenv("ACV_JQ_NATIVE_STATS") ? 1 : 0;
@@ -1752,33 +1746,24 @@ static int edge_ring_wait_impl(spu_context* ctx)
     return 1;
 }
 
-/* edgeGeomAllocateOutputSpace's entry (0x08028 / 0x347A8). Never handles the call.
+/* The job's ring transaction: the function at 0x09B28 / 0x362A8 takes the ring record
+ * (GETLLAR), asks edgeGeomAllocateOutputSpace (0x08028) whether there is room, and writes
+ * the record back (PUTLLC loops at 0x09D7C / 0x09E94, PUTLLUC at 0x0A0B0); every path
+ * leaves through 0x09C08 / 0x36388.
  *
- * The allocator decides whether there is room from the copy of the ring record its caller
- * took (GETLLAR at 0x09CB4, copy at r4), and the caller then commits at whatever the write
- * position has become (0x09DAC) without asking again. Every allocation another job commits
- * in between is room the check counted and the commit no longer has: the job's output runs
- * past the RSX label onto output that has not been drawn. On a PS3 the ring is nearly
- * always far from full and it does not matter; in the port it is full most of the time,
- * and with the runner's jobs side by side that was stray polygons all over a Steam Deck.
- *
- * So a runner job waits here until every job pushed before it has finished
- * (acv_jqn_alloc_gate: no other job then commits before this one does), and makes its
- * check on the record as it is now. */
-int acv_jqn_alloc_gate(spu_context* ctx, uint32_t ea);   /* host, acv_jq_native.c: 1 = a runner job, held */
-static int edge_alloc_gate_impl(spu_context* ctx)
-{
-    extern uint8_t* vm_base;
-    const u128* r = ctx->gpr;
-    if (!acv_jqn_alloc_gate(ctx, r[90]._u32[0])) return 0;
-    const uint32_t ea = r[90]._u32[0], copy = r[4]._u32[0] & 0x3FFFFu;
-    if (ea >= 0x10000u && ea < 0xD0000000u && !(ea & 127u) && copy <= 0x40000u - 128u &&
-        !memcmp(ctx->ls + copy, vm_base + ea, 4) && !memcmp(ctx->ls + copy + 8, vm_base + ea + 8, 4))
-        memcpy(ctx->ls + copy, vm_base + ea, 128);
-    return 0;
-}
-int acv_hook_edge_alloc_gate_a(spu_context* ctx) { return edge_alloc_gate_impl(ctx); }
-int acv_hook_edge_alloc_gate_b(spu_context* ctx) { return edge_alloc_gate_impl(ctx); }
+ * Between the GETLLAR and the write-back nothing stops another job from doing the same,
+ * and the PUTLLUC path then stores a stale record over the other job's allocation: two
+ * jobs own the same bytes (stray polygons) or the write position falls behind the RSX
+ * label (a frozen picture). A PS3 hardly ever had the ring full enough to take that path.
+ * Runner jobs therefore make the whole transaction one at a time and in push order
+ * (acv_jqn_alloc_gate at its entry, acv_jqn_alloc_done at its exit, both in the host), so
+ * the lifted code is exact as it stands. Neither hook handles the call. */
+int  acv_jqn_alloc_gate(spu_context* ctx);   /* host, acv_jq_native.c */
+void acv_jqn_alloc_done(spu_context* ctx);
+int acv_hook_edge_alloc_gate_a(spu_context* ctx) { acv_jqn_alloc_gate(ctx); return 0; }
+int acv_hook_edge_alloc_gate_b(spu_context* ctx) { acv_jqn_alloc_gate(ctx); return 0; }
+int acv_hook_edge_alloc_done_a(spu_context* ctx) { acv_jqn_alloc_done(ctx); return 0; }
+int acv_hook_edge_alloc_done_b(spu_context* ctx) { acv_jqn_alloc_done(ctx); return 0; }
 
 int acv_hook_edge_ring_wait_a(spu_context* ctx) { return edge_ring_wait_impl(ctx); }
 int acv_hook_edge_ring_wait_b(spu_context* ctx) { return edge_ring_wait_impl(ctx); }
