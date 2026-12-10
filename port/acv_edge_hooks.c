@@ -1689,17 +1689,21 @@ int acv_hook_edge_decomp_v_b(spu_context* ctx) { return edge_decomp_v_impl(ctx, 
  * The block is the delay in the allocator's "ring is full" loop: 2400 reads of the
  * decrementer, then another look at the RSX label.
  * ===========================================================================*/
-int acv_jqn_rsx_parked(spu_context* ctx);   /* host, acv_jq_native.c */
+int acv_jqn_rsx_parked(spu_context* ctx, uint32_t ea, uint32_t* bound);   /* host, acv_jq_native.c */
 
 /* The wait. Two things the lifted loop cannot do, both needed once the ring is full often:
  *  - It goes on testing the write position it had when the caller took the record, while
  *    other jobs move it on. Take it from the shared record again (the caller's commit loop
  *    at 0x09DAC works from a fresh record in any case).
  *  - When the RSX is parked on this very job's hole, the label cannot move until the job is
- *    done, and everything the label still counts as in use has already been drawn. A label
- *    that ends a little ahead of the write position then reads as a full ring for ever
- *    (seen: 0x100 ahead). Count the ring as empty in that case. Runner jobs only: the
- *    host knows their holes. ACV_EDGE_RING_WAIT=0 runs the lifted loop. */
+ *    done, and of what the label still counts as in use, the output of every earlier job
+ *    has been drawn. A label that ends a little ahead of the write position then reads as a
+ *    full ring for ever (seen: 0x100 ahead). What has NOT been drawn is the output of later
+ *    jobs that overtook this one (the runner lets a few), so the ring is counted as in use
+ *    from the write position at this job's start, which the host recorded, and free before
+ *    it. (Counting it as empty, as this first did, let the job write over those jobs'
+ *    output: stray polygons on a Steam Deck, where the RSX parks far more often.) Runner
+ *    jobs only: the host knows their holes. ACV_EDGE_RING_WAIT=0 runs the lifted loop. */
 static inline uint32_t edge_vm_be32(uint32_t ea)
 {
     extern uint8_t* vm_base;
@@ -1723,14 +1727,20 @@ static int edge_ring_wait_impl(spu_context* ctx)
             r[13] = spu_make_preferred_u32(cur);
             r[10] = spu_make_preferred_u32(cur + size);
         }
-        if (acv_jqn_rsx_parked(ctx)) {
+        uint32_t bound = 0;
+        const int parked = acv_jqn_rsx_parked(ctx, ea, &bound);
+        /* 2: a job that started before the record was known (the first time the ring fills,
+         * or a new record). Nothing better than the old answer for that one. */
+        if (parked == 2) bound = r[13]._u32[0];
+        if (parked && bound >= start && bound <= end) {
             static unsigned long long n;
             static int say = -1;
             if (say < 0) say = getenv("ACV_JQ_NATIVE_STATS") ? 1 : 0;
             n++;
             if (say && (n & (n - 1)) == 0)
-                fprintf(stderr, "[edge-ring] RSX parked on a waiting job: ring counted as empty (%llu)\n", n);
-            r[7] = r[13];
+                fprintf(stderr, "[edge-ring] RSX parked on a waiting job: ring free up to 0x%08X, write position 0x%08X, label 0x%08X at 0x%08X, want 0x%X (%llu)\n",
+                        bound, r[13]._u32[0], edge_vm_be32(r[24]._u32[0]), r[24]._u32[0], r[19]._u32[0] - start, n);
+            r[7] = spu_make_preferred_u32(bound);
             r[17] = spu_il(0);    /* use r7, do not read the label again */
             r[4] = spu_il(2400); r[5] = spu_il(2400);
             return 1;
@@ -1741,6 +1751,34 @@ static int edge_ring_wait_impl(spu_context* ctx)
     r[5] = spu_il(2400);
     return 1;
 }
+
+/* edgeGeomAllocateOutputSpace's entry (0x08028 / 0x347A8). Never handles the call.
+ *
+ * The allocator decides whether there is room from the copy of the ring record its caller
+ * took (GETLLAR at 0x09CB4, copy at r4), and the caller then commits at whatever the write
+ * position has become (0x09DAC) without asking again. Every allocation another job commits
+ * in between is room the check counted and the commit no longer has: the job's output runs
+ * past the RSX label onto output that has not been drawn. On a PS3 the ring is nearly
+ * always far from full and it does not matter; in the port it is full most of the time,
+ * and with the runner's jobs side by side that was stray polygons all over a Steam Deck.
+ *
+ * So a runner job waits here until every job pushed before it has finished
+ * (acv_jqn_alloc_gate: no other job then commits before this one does), and makes its
+ * check on the record as it is now. */
+int acv_jqn_alloc_gate(spu_context* ctx, uint32_t ea);   /* host, acv_jq_native.c: 1 = a runner job, held */
+static int edge_alloc_gate_impl(spu_context* ctx)
+{
+    extern uint8_t* vm_base;
+    const u128* r = ctx->gpr;
+    if (!acv_jqn_alloc_gate(ctx, r[90]._u32[0])) return 0;
+    const uint32_t ea = r[90]._u32[0], copy = r[4]._u32[0] & 0x3FFFFu;
+    if (ea >= 0x10000u && ea < 0xD0000000u && !(ea & 127u) && copy <= 0x40000u - 128u &&
+        !memcmp(ctx->ls + copy, vm_base + ea, 4) && !memcmp(ctx->ls + copy + 8, vm_base + ea + 8, 4))
+        memcpy(ctx->ls + copy, vm_base + ea, 128);
+    return 0;
+}
+int acv_hook_edge_alloc_gate_a(spu_context* ctx) { return edge_alloc_gate_impl(ctx); }
+int acv_hook_edge_alloc_gate_b(spu_context* ctx) { return edge_alloc_gate_impl(ctx); }
 
 int acv_hook_edge_ring_wait_a(spu_context* ctx) { return edge_ring_wait_impl(ctx); }
 int acv_hook_edge_ring_wait_b(spu_context* ctx) { return edge_ring_wait_impl(ctx); }
@@ -1760,16 +1798,20 @@ int acv_hook_edge_ring_wait_b(spu_context* ctx) { return edge_ring_wait_impl(ctx
  * thread is the slower side, the ring is full much of the time, and with several jobs running
  * at once the store undid an allocation within a minute or two.
  *
- * Here the store is made conditional (PUTLLC on the reservation the GETLLAR took): it goes
- * through only when the record has not changed, and otherwise nothing is lost but a cached
- * value. ACV_EDGE_RING_SAFE_STORE=0 runs the lifted code.
+ * ACV_EDGE_RING_SAFE_STORE=1 makes the store conditional (PUTLLC on the reservation the
+ * GETLLAR took). OFF by default, and wrong: the same store is also how a job's allocation
+ * reaches the shared record, so a store dropped because another job touched the record is
+ * an allocation the next job takes again (stray polygons, constant on a Steam Deck). The
+ * runner now avoids the lost update the other way: its jobs go through the allocator one at
+ * a time, each on a fresh copy of the record (edge_alloc_gate_impl), and the lifted
+ * unconditional store is then exact. Kept as a knob for comparison only.
  * ===========================================================================*/
 void spu_wrch_word(spu_context* ctx, uint32_t channel, uint32_t value);
 
 static int edge_ring_store_impl(spu_context* ctx)
 {
     static int on = -1;
-    PS3_KNOB(on, ps3_env_int("ACV_EDGE_RING_SAFE_STORE", 1));
+    PS3_KNOB(on, ps3_env_int("ACV_EDGE_RING_SAFE_STORE", 0));
     if (!on) return 0;
     u128* r = ctx->gpr;
     r[63] = spu_il(128);

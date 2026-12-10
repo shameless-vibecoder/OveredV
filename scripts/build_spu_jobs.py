@@ -93,7 +93,7 @@ def main(argv=None):
     # deterministic LS slot inside fmodex_spurs.elf).
     jq_overlays = manifest.get("_jq_overlays", [
         {"name": "jq_edgegeom",  "ea": "0x01A25580", "size": 44064, "lsas": ["0x07C00", "0x34380"],
-         "native_hooks": {"0x0B60": "acv_hook_edge_norm_{slot}", "0x45E0": "acv_hook_edge_xform_{slot}",
+         "native_hooks": {"0x0428": "acv_hook_edge_alloc_gate_{slot}", "0x0B60": "acv_hook_edge_norm_{slot}", "0x45E0": "acv_hook_edge_xform_{slot}",
                           "0x49C0": "acv_hook_edge_cull_{slot}", "0x7388": "acv_hook_edge_decomp_v_{slot}",
                           "0x8060": "acv_hook_edge_skin_{slot}"},
          "native_blocks": {"0x06B8-0x06D0": "acv_hook_edge_ring_wait_{slot}",
