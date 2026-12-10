@@ -491,12 +491,20 @@ static void* jqn_watchdog(void* arg)
                     out, s_head - s_tail, s_tail - s_base, s_window,
                     __atomic_load_n(&s_since_drain, __ATOMIC_RELAXED), s_max_since_drain,
                     __atomic_load_n(&s_full, __ATOMIC_RELAXED), done);
+            { extern uint8_t* vm_base; extern uint32_t g_gcm_park_ea;
+              const uint8_t* r = vm_base + 0x020F0E80u;   /* Edge's ring record in this build */
+              fprintf(stderr, "[acv-jqn]  RSX parked at %08X; ring %08X..%08X write %08X label %08X cached %08X; "
+                      "ring turn %u, lock %d, holding %d%d%d%d\n",
+                      __atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE), jqn_be32(r), jqn_be32(r + 8), jqn_be32(r + 12),
+                      jqn_be32(vm_base + 0x20000860u), jqn_be32(r + 0x18), __atomic_load_n(&s_alloc_next, __ATOMIC_ACQUIRE),
+                      __atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE), s_holding[0], s_holding[1], s_holding[2], s_holding[3]); }
             for (int t = 0; t < s_mode && t < JQN_MAX_THREADS; t++) {
                 const uint8_t* d = s_cur[t];
                 const spu_context* c = s_ctxs[t];
                 if (!c) continue;
-                fprintf(stderr, "[acv-jqn]  thread %d seq %u (oldest unfinished %u) call site 0x%05X hole %08X\n",
-                        t, s_cur_seq[t], s_base, c->gpr[0]._u32[0] & 0x3FFFFu, jqn_be32(d + 0x74));
+                fprintf(stderr, "[acv-jqn]  thread %d seq %u (oldest unfinished %u) call site 0x%05X hole %08X pc %05X r13 %08X r7 %08X r19 %08X\n",
+                        t, s_cur_seq[t], s_base, c->gpr[0]._u32[0] & 0x3FFFFu, jqn_be32(d + 0x74), c->pc & 0x3FFFFu,
+                        c->gpr[13]._u32[0], c->gpr[7]._u32[0], c->gpr[19]._u32[0]);
             }
             pthread_mutex_unlock(&s_mu);
         }
