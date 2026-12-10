@@ -3,6 +3,24 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.0-beta] - 2026-12-11
+
+### Performance: Heavy Scenes Run About 30% Faster on PC
+- **Multi-Threaded Geometry Jobs (Linux & Steam Deck; `port/acv_jq_native.c`, `port/acv_edge_hooks.c`, `port/acv_spu_hooks.c`, `scripts/spu_table.json`):**
+  - The game's Edge geometry jobs (skinning, culling, vertex decompression) now run on host threads instead of the emulated SPURS workers. Jobs take their place in the shared output ring in the order the game pushed them, so the picture is identical to before.
+  - Thread count is chosen from the CPU: 4 on 12+ hardware threads, 3 on 8 (Steam Deck), 2 on 6, off below that. Override with `geometry_threads=` in `overedv_config.ini` (`-1` auto, `0` off, `1..8`), or the `ACV_JQ_NATIVE` environment variable.
+  - On CPUs with 8 or fewer hardware threads the runner's waits sleep instead of spinning, so it does not take cores from the game's own threads.
+  - Windows builds do not have the runner yet; they get the compiler change below.
+- **Lifted Game Code Compiled at `-O2` (`scripts/overedv_builder.py`):** about 6-8% on the two guest threads that set the frame rate in dense scenes, for about 8% more build time (`OVEREDV_PPU_OPT=-O1` restores the old level).
+- **Renderer (`patches/0079..0082`):** exact SPURS taskset line filter, faster blit row copies and primitive-restart index lists, and an opt-in command-list thread (`RSX_CL_THREAD=1`, experimental, off by default; do not use it on the Steam Deck).
+- **Measured (Story 00, 60 FPS mode, Ryzen 7 laptop, 150% render scale):** standing view in the mission 38 -> 49-50 fps, opening cutscene 31-56 -> 44-60 fps. The Steam Deck is still CPU-bound at roughly 17-30 fps in the same scenes; its tuning is deferred to a later release.
+- **One-Time Rebuild (`spu_schema` `3 -> 4`):** existing installs run the Setup Wizard update on first launch to rebuild `overedv_game` with the new hooks and optimisation level. This is a full recompile of the game module (several minutes on a desktop CPU, considerably longer on a Steam Deck); the game dump used for the original setup must still be available.
+
+### Fixes
+- **Stray Polygons & Rare Freezes With the Runner (`port/acv_edge_hooks.c`):** the Edge output-ring allocation is now one transaction at a time, and a job waiting for ring space while the RSX is parked on that job's own output no longer waits forever on either of the allocator's two call paths.
+
+---
+
 ## [v0.2.10-beta] - 2026-12-09
 
 ### Live Ping Indicator & Automatic Reconnect After Sleep / Wi-Fi Drops

@@ -75,6 +75,7 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
         for tag in (
             "v0.2.9-beta",
+            "v0.3.0-beta",
             "v0.2.10-beta",
             "v0.2.8-beta",
             "v0.2.7-beta",
