@@ -1983,7 +1983,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 68, 0.85f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
 #ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.2.10-beta"
+#  define OVEREDV_VERSION_STR "v0.3.0-beta"
 #endif
     font.draw(kWinW - 156, 46, 0.95f, kColCyan, OVEREDV_VERSION_STR);
 
@@ -2410,7 +2410,7 @@ bool win_game_ready(const std::filesystem::path& data_dir,
         if (!mf_in) return false;
         std::string mf_txt((std::istreambuf_iterator<char>(mf_in)), std::istreambuf_iterator<char>());
         constexpr int kExpectedSplitAbi  = 4;
-        constexpr int kExpectedSpuSchema = 3;
+        constexpr int kExpectedSpuSchema = 4;
         if (static_cast<int>(json_get_number(mf_txt, "abi", 0.0)) != kExpectedSplitAbi ||
             static_cast<int>(json_get_number(mf_txt, "spu_schema", 0.0)) != kExpectedSpuSchema) {
             return false;

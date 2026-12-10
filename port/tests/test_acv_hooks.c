@@ -51,6 +51,14 @@ static unsigned s_mfc_get_count = 0;
 static unsigned s_mfc_put_count = 0;
 
 int spu_coh_is_reserved(uint32_t ea) { (void)ea; return s_coh_reserved; }
+/* acv_jq_native.c is host code; off here (ACV_JQ_NATIVE unset), so these are never reached. */
+int acv_jqn_submit(const uint8_t* desc, uint32_t size) { (void)desc; (void)size; return 0; }
+int acv_jqn_outstanding(void) { return 0; }
+int acv_jqn_alloc_gate(void* ctx) { (void)ctx; return 0; }
+void acv_jqn_alloc_done(void* ctx) { (void)ctx; }
+int acv_jqn_wait_space(unsigned usec) { (void)usec; return 0; }
+int acv_jqn_wait_drained(unsigned usec) { (void)usec; return 0; }
+int acv_jqn_rsx_parked(void* ctx) { (void)ctx; return 0; }
 void spu_coh_notify_write(uint32_t ea) { (void)ea; }
 void spu_coh_notify_write_except(uint32_t ea, const void* self) { (void)ea; (void)self; }
 

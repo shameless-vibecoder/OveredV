@@ -1682,3 +1682,147 @@ int acv_hook_edge_cull_a(spu_context* ctx) { return edge_cull_impl(ctx, jq_edgeg
 int acv_hook_edge_cull_b(spu_context* ctx) { return edge_cull_impl(ctx, jq_edgegeom_b_spu_func_00038D40); }
 int acv_hook_edge_decomp_v_a(spu_context* ctx) { return edge_decomp_v_impl(ctx, 0x0EF88u); }
 int acv_hook_edge_decomp_v_b(spu_context* ctx) { return edge_decomp_v_impl(ctx, 0x3B708u); }
+
+/* ===========================================================================
+ * Output ring wait (edgeGeomAllocateOutputSpace, 0x082B8-0x082D0 / 0x34A38-0x34A50)
+ *
+ * The block is the delay in the allocator's "ring is full" loop: 2400 reads of the
+ * decrementer, then another look at the RSX label.
+ * ===========================================================================*/
+int acv_jqn_rsx_parked(spu_context* ctx);   /* host, acv_jq_native.c */
+
+/* The wait. Two things the lifted loop cannot do, both needed once the ring is full often:
+ *  - It goes on testing the write position it had when the caller took the record, while
+ *    other jobs move it on. Take it from the shared record again (the caller's commit loop
+ *    at 0x09DAC works from a fresh record in any case).
+ *  - When the RSX is parked on this very job's hole, the label cannot move until the job is
+ *    done, and of what the label still counts as in use, the output of every earlier job
+ *    has been drawn. A label that ends a little ahead of the write position then reads as a
+ *    full ring for ever (seen: 0x100 ahead). Runner jobs take ring space in push order
+ *    (acv_jqn_alloc_gate), so no later job has output in the ring yet either: count the
+ *    ring as empty. Runner
+ *    jobs only: the host knows their holes. ACV_EDGE_RING_WAIT=0 runs the lifted loop. */
+static inline uint32_t edge_vm_be32(uint32_t ea)
+{
+    extern uint8_t* vm_base;
+    const uint8_t* p = vm_base + ea;
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static int edge_ring_wait_impl(spu_context* ctx)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("ACV_EDGE_RING_WAIT", 1));
+    if (!on) return 0;
+    u128* r = ctx->gpr;
+    /* r90 holds the record's address only when the caller is 0x09D18; the allocator's other
+     * caller (0x0A078, the PUTLLUC path) has a compare mask there. Nothing below the refresh
+     * may depend on it: a job that came in that way with the RSX parked on its hole used to
+     * miss the test further down and wait for ever (a frozen picture, about 1 start in 50). */
+    const uint32_t ea = r[90]._u32[0];
+    const uint32_t start = r[15]._u32[0], end = r[16]._u32[0];
+    if (ea >= 0x10000u && ea < 0xD0000000u && !(ea & 127u) &&
+        edge_vm_be32(ea) == start && edge_vm_be32(ea + 8u) == end) {
+        const uint32_t cur = edge_vm_be32(ea + 12u);
+        if (cur != r[13]._u32[0] && cur >= start && cur <= end) {
+            const uint32_t size = r[19]._u32[0] - start;      /* r19 = start + size */
+            r[13] = spu_make_preferred_u32(cur);
+            r[10] = spu_make_preferred_u32(cur + size);
+        }
+    }
+    if (acv_jqn_rsx_parked(ctx)) {
+        const uint32_t bound = r[13]._u32[0];
+        static unsigned long long n;
+        static int say = -1;
+        if (say < 0) say = getenv("ACV_JQ_NATIVE_STATS") ? 1 : 0;
+        n++;
+        if (say && (n & (n - 1)) == 0)
+            fprintf(stderr, "[edge-ring] RSX parked on a waiting job (call site 0x%05X): ring free up to 0x%08X, label 0x%08X at 0x%08X, want 0x%X (%llu)\n",
+                    r[0]._u32[0] & 0x3FFFFu, bound, edge_vm_be32(r[24]._u32[0]), r[24]._u32[0], r[19]._u32[0] - start, n);
+        r[7] = spu_make_preferred_u32(bound);
+        r[17] = spu_il(0);    /* use r7, do not read the label again */
+        r[4] = spu_il(2400); r[5] = spu_il(2400);
+        return 1;
+    }
+    /* Waiting for the RSX thread: let it have the core. */
+    for (int k = 0; k < 32; k++) _mm_pause();
+#ifdef PS3_GAME_FREESTANDING
+    { extern void acv_host_yield(void); acv_host_yield(); }
+#elif !defined(_WIN32)
+    { extern int sched_yield(void); sched_yield(); }
+#endif
+    r[4] = spu_il(2400);
+    r[5] = spu_il(2400);
+    return 1;
+}
+
+/* The job's ring transaction: the function at 0x09B28 / 0x362A8 takes the ring record
+ * (GETLLAR), asks edgeGeomAllocateOutputSpace (0x08028) whether there is room, and writes
+ * the record back (PUTLLC loops at 0x09D7C / 0x09E94, PUTLLUC at 0x0A0B0); every path
+ * leaves through 0x09C08 / 0x36388.
+ *
+ * Between the GETLLAR and the write-back nothing stops another job from doing the same,
+ * and the PUTLLUC path then stores a stale record over the other job's allocation: two
+ * jobs own the same bytes (stray polygons) or the write position falls behind the RSX
+ * label (a frozen picture). A PS3 hardly ever had the ring full enough to take that path.
+ * Runner jobs therefore make the whole transaction one at a time and in push order
+ * (acv_jqn_alloc_gate at its entry, acv_jqn_alloc_done at its exit, both in the host), so
+ * the lifted code is exact as it stands. Neither hook handles the call. */
+int  acv_jqn_alloc_gate(spu_context* ctx);   /* host, acv_jq_native.c */
+void acv_jqn_alloc_done(spu_context* ctx);
+int acv_hook_edge_alloc_gate_a(spu_context* ctx) { acv_jqn_alloc_gate(ctx); return 0; }
+int acv_hook_edge_alloc_gate_b(spu_context* ctx) { acv_jqn_alloc_gate(ctx); return 0; }
+int acv_hook_edge_alloc_done_a(spu_context* ctx) { acv_jqn_alloc_done(ctx); return 0; }
+int acv_hook_edge_alloc_done_b(spu_context* ctx) { acv_jqn_alloc_done(ctx); return 0; }
+
+int acv_hook_edge_ring_wait_a(spu_context* ctx) { return edge_ring_wait_impl(ctx); }
+int acv_hook_edge_ring_wait_b(spu_context* ctx) { return edge_ring_wait_impl(ctx); }
+
+/* ===========================================================================
+ * Ring record write-back after a failed allocation (0x0A088-0x0A0BC / 0x36808-0x3683C)
+ *
+ * When the allocator finds no room, the job stores its copy of the ring record back with
+ * PUTLLUC, unconditionally, to keep the free pointer it has just read from the RSX label. The
+ * copy is the one taken by GETLLAR before the attempt. Any allocation another job committed
+ * in between is undone by that store: the write position goes back, two jobs own the same
+ * bytes, and the label of the job whose allocation was undone ends up just ahead of the
+ * write position, which the allocator reads as a full ring. Nothing ever empties it, the RSX
+ * stays parked on the next job's hole and the game freezes.
+ *
+ * A PS3 hardly ever had the ring full, so this path hardly ever ran. In the port the RSX
+ * thread is the slower side, the ring is full much of the time, and with several jobs running
+ * at once the store undid an allocation within a minute or two.
+ *
+ * ACV_EDGE_RING_SAFE_STORE=1 makes the store conditional (PUTLLC on the reservation the
+ * GETLLAR took). OFF by default, and wrong: the same store is also how a job's allocation
+ * reaches the shared record, so a store dropped because another job touched the record is
+ * an allocation the next job takes again (stray polygons, constant on a Steam Deck). The
+ * runner now avoids the lost update the other way: its jobs go through the allocator one at
+ * a time, each on a fresh copy of the record (edge_alloc_gate_impl), and the lifted
+ * unconditional store is then exact. Kept as a knob for comparison only.
+ * ===========================================================================*/
+void spu_wrch_word(spu_context* ctx, uint32_t channel, uint32_t value);
+
+static int edge_ring_store_impl(spu_context* ctx)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("ACV_EDGE_RING_SAFE_STORE", 0));
+    if (!on) return 0;
+    u128* r = ctx->gpr;
+    r[63] = spu_il(128);
+    r[62] = spu_il(0);
+    r[64] = r[91];
+    r[61] = spu_il(176);
+    r[4] = spu_il(1);
+    ctx->mfc_lsa = r[91]._u32[0];
+    ctx->mfc_eah = r[89]._u32[0];
+    ctx->mfc_eal = r[90]._u32[0];
+    ctx->mfc_size = 128;
+    ctx->mfc_tag = 0;
+    spu_wrch_word(ctx, MFC_Cmd, 180u);   /* PUTLLC */
+    r[3] = spu_il(2);                    /* what PUTLLUC reports */
+    return 1;
+}
+
+int acv_hook_edge_ring_store_a(spu_context* ctx) { return edge_ring_store_impl(ctx); }
+int acv_hook_edge_ring_store_b(spu_context* ctx) { return edge_ring_store_impl(ctx); }

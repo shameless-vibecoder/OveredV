@@ -178,6 +178,7 @@ struct LauncherConfig {
     int         audio_lag_blocks = 2;    // 1..4
     bool        mute_unfocused = false;  // Mute audio when game window loses focus
     int         spurs_boost = 4;         // 0 or 4
+    int         geometry_threads = -1;   // host threads for geometry jobs: -1 auto, 0 off, 1..8
     bool        skip_menu_on_boot = false;
     bool        skip_boot_nags = true;   // skip 3 offline PSN boot pop-ups straight to FromSoft logo
     bool        check_updates = true;    // non-blocking GitHub releases/latest update notice

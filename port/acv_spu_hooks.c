@@ -232,6 +232,22 @@ static int acv_jq_backoff_on(void)
     return on;
 }
 
+/* ACV_JQ_NATIVE=<threads> (experiment, acv_jq_native.c): geometry jobs run on host threads
+ * and never enter the JobQueue. */
+int acv_jqn_submit(const uint8_t* desc, uint32_t size);
+int acv_jqn_outstanding(void);
+/* Sleep until the native queue has room / is empty, or usec have passed. 1 = it is. A feeder
+ * that spins on a full queue takes a core from the jobs it is waiting for: on a 4-core
+ * Steam Deck that spin was half a core. */
+int acv_jqn_wait_space(unsigned usec);
+int acv_jqn_wait_drained(unsigned usec);
+static int acv_jq_native_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("ACV_JQ_NATIVE", 0) > 0);
+    return on;
+}
+
 static inline int acv_jq_trysync_would_eagain(const uint8_t* p)
 {
     const uint32_t w0 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x00u), __ATOMIC_ACQUIRE));
@@ -246,6 +262,15 @@ static inline int acv_jq_trysync_would_eagain(const uint8_t* p)
 
 int acv_hook_jq_trysync(spu_context* ctx)
 {
+    /* Native jobs are part of what the caller is waiting for, and Sony's TrySync below cannot
+     * see them, so this comes before every other way out of the hook. */
+    if (acv_jq_native_on() && acv_jqn_outstanding() > 0) {
+        for (int k = 0; k < 64 && acv_jqn_outstanding() > 0; k++) ACV_PAUSE();
+        if (acv_jqn_outstanding() > 0 && !acv_jqn_wait_drained(4000u)) {
+            ctx->gpr[3] = spu_splat_u32(0x80410A01u);
+            return 1;
+        }
+    }
     if (!acv_jq_backoff_on() || !vm_base) return 0;
     if (g_spu_ch_diag_gen != ps3_env_gen || g_spu_ch_diag || g_yz_lockstep_on) return 0;
     const uint32_t eah = ctx->gpr[3]._u32[0], eal = ctx->gpr[3]._u32[1];
@@ -255,11 +280,17 @@ int acv_hook_jq_trysync(spu_context* ctx)
     const uint8_t* p = vm_base + eal;
     if (!acv_jq_trysync_would_eagain(p)) return 0;
 
+    /* ACV_JQ_EVWAIT=1: an event already pending on entry stays pending while we wait, so only
+     * a new one ends the wait. The ring consumer sits here with SPU_EVENT_LR raised for the
+     * whole of a busy scene, which otherwise turns this wait into a 600k/s poll. */
+    static int evwait = -1;
+    PS3_KNOB(evwait, ps3_env_int("ACV_JQ_EVWAIT", 0));
+    const uint32_t ev0 = evwait ? (ctx->event_status & ctx->event_mask) : 0u;
     unsigned spin = 16u;
     for (int i = 0; i < 64; i++) {
         for (unsigned k = 0; k < spin; k++) ACV_PAUSE();
         if (!acv_jq_trysync_would_eagain(p)) return 0; /* ready! run lifted 0x131E0 */
-        if (g_spu_goto_slow || g_yz_lockstep_on || (ctx->event_status & ctx->event_mask))
+        if (g_spu_goto_slow || g_yz_lockstep_on || ((ctx->event_status & ctx->event_mask) & ~ev0))
             return 0;
         if (spin < 256u) spin <<= 1;
         else if ((i & 7) == 7) ACV_YIELD();
@@ -297,6 +328,19 @@ int acv_hook_jq_push(spu_context* ctx)
     if (job_ls == 0u || (job_ls & 15u) != 0u) return 0;
     if ((size != 64u && (size & 127u) != 0u) || size > 1023u) return 0;
     if (tag > 15u || dma_tag > 31u) return 0;
+    if (acv_jq_native_on() && size == 256u && job_ls <= SPU_LS_SIZE - 256u) {
+        /* 1 = taken, 2 = the native queue is at its depth: wait a little, as below, then EAGAIN. */
+        int r = acv_jqn_submit(ctx->ls + job_ls, size);
+        if (r == 2) {
+            for (int k = 0; k < 64; k++) ACV_PAUSE();
+            r = acv_jqn_submit(ctx->ls + job_ls, size);
+            if (r == 2 && acv_jqn_wait_space(500u)) r = acv_jqn_submit(ctx->ls + job_ls, size);
+        }
+        if (r) {
+            ctx->gpr[3] = spu_splat_u32(r == 1 ? 0u : 0x80410A01u);
+            return 1;
+        }
+    }
     if (!spu_coh_is_reserved(eal)) return 0;
 
     const uint8_t* p = vm_base + eal;

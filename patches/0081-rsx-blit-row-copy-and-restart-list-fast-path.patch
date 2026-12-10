@@ -1,0 +1,60 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1281,6 +1281,24 @@
+         if (dy < cy0 || dy >= cy1) continue;
+         u64 sv = ((u64)v0 << 8) + (u64)y * s_nv3089.dt_dy;         /* 20.12 */
+         u32 sy = (u32)(sv >> 20);
++        /* An unscaled row into RSX-local memory is one copy. (Armored Core V
++         * moves 1024x160 bands this way every frame: a word at a time it was
++         * 5% of the FIFO thread.) Rows that overlap keep the word loop and
++         * its order, and so does a row under a write watch. */
++        if (s_nv3089.ds_dx == (1u << 20) && dst_local) {
++            extern u8* vm_base;
++            const u32 xa = out_x > cx0 ? out_x : cx0;
++            const u32 xb = ((u64)out_x + out_w < cx1) ? out_x + out_w : cx1;
++            if (xb <= xa) continue;
++            const u32 n = (xb - xa) * bpp;
++            const u32 s = src + sy * in_pitch + ((u0 >> 12) + (xa - out_x)) * bpp;   /* as the loop's (u0 << 8) >> 20 */
++            const u32 d = dst + dy * dst_pitch + xa * bpp;
++            if (vm_base && (s + n <= d || d + n <= s) && s + n > s && d + n > d &&
++                !(d < g_ww_hi && d + n > g_ww_lo)) {
++                memcpy(vm_base + d, vm_base + s, n);
++                continue;
++            }
++        }
+         for (u32 x = 0; x < out_w; x++) {
+             u32 dx = out_x + x;
+             if (dx < cx0 || dx >= cx1) continue;
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -18130,13 +18130,29 @@
+  * on primitive restart). When restart is off, there is no carry and count is
+  * a multiple of 3 (the common case), 16-bit indices stream eight at a time
+  * with SSE2 straight into the write-combined index buffer. */
++/* Whether any of `count` big-endian 16-bit indices at src is ridx. */
++static int vf_has_ridx16(const u8* src, u32 count, u32 ridx)
++{
++    if (ridx > 0xFFFFu) return 0;
++    const u16 be = __builtin_bswap16((u16)ridx);
++    u32 k = 0;
++#if defined(_M_X64) || defined(__x86_64__)
++    const __m128i r = _mm_set1_epi16((short)be);
++    for (; k + 8 <= count; k += 8)
++        if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_loadu_si128((const __m128i*)(src + (u64)k * 2)), r))) return 1;
++#endif
++    for (; k < count; k++) { u16 v; memcpy(&v, src + (u64)k * 2, 2); if (v == be) return 1; }
++    return 0;
++}
+ static inline __attribute__((always_inline)) u32 vf_tris_list_w(
+     const u8* src, const int w16, u32 count,
+     const int restart, const u32 ridx,
+     u32* pn, u32 tri[3], u32* ib, u32* plo, u32* phi)
+ {
+     u32 tn = *pn, lo = *plo, hi = *phi, ni = 0;
+-    if (!restart && tn == 0 && (count % 3u) == 0) {
++    /* Restart enabled but no restart index in the run (a title that leaves
++     * it on for its lists) is the plain copy too. */
++    if (tn == 0 && (count % 3u) == 0 && (!restart || (w16 && !vf_has_ridx16(src, count, ridx)))) {
+         u32 k = 0;
+ #if defined(_M_X64) || defined(__x86_64__)
+         static int sse = -1;

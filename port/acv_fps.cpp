@@ -5,6 +5,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
 #include <mutex>
 
 #ifndef ACV_FPS_UNIT_TEST
@@ -310,9 +314,86 @@ void fps_install_hooks()
     ppu_register_function(kAddrSkipSetFlipMode,    hook_skip_set_flip_mode);
 }
 
+/* ACV_BENCH_PROF=<delay_s>,<seconds>,<file prefix>: one unattended profile session
+ * (render phases per present + what each guest thread waited on). Benchmark aid. */
+extern "C" {
+void rsx_prof_begin(const char* prefix);
+int  rsx_prof_end(char* digest, size_t cap);
+struct acv_waits_ent { uint32_t tid; int32_t hle; uint32_t key; uint32_t obj; const char* name; uint64_t ticks; uint32_t n; };
+extern volatile int g_waits_armed;
+extern acv_waits_ent g_waits[65536];
+uint64_t ppu_waits_now(void);
+}
+static void bench_prof_start_once()
+{
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    const char* e = std::getenv("ACV_BENCH_PROF");
+    if (!e || !*e) return;
+    int delay = 0, secs = 0; char prefix[512] = "";
+    if (std::sscanf(e, "%d,%d,%511s", &delay, &secs, prefix) != 3) return;
+    std::string pfx = prefix;
+    std::thread([delay, secs, pfx]() {
+        std::this_thread::sleep_for(std::chrono::seconds(delay));
+        std::memset(static_cast<void*>(g_waits), 0, sizeof(g_waits));
+        const uint64_t w0 = ppu_waits_now();
+        const auto c0 = std::chrono::steady_clock::now();
+        g_waits_armed = 1;
+        rsx_prof_begin(pfx.c_str());
+        std::this_thread::sleep_for(std::chrono::seconds(secs));
+        g_waits_armed = 0;
+        const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+        const double tms = win_ms / static_cast<double>(ppu_waits_now() - w0);
+        char digest[256] = "";
+        const int n = rsx_prof_end(digest, sizeof digest);
+        std::FILE* f = std::fopen((pfx + "_waits.txt").c_str(), "w");
+        if (!f) return;
+        std::fprintf(f, "window %.0f ms, %d presents, %s\n", win_ms, n, digest);
+        struct G { uint32_t tid; int32_t hle; uint32_t key; const char* name; double ms; uint64_t n; };
+        std::vector<G> g;
+        for (unsigned i = 0; i < 65536; i++) {
+            const acv_waits_ent& w = g_waits[i];
+            if (!w.n) continue;
+            size_t k = 0;
+            while (k < g.size() && (g[k].tid != w.tid || g[k].hle != w.hle || g[k].key != w.key)) k++;
+            if (k == g.size()) g.push_back({w.tid, w.hle, w.key, w.name, 0.0, 0});
+            g[k].ms += static_cast<double>(w.ticks) * tms; g[k].n += w.n;
+        }
+        std::sort(g.begin(), g.end(), [](const G& a, const G& b) { return a.ms > b.ms; });
+        for (size_t i = 0; i < g.size() && i < 60; i++)
+            std::fprintf(f, "tid %3u %s %08X %-34s %6.1f%%  %8.3f ms/present  %llu calls\n", g[i].tid,
+                         g[i].hle ? "hle" : "sys", g[i].key, g[i].name ? g[i].name : "", 100.0 * g[i].ms / win_ms,
+                         n > 0 ? g[i].ms / n : 0.0, static_cast<unsigned long long>(g[i].n));
+        std::fclose(f);
+    }).detach();
+}
+
+/* ACV_FRAME_LOG=<file>: one present interval (ms) per line. Benchmark aid. */
+static void bench_frame_log(uint64_t t_us)
+{
+    static std::FILE* s_log = nullptr;
+    static int s_state = 0;
+    static uint64_t s_last = 0;
+    static unsigned s_n = 0;
+    if (s_state == 0) {
+        const char* e = std::getenv("ACV_FRAME_LOG");
+        s_log = (e && *e) ? std::fopen(e, "w") : nullptr;
+        s_state = s_log ? 1 : -1;
+    }
+    if (s_state > 0) {
+        if (s_last && t_us > s_last) {
+            std::fprintf(s_log, "%.3f\n", static_cast<double>(t_us - s_last) * 0.001);
+            if ((++s_n & 63u) == 0) std::fflush(s_log);
+        }
+        s_last = t_us;
+    }
+}
+
 void fps_record_present_frame()
 {
     const uint64_t t = now_us();
+    bench_prof_start_once();
+    bench_frame_log(t);
     std::lock_guard<std::mutex> lk(g_telemetry_mtx);
     g_present_telemetry.record(t);
 }

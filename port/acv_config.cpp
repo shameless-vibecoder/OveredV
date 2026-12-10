@@ -4,6 +4,7 @@
 #include "acv_diagnostics.h"
 #endif
 
+#include <thread>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -2421,6 +2422,9 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "spurs_boost") {
             int b = std::atoi(val.c_str());
             cfg.spurs_boost = (b > 0) ? 4 : 0;
+        } else if (key == "geometry_threads") {
+            int g = std::atoi(val.c_str());
+            cfg.geometry_threads = (g >= 0 && g <= 8) ? g : -1;
         } else if (key == "skip_menu_on_boot") {
             cfg.skip_menu_on_boot = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "skip_boot_nags") {
@@ -2632,6 +2636,7 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "audio_lag_blocks=" << cfg.audio_lag_blocks << "\n";
     oss << "mute_unfocused=" << (cfg.mute_unfocused ? 1 : 0) << "\n";
     oss << "spurs_boost=" << cfg.spurs_boost << "\n";
+    oss << "geometry_threads=" << cfg.geometry_threads << "\n";
     oss << "skip_menu_on_boot=" << (cfg.skip_menu_on_boot ? 1 : 0) << "\n";
     oss << "skip_boot_nags=" << (cfg.skip_boot_nags ? 1 : 0) << "\n";
     oss << "check_updates=" << (cfg.check_updates ? 1 : 0) << "\n";
@@ -2851,6 +2856,22 @@ void config_apply_env(const LauncherConfig& cfg)
 
     std::snprintf(num, sizeof(num), "%d", cfg.spurs_boost);
     ps3_setenv("SPURS_BOOST_MULTI_SPUS", num);
+
+#ifndef _WIN32
+    // Geometry jobs on host threads (acv_jq_native.c; Linux and Steam Deck). An ACV_JQ_NATIVE
+    // already in the environment wins. Auto: 4 threads from 12 hardware threads up, 3 from 8,
+    // 2 from 6, off below that (the jobs would only take cores from the game's own threads).
+    if (std::getenv("ACV_JQ_NATIVE") == nullptr) {
+        int g = cfg.geometry_threads;
+        if (g < 0) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            g = hw >= 12 ? 4 : hw >= 8 ? 3 : hw >= 6 ? 2 : 0;
+        }
+        std::snprintf(num, sizeof(num), "%d", g);
+        ps3_setenv("ACV_JQ_NATIVE", num);
+        std::fprintf(stderr, "[config] geometry job threads: %d%s\n", g, cfg.geometry_threads < 0 ? " (auto)" : "");
+    }
+#endif
 
     // Ensure SPU-owned completion flags are never synthetically poked by SPURS round-notify
     // even when OveredV is launched directly without run.sh (01D7AA00 is FMOD's SPU->PPU

@@ -1,0 +1,30 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1002,6 +1002,10 @@
+ #define GCM_RECYCLE_MARGIN 0x20000u
+ static u32 gcm_ea2io(u32 ea);   /* defined with the wrap callback below */
+ static u32 s_fifo_getoff  = 0;
++/* Guest address of the park (a JUMP to itself) the FIFO walker is waiting on to be patched,
++ * 0 when it is not waiting on one. Whoever is to fill that hole can tell from this that
++ * the RSX has run everything before it and will run nothing more until the hole is filled. */
++u32 g_gcm_park_ea = 0;
+ static u32 s_last_ring_off = 0;   /* last offset the walker actually consumed */
+ static u32 s_fifo_calloff = 0;
+ 
+@@ -2149,6 +2153,7 @@
+                           const u64 limit_ns = (u64)s_park_wait * 1000000ULL;
+                           u64 elapsed_ns = 0;
+                           unsigned spins = 0;
++                          __atomic_store_n(&g_gcm_park_ea, pea, __ATOMIC_RELEASE);
+                           while (pea) {
+                               if (vm_read32(pea) != w) { patched = 1; break; }
+                               elapsed_ns = get_timestamp_ns() - ns0;
+@@ -2175,6 +2180,7 @@
+                                   Sleep(1);
+                               }
+                           }
++                          __atomic_store_n(&g_gcm_park_ea, 0u, __ATOMIC_RELEASE);
+                           elapsed_ns = get_timestamp_ns() - ns0;
+                           if (s_park_prof) {
+                               static u64 s_pwin0 = 0, s_pns = 0, s_pmax = 0, s_pcnt = 0, s_pto = 0;

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.2.10
+    VERSION 0.3.0
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -150,6 +150,7 @@ if(OVEREDV_SPLIT)
         "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c"
         acv_game_host.cpp
         acv_game_title.c
+        acv_jq_native.c
     )
 else()
     if(PORT_ENABLE_SPU)

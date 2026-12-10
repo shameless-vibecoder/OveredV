@@ -93,9 +93,11 @@ def main(argv=None):
     # deterministic LS slot inside fmodex_spurs.elf).
     jq_overlays = manifest.get("_jq_overlays", [
         {"name": "jq_edgegeom",  "ea": "0x01A25580", "size": 44064, "lsas": ["0x07C00", "0x34380"],
-         "native_hooks": {"0x0B60": "acv_hook_edge_norm_{slot}", "0x45E0": "acv_hook_edge_xform_{slot}",
+         "native_hooks": {"0x1F28": "acv_hook_edge_alloc_gate_{slot}", "0x2008": "acv_hook_edge_alloc_done_{slot}", "0x0B60": "acv_hook_edge_norm_{slot}", "0x45E0": "acv_hook_edge_xform_{slot}",
                           "0x49C0": "acv_hook_edge_cull_{slot}", "0x7388": "acv_hook_edge_decomp_v_{slot}",
-                          "0x8060": "acv_hook_edge_skin_{slot}"}},
+                          "0x8060": "acv_hook_edge_skin_{slot}"},
+         "native_blocks": {"0x06B8-0x06D0": "acv_hook_edge_ring_wait_{slot}",
+                           "0x2488-0x24BC": "acv_hook_edge_ring_store_{slot}"}},
         {"name": "jq_01A45A80",  "ea": "0x01A45A80", "size": 11632, "lsas": ["0x07C00", "0x3C280"]},
         {"name": "jq_01A48800",  "ea": "0x01A48800", "size": 10608, "lsas": ["0x07C00", "0x3C680"]},
         {"name": "jq_01A4B180",  "ea": "0x01A4B180", "size": 11376, "lsas": ["0x07C00", "0x3C380"]},
@@ -143,6 +145,13 @@ def main(argv=None):
             entry_off = int(str(ov.get("entry_off", "0")), 0)
             extra_offs = [int(str(x), 0) for x in ov.get("extra_offs", [])]
             native_hooks = [(int(str(k), 0), str(v)) for k, v in ov.get("native_hooks", {}).items()]
+            native_blocks = []
+            for k, v in ov.get("native_blocks", {}).items():
+                b0, b1 = (int(x, 0) for x in str(k).split("-"))
+                if not (0 <= b0 < b1 <= sz) or ((b0 | b1) & 3) != 0:
+                    print(f"ERROR: overlay {name} invalid native_block {k} for size={sz}", file=sys.stderr)
+                    return 1
+                native_blocks.append((b0, b1, str(v)))
             lsas = [int(str(x), 0) for x in ov.get("lsas", [])]
             foff = ea - 0x10000
             if foff < 0 or sz <= 0 or (sz & 15) != 0 or sz > 0x40000 or foff + sz > len(eboot):
@@ -184,9 +193,9 @@ def main(argv=None):
                         file=sys.stderr,
                     )
                     return 1
-            validated_ovs.append((name, ea, foff, sz, entry_off, extra_offs, native_hooks, lsas))
+            validated_ovs.append((name, ea, foff, sz, entry_off, extra_offs, native_hooks, native_blocks, lsas))
 
-        for name, ea, foff, sz, entry_off, extra_offs, native_hooks, lsas in validated_ovs:
+        for name, ea, foff, sz, entry_off, extra_offs, native_hooks, native_blocks, lsas in validated_ovs:
             raw = eboot[foff : foff + sz]
             for idx, lsa in enumerate(lsas):
                 slot = "a" if idx == 0 else "b"
@@ -201,6 +210,8 @@ def main(argv=None):
                     cmd += ["--extra-funcs", ",".join(f"0x{lsa + o:X}" for o in extra_offs)]
                 for h_off, h_sym in native_hooks:
                     cmd += ["--native-hook", f"0x{lsa + h_off:X}={h_sym.format(slot=slot)}"]
+                for b0, b1, b_sym in native_blocks:
+                    cmd += ["--native-block", f"0x{lsa + b0:X}-0x{lsa + b1:X}={b_sym.format(slot=slot)}"]
                 print("+", vname, f"ea=0x{ea:08X} lsa=0x{lsa:05X} size={sz}", flush=True)
                 r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_win_no_win)
                 if r.returncode != 0:

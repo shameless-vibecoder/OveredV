@@ -1,0 +1,349 @@
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2231,6 +2231,7 @@
+ /* RSX_OUTFILTER=2: 2-pass FSR 1.0 (12-tap EASU edge-adaptive upscale + 5-tap RCAS sharpen).
+  * RSX_OUTFILTER=3: 2-pass CAS (Area/Catmull-Rom scale + 5-tap RCAS contrast-adaptive sharpen). */
+ #include "rsx_fsr1.h"
++#include "rsx_d3d12_clthread.h"
+ static struct {
+     ID3D12RootSignature*  rs;
+     ID3D12PipelineState*  pso_easu;
+@@ -3445,6 +3446,7 @@
+         s_d3d.cmd_allocators[0], NULL,
+         &IID_ID3D12GraphicsCommandList, (void**)&s_d3d.cmd_list);
+     if (FAILED(hr)) return -1;
++    s_d3d.cmd_list = clp_wrap(s_d3d.cmd_list);
+ 
+     /* Close the command list (it starts in recording state) */
+     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+@@ -4425,7 +4427,7 @@
+     }
+ 
+     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+-    ID3D12CommandList* cl[] = { (ID3D12CommandList*)s_d3d.cmd_list };
++    ID3D12CommandList* cl[] = { clp_real(s_d3d.cmd_list) };
+     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cl);
+     wait_for_gpu();
+ 
+@@ -15684,7 +15686,7 @@
+ 
+     /* Close and execute */
+     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+-    ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
++    ID3D12CommandList* cmd_lists[] = {clp_real(s_d3d.cmd_list)};
+     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
+ 
+     u64 zq_sig_val = 0;
+@@ -19761,7 +19763,7 @@
+     blit_to_window(fi);
+     s_shown_fi = fi;
+     cl->lpVtbl->Close(cl);
+-    ID3D12CommandList* lists[] = {(ID3D12CommandList*)cl};
++    ID3D12CommandList* lists[] = {clp_real(cl)};
+     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, lists);
+     s_overlay.frame(s_overlay.user, s_d3d.swap_buffers[fi], fi, s_d3d.win_w, s_d3d.win_h);
+     swap_present(0);
+--- /dev/null
++++ b/libs/video/rsx_d3d12_clthread.h
+@@ -0,0 +1,301 @@
++/* rsx_d3d12_clthread.h -- record the frame's D3D12 command list on a second thread.
++ *
++ * Included by rsx_d3d12_backend.c only.
++ *
++ * EXPERIMENTAL. Verified on NVIDIA only; on RADV (Steam Deck) it hangs the GPU within the
++ * first guest frames, cause not found. Leave it off there.
++ *
++ * RSX_CL_THREAD=1 (read once, default 0): the backend's command list is replaced by a
++ * stand-in whose methods write their arguments to a ring and return; a worker thread reads
++ * the ring and makes the real calls. Under vkd3d each of those calls is translated to
++ * Vulkan and handed to the driver on the calling thread, and with a title that draws a
++ * couple of thousand times a frame that was about a fifth of the FIFO thread (Armored
++ * Core V, Story 00: libvkd3d + the NVIDIA driver 20% of it, all below render_frame). The
++ * FIFO thread goes on walking the frame's draw records meanwhile.
++ *
++ * What makes this safe is D3D12's own rule: nothing a recorded command refers to (upload
++ * buffers, descriptors, resources) may be changed before the command has executed, so the
++ * calls can as well be made a little later than the backend made them. The order of the
++ * calls is kept. Close, Reset and Release wait for the worker and are then made directly,
++ * so by the time the list is executed everything is in it.
++ *
++ * The one thing a call reads at the time it is made is a CPU descriptor (the render target
++ * and depth views of OMSetRenderTargets and the two clears): the backend may write another
++ * view into that slot as soon as the call returns. Those three wait for the worker and are
++ * made directly. (vkd3d has no CopyDescriptors for those heap types, or copies would do.
++ * Without this RADV hung the GPU on the Steam Deck when the first guest targets were made.)
++ *
++ * Only the methods the backend uses are implemented; any other aborts with a message. */
++#ifndef RSX_D3D12_CLTHREAD_H
++#define RSX_D3D12_CLTHREAD_H
++
++#define CLP_RING  (1u << 24)
++#define CLP_MASK  (CLP_RING - 1u)
++
++enum {
++    CLP_PAD = 0, CLP_BARRIER, CLP_OMRT, CLP_COPYTEX, CLP_ROOT_TABLE, CLP_DRAW, CLP_PSO, CLP_TOPO,
++    CLP_ROOT_SIG, CLP_VIEWPORTS, CLP_SCISSORS, CLP_ROOT_CONSTS, CLP_HEAPS, CLP_CLEAR_RT,
++    CLP_COPYRES, CLP_CLEAR_DS, CLP_ROOT_SRV, CLP_ROOT_CBV, CLP_VBS, CLP_MARKER, CLP_ROOT_CONST,
++    CLP_RESOLVE_Q, CLP_IB, CLP_END_Q, CLP_BEGIN_Q, CLP_DRAW_IDX
++};
++
++typedef struct { ID3D12GraphicsCommandListVtbl* lpVtbl; ID3D12GraphicsCommandList* real; } ClProxy;
++typedef struct { u32 op, bytes; } ClpHdr;
++typedef struct { volatile u64 v; char pad[56]; } ClpPos;
++
++static ClProxy s_clp;
++static ID3D12GraphicsCommandListVtbl s_clp_vtbl;
++static u8* s_clp_buf;
++static _Alignas(64) ClpPos s_clp_prod, s_clp_cons;
++static u64 s_clp_w;                         /* producer only: where the next record goes */
++static volatile LONG s_clp_sleeping;
++static SRWLOCK s_clp_lk = SRWLOCK_INIT;
++static CONDITION_VARIABLE s_clp_cv = CONDITION_VARIABLE_INIT;
++
++static void clp_drain(void);
++static int clp_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = ps3_env_int("RSX_CL_THREAD", 0) ? 1 : 0;
++    return on;
++}
++
++static void clp_space(u64 need_end)
++{
++    unsigned spins = 0;
++    while (need_end - __atomic_load_n(&s_clp_cons.v, __ATOMIC_ACQUIRE) > CLP_RING) {
++        if (++spins < 4000u) YieldProcessor(); else SwitchToThread();
++    }
++}
++static void clp_publish(void)
++{
++    __atomic_store_n(&s_clp_prod.v, s_clp_w, __ATOMIC_SEQ_CST);
++    if (__atomic_load_n(&s_clp_sleeping, __ATOMIC_SEQ_CST)) {
++        AcquireSRWLockExclusive(&s_clp_lk);
++        WakeAllConditionVariable(&s_clp_cv);
++        ReleaseSRWLockExclusive(&s_clp_lk);
++    }
++}
++/* Room for one record of `payload` bytes; the caller fills it and calls clp_publish. */
++static void* clp_put(u32 op, u32 payload)
++{
++    const u32 bytes = (u32)((sizeof(ClpHdr) + payload + 7u) & ~7u);
++    u32 off = (u32)(s_clp_w & CLP_MASK);
++    if (off + bytes > CLP_RING) {            /* records do not wrap: pad to the end */
++        const u32 pad = CLP_RING - off;
++        clp_space(s_clp_w + pad);
++        ClpHdr* h = (ClpHdr*)(s_clp_buf + off);
++        h->op = CLP_PAD; h->bytes = pad;
++        s_clp_w += pad;
++        clp_publish();
++        off = 0;
++    }
++    clp_space(s_clp_w + bytes);
++    ClpHdr* h = (ClpHdr*)(s_clp_buf + off);
++    h->op = op; h->bytes = bytes;
++    s_clp_w += bytes;
++    return h + 1;
++}
++/* Wait until the worker has made every call recorded so far. */
++static void clp_drain(void)
++{
++    unsigned spins = 0;
++    while (__atomic_load_n(&s_clp_cons.v, __ATOMIC_ACQUIRE) != s_clp_w) {
++        if (++spins < 20000u) YieldProcessor(); else SwitchToThread();
++    }
++}
++
++typedef struct { UINT n; D3D12_RESOURCE_BARRIER b[1]; } ClpBarrier;
++typedef struct { D3D12_TEXTURE_COPY_LOCATION dst, src; UINT x, y, z; int has_box; D3D12_BOX box; } ClpCopyTex;
++typedef struct { UINT idx; D3D12_GPU_DESCRIPTOR_HANDLE h; } ClpRootTable;
++typedef struct { UINT a, b, c, d; INT e; } ClpDraw;
++typedef struct { void* p; void* q; } ClpPtr;
++typedef struct { UINT n; UINT pad; } ClpCount;      /* followed by n elements */
++typedef struct { UINT idx, n, off, pad; } ClpRootConsts;   /* followed by n words */
++typedef struct { UINT idx; UINT pad; D3D12_GPU_VIRTUAL_ADDRESS va; } ClpRootVa;
++typedef struct { UINT start, n; } ClpVbs;           /* + views */
++typedef struct { UINT meta, size; } ClpMarker;      /* + data */
++typedef struct { ID3D12QueryHeap* heap; D3D12_QUERY_TYPE type; UINT start, n; ID3D12Resource* dst; UINT64 off; } ClpQuery;
++typedef struct { int has; D3D12_INDEX_BUFFER_VIEW v; } ClpIb;
++
++static DWORD WINAPI clp_worker(LPVOID arg)
++{
++    (void)arg;
++    u64 r = 0;
++    for (;;) {
++        u64 w = __atomic_load_n(&s_clp_prod.v, __ATOMIC_ACQUIRE);
++        if (r == w) {
++            for (int k = 0; k < 4000 && r == (w = __atomic_load_n(&s_clp_prod.v, __ATOMIC_ACQUIRE)); k++) YieldProcessor();
++            if (r == w) {
++                AcquireSRWLockExclusive(&s_clp_lk);
++                __atomic_store_n(&s_clp_sleeping, 1, __ATOMIC_SEQ_CST);
++                while (r == __atomic_load_n(&s_clp_prod.v, __ATOMIC_SEQ_CST))
++                    SleepConditionVariableSRW(&s_clp_cv, &s_clp_lk, INFINITE, 0);
++                __atomic_store_n(&s_clp_sleeping, 0, __ATOMIC_SEQ_CST);
++                ReleaseSRWLockExclusive(&s_clp_lk);
++                continue;
++            }
++        }
++        ID3D12GraphicsCommandList* cl = s_clp.real;
++        while (r != w) {
++            const ClpHdr* h = (const ClpHdr*)(s_clp_buf + (u32)(r & CLP_MASK));
++            const void* p = h + 1;
++            switch (h->op) {
++            case CLP_PAD: break;
++            case CLP_BARRIER: { const ClpBarrier* a = p; cl->lpVtbl->ResourceBarrier(cl, a->n, a->b); } break;
++            case CLP_COPYTEX: { const ClpCopyTex* a = p;
++                cl->lpVtbl->CopyTextureRegion(cl, &a->dst, a->x, a->y, a->z, &a->src, a->has_box ? &a->box : NULL); } break;
++            case CLP_ROOT_TABLE: { const ClpRootTable* a = p; cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, a->idx, a->h); } break;
++            case CLP_DRAW: { const ClpDraw* a = p; cl->lpVtbl->DrawInstanced(cl, a->a, a->b, a->c, a->d); } break;
++            case CLP_DRAW_IDX: { const ClpDraw* a = p; cl->lpVtbl->DrawIndexedInstanced(cl, a->a, a->b, a->c, a->e, a->d); } break;
++            case CLP_PSO: { const ClpPtr* a = p; cl->lpVtbl->SetPipelineState(cl, (ID3D12PipelineState*)a->p); } break;
++            case CLP_TOPO: { const ClpCount* a = p; cl->lpVtbl->IASetPrimitiveTopology(cl, (D3D12_PRIMITIVE_TOPOLOGY)a->n); } break;
++            case CLP_ROOT_SIG: { const ClpPtr* a = p; cl->lpVtbl->SetGraphicsRootSignature(cl, (ID3D12RootSignature*)a->p); } break;
++            case CLP_VIEWPORTS: { const ClpCount* a = p; cl->lpVtbl->RSSetViewports(cl, a->n, (const D3D12_VIEWPORT*)(a + 1)); } break;
++            case CLP_SCISSORS: { const ClpCount* a = p; cl->lpVtbl->RSSetScissorRects(cl, a->n, (const D3D12_RECT*)(a + 1)); } break;
++            case CLP_ROOT_CONSTS: { const ClpRootConsts* a = p; cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, a->idx, a->n, a + 1, a->off); } break;
++            case CLP_ROOT_CONST: { const ClpRootConsts* a = p; cl->lpVtbl->SetGraphicsRoot32BitConstant(cl, a->idx, a->n, a->off); } break;
++            case CLP_HEAPS: { const ClpCount* a = p; cl->lpVtbl->SetDescriptorHeaps(cl, a->n, (ID3D12DescriptorHeap* const*)(a + 1)); } break;
++            case CLP_COPYRES: { const ClpPtr* a = p; cl->lpVtbl->CopyResource(cl, (ID3D12Resource*)a->p, (ID3D12Resource*)a->q); } break;
++            case CLP_ROOT_SRV: { const ClpRootVa* a = p; cl->lpVtbl->SetGraphicsRootShaderResourceView(cl, a->idx, a->va); } break;
++            case CLP_ROOT_CBV: { const ClpRootVa* a = p; cl->lpVtbl->SetGraphicsRootConstantBufferView(cl, a->idx, a->va); } break;
++            case CLP_VBS: { const ClpVbs* a = p; cl->lpVtbl->IASetVertexBuffers(cl, a->start, a->n, a->n ? (const D3D12_VERTEX_BUFFER_VIEW*)(a + 1) : NULL); } break;
++            case CLP_IB: { const ClpIb* a = p; cl->lpVtbl->IASetIndexBuffer(cl, a->has ? &a->v : NULL); } break;
++            case CLP_MARKER: { const ClpMarker* a = p; cl->lpVtbl->SetMarker(cl, a->meta, a + 1, a->size); } break;
++            case CLP_RESOLVE_Q: { const ClpQuery* a = p; cl->lpVtbl->ResolveQueryData(cl, a->heap, a->type, a->start, a->n, a->dst, a->off); } break;
++            case CLP_BEGIN_Q: { const ClpQuery* a = p; cl->lpVtbl->BeginQuery(cl, a->heap, a->type, a->start); } break;
++            case CLP_END_Q: { const ClpQuery* a = p; cl->lpVtbl->EndQuery(cl, a->heap, a->type, a->start); } break;
++            default:
++                fprintf(stderr, "[D3D12] command-list thread: bad record %u%c", h->op, 10);
++                abort();
++            }
++            r += h->bytes;
++            __atomic_store_n(&s_clp_cons.v, r, __ATOMIC_RELEASE);
++        }
++    }
++    return 0;
++}
++
++#define CLP_THIS ID3D12GraphicsCommandList* This
++static void STDMETHODCALLTYPE clp_ResourceBarrier(CLP_THIS, UINT n, const D3D12_RESOURCE_BARRIER* b)
++{ (void)This; ClpBarrier* a = clp_put(CLP_BARRIER, (u32)(sizeof(ClpBarrier) + n * sizeof *b)); a->n = n; memcpy(a->b, b, n * sizeof *b); clp_publish(); }
++static void STDMETHODCALLTYPE clp_OMSetRenderTargets(CLP_THIS, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rt, BOOL single,
++                                                    const D3D12_CPU_DESCRIPTOR_HANDLE* ds)
++{ (void)This; clp_drain(); s_clp.real->lpVtbl->OMSetRenderTargets(s_clp.real, n, rt, single, ds); }
++static void STDMETHODCALLTYPE clp_CopyTextureRegion(CLP_THIS, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
++                                                   const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box)
++{ (void)This; ClpCopyTex* a = clp_put(CLP_COPYTEX, sizeof *a); a->dst = *dst; a->src = *src; a->x = x; a->y = y; a->z = z;
++  a->has_box = box != NULL; if (box) a->box = *box; clp_publish(); }
++static void STDMETHODCALLTYPE clp_SetGraphicsRootDescriptorTable(CLP_THIS, UINT idx, D3D12_GPU_DESCRIPTOR_HANDLE h)
++{ (void)This; ClpRootTable* a = clp_put(CLP_ROOT_TABLE, sizeof *a); a->idx = idx; a->h = h; clp_publish(); }
++static void STDMETHODCALLTYPE clp_DrawInstanced(CLP_THIS, UINT vc, UINT ic, UINT sv, UINT si)
++{ (void)This; ClpDraw* a = clp_put(CLP_DRAW, sizeof *a); a->a = vc; a->b = ic; a->c = sv; a->d = si; a->e = 0; clp_publish(); }
++static void STDMETHODCALLTYPE clp_DrawIndexedInstanced(CLP_THIS, UINT ic, UINT inst, UINT si, INT bv, UINT sinst)
++{ (void)This; ClpDraw* a = clp_put(CLP_DRAW_IDX, sizeof *a); a->a = ic; a->b = inst; a->c = si; a->e = bv; a->d = sinst; clp_publish(); }
++static void STDMETHODCALLTYPE clp_SetPipelineState(CLP_THIS, ID3D12PipelineState* pso)
++{ (void)This; ClpPtr* a = clp_put(CLP_PSO, sizeof *a); a->p = pso; a->q = NULL; clp_publish(); }
++static void STDMETHODCALLTYPE clp_IASetPrimitiveTopology(CLP_THIS, D3D12_PRIMITIVE_TOPOLOGY t)
++{ (void)This; ClpCount* a = clp_put(CLP_TOPO, sizeof *a); a->n = (UINT)t; clp_publish(); }
++static void STDMETHODCALLTYPE clp_SetGraphicsRootSignature(CLP_THIS, ID3D12RootSignature* rs)
++{ (void)This; ClpPtr* a = clp_put(CLP_ROOT_SIG, sizeof *a); a->p = rs; a->q = NULL; clp_publish(); }
++static void STDMETHODCALLTYPE clp_RSSetViewports(CLP_THIS, UINT n, const D3D12_VIEWPORT* v)
++{ (void)This; ClpCount* a = clp_put(CLP_VIEWPORTS, (u32)(sizeof *a + n * sizeof *v)); a->n = n; memcpy(a + 1, v, n * sizeof *v); clp_publish(); }
++static void STDMETHODCALLTYPE clp_RSSetScissorRects(CLP_THIS, UINT n, const D3D12_RECT* r)
++{ (void)This; ClpCount* a = clp_put(CLP_SCISSORS, (u32)(sizeof *a + n * sizeof *r)); a->n = n; memcpy(a + 1, r, n * sizeof *r); clp_publish(); }
++static void STDMETHODCALLTYPE clp_SetGraphicsRoot32BitConstants(CLP_THIS, UINT idx, UINT n, const void* data, UINT off)
++{ (void)This; ClpRootConsts* a = clp_put(CLP_ROOT_CONSTS, (u32)(sizeof *a + n * 4u)); a->idx = idx; a->n = n; a->off = off;
++  memcpy(a + 1, data, n * 4u); clp_publish(); }
++static void STDMETHODCALLTYPE clp_SetGraphicsRoot32BitConstant(CLP_THIS, UINT idx, UINT data, UINT off)
++{ (void)This; ClpRootConsts* a = clp_put(CLP_ROOT_CONST, sizeof *a); a->idx = idx; a->n = data; a->off = off; clp_publish(); }
++static void STDMETHODCALLTYPE clp_SetDescriptorHeaps(CLP_THIS, UINT n, ID3D12DescriptorHeap* const* heaps)
++{ (void)This; ClpCount* a = clp_put(CLP_HEAPS, (u32)(sizeof *a + n * sizeof *heaps)); a->n = n; memcpy(a + 1, heaps, n * sizeof *heaps); clp_publish(); }
++static void STDMETHODCALLTYPE clp_ClearRenderTargetView(CLP_THIS, D3D12_CPU_DESCRIPTOR_HANDLE h, const FLOAT color[4], UINT nrects,
++                                                       const D3D12_RECT* rects)
++{ (void)This; clp_drain(); s_clp.real->lpVtbl->ClearRenderTargetView(s_clp.real, h, color, nrects, rects); }
++static void STDMETHODCALLTYPE clp_ClearDepthStencilView(CLP_THIS, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS flags, FLOAT depth,
++                                                       UINT8 stencil, UINT nrects, const D3D12_RECT* rects)
++{ (void)This; clp_drain(); s_clp.real->lpVtbl->ClearDepthStencilView(s_clp.real, h, flags, depth, stencil, nrects, rects); }
++static void STDMETHODCALLTYPE clp_CopyResource(CLP_THIS, ID3D12Resource* dst, ID3D12Resource* src)
++{ (void)This; ClpPtr* a = clp_put(CLP_COPYRES, sizeof *a); a->p = dst; a->q = src; clp_publish(); }
++static void STDMETHODCALLTYPE clp_SetGraphicsRootShaderResourceView(CLP_THIS, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
++{ (void)This; ClpRootVa* a = clp_put(CLP_ROOT_SRV, sizeof *a); a->idx = idx; a->va = va; clp_publish(); }
++static void STDMETHODCALLTYPE clp_SetGraphicsRootConstantBufferView(CLP_THIS, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va)
++{ (void)This; ClpRootVa* a = clp_put(CLP_ROOT_CBV, sizeof *a); a->idx = idx; a->va = va; clp_publish(); }
++static void STDMETHODCALLTYPE clp_IASetVertexBuffers(CLP_THIS, UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v)
++{ (void)This; const UINT nv = v ? n : 0; ClpVbs* a = clp_put(CLP_VBS, (u32)(sizeof *a + nv * sizeof *v)); a->start = start; a->n = nv;
++  if (nv) memcpy(a + 1, v, nv * sizeof *v); clp_publish(); }
++static void STDMETHODCALLTYPE clp_IASetIndexBuffer(CLP_THIS, const D3D12_INDEX_BUFFER_VIEW* v)
++{ (void)This; ClpIb* a = clp_put(CLP_IB, sizeof *a); a->has = v != NULL; if (v) a->v = *v; clp_publish(); }
++static void STDMETHODCALLTYPE clp_SetMarker(CLP_THIS, UINT meta, const void* data, UINT size)
++{ (void)This; ClpMarker* a = clp_put(CLP_MARKER, (u32)(sizeof *a + size)); a->meta = meta; a->size = data ? size : 0;
++  if (a->size) memcpy(a + 1, data, size); clp_publish(); }
++static void STDMETHODCALLTYPE clp_ResolveQueryData(CLP_THIS, ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT start, UINT n,
++                                                  ID3D12Resource* dst, UINT64 off)
++{ (void)This; ClpQuery* a = clp_put(CLP_RESOLVE_Q, sizeof *a); a->heap = heap; a->type = type; a->start = start; a->n = n; a->dst = dst; a->off = off; clp_publish(); }
++static void STDMETHODCALLTYPE clp_BeginQuery(CLP_THIS, ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT idx)
++{ (void)This; ClpQuery* a = clp_put(CLP_BEGIN_Q, sizeof *a); a->heap = heap; a->type = type; a->start = idx; a->n = 0; a->dst = NULL; a->off = 0; clp_publish(); }
++static void STDMETHODCALLTYPE clp_EndQuery(CLP_THIS, ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT idx)
++{ (void)This; ClpQuery* a = clp_put(CLP_END_Q, sizeof *a); a->heap = heap; a->type = type; a->start = idx; a->n = 0; a->dst = NULL; a->off = 0; clp_publish(); }
++static HRESULT STDMETHODCALLTYPE clp_Close(CLP_THIS)
++{ (void)This; clp_drain(); return s_clp.real->lpVtbl->Close(s_clp.real); }
++static HRESULT STDMETHODCALLTYPE clp_Reset(CLP_THIS, ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso)
++{ (void)This; clp_drain(); return s_clp.real->lpVtbl->Reset(s_clp.real, alloc, pso); }
++static ULONG STDMETHODCALLTYPE clp_Release(CLP_THIS)
++{ (void)This; clp_drain(); return s_clp.real->lpVtbl->Release(s_clp.real); }
++static void clp_trap(void)
++{
++    fprintf(stderr, "[D3D12] command-list thread: a method it does not carry was called (RSX_CL_THREAD=0 turns it off)%c", 10);
++    abort();
++}
++
++/* The list the backend should use in place of `real`. */
++static ID3D12GraphicsCommandList* clp_wrap(ID3D12GraphicsCommandList* real)
++{
++    if (!clp_on() || !real || s_clp.real) return real;
++    s_clp_buf = (u8*)malloc(CLP_RING);
++    if (!s_clp_buf) return real;
++    void** v = (void**)&s_clp_vtbl;
++    for (size_t i = 0; i < sizeof s_clp_vtbl / sizeof(void*); i++) v[i] = (void*)clp_trap;
++    s_clp_vtbl.Release = clp_Release;
++    s_clp_vtbl.Close = clp_Close;
++    s_clp_vtbl.Reset = clp_Reset;
++    s_clp_vtbl.ResourceBarrier = clp_ResourceBarrier;
++    s_clp_vtbl.OMSetRenderTargets = clp_OMSetRenderTargets;
++    s_clp_vtbl.CopyTextureRegion = clp_CopyTextureRegion;
++    s_clp_vtbl.SetGraphicsRootDescriptorTable = clp_SetGraphicsRootDescriptorTable;
++    s_clp_vtbl.DrawInstanced = clp_DrawInstanced;
++    s_clp_vtbl.DrawIndexedInstanced = clp_DrawIndexedInstanced;
++    s_clp_vtbl.SetPipelineState = clp_SetPipelineState;
++    s_clp_vtbl.IASetPrimitiveTopology = clp_IASetPrimitiveTopology;
++    s_clp_vtbl.SetGraphicsRootSignature = clp_SetGraphicsRootSignature;
++    s_clp_vtbl.RSSetViewports = clp_RSSetViewports;
++    s_clp_vtbl.RSSetScissorRects = clp_RSSetScissorRects;
++    s_clp_vtbl.SetGraphicsRoot32BitConstants = clp_SetGraphicsRoot32BitConstants;
++    s_clp_vtbl.SetGraphicsRoot32BitConstant = clp_SetGraphicsRoot32BitConstant;
++    s_clp_vtbl.SetDescriptorHeaps = clp_SetDescriptorHeaps;
++    s_clp_vtbl.ClearRenderTargetView = clp_ClearRenderTargetView;
++    s_clp_vtbl.ClearDepthStencilView = clp_ClearDepthStencilView;
++    s_clp_vtbl.CopyResource = clp_CopyResource;
++    s_clp_vtbl.SetGraphicsRootShaderResourceView = clp_SetGraphicsRootShaderResourceView;
++    s_clp_vtbl.SetGraphicsRootConstantBufferView = clp_SetGraphicsRootConstantBufferView;
++    s_clp_vtbl.IASetVertexBuffers = clp_IASetVertexBuffers;
++    s_clp_vtbl.IASetIndexBuffer = clp_IASetIndexBuffer;
++    s_clp_vtbl.SetMarker = clp_SetMarker;
++    s_clp_vtbl.ResolveQueryData = clp_ResolveQueryData;
++    s_clp_vtbl.BeginQuery = clp_BeginQuery;
++    s_clp_vtbl.EndQuery = clp_EndQuery;
++    s_clp.lpVtbl = &s_clp_vtbl;
++    s_clp.real = real;
++    HANDLE t = CreateThread(NULL, 0, clp_worker, NULL, 0, NULL);
++    if (!t) { s_clp.real = NULL; free(s_clp_buf); s_clp_buf = NULL; return real; }
++    CloseHandle(t);
++    fprintf(stderr, "[D3D12] command list recorded on its own thread (RSX_CL_THREAD)%c", 10);
++    return (ID3D12GraphicsCommandList*)&s_clp;
++}
++/* The real list behind what clp_wrap returned: for ExecuteCommandLists. */
++static ID3D12CommandList* clp_real(ID3D12GraphicsCommandList* cl)
++{
++    return (ID3D12CommandList*)((void*)cl == (void*)&s_clp ? s_clp.real : cl);
++}
++#undef CLP_THIS
++#endif /* RSX_D3D12_CLTHREAD_H */

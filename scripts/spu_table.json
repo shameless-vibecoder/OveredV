@@ -246,11 +246,17 @@
     "0x34380"
    ],
    "native_hooks": {
+    "0x1F28": "acv_hook_edge_alloc_gate_{slot}",
+    "0x2008": "acv_hook_edge_alloc_done_{slot}",
     "0x0B60": "acv_hook_edge_norm_{slot}",
     "0x45E0": "acv_hook_edge_xform_{slot}",
     "0x49C0": "acv_hook_edge_cull_{slot}",
     "0x7388": "acv_hook_edge_decomp_v_{slot}",
     "0x8060": "acv_hook_edge_skin_{slot}"
+   },
+   "native_blocks": {
+    "0x06B8-0x06D0": "acv_hook_edge_ring_wait_{slot}",
+    "0x2488-0x24BC": "acv_hook_edge_ring_store_{slot}"
    },
    "fnv": "0xF78892CDA94E44F0",
    "sha256": "4d9bcf174b5828d851166ec60c190669b333e65b39ab64f677027478763b9ddc"
