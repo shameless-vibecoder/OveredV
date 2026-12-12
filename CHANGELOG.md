@@ -3,6 +3,22 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.3-beta] - 2026-12-12
+
+### Native Windows Edge Geometry Job Runner (+59% Heavy-Scene FPS)
+- **Ported Native Edge Geometry Job Runner to Windows (`port/acv_jq_native.c`, `port/acv_config.cpp`):**
+  - Replaced the Windows stub implementation with native Win32 concurrency primitives (`SRWLOCK`, `CONDITION_VARIABLE` with overflow-safe `QueryPerformanceCounter` absolute deadlines, `CreateThread` with 16 MB reserved SPU call stacks, 64-byte aligned `spu_context` allocation, `YieldProcessor`/`SwitchToThread`, and `GetSystemInfo` core-count wait-policy detection).
+  - Enabled automatic `ACV_JQ_NATIVE` thread scaling on Windows (`6` threads on ≥16 hardware threads, `5` on ≥12, `3` on ≥8, `2` on ≥6; `geometry_threads` in `acv_launcher.ini` or an explicit `ACV_JQ_NATIVE` environment variable still overrides).
+  - **Measured (Story Mission 00 heavy 3D night-city intro under Wine, 150% render scale, `spu_schema=4`):**
+    - `v0.3.2-beta` baseline (no runner): **27.2 FPS** avg (`p50 = 36.6 ms`, `p95 = 53.5 ms`, `p99 = 59.3 ms`).
+    - `v0.3.3-beta` auto spin mode (>8 hw threads): **43.4 FPS** avg (**+59.6%**, `p50 = 22.7 ms`, `p95 = 32.7 ms`, `p99 = 36.8 ms`, peak **90.9k Edge jobs/s**).
+    - `v0.3.3-beta` sleep-bucket mode (`ACV_JQ_NATIVE_SLEEP=1`, ≤8 hw threads): **40.3 FPS** avg (**+48.2%**, `p50 = 25.0 ms`, `p95 = 35.5 ms`, `p99 = 40.3 ms`, peak **81.8k Edge jobs/s**).
+- **Windows & Cross-Platform Runner Tests (`port/tests/test_acv_jq_native.c`, `port/tests/test_acv_config.cpp`, `.github/workflows/ci.yml`):**
+  - Added cross-platform `acv_jqn_rsx_parked` and `geometry_threads` test coverage and wired `clang-cl /W3 /WX` Windows CI execution of `test_acv_jq_native` in both sleep and spin wait modes alongside Linux ASan/UBSan and TSan.
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.3.2-beta] - 2026-12-12
 
 ### Async RSX Pipelining, Linux/vkd3d PSO Prebuild Cache & Stability Fixes
