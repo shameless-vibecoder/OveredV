@@ -18,19 +18,41 @@ typedef void (*mock_fn)(spu_context*);
 
 #include "../acv_jq_native.c"
 
+static void test_setenv(const char* k, const char* v)
+{
+#ifdef _WIN32
+    assert(_putenv_s(k, v) == 0);
+#else
+    assert(setenv(k, v, 1) == 0);
+#endif
+}
+
 static unsigned s_order_log[512];
 static unsigned s_order_count = 0;
+static int s_parked_seen = 0;
+static int s_unparked_seen = 0;
 
 static void fake_edge_job(spu_context* ctx)
 {
     /* Read job seq tag stored in descriptor +0x70 (big-endian) */
     const uint32_t tag = jqn_be32(ctx->ls + JQN_DESC_LS + 0x70u);
+    const uint32_t hole = jqn_be32(ctx->ls + JQN_DESC_LS + 0x74u);
     /* Simulate staggered work before the ring transaction so threads race */
-    if ((tag & 3u) == 0u) sched_yield();
+    if ((tag & 3u) == 0u) jqn_yield();
     assert(acv_jqn_alloc_gate(ctx) == 1);
     const unsigned pos = s_order_count++;
     assert(pos < 512u);
     s_order_log[pos] = tag;
+    /* Verify RSX-parked detection while holding the ring transaction lock */
+    if (tag == 42u) {
+        __atomic_store_n(&g_gcm_park_ea, hole, __ATOMIC_RELEASE);
+        assert(acv_jqn_rsx_parked(ctx) == 1);
+        s_parked_seen = 1;
+        __atomic_store_n(&g_gcm_park_ea, hole + 0x100u, __ATOMIC_RELEASE);
+        assert(acv_jqn_rsx_parked(ctx) == 0);
+        s_unparked_seen = 1;
+        __atomic_store_n(&g_gcm_park_ea, 0u, __ATOMIC_RELEASE);
+    }
     acv_jqn_alloc_done(ctx);
     ctx->pc = JQN_RETURN_LS;
 }
@@ -65,8 +87,9 @@ static void make_valid_desc(uint8_t d[JQN_DESC_SIZE], uint32_t tag)
     /* Input DMA list entry 0: 64 bytes at 16-byte aligned EA 0x20000 */
     jqn_put32(d + 0x30, 64u);
     jqn_put32(d + 0x34, 0x20000u);
-    /* Tag for test verification */
+    /* Tag and synthetic RSX hole EA for test verification */
     jqn_put32(d + 0x70, tag);
+    jqn_put32(d + 0x74, 0x20100000u + tag * 0x100u);
 }
 
 static void test_desc_validation(void)
@@ -101,9 +124,9 @@ static void test_desc_validation(void)
 static void test_multithread_push_order(void)
 {
     vm_base = s_guest_mem;
-    setenv("ACV_JQ_NATIVE", "4", 1);
-    setenv("ACV_JQ_NATIVE_SLEEP", "1", 1);
-    setenv("ACV_JQ_NATIVE_DEPTH", "16", 1);
+    test_setenv("ACV_JQ_NATIVE", "4");
+    if (!getenv("ACV_JQ_NATIVE_SLEEP")) test_setenv("ACV_JQ_NATIVE_SLEEP", "1");
+    test_setenv("ACV_JQ_NATIVE_DEPTH", "16");
 
     const unsigned N = 200;
     for (unsigned i = 0; i < N; i++) {
@@ -121,18 +144,23 @@ static void test_multithread_push_order(void)
         acv_jqn_wait_drained(5000u);
     }
     assert(acv_jqn_outstanding() == 0);
+    assert(acv_jqn_wait_drained(1000u) == 1);
+    assert(acv_jqn_wait_space(1000u) == 1);
     assert(s_order_count == N);
+    assert(s_parked_seen == 1);
+    assert(s_unparked_seen == 1);
     for (unsigned i = 0; i < N; i++) {
         assert(s_order_log[i] == i + 1u);
     }
 
     /* Unrelated context is ignored by alloc gate & rsx_parked */
-    spu_context other;
+    static spu_context other;
     spu_context_init(&other, 99);
     assert(acv_jqn_alloc_gate(&other) == 0);
     assert(acv_jqn_rsx_parked(&other) == 0);
 
-    printf("  [PASS] test_multithread_push_order (%u jobs strictly ordered across 4 threads)\n", N);
+    printf("  [PASS] test_multithread_push_order (%u jobs strictly ordered across 4 threads, wait_mode=%d)\n",
+           N, jqn_wait_mode());
 }
 
 int main(void)

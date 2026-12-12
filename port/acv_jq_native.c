@@ -1,6 +1,7 @@
 /* acv_jq_native.c: run Armored Core V's Edge geometry JobQueue jobs on host threads.
  *
- * EXPERIMENT, off unless ACV_JQ_NATIVE=<threads> is set. Linux only so far.
+ * Off unless ACV_JQ_NATIVE=<threads> is set (port/acv_config.cpp enables it by default
+ * based on hardware thread count on Linux, Steam Deck, and Windows).
  *
  * In a busy scene the HighGraphics ring consumer (SPU_0001) pushes ~90,000 geometry jobs a
  * second through cellSpursJobQueuePort2PushJob2, about 32 at a time, and then waits for them
@@ -25,7 +26,7 @@
  * (acv_hook_jq_trysync) reports EAGAIN while native jobs are outstanding.
  *
  * Not handled yet: any job other than that one binary (declined, takes the normal path),
- * eaJobDescriptor in the context (0: the queue's own copy does not exist), Windows.
+ * eaJobDescriptor in the context (0: the queue's own copy does not exist).
  */
 
 #include <stdint.h>
@@ -62,8 +63,82 @@ static inline void jqn_put32(uint8_t* p, uint32_t v)
     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
 }
 
-#ifndef _WIN32
+/* ===========================================================================
+ * OS & atomic primitives (POSIX pthreads / Win32 SRWLOCK + CONDITION_VARIABLE)
+ * ===========================================================================*/
+#ifdef _WIN32
+#ifndef NOMINMAX
+#  define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <malloc.h>
+
+#define JQN_PAUSE() YieldProcessor()
+static inline void jqn_yield(void) { SwitchToThread(); }
+
+typedef SRWLOCK            jqn_mutex_t;
+typedef CONDITION_VARIABLE jqn_cond_t;
+typedef uint64_t           jqn_deadline_t;
+#define JQN_MUTEX_INIT SRWLOCK_INIT
+#define JQN_COND_INIT  CONDITION_VARIABLE_INIT
+
+static inline void jqn_mutex_lock(jqn_mutex_t* m)   { AcquireSRWLockExclusive(m); }
+static inline void jqn_mutex_unlock(jqn_mutex_t* m) { ReleaseSRWLockExclusive(m); }
+static inline void jqn_cond_wait(jqn_cond_t* cv, jqn_mutex_t* m)
+{
+    SleepConditionVariableSRW(cv, m, INFINITE, 0);
+}
+static inline void jqn_cond_signal(jqn_cond_t* cv)    { WakeConditionVariable(cv); }
+static inline void jqn_cond_broadcast(jqn_cond_t* cv) { WakeAllConditionVariable(cv); }
+
+static uint64_t jqn_mono_us(void)
+{
+    static LONGLONG s_freq = 0;
+    LONGLONG freq = __atomic_load_n(&s_freq, __ATOMIC_RELAXED);
+    if (!freq) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        freq = f.QuadPart > 0 ? f.QuadPart : 1;
+        __atomic_store_n(&s_freq, freq, __ATOMIC_RELAXED);
+    }
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    const uint64_t q = (uint64_t)c.QuadPart;
+    const uint64_t f = (uint64_t)freq;
+    return (q / f) * 1000000ULL + ((q % f) * 1000000ULL) / f;
+}
+static inline unsigned long long jqn_mono_ms(void) { return (unsigned long long)(jqn_mono_us() / 1000ULL); }
+static inline void jqn_sleep_ms(unsigned ms) { Sleep((DWORD)ms); }
+static inline unsigned jqn_hw_threads(void)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (unsigned)si.dwNumberOfProcessors : 1u;
+}
+static inline void jqn_deadline(jqn_deadline_t* dl, unsigned usec)
+{
+    *dl = jqn_mono_us() + (uint64_t)usec;
+}
+static inline int jqn_cond_timedwait(jqn_cond_t* cv, jqn_mutex_t* m, const jqn_deadline_t* dl)
+{
+    const uint64_t now = jqn_mono_us();
+    if (now >= *dl) return 1;
+    const uint64_t rem_us = *dl - now;
+    uint64_t ms64 = (rem_us + 999ULL) / 1000ULL;
+    if (ms64 == 0) ms64 = 1;
+    if (ms64 > 0x7FFFFFFFULL) ms64 = 0x7FFFFFFFULL;
+    return SleepConditionVariableSRW(cv, m, (DWORD)ms64, 0) ? 0 : 1;
+}
+static inline spu_context* jqn_alloc_ctx(void)
+{
+    return (spu_context*)_aligned_malloc(sizeof(spu_context), 64);
+}
+#else
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -74,14 +149,54 @@ static inline void jqn_put32(uint8_t* p, uint32_t v)
 #else
 #define JQN_PAUSE() ((void)0)
 #endif
+static inline void jqn_yield(void) { sched_yield(); }
+
+typedef pthread_mutex_t jqn_mutex_t;
+typedef pthread_cond_t  jqn_cond_t;
+typedef struct timespec jqn_deadline_t;
+#define JQN_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define JQN_COND_INIT  PTHREAD_COND_INITIALIZER
+
+static inline void jqn_mutex_lock(jqn_mutex_t* m)   { pthread_mutex_lock(m); }
+static inline void jqn_mutex_unlock(jqn_mutex_t* m) { pthread_mutex_unlock(m); }
+static inline void jqn_cond_wait(jqn_cond_t* cv, jqn_mutex_t* m) { pthread_cond_wait(cv, m); }
+static inline void jqn_cond_signal(jqn_cond_t* cv)    { pthread_cond_signal(cv); }
+static inline void jqn_cond_broadcast(jqn_cond_t* cv) { pthread_cond_broadcast(cv); }
+static inline int  jqn_cond_timedwait(jqn_cond_t* cv, jqn_mutex_t* m, const jqn_deadline_t* dl)
+{
+    return pthread_cond_timedwait(cv, m, dl);
+}
+static inline unsigned long long jqn_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000ULL + (unsigned long long)ts.tv_nsec / 1000000ULL;
+}
+static inline void jqn_sleep_ms(unsigned ms)
+{
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    nanosleep(&ts, 0);
+}
+static inline unsigned jqn_hw_threads(void)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (unsigned)n : 1u;
+}
+static inline spu_context* jqn_alloc_ctx(void)
+{
+    return (spu_context*)malloc(sizeof(spu_context));
+}
+#endif
 
 static int             s_mode = -1;             /* -1 unread, 0 off, n threads */
 static int             s_image = 103;
 static int             s_sync;                  /* ACV_JQ_NATIVE_SYNC=1: push waits for its job */
 static int             s_depth = 40;            /* ACV_JQ_NATIVE_DEPTH: jobs in flight before a push is "full" */
 static jqn_fn          s_entry;
-static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  s_cv = PTHREAD_COND_INITIALIZER;
+static jqn_mutex_t     s_mu = JQN_MUTEX_INIT;
+static jqn_cond_t      s_cv = JQN_COND_INIT;
 static uint8_t       (*s_ring)[JQN_DESC_SIZE];
 static unsigned        s_head, s_tail;          /* under s_mu: next to push, next to start */
 static unsigned        s_base;                  /* under s_mu: oldest job not finished */
@@ -107,25 +222,28 @@ static uint8_t         s_holding[JQN_MAX_THREADS];
  * counts are read without the mutex; SEQ_CST Dekker ordering guarantees no lost wakeups,
  * and every wait has a bounded timeout as a safety net. */
 #define JQN_ALLOC_BUCKETS 8u
-static pthread_mutex_t s_wmu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  s_wcv = PTHREAD_COND_INITIALIZER;
-static pthread_mutex_t s_amu[JQN_ALLOC_BUCKETS] = {
-    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
-    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
-    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
-    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+static jqn_mutex_t     s_wmu = JQN_MUTEX_INIT;
+static jqn_cond_t      s_wcv = JQN_COND_INIT;
+static jqn_mutex_t     s_amu[JQN_ALLOC_BUCKETS] = {
+    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
+    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
+    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
+    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
 };
-static pthread_cond_t  s_acv[JQN_ALLOC_BUCKETS] = {
-    PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
-    PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
-    PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
-    PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
+static jqn_cond_t      s_acv[JQN_ALLOC_BUCKETS] = {
+    JQN_COND_INIT, JQN_COND_INIT,
+    JQN_COND_INIT, JQN_COND_INIT,
+    JQN_COND_INIT, JQN_COND_INIT,
+    JQN_COND_INIT, JQN_COND_INIT,
 };
+#ifndef _WIN32
 static int             s_cond_mono;
+#endif
 static int             s_wwaiters;
 static int             s_awaiters[JQN_ALLOC_BUCKETS];
 static void jqn_init_conds(void)
 {
+#ifndef _WIN32
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr) == 0) {
         if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
@@ -137,6 +255,7 @@ static void jqn_init_conds(void)
         }
         pthread_condattr_destroy(&attr);
     }
+#endif
 }
 /* Wait policy for feeder and alloc-gate waits:
  *   0 = spin (default on >8 hw threads: avoids ~25 us futex wakeup latency on tight
@@ -154,22 +273,24 @@ static int jqn_wait_mode(void)
             int iv = atoi(e);
             cur = (iv <= 0) ? 0 : (iv >= 2 ? 2 : 1);
         } else {
-            cur = (sysconf(_SC_NPROCESSORS_ONLN) <= 8) ? 1 : 0;
+            cur = (jqn_hw_threads() <= 8u) ? 1 : 0;
         }
         __atomic_store_n(&v, cur, __ATOMIC_RELEASE);
     }
     return cur;
 }
-static void jqn_deadline(struct timespec* ts, unsigned usec)
+#ifndef _WIN32
+static void jqn_deadline(jqn_deadline_t* ts, unsigned usec)
 {
     clock_gettime(s_cond_mono ? CLOCK_MONOTONIC : CLOCK_REALTIME, ts);
     ts->tv_nsec += (long)usec * 1000L;
     while (ts->tv_nsec >= 1000000000L) { ts->tv_nsec -= 1000000000L; ts->tv_sec++; }
 }
-static void jqn_wake(pthread_mutex_t* mu, pthread_cond_t* cv, const int* waiters)
+#endif
+static void jqn_wake(jqn_mutex_t* mu, jqn_cond_t* cv, const int* waiters)
 {
     if (!__atomic_load_n(waiters, __ATOMIC_SEQ_CST)) return;
-    pthread_mutex_lock(mu); pthread_cond_broadcast(cv); pthread_mutex_unlock(mu);
+    jqn_mutex_lock(mu); jqn_cond_broadcast(cv); jqn_mutex_unlock(mu);
 }
 
 static int jqn_desc_ok(const uint8_t* d, uint32_t* top_out)
@@ -256,7 +377,7 @@ static void jqn_alloc_lock(void)
 {
     unsigned spins = 0;
     while (__atomic_exchange_n(&s_alloc_lock, 1, __ATOMIC_ACQUIRE)) {
-        if (++spins < 200u) JQN_PAUSE(); else sched_yield();
+        if (++spins < 200u) JQN_PAUSE(); else jqn_yield();
     }
 }
 /* The thread's job has made its transaction, or is over. Marks it and moves the turn on
@@ -280,11 +401,10 @@ static void jqn_alloc_release(unsigned idx, unsigned seq)
     __atomic_store_n(&s_alloc_lock, 0, __ATOMIC_RELEASE);
 }
 
-static void* jqn_worker(void* arg)
+static void jqn_worker_main(unsigned idx)
 {
-    const unsigned idx = (unsigned)(uintptr_t)arg;
-    spu_context* ctx = (spu_context*)malloc(sizeof(spu_context));
-    if (!ctx) return 0;
+    spu_context* ctx = jqn_alloc_ctx();
+    if (!ctx) return;
     memset(ctx, 0, sizeof *ctx);
     spu_context_init(ctx, 0);
     ctx->image_id = s_image;
@@ -305,32 +425,57 @@ static void* jqn_worker(void* arg)
      * picture freezes. Sony's policy module cannot overtake by more than the two jobs each
      * SPU holds, so that is the bound kept here. */
     uint8_t d[JQN_DESC_SIZE];
-    pthread_mutex_lock(&s_mu);
+    jqn_mutex_lock(&s_mu);
     for (;;) {
         while (s_head == s_tail || s_tail - s_base >= (unsigned)s_window) {
             s_sleepers++;
-            pthread_cond_wait(&s_cv, &s_mu);
+            jqn_cond_wait(&s_cv, &s_mu);
             s_sleepers--;
         }
         const unsigned seq = s_tail++;
         memcpy(d, s_ring[seq & (JQN_RING - 1u)], JQN_DESC_SIZE);
         memcpy(s_cur[idx], d, JQN_DESC_SIZE); s_cur_seq[idx] = seq;
-        pthread_mutex_unlock(&s_mu);
+        jqn_mutex_unlock(&s_mu);
         jqn_run(ctx, d);
         jqn_alloc_release(idx, seq);   /* a job that made no transaction gives up its turn here */
         __atomic_fetch_add(&s_done, 1, __ATOMIC_RELAXED);
-        pthread_mutex_lock(&s_mu);
+        jqn_mutex_lock(&s_mu);
         s_fin[seq & (JQN_RING - 1u)] = 1;
         const unsigned base0 = s_base;
         while (s_base != s_tail && s_fin[s_base & (JQN_RING - 1u)]) s_fin[s_base++ & (JQN_RING - 1u)] = 0;
-        if (s_base != base0 && s_sleepers) pthread_cond_broadcast(&s_cv);
+        if (s_base != base0 && s_sleepers) jqn_cond_broadcast(&s_cv);
         __atomic_fetch_sub(&s_outstanding, 1, __ATOMIC_SEQ_CST);
         jqn_wake(&s_wmu, &s_wcv, &s_wwaiters);
     }
-    return 0;
 }
 
-static void* jqn_watchdog(void* arg);
+static void jqn_watchdog_main(void);
+
+#ifdef _WIN32
+static DWORD WINAPI jqn_worker_entry(LPVOID arg)
+{
+    jqn_worker_main((unsigned)(uintptr_t)arg);
+    return 0;
+}
+static DWORD WINAPI jqn_watchdog_entry(LPVOID arg)
+{
+    (void)arg;
+    jqn_watchdog_main();
+    return 0;
+}
+#else
+static void* jqn_worker_entry(void* arg)
+{
+    jqn_worker_main((unsigned)(uintptr_t)arg);
+    return 0;
+}
+static void* jqn_watchdog_entry(void* arg)
+{
+    (void)arg;
+    jqn_watchdog_main();
+    return 0;
+}
+#endif
 
 static int jqn_start(void)
 {
@@ -354,17 +499,39 @@ static int jqn_start(void)
     s_adone = calloc(JQN_RING, 1);
     if (!s_ring || !s_fin || !s_adone) return 0;
     jqn_init_conds();
+#ifdef _WIN32
+    /* Match lv2_register.c's 16 MB reserved stack for lifted SPU call chains. */
+    const SIZE_T stack_reserve = (SIZE_T)16u * 1024u * 1024u;
+    for (int i = 0; i < n; i++) {
+        HANDLE h = CreateThread(NULL, stack_reserve, jqn_worker_entry, (LPVOID)(uintptr_t)i,
+                                STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!h) { n = i; break; }
+        CloseHandle(h);
+    }
+    if (n > 0 && getenv("ACV_JQ_NATIVE_STATS")) {
+        HANDLE h = CreateThread(NULL, 0, jqn_watchdog_entry, NULL, 0, NULL);
+        if (h) CloseHandle(h);
+    }
+#else
     for (int i = 0; i < n; i++) {
         pthread_t t;
-        if (pthread_create(&t, 0, jqn_worker, (void*)(uintptr_t)i) != 0) { n = i; break; }
+        if (pthread_create(&t, 0, jqn_worker_entry, (void*)(uintptr_t)i) != 0) { n = i; break; }
         pthread_detach(t);
     }
-    if (getenv("ACV_JQ_NATIVE_STATS")) {
+    if (n > 0 && getenv("ACV_JQ_NATIVE_STATS")) {
         pthread_t t;
-        if (pthread_create(&t, 0, jqn_watchdog, 0) == 0) pthread_detach(t);
+        if (pthread_create(&t, 0, jqn_watchdog_entry, 0) == 0) pthread_detach(t);
     }
-    fprintf(stderr, "[acv-jqn] native geometry job runner: %d threads, image %d, depth %d, window %d%s\n",
-            n, s_image, s_depth, s_window, s_sync ? ", synchronous" : "");
+#endif
+    if (n <= 0) {
+        fprintf(stderr, "[acv-jqn] failed to start worker threads: staying off\n");
+        return 0;
+    }
+    const int wm = jqn_wait_mode();
+    fprintf(stderr, "[acv-jqn] native geometry job runner: %d threads, image %d, depth %d, window %d, wait %s%s\n",
+            n, s_image, s_depth, s_window,
+            wm == 0 ? "spin" : (wm == 1 ? "sleep" : "adaptive"),
+            s_sync ? ", synchronous" : "");
     return n;
 }
 
@@ -381,13 +548,13 @@ int acv_jqn_submit(const uint8_t* desc, uint32_t size)
 {
     int mode = __atomic_load_n(&s_mode, __ATOMIC_ACQUIRE);
     if (mode < 0) {
-        pthread_mutex_lock(&s_mu);
+        jqn_mutex_lock(&s_mu);
         mode = __atomic_load_n(&s_mode, __ATOMIC_RELAXED);
         if (mode < 0) {
             mode = jqn_start();
             __atomic_store_n(&s_mode, mode, __ATOMIC_RELEASE);
         }
-        pthread_mutex_unlock(&s_mu);
+        jqn_mutex_unlock(&s_mu);
     }
     if (!mode) return 0;
     uint32_t top;
@@ -403,21 +570,20 @@ int acv_jqn_submit(const uint8_t* desc, uint32_t size)
         __atomic_fetch_add(&s_full, 1, __ATOMIC_RELAXED);
         return 2;
     }
-    pthread_mutex_lock(&s_mu);
-    if (s_head - s_tail >= JQN_RING) { pthread_mutex_unlock(&s_mu); return 2; }
+    jqn_mutex_lock(&s_mu);
+    if (s_head - s_tail >= JQN_RING) { jqn_mutex_unlock(&s_mu); return 2; }
     memcpy(s_ring[s_head & (JQN_RING - 1u)], desc, JQN_DESC_SIZE);
     const unsigned head_now = ++s_head;
     __atomic_fetch_add(&s_outstanding, 1, __ATOMIC_RELEASE);
     __atomic_fetch_add(&s_since_drain, 1, __ATOMIC_RELAXED);
-    if (s_sleepers) pthread_cond_signal(&s_cv);
-    pthread_mutex_unlock(&s_mu);
+    if (s_sleepers) jqn_cond_signal(&s_cv);
+    jqn_mutex_unlock(&s_mu);
     if (s_sync)
-        while (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) != 0) sched_yield();
+        while (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) != 0) jqn_yield();
 
     { static unsigned long long s_t0, s_last;
       if ((head_now & 0xFFFu) == 0) {
-          struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-          const unsigned long long now = (unsigned long long)ts.tv_sec * 1000u + (unsigned long long)ts.tv_nsec / 1000000u;
+          const unsigned long long now = jqn_mono_ms();
           if (now - s_t0 >= 2000u) {
               const unsigned long long done = __atomic_load_n(&s_done, __ATOMIC_RELAXED);
               if (s_t0 && getenv("ACV_JQ_NATIVE_STATS"))
@@ -444,7 +610,7 @@ static int jqn_wait_until(int limit, unsigned usec)
             for (unsigned k = 0; k < spin; k++) JQN_PAUSE();
             if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit) return 1;
             if (spin < 256u) spin <<= 1;
-            else if ((i & 7u) == 7u) sched_yield();
+            else if ((i & 7u) == 7u) jqn_yield();
         }
         return __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit;
     }
@@ -454,13 +620,13 @@ static int jqn_wait_until(int limit, unsigned usec)
         JQN_PAUSE();
         if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit) return 1;
     }
-    struct timespec ts; jqn_deadline(&ts, usec);
-    pthread_mutex_lock(&s_wmu);
+    jqn_deadline_t dl; jqn_deadline(&dl, usec);
+    jqn_mutex_lock(&s_wmu);
     __atomic_add_fetch(&s_wwaiters, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&s_outstanding, __ATOMIC_SEQ_CST) >= limit)
-        if (pthread_cond_timedwait(&s_wcv, &s_wmu, &ts) != 0) break;
+        if (jqn_cond_timedwait(&s_wcv, &s_wmu, &dl) != 0) break;
     __atomic_sub_fetch(&s_wwaiters, 1, __ATOMIC_SEQ_CST);
-    pthread_mutex_unlock(&s_wmu);
+    jqn_mutex_unlock(&s_wmu);
     return __atomic_load_n(&s_outstanding, __ATOMIC_SEQ_CST) < limit;
 }
 /* The feeder's waits (acv_spu_hooks.c): room for a push, or every job finished. */
@@ -500,7 +666,7 @@ int acv_jqn_alloc_gate(spu_context* ctx)
             const int gap = (int)(seq - __atomic_load_n(&s_alloc_next, __ATOMIC_ACQUIRE));
             if (gap <= 0) break;
             if (wm == 0) {
-                if (++spins < 2000u) JQN_PAUSE(); else sched_yield();
+                if (++spins < 2000u) JQN_PAUSE(); else jqn_yield();
                 continue;
             }
             /* Only spin the full budget when literally next in line (gap == 1).
@@ -508,13 +674,13 @@ int acv_jqn_alloc_gate(spu_context* ctx)
              * do not burn cores or wake spuriously when earlier turns complete. */
             const unsigned spin_lim = (gap == 1) ? ((wm >= 2) ? 1500u : 128u) : 64u;
             if (++spins < spin_lim) { JQN_PAUSE(); continue; }
-            struct timespec ts; jqn_deadline(&ts, 1000u);
-            pthread_mutex_lock(&s_amu[b]);
+            jqn_deadline_t dl; jqn_deadline(&dl, 1000u);
+            jqn_mutex_lock(&s_amu[b]);
             __atomic_add_fetch(&s_awaiters[b], 1, __ATOMIC_SEQ_CST);
             if ((int)(seq - __atomic_load_n(&s_alloc_next, __ATOMIC_SEQ_CST)) > 0)
-                pthread_cond_timedwait(&s_acv[b], &s_amu[b], &ts);
+                jqn_cond_timedwait(&s_acv[b], &s_amu[b], &dl);
             __atomic_sub_fetch(&s_awaiters[b], 1, __ATOMIC_SEQ_CST);
-            pthread_mutex_unlock(&s_amu[b]);
+            jqn_mutex_unlock(&s_amu[b]);
             spins = 0;
         }
         jqn_alloc_lock();
@@ -568,19 +734,17 @@ int acv_jqn_outstanding(void)
 }
 
 /* ACV_JQ_NATIVE_STATS: say so when jobs are outstanding and none has finished for 2 s. */
-static void* jqn_watchdog(void* arg)
+static void jqn_watchdog_main(void)
 {
-    (void)arg;
     unsigned long long last = 0; int quiet = 0, said = 0;
     for (;;) {
-        struct timespec ts = { 0, 500000000 };
-        nanosleep(&ts, 0);
+        jqn_sleep_ms(500u);
         const unsigned long long done = __atomic_load_n(&s_done, __ATOMIC_RELAXED);
         const int out = __atomic_load_n(&s_outstanding, __ATOMIC_RELAXED);
         if (done != last || out == 0) { last = done; quiet = 0; said = 0; continue; }
         if (++quiet >= 4 && !said) {
             said = 1;
-            pthread_mutex_lock(&s_mu);
+            jqn_mutex_lock(&s_mu);
             fprintf(stderr, "[acv-jqn] STALL: %d outstanding, queued %u, running %u (window %d), "
                     "%u pushed since the last drained sync (max before %u), full answers %llu, done %llu\n",
                     out, s_head - s_tail, s_tail - s_base, s_window,
@@ -595,24 +759,13 @@ static void* jqn_watchdog(void* arg)
                       __atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE), s_holding[0], s_holding[1], s_holding[2], s_holding[3]); }
             for (int t = 0; t < s_mode && t < JQN_MAX_THREADS; t++) {
                 const uint8_t* d = s_cur[t];
-                const spu_context* c = s_ctxs[t];
+                const spu_context* c = __atomic_load_n(&s_ctxs[t], __ATOMIC_ACQUIRE);
                 if (!c) continue;
                 fprintf(stderr, "[acv-jqn]  thread %d seq %u (oldest unfinished %u) call site 0x%05X hole %08X pc %05X r13 %08X r7 %08X r19 %08X\n",
                         t, s_cur_seq[t], s_base, c->gpr[0]._u32[0] & 0x3FFFFu, jqn_be32(d + 0x74), c->pc & 0x3FFFFu,
                         c->gpr[13]._u32[0], c->gpr[7]._u32[0], c->gpr[19]._u32[0]);
             }
-            pthread_mutex_unlock(&s_mu);
+            jqn_mutex_unlock(&s_mu);
         }
     }
-    return 0;
 }
-
-#else  /* _WIN32: not ported yet */
-int acv_jqn_submit(const uint8_t* desc, uint32_t size) { (void)desc; (void)size; return 0; }
-int acv_jqn_outstanding(void) { return 0; }
-int acv_jqn_rsx_parked(spu_context* ctx) { (void)ctx; return 0; }
-int acv_jqn_alloc_gate(spu_context* ctx) { (void)ctx; return 0; }
-void acv_jqn_alloc_done(spu_context* ctx) { (void)ctx; }
-int acv_jqn_wait_space(unsigned usec) { (void)usec; return 0; }
-int acv_jqn_wait_drained(unsigned usec) { (void)usec; return 0; }
-#endif

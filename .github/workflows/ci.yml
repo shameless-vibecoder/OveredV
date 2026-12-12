@@ -126,7 +126,8 @@ jobs:
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mno-fma -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c -lm -o /tmp/test_acv_hooks_nofma
           /tmp/test_acv_hooks_nofma
           clang -std=gnu17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_jq_native.c -lpthread -o /tmp/test_acv_jq_native
-          /tmp/test_acv_jq_native
+          ACV_JQ_NATIVE_SLEEP=1 /tmp/test_acv_jq_native
+          ACV_JQ_NATIVE_SLEEP=0 /tmp/test_acv_jq_native
           clang -std=gnu17 -Wall -Wextra -Werror -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory -Ips3recomp/runtime/syscalls -Ips3recomp/libs/network -Ips3recomp/libs/audio -c port/tests/test_np_online_patch47.c -o /tmp/test_np47.o
           clang -std=gnu17 -w -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory -Ips3recomp/runtime/syscalls -Ips3recomp/libs/network -Ips3recomp/libs/audio /tmp/test_np47.o ps3recomp/libs/network/sceNpScore.c ps3recomp/libs/network/sceNpMatching2.c ps3recomp/libs/network/sceNp.c ps3recomp/libs/audio/cellVoice.c -lpthread -o /tmp/test_np_online_patch47
           /tmp/test_np_online_patch47
@@ -221,6 +222,28 @@ jobs:
           Run-Checked .\test_acv_social.exe @()
           Run-Checked cl ($flags + @("/DACV_WORLD_UNIT_TEST", "port/tests/test_acv_world.cpp", "port/acv_world.cpp", "/Fe:test_acv_world.exe"))
           Run-Checked .\test_acv_world.exe @()
+
+      - name: Build and run Win32 native geometry runner unit tests (clang-cl)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          git clone -c core.autocrlf=false --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
+          if ($LASTEXITCODE -ne 0) { throw "git clone ps3recomp failed" }
+          git -C ps3recomp config core.autocrlf false
+          python -B scripts/acv_setup.py --apply-patches-only
+          if ($LASTEXITCODE -ne 0) { throw "apply-patches failed" }
+          $clangCl = (Get-Command clang-cl -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (-not $clangCl -and (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe")) { $clangCl = "C:\Program Files\LLVM\bin\clang-cl.exe" }
+          if (-not $clangCl) { throw "clang-cl not found on Windows runner" }
+          & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/spu port/tests/test_acv_jq_native.c /Fe:test_acv_jq_native.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_jq_native failed" }
+          $env:ACV_JQ_NATIVE_SLEEP = "1"
+          .\test_acv_jq_native.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_acv_jq_native (sleep) failed" }
+          $env:ACV_JQ_NATIVE_SLEEP = "0"
+          .\test_acv_jq_native.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_acv_jq_native (spin) failed" }
+          Remove-Item Env:ACV_JQ_NATIVE_SLEEP -ErrorAction SilentlyContinue
 
       - name: Run Python test suites on Windows
         run: |

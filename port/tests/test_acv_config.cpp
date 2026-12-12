@@ -1795,6 +1795,45 @@ static void test_display_and_graphics_settings(const fs::path& tmp)
         unsetenv("ACV_PERF_OVERLAY");
     }
 
+    /* Native geometry job threads: auto, explicit, off, and ACV_JQ_NATIVE env precedence */
+    {
+        fs::path d = tmp / "geom_threads" / "savedata";
+        fs::create_directories(d);
+        unsetenv("ACV_JQ_NATIVE");
+        acv::LauncherConfig cfg;
+        acv::config_init(cfg, d.string().c_str());
+        assert(cfg.geometry_threads == -1);
+
+        g_set_env.clear();
+        acv::config_apply_env(cfg);
+        assert(g_set_env.find("ACV_JQ_NATIVE") != g_set_env.end());
+        const int auto_g = std::atoi(g_set_env["ACV_JQ_NATIVE"].c_str());
+        assert(auto_g >= 0 && auto_g <= 6);
+
+        cfg.geometry_threads = 4;
+        assert(acv::config_save(cfg));
+        acv::LauncherConfig reloaded;
+        acv::config_init(reloaded, d.string().c_str());
+        assert(reloaded.geometry_threads == 4);
+        unsetenv("ACV_JQ_NATIVE");
+        g_set_env.clear();
+        acv::config_apply_env(reloaded);
+        assert(g_set_env["ACV_JQ_NATIVE"] == "4");
+
+        cfg.geometry_threads = 0;
+        unsetenv("ACV_JQ_NATIVE");
+        g_set_env.clear();
+        acv::config_apply_env(cfg);
+        assert(g_set_env["ACV_JQ_NATIVE"] == "0");
+
+        /* Explicit ACV_JQ_NATIVE in process env must win over INI/auto */
+        setenv("ACV_JQ_NATIVE", "2", 1);
+        g_set_env.clear();
+        acv::config_apply_env(reloaded);
+        assert(g_set_env.find("ACV_JQ_NATIVE") == g_set_env.end());
+        unsetenv("ACV_JQ_NATIVE");
+    }
+
     std::printf("  [PASS] test_display_and_graphics_settings\n");
 }
 

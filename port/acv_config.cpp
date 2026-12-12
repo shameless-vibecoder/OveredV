@@ -2857,10 +2857,9 @@ void config_apply_env(const LauncherConfig& cfg)
     std::snprintf(num, sizeof(num), "%d", cfg.spurs_boost);
     ps3_setenv("SPURS_BOOST_MULTI_SPUS", num);
 
-#ifndef _WIN32
-    // Geometry jobs on host threads (acv_jq_native.c; Linux and Steam Deck). An ACV_JQ_NATIVE
-    // already in the environment wins. Auto: 6 threads from 16 hw threads up, 5 from 12,
-    // 3 from 8, 2 from 6, off below that.
+    // Geometry jobs on host threads (acv_jq_native.c; Linux, Steam Deck, and Windows). An
+    // ACV_JQ_NATIVE already in the environment wins. Auto: 6 threads from 16 hw threads up,
+    // 5 from 12, 3 from 8, 2 from 6, off below that.
     if (std::getenv("ACV_JQ_NATIVE") == nullptr) {
         int g = cfg.geometry_threads;
         if (g < 0) {
@@ -2871,7 +2870,6 @@ void config_apply_env(const LauncherConfig& cfg)
         ps3_setenv("ACV_JQ_NATIVE", num);
         std::fprintf(stderr, "[config] geometry job threads: %d%s\n", g, cfg.geometry_threads < 0 ? " (auto)" : "");
     }
-#endif
 
     // Ensure SPU-owned completion flags are never synthetically poked by SPURS round-notify
     // even when OveredV is launched directly without run.sh (01D7AA00 is FMOD's SPU->PPU
