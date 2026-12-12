@@ -1,0 +1,210 @@
+rsx/fp: implement NV40 RET flow-control op and check branch before inline consts
+
+- Implement NV40 fragment-program RET (is_branch && opcode == 0x05) using a
+  single-exit do { ... } while (false) wrapper at top level (preserving
+  fp_bind_b1 / rsx_fp_apply_alpha_test single-return injection) and a macro
+  return fallback inside loops. Fixes all four ACV DsDof_* depth-of-field
+  shaders whose conditional early-exit RET was previously skipped.
+- Handle is_branch before inline-constant decoding so branch target / loop
+  counter bits in w2/w3 can never be misread as FP_REG_TYPE_CONST.
+
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -524,6 +524,7 @@
+         /* Condition-code registers for exec_if predication / set_cond. Reset
+          * to 0 (NV40 CC power-up state). Dead in non-predicated programs. */
+         "    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n");
++    const u32 body_start = o.len;
+ 
+     /* Which colour export each register file received a write to, indexed
+      * [half][target]. The whole file is tracked, not just target 0, because
+@@ -540,6 +541,7 @@
+     u32 blk_else[FP_MAX_BLOCKS], blk_end[FP_MAX_BLOCKS];
+     int blk_loop[FP_MAX_BLOCKS];
+     int n_blk = 0, n_loop = 0, loops_open = 0;
++    int saw_ret_top = 0, saw_ret_inloop = 0;
+ 
+     while (off + 16 <= max_bytes) {
+         /* Close blocks ending here, innermost first, then open an else. Ends
+@@ -592,50 +594,10 @@
+         else if (exec_lt)            cmp_op = "<";
+         else                         cmp_op = "==";  /* exec_eq only */
+ 
+-        Src s0, s1, s2;
+-        decode_src(w1, w1 & FP_SRC0_ABS, w2 >> FP_SRC0_PREC_SHIFT, &s0);
+-        decode_src(w2, w2 & FP_SRC1_ABS, w2 >> FP_SRC1_PREC_SHIFT, &s1);
+-        decode_src(w3, w3 & FP_SRC2_ABS, w2 >> FP_SRC2_PREC_SHIFT, &s2);
+-
+-        /* Inline constant: any CONST source pulls the next 16 bytes as a
+-         * float4 literal and advances past it. */
+-        float k[4] = {0,0,0,0};
+-        int has_k = 0;
+-        if (s0.type == FP_REG_TYPE_CONST || s1.type == FP_REG_TYPE_CONST ||
+-            s2.type == FP_REG_TYPE_CONST) {
+-            if (off + 16 <= max_bytes) {
+-                for (int i = 0; i < 4; i++) {
+-                    u32 cw = rsx_fp_sanitize_constant_word(
+-                        rsx_fp_read_word(ucode + off + i * 4));
+-                    memcpy(&k[i], &cw, 4);
+-                }
+-                off += 16;
+-            }
+-            has_k = 1;
+-        }
+-
+-        char a[288], b[288], c[288];
+-        emit_src(
+-            &s0, input_src, k, has_k, buffered, constant_slot,
+-            a, sizeof(a));
+-        emit_src(
+-            &s1, input_src, k, has_k, buffered, constant_slot,
+-            b, sizeof(b));
+-        emit_src(
+-            &s2, input_src, k, has_k, buffered, constant_slot,
+-            c, sizeof(c));
+-        if (has_k)
+-            constant_slot++;
+-
+         /* Flow control: SRC1.branch set, and OPDEST's opcode field selects
+          * BRK/CAL/IFE/LOOP/REP/RET (RPCS3 RSXFragmentProgram.h, 0x40..0x45).
+-         * IFE carries the else and end addresses in SRC1/SRC2 [0:30] as word
+-         * offsets; LOOP/REP carry end/init/increment counters in SRC1 [2:9],
+-         * [10:17], [19:26] and the end address in SRC2. The condition is the
+-         * exec_if test on the first component of the condition swizzle.
+-         * Skipping these ran both sides of every if/else: Crazy Taxi's uber
+-         * material shader then overwrote its lit colour with a COLOR0 the
+-         * vertex program never writes, and the whole city drew black. */
++         * Handled BEFORE inline-constant decoding because flow-control words
++         * carry branch targets / loop counters in w2/w3, never CONST sources. */
+         if (is_branch) {
+             char cond[64], line[160];
+             if (is_uncond)
+@@ -676,14 +638,70 @@
+                 snprintf(line, sizeof line, "    if (%s) break;\n", cond);
+                 if (loops_open) out_puts(&o, line);
+                 break;
+-            default:   /* CAL / RET: no subroutine support yet */
+-                out_puts(&o, "    /* TODO: CAL/RET flow-control op skipped */\n");
++            case 0x05: /* RET: early exit from main (used by ACV DsDof_* shaders) */
++                if (is_never) {
++                    /* condition never satisfied */
++                } else if (loops_open == 0) {
++                    saw_ret_top = 1;
++                    if (is_uncond)
++                        out_puts(&o, "    break;\n");
++                    else {
++                        snprintf(line, sizeof line, "    if (%s) break;\n", cond);
++                        out_puts(&o, line);
++                    }
++                } else {
++                    saw_ret_inloop = 1;
++                    if (is_uncond)
++                        out_puts(&o, "    _RSX_RET\n");
++                    else {
++                        snprintf(line, sizeof line, "    if (%s) { _RSX_RET }\n", cond);
++                        out_puts(&o, line);
++                    }
++                }
++                break;
++            default:   /* CAL: no subroutine support yet */
++                out_puts(&o, "    /* TODO: CAL flow-control op skipped */\n");
+                 break;
+             }
+             if (w0 & FP_END) break;
+             continue;
+         }
+ 
++        Src s0, s1, s2;
++        decode_src(w1, w1 & FP_SRC0_ABS, w2 >> FP_SRC0_PREC_SHIFT, &s0);
++        decode_src(w2, w2 & FP_SRC1_ABS, w2 >> FP_SRC1_PREC_SHIFT, &s1);
++        decode_src(w3, w3 & FP_SRC2_ABS, w2 >> FP_SRC2_PREC_SHIFT, &s2);
++
++        /* Inline constant: any CONST source pulls the next 16 bytes as a
++         * float4 literal and advances past it. */
++        float k[4] = {0,0,0,0};
++        int has_k = 0;
++        if (s0.type == FP_REG_TYPE_CONST || s1.type == FP_REG_TYPE_CONST ||
++            s2.type == FP_REG_TYPE_CONST) {
++            if (off + 16 <= max_bytes) {
++                for (int i = 0; i < 4; i++) {
++                    u32 cw = rsx_fp_sanitize_constant_word(
++                        rsx_fp_read_word(ucode + off + i * 4));
++                    memcpy(&k[i], &cw, 4);
++                }
++                off += 16;
++            }
++            has_k = 1;
++        }
++
++        char a[288], b[288], c[288];
++        emit_src(
++            &s0, input_src, k, has_k, buffered, constant_slot,
++            a, sizeof(a));
++        emit_src(
++            &s1, input_src, k, has_k, buffered, constant_slot,
++            b, sizeof(b));
++        emit_src(
++            &s2, input_src, k, has_k, buffered, constant_slot,
++            c, sizeof(c));
++        if (has_k)
++            constant_slot++;
++
+         /* Build the RHS expression for this opcode. */
+         char rhs[1024];
+         int handled = 1;
+@@ -943,6 +961,18 @@
+     /* A block whose end address is at or past END never saw it: close it. */
+     while (n_blk-- > 0)
+         out_puts(&o, "    }\n");
++    if (saw_ret_top) {
++        static const char do_open[] = "    do {\n";
++        const u32 dl = (u32)(sizeof(do_open) - 1);
++        if (o.ok && o.len + dl < o.cap) {
++            memmove(out + body_start + dl, out + body_start, o.len - body_start + 1);
++            memcpy(out + body_start, do_open, dl);
++            o.len += dl;
++        } else {
++            o.ok = 0;
++        }
++        out_puts(&o, "    } while (false);\n");
++    }
+ 
+     /* Fragment color output register selection. The NV40 hardware picks the
+      * output from the SHADER_CONTROL word's 32_BITS_EXPORTS bit, not from
+@@ -1079,6 +1109,13 @@
+         out_puts(&p, constants_decl);
+     }
+     if (targets == 1) {
++        if (saw_ret_inloop) {
++            char rdef[160];
++            snprintf(rdef, sizeof(rdef),
++                     "#define _RSX_RET { float4 _o = %s[0]; return (_o == _o) ? _o : (float4)0; }\n",
++                     export_file);
++            out_puts(&p, rdef);
++        }
+         out_puts(&p, "float4 main(PSInput input) : SV_TARGET {\n");
+     } else {
+         out_puts(&p, "struct PSOutput {\n");
+@@ -1088,8 +1125,19 @@
+                      "    float4 t%u : SV_TARGET%u;\n", t, t);
+             out_puts(&p, member);
+         }
+-        out_puts(&p, "};\n"
+-                     "PSOutput main(PSInput input) {\n");
++        out_puts(&p, "};\n");
++        if (saw_ret_inloop) {
++            out_puts(&p, "#define _RSX_RET { PSOutput _out; ");
++            for (u32 t = 0; t < targets; t++) {
++                char seg[160];
++                snprintf(seg, sizeof(seg),
++                         "float4 _o%u = %s[%u]; _out.t%u = (_o%u == _o%u) ? _o%u : (float4)0; ",
++                         t, export_file, fp_export_reg[half_exports][t], t, t, t, t);
++                out_puts(&p, seg);
++            }
++            out_puts(&p, "return _out; }\n");
++        }
++        out_puts(&p, "PSOutput main(PSInput input) {\n");
+     }
+ 
+     if (!o.ok || !p.ok) return -1;

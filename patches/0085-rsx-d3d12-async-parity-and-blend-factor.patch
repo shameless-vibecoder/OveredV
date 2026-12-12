@@ -1,0 +1,664 @@
+rsx/d3d12: triple-buffer async parity ring, 2D-write texture sync, and OMSetBlendFactor
+
+- Triple-buffer FIFO-written upload streams (draws_buf, vertex_buffer, vp_vb,
+  vp_ib, vf_buf, vp_cb, vp_fpcb, s_fpk_n) when RSX_ASYNC_RENDER=1 (3 slots
+  instead of 2) and track per-parity GPU completion fences so FIFO frame N+1
+  never overwrites parity slot N-1 while the GPU is still executing frame N-1.
+- Track 64 KB guest texture pages per async frame (s_tpg[]) and drain Submit
+  in vpj_sync_write_hook() before a 2D write (NV3089/NV308A) overwrites VRAM
+  referenced by the in-flight Submit frame.
+- Synchronize rsx_d3d12_overlay_tick() and synchronous render_frame_exec()
+  with rsx_submit_thread_proc() under s_sub_lk (s_sub_busy = 2) and guard
+  display_cont_active() while an async present is in flight.
+- Default s_d3d.clear_color to black (0,0,0,1) instead of debug dark blue and
+  preserve prior clear color on depth/stencil-only clears.
+- Decode NV4097_SET_BLEND_COLOR (0x031C) and NV4097_SET_BLEND_COLOR2 (0x037C)
+  and call OMSetBlendFactor() when CONSTANT_COLOR / CONSTANT_ALPHA blending is
+  active (vkd3d otherwise defaults blend factor to 0,0,0,0).
+
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -183,6 +183,7 @@
+ #define NV4097_SET_BLEND_FUNC_DFACTOR           0x00000318
+ #define NV4097_SET_BLEND_EQUATION               0x00000320
+ #define NV4097_SET_BLEND_COLOR                  0x0000031C
++#define NV4097_SET_BLEND_COLOR2                 0x0000037C
+ 
+ /* Depth / stencil */
+ #define NV4097_SET_DEPTH_TEST_ENABLE            0x00000A74
+@@ -276,6 +277,7 @@
+     u32 blend_sfactor, blend_dfactor;
+     u32 blend_equation;
+     u32 blend_color;
++    u32 blend_color2;
+ 
+     /* Depth */
+     int depth_test_enable;
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -705,6 +705,16 @@
+         state->blend_dirty = 1;
+         return 0;
+     }
++    if (method == NV4097_SET_BLEND_COLOR) {
++        state->blend_color = data;
++        state->blend_dirty = 1;
++        return 0;
++    }
++    if (method == NV4097_SET_BLEND_COLOR2) {
++        state->blend_color2 = data;
++        state->blend_dirty = 1;
++        return 0;
++    }
+ 
+     /* Depth */
+     if (method == NV4097_SET_DEPTH_TEST_ENABLE) {
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -167,6 +167,7 @@
+  * -----------------------------------------------------------------------*/
+ 
+ #define FRAME_COUNT         2   /* double buffering */
++#define VP_PARITY_MAX       3   /* async submit keeps 3 frames live: GPU(N-1), Submit(N), FIFO(N+1) */
+ #define MAX_VERTICES    393216  /* per-frame vertex buffer (dbgfont submits
+                                  * ~7.5k verts/frame; leave generous headroom) */
+ /* Fragment texture units a draw records and binds: all sixteen the RSX has.
+@@ -251,6 +252,9 @@
+     int vs_idx;         /* VPVSEntry slot for this draw's vertex program (-1 = primary) */
+     int blend;          /* guest blend enable at draw time */
+     u32 blend_key;      /* packed guest blend state (factors+equation), PSO key */
++    u32 blend_color;    /* NV4097_SET_BLEND_COLOR (ARGB8 or FP16 RG) */
++    u32 blend_color2;   /* NV4097_SET_BLEND_COLOR2 (FP16 BA) */
++    u8  blend_ca;       /* 1 if RGB blend uses CONSTANT_ALPHA / ONE_MINUS_CONSTANT_ALPHA */
+     /* Render-to-texture: which colour surface this op targets. 0 = a display
+      * buffer (the swap-chain backbuffer); else the resolved vm offset of an
+      * offscreen surface (demosaic chains its effect passes through local-
+@@ -507,7 +511,9 @@
+     /* Synchronization */
+     ID3D12Fence* fence;
+     HANDLE       fence_event;
++    HANDLE       parity_fence_event; /* FIFO-thread wait event for per-parity GPU fences */
+     u64          fence_values[FRAME_COUNT];
++    u64          parity_fences[VP_PARITY_MAX]; /* last GPU fence referencing each parity slot */
+     u32          frame_index;
+ 
+     /* Pipeline */
+@@ -596,17 +602,17 @@
+     int                   merge_strip;
+     ID3D12DescriptorHeap* rt_rtv_heap;          /* MAX_OFF_RTS RTVs (CPU only)   */
+ 
+-    /* Frame-parity double buffering for the per-draw upload streams (vp_vb
+-     * vertices, vp_cb constants, vp_fpcb texscales): records for frame N+1
+-     * are written while frame N's GPU work may still be reading -- writes go
+-     * to the other half. Toggled at the end of render_frame. */
++    /* Frame-parity buffering for the per-draw upload streams (vp_vb vertices,
++     * vp_cb constants, vp_fpcb texscales, vf_buf, vp_ib, vertex_buffer): sync
++     * mode uses 2 slots; RSX_ASYNC_RENDER=1 uses 3 slots because GPU (N-1),
++     * Submit (N), and FIFO (N+1) are simultaneously live. */
+     int                   vp_parity;
+ 
+-    /* Per-frame draw recording (double-buffered by vp_parity for async submit) */
++    /* Per-frame draw recording (parity-buffered for async submit) */
+     int                   frame_recording; /* 1 if cmd list is open for recording */
+     u32                   draw_count;      /* draws this frame */
+     D3D12DrawRecord*      draws;           /* active FIFO-recording buffer (draws_buf[vp_parity]) */
+-    D3D12DrawRecord*      draws_buf[2];
++    D3D12DrawRecord*      draws_buf[VP_PARITY_MAX];
+ 
+     /* Pointer to current RSX state (set before draw calls) */
+     const rsx_state*      current_rsx_state;
+@@ -633,11 +639,19 @@
+ static u32              s_rf_vb_offset;
+ static int              s_rf_need_legacy_atlas;
+ static int              s_batch_has_nofp;
++static u32              s_vp_slots = 2;  /* 3 when RSX_ASYNC_RENDER=1, 2 otherwise */
+ static double           s_sub_wait_zq, s_sub_wait_lbl;
+ static u64              s_sub_wait_zq_n, s_sub_wait_lbl_n;
+ static int  rsx_async_render_on(void);
+ static void rsx_submit_wait(void);
+ static int  rsx_submit_busy(void);
++
++/* FIFO-thread-only 64 KB guest-page epoch table of textures referenced by the
++ * current / in-flight async frame, so 2D engine writes (NV3089/NV308A) that
++ * overlap an in-flight Submit frame's guest textures drain Submit first. */
++static u32              s_tpg[65536];
++static u32              s_tpg_ep = 1;
++static u32              s_tpg_inflight_ep = 0;
+ static int  rsx_submit_has_zq(void);
+ static void rsx_submit_shutdown(void);
+ static void off_rt_publish(void);
+@@ -3476,7 +3490,9 @@
+     if (FAILED(hr)) return -1;
+ 
+     s_d3d.fence_event = CreateEvent(NULL, FALSE, FALSE, NULL);
++    s_d3d.parity_fence_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+     memset(s_d3d.fence_values, 0, sizeof(s_d3d.fence_values));
++    memset(s_d3d.parity_fences, 0, sizeof(s_d3d.parity_fences));
+ 
+     /* ---------------------------------------------------------------
+      * Create root signature with 16 root constants (one mat4 MVP at b0).
+@@ -3785,7 +3801,7 @@
+ 
+         D3D12_RESOURCE_DESC buf_desc = {0};
+         buf_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+-        buf_desc.Width = (u64)MAX_VERTICES * VERTEX_STRIDE * 2u;   /* x2 vp_parity */
++        buf_desc.Width = (u64)MAX_VERTICES * VERTEX_STRIDE * (u64)s_vp_slots;   /* xN vp_parity */
+         buf_desc.Height = 1;
+         buf_desc.DepthOrArraySize = 1;
+         buf_desc.MipLevels = 1;
+@@ -3911,18 +3927,17 @@
+          * but the growth costs a frame; see vp_vb_grow). */
+         { u64 v = (u64)ps3_env_int("VP_VB_VERTS", 0);
+           if (v > MAX_VERTICES && v <= (64ull << 20)) s_vp_cap = (u32)v; }
+-        bd.Width = (u64)s_vp_cap * 256 * 2;  /* generic VP vertex: 16 float4 slots,
+-                                          * DOUBLE-buffered by frame parity so a
+-                                          * new frame's upload never overwrites
+-                                          * vertices the in-flight GPU frame is
+-                                          * still reading (was: torn/missing
+-                                          * triangles mixing stale+new verts) */
++        bd.Width = (u64)s_vp_cap * 256 * (u64)s_vp_slots;  /* generic VP vertex: 16 float4 slots,
++                                          * parity-buffered so a new frame's upload
++                                          * never overwrites vertices the in-flight
++                                          * GPU frame is still reading (x3 when
++                                          * RSX_ASYNC_RENDER=1, x2 otherwise). */
+         /* Failure here leaves vp_vb_mapped NULL and every VP draw silently
+          * declines to upload -- the scene just does not render, with no error
+          * anywhere. Report the size too: this buffer is
+-         * MAX_VERTICES * 256 * 2 bytes and grows fast. */
+-        fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts, x2 parity)%c",
+-                (unsigned long long)(bd.Width >> 20), (unsigned)s_vp_cap, 10);
++         * MAX_VERTICES * 256 * s_vp_slots bytes and grows fast. */
++        fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts, x%u parity)%c",
++                (unsigned long long)(bd.Width >> 20), (unsigned)s_vp_cap, s_vp_slots, 10);
+         if (SUCCEEDED(d3d_create_committed(s_d3d.device, &hp,
+                 D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                 &IID_ID3D12Resource, (void**)&s_d3d.vp_vb)))
+@@ -3930,32 +3945,32 @@
+         else
+             fprintf(stderr, "[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
+ 
+-        bd.Width = (u64)VP_CB_STRIDE * MAX_DRAWS * 2;   /* per-draw constant slots, x2 parity */
++        bd.Width = (u64)VP_CB_STRIDE * MAX_DRAWS * (u64)s_vp_slots;   /* per-draw constant slots, xN parity */
+         /* A failure here is silent and catastrophic: vp_record_cb returns early,
+          * every draw loses its constants, and the whole scene transforms by
+          * zeros -- indistinguishable from a broken vertex program. Say so. */
+-        fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB (%d draws)%c",
+-                (unsigned long long)(bd.Width >> 20), MAX_DRAWS, 10);
++        fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB (%d draws, x%u parity)%c",
++                (unsigned long long)(bd.Width >> 20), MAX_DRAWS, s_vp_slots, 10);
+         if (SUCCEEDED(d3d_create_committed(s_d3d.device, &hp,
+                 D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                 &IID_ID3D12Resource, (void**)&s_d3d.vp_cb)))
+             s_d3d.vp_cb->lpVtbl->Map(s_d3d.vp_cb, 0, &nr, &s_d3d.vp_cb_mapped);
+ 
+-        bd.Width = (u64)VP_FPCB_STRIDE * MAX_DRAWS * 2;  /* per-draw FP slots (b1), x2 parity */
++        bd.Width = (u64)VP_FPCB_STRIDE * MAX_DRAWS * (u64)s_vp_slots;  /* per-draw FP slots (b1), xN parity */
+         if (SUCCEEDED(d3d_create_committed(s_d3d.device, &hp,
+                 D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                 &IID_ID3D12Resource, (void**)&s_d3d.vp_fpcb)))
+             s_d3d.vp_fpcb->lpVtbl->Map(s_d3d.vp_fpcb, 0, &nr, &s_d3d.vp_fpcb_mapped);
+ 
+         /* GPU vertex fetch ring: each fetch draw's guest vertex bytes and
+-         * attribute records, x2 parity like vp_vb. VP_FETCH_RING_MB (read
+-         * once, default 64) per half to start with; a draw that does not fit
+-         * takes the CPU path, and the ring grows at the frame's end
++         * attribute records, parity-buffered like vp_vb. VP_FETCH_RING_MB
++         * (read once, default 64) per slot to start with; a draw that does not
++         * fit takes the CPU path, and the ring grows at the frame's end
+          * (vf_grow). */
+         { int mb = ps3_env_int("VP_FETCH_RING_MB", 64);
+           if (mb < 4) mb = 4; if (mb > 1024) mb = 1024;
+           s_vf_cap = (u32)mb << 20;
+-          bd.Width = (u64)s_vf_cap * 2;
++          bd.Width = (u64)s_vf_cap * (u64)s_vp_slots;
+           if (SUCCEEDED(d3d_create_committed(s_d3d.device, &hp,
+                   D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                   &IID_ID3D12Resource, (void**)&s_d3d.vf_buf)))
+@@ -4169,6 +4184,8 @@
+ {
+     u64 current_fence = s_d3d.fence_values[s_d3d.frame_index];
+     s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, current_fence);
++    if ((u32)s_rf_parity < VP_PARITY_MAX)
++        s_d3d.parity_fences[s_rf_parity] = current_fence;
+ 
+     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+ 
+@@ -9346,7 +9363,7 @@
+ 
+ /* Inline constants each record's program has (drawprint hashes only those:
+  * the rest of the slot holds whatever an earlier frame left there). */
+-static u8 s_fpk_n[MAX_DRAWS];
++static u8 s_fpk_n[VP_PARITY_MAX][MAX_DRAWS];
+ /* rsx_fp_extract_consts of the program at guest offset `off`, memoised as
+  * fp_hash_at memoises the hash: the walk ran for every draw, ~2.6% of the
+  * render thread at the Palace, and a program whose bytes (constants
+@@ -9428,10 +9445,22 @@
+             + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_FPCB_STRIDE);
+         for (int _u = 0; _u < RSX_FP_UNITS; _u++) {
+             float sx = 1.0f, sy = 1.0f;
+-            if (dr && dr->tex[_u].set && (dr->tex[_u].fmt & 0x40) &&
+-                dr->tex[_u].w && dr->tex[_u].h) {
+-                sx = 1.0f / (float)dr->tex[_u].w;
+-                sy = 1.0f / (float)dr->tex[_u].h;
++            if (dr && dr->tex[_u].set) {
++                if ((dr->tex[_u].fmt & 0x40) && dr->tex[_u].w && dr->tex[_u].h) {
++                    sx = 1.0f / (float)dr->tex[_u].w;
++                    sy = 1.0f / (float)dr->tex[_u].h;
++                }
++                if (s_vp_slots > 2 && dr->tex[_u].off) {
++                    const u32 off = dr->tex[_u].off;
++                    u64 span = (u64)(dr->tex[_u].w ? dr->tex[_u].w : 64u) *
++                               (u64)(dr->tex[_u].h ? dr->tex[_u].h : 64u) * 4ull;
++                    if (span < 4096ull) span = 4096ull;
++                    if (span > (16ull << 20)) span = 16ull << 20;
++                    const u32 p0 = off >> 16;
++                    u32 p1 = (u32)((off + span - 1ull) >> 16);
++                    if (p1 < p0 || p1 >= 65536u) p1 = 65535u;
++                    for (u32 p = p0; p <= p1; p++) s_tpg[p] = s_tpg_ep;
++                }
+             }
+             ts[_u*4+0] = sx; ts[_u*4+1] = sy; ts[_u*4+2] = 0.0f; ts[_u*4+3] = 0.0f;
+         }
+@@ -9473,7 +9502,7 @@
+                 if (s_draw_cb_on && s_draw_cb) {
+                     float fpk_tmp[FPCB_KMAX * 4];
+                     const int nk = fpk_extract_at(foff, fpk_tmp);
+-                    s_fpk_n[slot] = (u8)nk;
++                    s_fpk_n[s_d3d.vp_parity][slot] = (u8)nk;
+                     memset(&cb_info, 0, sizeof cb_info);
+                     cb_info.frame        = s_d3d.frame_count;
+                     cb_info.draw_slot    = slot;
+@@ -9500,7 +9529,7 @@
+                     if (nk > 0) memcpy(&ts[FPCB_K * 4], fpk_tmp, sizeof(float) * 4 * (size_t)nk);
+                     if (cb_info.vp_ov_count > 0) has_vp_ov = 1;
+                 } else {
+-                    s_fpk_n[slot] = (u8)fpk_extract_at(foff, &ts[FPCB_K * 4]);
++                    s_fpk_n[s_d3d.vp_parity][slot] = (u8)fpk_extract_at(foff, &ts[FPCB_K * 4]);
+                 }
+             }
+             /* FPK_FP=<hex fp_addr>: that program's constants, each time they
+@@ -11472,6 +11501,7 @@
+ 
+ static int display_cont_active(void)
+ {
++    if (rsx_submit_busy()) return 0; /* async batches always present and clear s_display_cont */
+     return s_display_cont && s_display_cont_fi == s_d3d.frame_index &&
+            s_display_cont_rt == s_d3d.render_targets[s_d3d.frame_index];
+ }
+@@ -11764,7 +11794,7 @@
+     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
+     bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-    bd.Width = cap * 256 * 2;          /* VP_VERT_STRIDE, two parity halves */
++    bd.Width = cap * 256 * (u64)s_vp_slots;          /* VP_VERT_STRIDE, parity slots */
+     ID3D12Resource* nb = NULL; void* mp = NULL; D3D12_RANGE nr = {0, 0};
+     if (FAILED(d3d_create_committed(s_d3d.device, &hp,
+             D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+@@ -11798,7 +11828,7 @@
+     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
+     bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-    bd.Width = cap * 4 * 2;
++    bd.Width = cap * 4 * (u64)s_vp_slots;
+     ID3D12Resource* nb = NULL; void* mp = NULL; D3D12_RANGE nr = {0, 0};
+     if (FAILED(d3d_create_committed(s_d3d.device, &hp,
+             D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+@@ -11836,7 +11866,7 @@
+     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
+     bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-    bd.Width = cap * 2;                /* two parity halves */
++    bd.Width = cap * (u64)s_vp_slots;                /* parity slots */
+     ID3D12Resource* nb = NULL; void* mp = NULL; D3D12_RANGE nr = {0, 0};
+     if (FAILED(d3d_create_committed(s_d3d.device, &hp,
+             D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+@@ -12385,7 +12415,7 @@
+                      + ((u64)par * MAX_DRAWS + dr->vcb_slot) * VP_CB_STRIDE, VP_CB_STRIDE) : 0;
+         u32 fcb = (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS) ? dp_hash((const char*)s_d3d.vp_fpcb_mapped
+                      + ((u64)par * MAX_DRAWS + dr->cb_slot) * VP_FPCB_STRIDE,
+-                     (size_t)(FPCB_K + s_fpk_n[dr->cb_slot]) * 16u) : 0;
++                     (size_t)(FPCB_K + s_fpk_n[par][dr->cb_slot]) * 16u) : 0;
+         fprintf(f, "d%u fp=%X vs=%08X n=%u bk=%X dep=%X cull=%X cm=%X rt=%X z=%X d2c=%X vb=%08X cb=%08X fcb=%08X",
+                 d, dr->fp_addr, vsh, dr->vertex_count, dr->blend_key, dr->depth, dr->cull,
+                 dr->cmask, dr->rt_off, dr->zeta, dr->d2c_mask, vb, cb, fcb);
+@@ -12416,7 +12446,7 @@
+               fprintf(f, " at=(%g,%g,%g)", c[FPCB_ALPHA*4], c[FPCB_ALPHA*4+1], c[FPCB_ALPHA*4+2]);
+               for (int u = 0; u < 16; u++)
+                   if (c[u*4] != 1.0f || c[u*4+1] != 1.0f) fprintf(f, " ts%d=(%g,%g)", u, c[u*4], c[u*4+1]);
+-              for (int k = 0; k < s_fpk_n[dr->cb_slot]; k++)
++              for (int k = 0; k < s_fpk_n[par][dr->cb_slot]; k++)
+                   fprintf(f, " k%d=(%g,%g,%g,%g)", k, c[(FPCB_K+k)*4], c[(FPCB_K+k)*4+1],
+                           c[(FPCB_K+k)*4+2], c[(FPCB_K+k)*4+3]);
+           } }
+@@ -13768,7 +13798,7 @@
+     (void)unused;
+     for (;;) {
+         AcquireSRWLockExclusive(&s_sub_lk);
+-        while (!s_sub_stop && !InterlockedCompareExchange(&s_sub_busy, 0, 0))
++        while (!s_sub_stop && InterlockedCompareExchange(&s_sub_busy, 0, 0) != 1)
+             SleepConditionVariableSRW(&s_sub_cv_work, &s_sub_lk, INFINITE, 0);
+         const int stop = s_sub_stop;
+         ReleaseSRWLockExclusive(&s_sub_lk);
+@@ -13792,6 +13822,8 @@
+         printf("[D3D12] async render pipeline active (RSX_ASYNC_RENDER=1)\n");
+     }
+     AcquireSRWLockExclusive(&s_sub_lk);
++    while (InterlockedCompareExchange(&s_sub_busy, 0, 0) != 0)
++        SleepConditionVariableSRW(&s_sub_cv_done, &s_sub_lk, INFINITE, 0);
+     s_sub_job = *job;
+     InterlockedExchange(&s_sub_has_zq, (job->zq_nev > 0 || job->zq_lbl_cur_n > 0) ? 1 : 0);
+     InterlockedExchange(&s_sub_busy, 1);
+@@ -14868,6 +14900,9 @@
+             static int state_dedup = -1;
+             PS3_KNOB(state_dedup, ps3_env_int("RSX_STATE_DEDUP", 1));
+             ID3D12PipelineState* cur_pso = vpso;
++            int cur_bf_valid = 0;
++            u32 cur_bf_c1 = 0, cur_bf_c2 = 0;
++            u8  cur_bf_ca = 0;
+             int cur_srv_win = -1;
+             int cur_samp_tbl = -1;
+             u32 cur_vcb_slot = ~0u;
+@@ -15260,6 +15295,39 @@
+                       if (_vp_prof) s_rf_vp[1] += perf_now() - _t0;
+                       cur_pso = want_pso;
+                   } }
++                /* Set D3D12 OM blend factor when the draw uses CONSTANT_COLOR or
++                 * CONSTANT_ALPHA blending (D3D12 defaults to (0,0,0,0), which
++                 * zeroes out passes when the guest sets NV4097_SET_BLEND_COLOR). */
++                if (dr->blend_key) {
++                    const u32 bf_sr = (dr->blend_key >> 1) & 31u;
++                    const u32 bf_dr = (dr->blend_key >> 6) & 31u;
++                    const u32 bf_sa = (dr->blend_key >> 11) & 31u;
++                    const u32 bf_da = (dr->blend_key >> 16) & 31u;
++                    const int uses_bf = (bf_sr == D3D12_BLEND_BLEND_FACTOR || bf_sr == D3D12_BLEND_INV_BLEND_FACTOR ||
++                                         bf_dr == D3D12_BLEND_BLEND_FACTOR || bf_dr == D3D12_BLEND_INV_BLEND_FACTOR ||
++                                         bf_sa == D3D12_BLEND_BLEND_FACTOR || bf_sa == D3D12_BLEND_INV_BLEND_FACTOR ||
++                                         bf_da == D3D12_BLEND_BLEND_FACTOR || bf_da == D3D12_BLEND_INV_BLEND_FACTOR);
++                    if (uses_bf && (!state_dedup || !cur_bf_valid ||
++                                    cur_bf_c1 != dr->blend_color || cur_bf_c2 != dr->blend_color2 ||
++                                    cur_bf_ca != dr->blend_ca)) {
++                        float bf[4];
++                        const u32 c = dr->blend_color;
++                        const float a = (float)((c >> 24) & 0xFFu) / 255.0f;
++                        if (dr->blend_ca) {
++                            bf[0] = a; bf[1] = a; bf[2] = a; bf[3] = a;
++                        } else {
++                            bf[0] = (float)((c >> 16) & 0xFFu) / 255.0f;
++                            bf[1] = (float)((c >> 8)  & 0xFFu) / 255.0f;
++                            bf[2] = (float)( c        & 0xFFu) / 255.0f;
++                            bf[3] = a;
++                        }
++                        s_d3d.cmd_list->lpVtbl->OMSetBlendFactor(s_d3d.cmd_list, bf);
++                        cur_bf_c1 = dr->blend_color;
++                        cur_bf_c2 = dr->blend_color2;
++                        cur_bf_ca = dr->blend_ca;
++                        cur_bf_valid = 1;
++                    }
++                }
+                 /* Per-draw viewport and guest scissor: intersect the guest RSX
+                  * scissor (NV4097_SET_SCISSOR_HORIZONTAL/VERTICAL) with the
+                  * viewport rect before scaling for RSX_SCALE. Reset default is
+@@ -16266,10 +16334,23 @@
+                           (!s_d3d.vp_ib || vp_iwant > s_vp_icap) ||
+                           (s_d3d.vf_buf && vf_want > s_vf_cap);
+ 
+-    /* Flip FIFO-side state immediately to the other parity half so frame N+1
+-     * can record into draws_buf[parity^1] and vp_*[parity^1] while the submit
+-     * thread renders and presents frame N from parity. */
+-    s_d3d.vp_parity ^= 1;
++    /* Advance FIFO-side state to the next parity slot so frame N+1 can record
++     * into draws_buf[next] and vp_*[next] while the submit thread renders and
++     * presents frame N from job.parity. Ensure the GPU has finished any prior
++     * batch that read from next_parity before FIFO overwrites it (with 3 slots
++     * and FRAME_COUNT=2 this fence is already complete in steady state). */
++    const int next_parity = (s_d3d.vp_parity + 1) % (int)s_vp_slots;
++    if (s_d3d.fence && s_d3d.parity_fence_event) {
++        const u64 pf = s_d3d.parity_fences[next_parity];
++        if (pf) {
++            const u64 done = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
++            if (done != UINT64_MAX && done < pf) {
++                s_d3d.fence->lpVtbl->SetEventOnCompletion(s_d3d.fence, pf, s_d3d.parity_fence_event);
++                WaitForSingleObject(s_d3d.parity_fence_event, 2000);
++            }
++        }
++    }
++    s_d3d.vp_parity    = next_parity;
+     s_d3d.draws        = s_d3d.draws_buf[s_d3d.vp_parity];
+     s_d3d.draw_count   = 0;
+     s_d3d.vb_offset    = 0;
+@@ -16303,6 +16384,8 @@
+                           s_dp_left <= 0;
+ 
+     if (can_async && rsx_submit_dispatch(&job)) {
++        s_tpg_inflight_ep = s_tpg_ep;
++        if (++s_tpg_ep == 0) { memset(s_tpg, 0, sizeof s_tpg); s_tpg_ep = 1; }
+         s_async_n++;
+         if (perf_print() && ((s_async_n + s_sync_n) % 120u) == 0u) {
+             fprintf(stderr, "[ASYNC] async=%llu sync=%llu rf_wait=%.2fms zq_wait=%.2fms(%llu) lbl_wait=%.2fms(%llu) /120f\n",
+@@ -16336,6 +16419,17 @@
+         s_sub_wait_lbl = 0.0; s_sub_wait_lbl_n = 0;
+     }
+ 
++    if (s_vp_slots > 2) {
++        s_tpg_inflight_ep = 0;
++        if (++s_tpg_ep == 0) { memset(s_tpg, 0, sizeof s_tpg); s_tpg_ep = 1; }
++    }
++    /* Claim exclusive D3D12 ownership across synchronous render_frame_exec so
++     * rsx_d3d12_overlay_tick on the window thread cannot race with it. */
++    AcquireSRWLockExclusive(&s_sub_lk);
++    while (InterlockedCompareExchange(&s_sub_busy, 0, 0) != 0)
++        SleepConditionVariableSRW(&s_sub_cv_done, &s_sub_lk, INFINITE, 0);
++    InterlockedExchange(&s_sub_busy, 2);
++    ReleaseSRWLockExclusive(&s_sub_lk);
+     render_frame_exec(&job);
+     if (need_grow) {
+         wait_for_gpu();
+@@ -16343,6 +16437,10 @@
+         if (!s_d3d.vp_ib || vp_iwant > s_vp_icap) vp_ib_grow(vp_iwant);
+         if (s_d3d.vf_buf && vf_want > s_vf_cap) vf_grow(vf_want);
+     }
++    AcquireSRWLockExclusive(&s_sub_lk);
++    InterlockedExchange(&s_sub_busy, 0);
++    WakeAllConditionVariable(&s_sub_cv_done);
++    ReleaseSRWLockExclusive(&s_sub_lk);
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -16507,7 +16605,9 @@
+         return;
+     }
+ 
+-    d3d12_clear_display(cc);
++    /* Only overwrite the display clear color when color channels are actually
++     * being cleared (bits 4-7); depth/stencil-only clears keep the prior color. */
++    d3d12_clear_display((flags & 0xF0u) ? cc : s_d3d.clear_color);
+     /* The display path above may close the frame; a Z/S clear belongs to
+      * whatever frame follows it, so it is recorded after. */
+     if ((flags & 3u) && draw_room()) {
+@@ -17385,6 +17485,18 @@
+ {
+     static int on = -1;
+     PS3_KNOB(on, ps3_env_int("VF_SYNC_2D", 1));
++    if (s_vp_slots > 2 && rsx_submit_busy() && s_tpg_inflight_ep && len) {
++        const u32 p0 = ea >> 16;
++        u32 p1 = (ea + len - 1u) >> 16;
++        if (p1 < p0 || p1 >= 65536u) p1 = 65535u;
++        for (u32 p = p0; p <= p1; p++) {
++            if (s_tpg[p] == s_tpg_inflight_ep) {
++                rsx_submit_wait();
++                s_tpg_inflight_ep = 0;
++                break;
++            }
++        }
++    }
+     int hit = !on || s_vpj_conv || !len;
+     for (u32 p = ea >> 16; !hit && p <= (ea + len - 1) >> 16; p++) hit = s_vpg[p] == s_vfo_ep;
+     if (hit) vpj_sync_hook();
+@@ -18987,6 +19099,13 @@
+                 dr->clr_flags = 0;
+                 dr->blend = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_enable : 1;
+                 dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
++                dr->blend_color  = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_color  : 0u;
++                dr->blend_color2 = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_color2 : 0u;
++                dr->blend_ca = (s_d3d.current_rsx_state &&
++                    (((s_d3d.current_rsx_state->blend_sfactor & 0xFFFFu) == 0x8003u) ||
++                     ((s_d3d.current_rsx_state->blend_sfactor & 0xFFFFu) == 0x8004u) ||
++                     ((s_d3d.current_rsx_state->blend_dfactor & 0xFFFFu) == 0x8003u) ||
++                     ((s_d3d.current_rsx_state->blend_dfactor & 0xFFFFu) == 0x8004u))) ? 1u : 0u;
+                 if (getenv("BLENDDBG")) { static u32 seen[32]; static int ns=0;
+                     u32 k = (dr->blend ? 0x80000000u : 0u) | dr->blend_key;
+                     int f=0; for (int i=0;i<ns;i++) if (seen[i]==k) f=1;
+@@ -19132,6 +19251,13 @@
+             dr->clr_flags = 0;
+             dr->blend = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_enable : 1;
+             dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
++            dr->blend_color  = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_color  : 0u;
++            dr->blend_color2 = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_color2 : 0u;
++            dr->blend_ca = (s_d3d.current_rsx_state &&
++                (((s_d3d.current_rsx_state->blend_sfactor & 0xFFFFu) == 0x8003u) ||
++                 ((s_d3d.current_rsx_state->blend_sfactor & 0xFFFFu) == 0x8004u) ||
++                 ((s_d3d.current_rsx_state->blend_dfactor & 0xFFFFu) == 0x8003u) ||
++                 ((s_d3d.current_rsx_state->blend_dfactor & 0xFFFFu) == 0x8004u))) ? 1u : 0u;
+             dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt);
+             dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
+             rt_pitch_record(dr);
+@@ -19375,6 +19501,13 @@
+         dr->clr_flags = 0;
+         dr->blend = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_enable : 1;
+         dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
++        dr->blend_color  = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_color  : 0u;
++        dr->blend_color2 = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_color2 : 0u;
++        dr->blend_ca = (s_d3d.current_rsx_state &&
++            (((s_d3d.current_rsx_state->blend_sfactor & 0xFFFFu) == 0x8003u) ||
++             ((s_d3d.current_rsx_state->blend_sfactor & 0xFFFFu) == 0x8004u) ||
++             ((s_d3d.current_rsx_state->blend_dfactor & 0xFFFFu) == 0x8003u) ||
++             ((s_d3d.current_rsx_state->blend_dfactor & 0xFFFFu) == 0x8004u))) ? 1u : 0u;
+         dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt);
+         dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
+         rt_pitch_record(dr);
+@@ -19679,13 +19812,18 @@
+     }
+     { extern void (*g_rcap_mark_hook)(int end); g_rcap_mark_hook = cap_mark; }
+     memset(&s_d3d, 0, sizeof(s_d3d));
+-    s_d3d.draws_buf[0] = (D3D12DrawRecord*)calloc(MAX_DRAWS, sizeof(D3D12DrawRecord));
+-    s_d3d.draws_buf[1] = (D3D12DrawRecord*)calloc(MAX_DRAWS, sizeof(D3D12DrawRecord));
+-    if (!s_d3d.draws_buf[0] || !s_d3d.draws_buf[1]) {
+-        free(s_d3d.draws_buf[0]); free(s_d3d.draws_buf[1]);
+-        s_d3d.draws_buf[0] = s_d3d.draws_buf[1] = NULL;
+-        printf("[D3D12] ERROR: Draw buffer allocation failed\n");
+-        return -1;
++    s_vp_slots = rsx_async_render_on() ? 3u : 2u;
++    memset(s_tpg, 0, sizeof s_tpg);
++    s_tpg_ep = 1;
++    s_tpg_inflight_ep = 0;
++    for (u32 _i = 0; _i < s_vp_slots; _i++)
++        s_d3d.draws_buf[_i] = (D3D12DrawRecord*)calloc(MAX_DRAWS, sizeof(D3D12DrawRecord));
++    for (u32 _i = 0; _i < s_vp_slots; _i++) {
++        if (!s_d3d.draws_buf[_i]) {
++            for (u32 _j = 0; _j < s_vp_slots; _j++) { free(s_d3d.draws_buf[_j]); s_d3d.draws_buf[_j] = NULL; }
++            printf("[D3D12] ERROR: Draw buffer allocation failed\n");
++            return -1;
++        }
+     }
+     s_d3d.draws = s_d3d.draws_buf[0];
+     s_rf_draws  = s_d3d.draws_buf[0];
+@@ -19696,7 +19834,7 @@
+     s_d3d.host_h = rt_host_dim(width, height, height);
+     s_d3d.clear_color[0] = 0.0f;
+     s_d3d.clear_color[1] = 0.0f;
+-    s_d3d.clear_color[2] = 0.1f;
++    s_d3d.clear_color[2] = 0.0f;
+     s_d3d.clear_color[3] = 1.0f;
+ 
+     /* Debug: dump the first N presented frames to BMP if CELLMARK_DUMP is set
+@@ -19812,6 +19950,7 @@
+     if (s_d3d.root_signature) s_d3d.root_signature->lpVtbl->Release(s_d3d.root_signature);
+     if (s_d3d.fence) s_d3d.fence->lpVtbl->Release(s_d3d.fence);
+     if (s_d3d.fence_event) CloseHandle(s_d3d.fence_event);
++    if (s_d3d.parity_fence_event) CloseHandle(s_d3d.parity_fence_event);
+     if (s_d3d.cmd_list) s_d3d.cmd_list->lpVtbl->Release(s_d3d.cmd_list);
+     for (u32 i = 0; i < FRAME_COUNT; i++) {
+         if (s_d3d.cmd_allocators[i]) s_d3d.cmd_allocators[i]->lpVtbl->Release(s_d3d.cmd_allocators[i]);
+@@ -19857,8 +19996,7 @@
+     if (s_d3d.swap_chain) s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain);
+     if (s_d3d.cmd_queue) s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue);
+     if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
+-    free(s_d3d.draws_buf[0]); s_d3d.draws_buf[0] = NULL;
+-    free(s_d3d.draws_buf[1]); s_d3d.draws_buf[1] = NULL;
++    for (u32 _i = 0; _i < VP_PARITY_MAX; _i++) { free(s_d3d.draws_buf[_i]); s_d3d.draws_buf[_i] = NULL; }
+     s_d3d.draws = NULL; s_rf_draws = NULL;
+ 
+     /* A window belongs to the thread that made it: the window thread
+@@ -20054,17 +20192,26 @@
+      * from the last frame shown, once the game has stopped presenting. */
+     const int wake = s_overlay_wake && !s_overlay_repaint;
+     if ((!s_overlay_repaint && !wake) || !s_overlay_on || !s_overlay.frame || !s_d3d.initialized ||
+-        !repaint_knob() || !knob_present() || s_session_locked || rsx_submit_busy())
++        !repaint_knob() || !knob_present() || s_session_locked)
+         return;
++    /* Claim exclusive D3D12 command-list ownership (s_sub_busy = 2) atomically
++     * under s_sub_lk so rsx_submit_thread_proc cannot run concurrently. */
++    AcquireSRWLockExclusive(&s_sub_lk);
++    if (InterlockedCompareExchange(&s_sub_busy, 0, 0) != 0) {
++        ReleaseSRWLockExclusive(&s_sub_lk);
++        return;
++    }
++    InterlockedExchange(&s_sub_busy, 2);
++    ReleaseSRWLockExclusive(&s_sub_lk);
+     const int held = s_hold_valid && s_hold_w == s_d3d.host_w && s_hold_h == s_d3d.host_h;
+-    if (!held && !wake) return;   /* (held before RSX_SCALE moved) */
++    if (!held && !wake) goto overlay_done;   /* (held before RSX_SCALE moved) */
+     LARGE_INTEGER q, f;
+     QueryPerformanceCounter(&q);
+     QueryPerformanceFrequency(&f);
+     const long long now = q.QuadPart;
+     if (wake) {
+-        if (now - s_last_present_qpc < f.QuadPart / 4) return;   /* (its next frame runs the hook) */
+-        if (s_shown_fi >= FRAME_COUNT && !held) return;          /* (nothing shown yet to draw over) */
++        if (now - s_last_present_qpc < f.QuadPart / 4) goto overlay_done;   /* (its next frame runs the hook) */
++        if (s_shown_fi >= FRAME_COUNT && !held) goto overlay_done;          /* (nothing shown yet to draw over) */
+         InterlockedExchange(&s_overlay_wake, 0);
+     }
+     long long vblank = 0;
+@@ -20075,14 +20222,14 @@
+         /* Late in a refresh that has no frame yet: a frame the game presents
+          * earlier in it shows instead, and this one still makes the vblank. */
+         const long long last_vblank = vblank + (now - vblank) / period * period;
+-        if (s_last_present_qpc >= last_vblank || now - last_vblank < period / 2) return;
++        if (s_last_present_qpc >= last_vblank || now - last_vblank < period / 2) goto overlay_done;
+     } else if (now - s_last_present_qpc < period) {
+-        return;
++        goto overlay_done;
+     }
+     /* (presenting now would wait for it, and hold up the game's next frame;
+      * a game that has stopped has none, and a window the compositor is not
+      * showing never takes it) */
+-    if (now - s_game_frame_qpc < f.QuadPart / 4 && present_queued() == 1) return;
++    if (now - s_game_frame_qpc < f.QuadPart / 4 && present_queued() == 1) goto overlay_done;
+ 
+     /* The held frame into the game's buffer for this index (cleared by the
+      * next batch anyway), then into the window's as for any frame. */
+@@ -20097,7 +20244,7 @@
+         hold_copy(s_shown_fi);
+         if (!s_hold_valid) {
+             cl->lpVtbl->Close(cl);
+-            return;
++            goto overlay_done;
+         }
+     }
+     D3D12_RESOURCE_BARRIER b[2] = {0};
+@@ -20129,6 +20276,11 @@
+     fse_apply();
+     swap_resize();
+     if (s_zq_pend) zq_drain_pending(0);
++overlay_done:
++    AcquireSRWLockExclusive(&s_sub_lk);
++    InterlockedExchange(&s_sub_busy, 0);
++    WakeAllConditionVariable(&s_sub_cv_done);
++    ReleaseSRWLockExclusive(&s_sub_lk);
+ }
+ 
+ void rsx_d3d12_set_overlay(const rsx_d3d12_overlay* overlay)
