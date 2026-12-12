@@ -179,6 +179,7 @@ struct LauncherConfig {
     bool        mute_unfocused = false;  // Mute audio when game window loses focus
     int         spurs_boost = 4;         // 0 or 4
     int         geometry_threads = -1;   // host threads for geometry jobs: -1 auto, 0 off, 1..8
+    bool        user_jq_native_override = false; // runtime-only: preserve explicit ACV_JQ_NATIVE env var
     bool        skip_menu_on_boot = false;
     bool        skip_boot_nags = true;   // skip 3 offline PSN boot pop-ups straight to FromSoft logo
     bool        check_updates = true;    // non-blocking GitHub releases/latest update notice
@@ -301,6 +302,8 @@ std::string display_index_label(int index);       // "Auto" / "1" .. "16"
 const char* perf_overlay_label(int level);        // "Off" / "FPS" / "Compact" / "Detailed"
 const char* perf_overlay_to_ini(int level);       // "off" / "fps" / "compact" / "detailed"
 int         perf_overlay_from_ini(const char* s); // accepts label or "0".."3"
+int         resolve_auto_geometry_threads(unsigned hw_threads = 0);
+std::string geometry_threads_label(int threads, unsigned hw_threads = 0); // "Auto (6)" / "Off" / "1".."8"
 
 // Display / graphics validators (INI + env).
 bool valid_window_mode(int mode);                 // 0..2
@@ -309,6 +312,7 @@ bool valid_shadow_scale(int scale);               // 50, 100, 200
 bool valid_mip_bias(int bias);                    // -100..+100 in steps of 25
 bool valid_graphics_preset(int preset);           // 0..3
 bool valid_perf_overlay(int level);               // 0..3
+bool valid_geometry_threads(int threads);         // -1 (auto), 0 (off), 1..8
 
 inline constexpr int kPerfOverlayOff      = 0;
 inline constexpr int kPerfOverlayFps      = 1;

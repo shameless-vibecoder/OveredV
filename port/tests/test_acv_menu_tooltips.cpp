@@ -1,0 +1,98 @@
+#include "acv_menu_tooltips.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+static void check_tip(int act, int param, bool in_game, const char* expect_badge = nullptr)
+{
+    const auto tip = acv::menu_action_tooltip(act, param, in_game);
+    assert(tip.valid());
+    assert(std::strlen(tip.badge) >= 3 && std::strlen(tip.badge) <= 14);
+    assert(std::strlen(tip.title) >= 3 && std::strlen(tip.title) <= 36);
+    assert(std::strlen(tip.line1) >= 12 && std::strlen(tip.line1) <= 104);
+    assert(std::strlen(tip.line2) <= 104);
+    if (expect_badge) {
+        assert(std::string(tip.badge) == expect_badge);
+    }
+}
+
+int main()
+{
+    using namespace acv;
+
+    /* Every In-Game Display & Audio setting has a LIVE stepper tooltip. */
+    const int live_display_actions[] = {
+        ACT_CYCLE_WINDOW_MODE, ACT_CYCLE_DISPLAY, ACT_CYCLE_SCALE,
+        ACT_CYCLE_ASPECT_MODE, ACT_CYCLE_FOV_OFFSET, ACT_TOGGLE_60FPS,
+        ACT_TOGGLE_VSYNC, ACT_CYCLE_GFX_PRESET, ACT_CYCLE_AA,
+        ACT_CYCLE_OUTFILTER, ACT_CYCLE_ANISO, ACT_CYCLE_SHADOW_SCALE,
+        ACT_CYCLE_MIP_BIAS, ACT_CYCLE_SCAN_TINT, ACT_CYCLE_DISTORTION,
+        ACT_CYCLE_PERF_OVERLAY, ACT_CYCLE_AUDIO_LAG, ACT_TOGGLE_MUTE_UNFOCUSED,
+    };
+    for (int a : live_display_actions) {
+        check_tip(a, 0, true, "LIVE");
+        assert(menu_action_tooltip(a, 0, true).is_stepper);
+    }
+
+    /* Every Controls & Aim setting has a valid tooltip. */
+    const int controls_and_aim[] = {
+        ACT_CYCLE_CONTROL_SCHEME, ACT_NEW_CONTROL_SCHEME, ACT_CLONE_CONTROL_SCHEME,
+        ACT_RENAME_CONTROL_SCHEME, ACT_DELETE_CONTROL_SCHEME,
+        ACT_TOGGLE_KBM, ACT_TOGGLE_MOUSE_LOOK, ACT_TOGGLE_MOUSE_MENUS,
+        ACT_CYCLE_GYRO_MODE, ACT_CYCLE_GYRO_SENS, ACT_TOGGLE_GYRO_INVERT_Y,
+        ACT_CYCLE_BUTTON_GLYPHS, ACT_CYCLE_VIRTUAL_KEYBOARD,
+        ACT_REBIND_KEY, ACT_RESET_KEYBINDS, ACT_REBIND_GAMEPAD, ACT_RESET_GAMEPAD_BINDS,
+        ACT_TOGGLE_MOUSE_AIM_MODE, ACT_CYCLE_RETICLE_COLOR, ACT_CYCLE_RETICLE_OPACITY,
+        ACT_CYCLE_MOUSE_SENS, ACT_CYCLE_ZOOM_SENS, ACT_CYCLE_MOUSE_Y_SCALE,
+        ACT_CYCLE_CHASE_ELASTICITY, ACT_CYCLE_MOUSE_DEADZONE, ACT_CYCLE_MOUSE_GAMMA,
+        ACT_TOGGLE_MOUSE_INVERT_Y, ACT_RESET_AIM_DEFAULTS,
+    };
+    for (int a : controls_and_aim) {
+        check_tip(a, 0, true);
+    }
+
+    /* All 4 Overlay pages & 3 Controls sub-tabs have distinct tab tooltips. */
+    for (int p = 0; p < kOverlayPageCount; ++p) {
+        check_tip(ACT_OVERLAY_PAGE, p, true, "TAB");
+    }
+    for (int s = 0; s < 3; ++s) {
+        check_tip(ACT_CONTROLS_SUBTAB, s, true, "TAB");
+    }
+
+    /* System settings distinguish Pre-Boot ("NEXT LAUNCH") vs In-Game ("RESTART"). */
+    check_tip(ACT_CYCLE_GEOMETRY_THREADS, 0, false, "NEXT LAUNCH");
+    check_tip(ACT_CYCLE_GEOMETRY_THREADS, 0, true,  "RESTART");
+    assert(menu_action_tooltip(ACT_CYCLE_GEOMETRY_THREADS, 0, false).is_restart);
+    assert(menu_action_tooltip(ACT_CYCLE_GEOMETRY_THREADS, 0, false).is_stepper);
+    check_tip(ACT_TOGGLE_SPURS, 0, false, "NEXT LAUNCH");
+    check_tip(ACT_TOGGLE_SPURS, 0, true,  "RESTART");
+    check_tip(ACT_TOGGLE_PORTABLE, 0, false, "RESTART");
+
+    /* Bottom bar, Social, Saves, and Launcher actions. */
+    const int other_actions[] = {
+        ACT_INGAME_RESUME, ACT_INGAME_RESTART_MENU, ACT_REPORT_BUG, ACT_QUIT,
+        ACT_SOCIAL_SUBTAB, ACT_SOCIAL_ADD_FRIEND, ACT_SOCIAL_COPY_ROOM,
+        ACT_SOCIAL_REFRESH, ACT_SOCIAL_JOIN_INVITE,
+        ACT_SOCIAL_ACCEPT_FRIEND_REQ, ACT_SOCIAL_DECLINE_FRIEND_REQ,
+        ACT_TOGGLE_WORLD_MODE, ACT_LAUNCH, ACT_OPEN_MOTD, ACT_DISMISS_MOTD,
+        ACT_EXPORT_SAVE_ZIP, ACT_IMPORT_SAVE_ZIP, ACT_COPY_AC_CODE, ACT_PASTE_AC_CODE,
+        ACT_COPY_EMBLEM_CODE, ACT_PASTE_EMBLEM_CODE, ACT_TOGGLE_INDEP_MAP,
+        ACT_TOGGLE_SKIP_MENU, ACT_TOGGLE_SKIP_BOOT_NAGS, ACT_TOGGLE_DISCORD_RPC,
+        ACT_TOGGLE_CHECK_UPDATES, ACT_OPEN_FOLDER, ACT_UPDATE_ACTION,
+    };
+    for (int a : other_actions) {
+        check_tip(a, 0, false);
+    }
+    for (int st = 0; st < 5; ++st) {
+        check_tip(ACT_SETTINGS_TAB, st, false, "TAB");
+    }
+
+    /* Unknown / ACT_NONE returns invalid (empty) tooltip cleanly. */
+    assert(!menu_action_tooltip(ACT_NONE, 0, true).valid());
+    assert(!menu_action_tooltip(-999, 0, false).valid());
+
+    std::printf("ALL ACV MENU TOOLTIP TESTS PASSED!\n");
+    return 0;
+}

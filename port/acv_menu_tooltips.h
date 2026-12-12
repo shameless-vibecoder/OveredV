@@ -1,0 +1,564 @@
+/*
+ * acv_menu_tooltips.h - Shared menu action IDs and controller/mouse-friendly
+ *                       contextual help descriptions for OveredV's Pre-Boot
+ *                       Launcher and Running Game Overlay.
+ *
+ * Pure C++20 header so standalone unit tests can verify coverage and length
+ * bounds without linking D3D12/SDL2/Win32.
+ */
+#pragma once
+
+#include <cstddef>
+
+namespace acv {
+
+enum OverlayPage : int {
+    kOverlayPageDisplay  = 0,
+    kOverlayPageControls = 1,
+    kOverlayPageAim      = 2,
+    kOverlayPageOnline   = 3,
+    kOverlayPageCount    = 4,
+};
+
+enum MenuActionId : int {
+    ACT_NONE = 0,
+    ACT_TAB,
+    ACT_LAUNCH,
+    ACT_QUIT,
+    ACT_SELECT_PROFILE,
+    ACT_USE_PROFILE,
+    ACT_NEW_PROFILE,
+    ACT_CLONE_PROFILE,
+    ACT_NEW_PVP_PROFILE,
+    ACT_DELETE_PROFILE,
+    ACT_SELECT_SERVER,
+    ACT_EDIT_ONLINE_ID,
+    ACT_EDIT_HOST,
+    ACT_EDIT_PORT,
+    ACT_EDIT_P2P_PORT,
+    ACT_EDIT_RPCN_USER,
+    ACT_EDIT_RPCN_PASS,
+    ACT_EDIT_RPCN_NEW_PASS,
+    ACT_EDIT_RPCN_EMAIL,
+    ACT_EDIT_RPCN_TOKEN,
+    ACT_RPCN_VIEW,
+    ACT_RPCN_SWITCH_ACCOUNT,
+    ACT_TOGGLE_SERVER_PROTO,
+    ACT_TOGGLE_INSECURE_TLS,
+    ACT_TOGGLE_WORLD_MODE,
+    ACT_EDIT_WORLD_HOST,
+    ACT_EDIT_WORLD_PORT,
+    ACT_EDIT_WORLD_PUBKEY,
+    ACT_RPCN_CREATE_ACCOUNT,
+    ACT_RPCN_TEST_LOGIN,
+    ACT_RPCN_SEND_RESET,
+    ACT_RPCN_RESET_PASS,
+    ACT_CYCLE_SCALE,
+    ACT_CYCLE_ASPECT_MODE,
+    ACT_CYCLE_FOV_OFFSET,
+    ACT_CYCLE_AA,
+    ACT_CYCLE_OUTFILTER,
+    ACT_CYCLE_ANISO,
+    ACT_TOGGLE_60FPS,
+    ACT_TOGGLE_BORDERLESS,
+    ACT_CYCLE_AUDIO_LAG,
+    ACT_TOGGLE_MUTE_UNFOCUSED,
+    ACT_TOGGLE_SPURS,
+    ACT_CYCLE_GEOMETRY_THREADS,
+    ACT_TOGGLE_SKIP_MENU,
+    ACT_TOGGLE_SKIP_BOOT_NAGS,
+    ACT_TOGGLE_CHECK_UPDATES,
+    ACT_CYCLE_SCAN_TINT,
+    ACT_CYCLE_DISTORTION,
+    ACT_CYCLE_PERF_OVERLAY,
+    ACT_TOGGLE_DISCORD_RPC,
+    ACT_COPY_BUG_REPORT,
+    ACT_OPEN_GITHUB_ISSUES,
+    ACT_OPEN_UPDATE_URL,
+    ACT_TOGGLE_KBM,
+    ACT_TOGGLE_MOUSE_LOOK,
+    ACT_TOGGLE_MOUSE_AIM_MODE,
+    ACT_CYCLE_RETICLE_COLOR,
+    ACT_CYCLE_RETICLE_OPACITY,
+    ACT_CYCLE_CHASE_ELASTICITY,
+    ACT_CYCLE_MOUSE_DEADZONE,
+    ACT_CYCLE_MOUSE_GAMMA,
+    ACT_RESET_AIM_DEFAULTS,
+    ACT_CYCLE_BUTTON_GLYPHS,
+    ACT_CYCLE_VIRTUAL_KEYBOARD,
+    ACT_TOGGLE_MOUSE_MENUS,
+    ACT_CYCLE_MOUSE_SENS,
+    ACT_CYCLE_ZOOM_SENS,
+    ACT_CYCLE_MOUSE_Y_SCALE,
+    ACT_TOGGLE_MOUSE_INVERT_Y,
+    ACT_CYCLE_GYRO_MODE,
+    ACT_CYCLE_GYRO_SENS,
+    ACT_TOGGLE_GYRO_INVERT_Y,
+    ACT_REBIND_KEY,
+    ACT_RESET_KEYBINDS,
+    ACT_OVERLAY_PAGE,
+    ACT_MODAL_OK,
+    ACT_MODAL_WORLD_CLONE_LAUNCH,
+    ACT_MODAL_PASTE,
+    ACT_MODAL_CLEAR,
+    ACT_MODAL_CANCEL,
+    ACT_MODAL_TOGGLE_MASK,
+    ACT_MODAL_TOGGLE_VKB,
+    ACT_MODAL_KEY,
+    ACT_MODAL_BACKSPACE,
+    ACT_MODAL_SHIFT,
+    ACT_INGAME_RESUME,
+    ACT_INGAME_RESTART_MENU,
+    ACT_OSK_OK,
+    ACT_OSK_PASTE,
+    ACT_OSK_CLEAR,
+    ACT_OSK_CANCEL,
+    ACT_OSK_TOGGLE_VKB,
+    ACT_OSK_KEY,
+    ACT_OSK_BACKSPACE,
+    ACT_OSK_SHIFT,
+    ACT_SOCIAL_SUBTAB,
+    ACT_SOCIAL_ADD_FRIEND,
+    ACT_SOCIAL_SELECT_PILOT,
+    ACT_SOCIAL_INVITE_ROW,
+    ACT_SOCIAL_SCROLL,
+    ACT_SOCIAL_CARD_TOGGLE_FRIEND,
+    ACT_SOCIAL_CARD_INVITE,
+    ACT_SOCIAL_CARD_TOGGLE_BLOCK,
+    ACT_SOCIAL_CARD_CLOSE,
+    ACT_SOCIAL_ROOM_MEMBER,
+    ACT_SOCIAL_COPY_ROOM,
+    ACT_SOCIAL_JOIN_INVITE,
+    ACT_SOCIAL_VIEW_INVITE,
+    ACT_SOCIAL_DISMISS_INVITE,
+    ACT_SOCIAL_ACCEPT_FRIEND_REQ,
+    ACT_SOCIAL_DECLINE_FRIEND_REQ,
+    ACT_SOCIAL_REFRESH,
+    ACT_BLADE,
+    ACT_SETTINGS_TAB,
+    ACT_INDEP_SUBMODE,
+    ACT_TOGGLE_INDEP_MAP,
+    ACT_TOGGLE_PORTABLE,
+    ACT_OPEN_FOLDER,
+    ACT_UPDATE_ACTION,
+    ACT_REPORT_BUG,
+    ACT_DISMISS_CRASH,
+    ACT_OPEN_MOTD,
+    ACT_DISMISS_MOTD,
+    ACT_OPEN_MOTD_URL,
+    ACT_MODAL_WORLD_SWITCH_SAVE,
+    ACT_MODAL_WORLD_OFF,
+    ACT_MODAL_WORLD_SWITCH_ACCOUNT,
+    ACT_MODAL_WORLD_CLONE_INDEP,
+    ACT_MODAL_WORLD_PROCEED,
+    ACT_PILOT_TAB,
+    ACT_VERIFY_CODE,
+    ACT_CONTROL_SCROLL,
+    ACT_PROFILE_SCROLL,
+    ACT_CYCLE_CONTROL_SCHEME,
+    ACT_CONTROLS_SUBTAB,
+    ACT_NEW_CONTROL_SCHEME,
+    ACT_CLONE_CONTROL_SCHEME,
+    ACT_RENAME_CONTROL_SCHEME,
+    ACT_DELETE_CONTROL_SCHEME,
+    ACT_REBIND_GAMEPAD,
+    ACT_RESET_GAMEPAD_BINDS,
+    ACT_CYCLE_WINDOW_MODE,
+    ACT_CYCLE_DISPLAY,
+    ACT_TOGGLE_VSYNC,
+    ACT_CYCLE_GFX_PRESET,
+    ACT_CYCLE_SHADOW_SCALE,
+    ACT_CYCLE_MIP_BIAS,
+    ACT_EXPORT_SAVE_ZIP,
+    ACT_IMPORT_SAVE_ZIP,
+    ACT_COPY_AC_CODE,
+    ACT_PASTE_AC_CODE,
+    ACT_COPY_EMBLEM_CODE,
+    ACT_PASTE_EMBLEM_CODE,
+};
+
+struct MenuTooltip {
+    const char* badge      = "";    /* "LIVE", "NEXT LAUNCH", "RESTART", "REBIND", "ACTION", "TAB" */
+    const char* title      = "";    /* Concise uppercase setting/action name */
+    const char* line1      = "";    /* What this setting/action does */
+    const char* line2      = "";    /* Tradeoff, detail, or secondary behavior */
+    bool        is_restart = false; /* Highlight badge in ACV amber when not live */
+    bool        is_stepper = false; /* True when A/Enter steps forward & X/Bksp steps back */
+
+    bool valid() const { return title && title[0] != '\0' && line1 && line1[0] != '\0'; }
+};
+
+inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game = false)
+{
+    switch (action) {
+    /* ---- Display, Camera, Graphics & Audio ---- */
+    case ACT_CYCLE_WINDOW_MODE:
+        return { "LIVE", "WINDOW MODE",
+                 "Switch between Windowed, Borderless Fullscreen, and Exclusive Fullscreen.",
+                 "Alt+Enter also toggles Borderless. Steam Deck / Gamescope uses Borderless.", false, true };
+    case ACT_CYCLE_DISPLAY:
+        return { "LIVE", "MONITOR",
+                 "Choose which display OveredV opens on, or Auto for your primary monitor.",
+                 "Moves the active window immediately on multi-monitor setups.", false, true };
+    case ACT_CYCLE_SCALE:
+        return { "LIVE", "INTERNAL RESOLUTION",
+                 "Scales 3D rendering resolution from native 720p (100%) up to 4K (300%).",
+                 "Higher scales sharpen edges & distant ACs; mostly GPU-bound on modern PCs.", false, true };
+    case ACT_CYCLE_ASPECT_MODE:
+        return { "LIVE", "ASPECT RATIO",
+                 "Sets 3D Hor+/Vert+ projection (Auto, 16:9, 16:10 Deck, 21:9, or 32:9).",
+                 "Menus, HUD, Sniper scope, and cutscenes stay unstretched at native 16:9.", false, true };
+    case ACT_CYCLE_FOV_OFFSET:
+        return { "LIVE", "FIELD OF VIEW (FOV)",
+                 "Adjusts 3D gameplay camera FOV (-10 to +25 deg; 0 = vanilla PS3).",
+                 "Sniper zoom FOV is preserved. Wider FOV draws more geometry (slight CPU cost).", false, true };
+    case ACT_TOGGLE_60FPS:
+        return { "LIVE", "FRAME RATE",
+                 "Toggles between native PS3 30 FPS cadence and 60 FPS gameplay mode.",
+                 "Supported in both Offline and Online. Drops below 60 never cause slow-motion.", false, true };
+    case ACT_TOGGLE_VSYNC:
+        return { "LIVE", "VSYNC",
+                 "Locks frame presentation to display refresh to eliminate screen tearing.",
+                 "Turn OFF for lowest input latency on displays that support tearing.", false, true };
+    case ACT_CYCLE_GFX_PRESET:
+        return { "LIVE", "GRAPHICS PRESET",
+                 "Quickly sets Anisotropic Filtering, Shadow Map, and Texture LOD together.",
+                 "Steam Deck (fast/clean), Balanced (default), or High (sharpest textures/shadows).", false, true };
+    case ACT_CYCLE_AA:
+        return { "LIVE", "ANTI-ALIASING",
+                 "Applies post-process FXAA or SMAA to the 3D scene before HUD draws.",
+                 "SMAA gives cleaner edges with less blur; OFF saves GPU time on handhelds.", false, true };
+    case ACT_CYCLE_OUTFILTER:
+        return { "LIVE", "OUTPUT FILTER / UPSCALER",
+                 "Selects final presentation filter: Bilinear, Sharp Bicubic, FSR 1.0, or CAS.",
+                 "FSR 1.0 or CAS adds crispness when upscaling 720p/1080p to higher-res screens.", false, true };
+    case ACT_CYCLE_ANISO:
+        return { "LIVE", "ANISOTROPIC FILTERING",
+                 "Improves ground, wall, and hangar texture clarity at oblique viewing angles.",
+                 "Auto lets ACV decide; 8x or 16x looks much crisper at minimal GPU cost.", false, true };
+    case ACT_CYCLE_SHADOW_SCALE:
+        return { "LIVE", "SHADOW MAP RESOLUTION",
+                 "Scales square depth-shadow atlases (50% performance, 100% native, 200% crisp).",
+                 "Capped at 4096px per side for safety. 200% softens shadow shimmer on PCs.", false, true };
+    case ACT_CYCLE_MIP_BIAS:
+        return { "LIVE", "TEXTURE LOD BIAS",
+                 "Offsets mipmap sharpness (-1.00 sharpest .. 0.00 native .. +1.00 softer).",
+                 "Negative values increase detail; positive values reduce shimmer on 800p screens.", false, true };
+    case ACT_CYCLE_SCAN_TINT:
+        return { "LIVE", "SCAN MODE BLUE TINT",
+                 "Controls Scan Mode's blue color wash: Vanilla, Subtle (35%), or Clean (Neutral).",
+                 "Reduces eye fatigue while keeping enemy lock boxes and EN readouts intact.", false, true };
+    case ACT_CYCLE_DISTORTION:
+        return { "LIVE", "BOOST SCREEN DISTORTION",
+                 "Controls High-Boost / Overed Weapon screen-edge warp: Vanilla, Reduced, or Off.",
+                 "Helpful if heavy boost distortion causes blur or motion discomfort.", false, true };
+    case ACT_CYCLE_PERF_OVERLAY:
+        return { "LIVE", "PERFORMANCE MONITOR",
+                 "Displays a corner overlay: Off, FPS only, Compact (FPS/frame/net), or Detailed.",
+                 "Compact & Detailed also show live ping and Relay/P2P status while online.", false, true };
+    case ACT_CYCLE_AUDIO_LAG:
+        return { "LIVE", "AUDIO BUFFER LAG",
+                 "Sets audio mixer buffering depth (1..4 blocks; lower = less audio latency).",
+                 "Raise to 3 or 4 if BGM or SFX crackle under heavy CPU load.", false, true };
+    case ACT_TOGGLE_MUTE_UNFOCUSED:
+        return { "LIVE", "MUTE WHEN UNFOCUSED",
+                 "Automatically silences game audio when OveredV loses window focus (Alt+Tab).",
+                 "Leave OFF if you want lobby alerts or music to keep playing in the background.", false, true };
+
+    /* ---- Controls, Schemes, Gyro & Rebinding ---- */
+    case ACT_CYCLE_CONTROL_SCHEME:
+        return { "LIVE", "CONTROL SCHEME",
+                 "Switches between built-in presets (Classic, AC6, IJKL) and custom schemes.",
+                 "Applies both KB+M keybindings and Gamepad button swaps live immediately.", false, true };
+    case ACT_NEW_CONTROL_SCHEME:
+        return { "ACTION", "NEW CONTROL SCHEME",
+                 "Creates a fresh editable custom control scheme based on the active preset.",
+                 "Custom schemes store both KB+M keybinds and physical Gamepad button swaps.", false, false };
+    case ACT_CLONE_CONTROL_SCHEME:
+        return { "ACTION", "CLONE CONTROL SCHEME",
+                 "Duplicates the active preset or custom scheme under a new name.",
+                 "Built-in presets are read-only; cloning lets you customize freely.", false, false };
+    case ACT_RENAME_CONTROL_SCHEME:
+        return { "ACTION", "RENAME CONTROL SCHEME",
+                 "Renames the currently active custom control scheme.",
+                 "Disabled for read-only built-in presets (clone them first).", false, false };
+    case ACT_DELETE_CONTROL_SCHEME:
+        return { "ACTION", "DELETE CONTROL SCHEME",
+                 "Permanently deletes the active custom control scheme (asks confirmation).",
+                 "Built-in presets are never deleted; active scheme returns to ACV Classic.", false, false };
+    case ACT_CONTROLS_SUBTAB:
+        if (param == 0) {
+            return { "TAB", "GENERAL & GYRO CONTROLS",
+                     "Configure KB+M enable, Mouse-Look, Mouse Menus, IMU Gyro, Glyphs, and OSK.",
+                     "All switches here apply live without restarting gameplay.", false, false };
+        }
+        if (param == 1) {
+            return { "TAB", "KB+M KEYBINDINGS",
+                     "View and remap all 17 keyboard & mouse gameplay actions live.",
+                     "Editing a built-in preset automatically clones it into a custom scheme.", false, false };
+        }
+        return { "TAB", "GAMEPAD BUTTON REMAP",
+                 "Remap any of the 16 physical controller buttons/triggers live (PAD_MAP).",
+                 "Press Start+Select or ESC to cancel during capture. Reflects in prompts.", false, false };
+    case ACT_TOGGLE_KBM:
+        return { "LIVE", "KB+M CONTROLS",
+                 "Enables or disables keyboard & mouse gameplay input (OFF = Gamepad Only).",
+                 "Applies immediately; gamepad input always stays active even when ON.", false, true };
+    case ACT_TOGGLE_MOUSE_LOOK:
+        return { "LIVE", "MOUSE-LOOK CAMERA",
+                 "Maps relative mouse movement to right-stick camera turning (click or F2 captures).",
+                 "Turn OFF if you prefer keyboard camera keys or controller right stick.", false, true };
+    case ACT_TOGGLE_MOUSE_MENUS:
+        return { "LIVE", "MOUSE IN-GAME MENUS",
+                 "Enables hover, click, and wheel scrolling inside ACV's Workshop, Shop & Map menus.",
+                 "Cursor automatically hands off between menus and captured combat camera.", false, true };
+    case ACT_CYCLE_GYRO_MODE:
+        return { "LIVE", "IMU GYRO AIM",
+                 "Uses Steam Deck / DualSense gyro for fine aim: Off, Aim (L2), Scan/Zoom, Always.",
+                 "Blends cleanly with right stick. Active on SDL2 Linux/SteamOS controllers.", false, true };
+    case ACT_CYCLE_GYRO_SENS:
+        return { "LIVE", "GYRO SENSITIVITY",
+                 "Scales IMU gyro aiming speed from 50% (fine sniper) up to 300% (fast flick).",
+                 "Also scaled by Sniper / Zoom Sensitivity while zoomed in.", false, true };
+    case ACT_TOGGLE_GYRO_INVERT_Y:
+        return { "LIVE", "GYRO INVERT Y",
+                 "Inverts vertical pitch axis for IMU gyro aiming.",
+                 "Independent from Mouse Invert Y and ACV's in-game controller invert.", false, true };
+    case ACT_CYCLE_BUTTON_GLYPHS:
+        return { "LIVE", "BUTTON PROMPTS",
+                 "Selects on-screen button icons: Auto, KB+M, PlayStation, Xbox 360, or Steam Deck.",
+                 "Auto switches instantaneously when you touch keyboard/mouse or a gamepad.", false, true };
+    case ACT_CYCLE_VIRTUAL_KEYBOARD:
+        return { "LIVE", "ON-SCREEN KEYBOARD",
+                 "Controls built-in virtual key grid in text prompts: Auto, Always On, or Off.",
+                 "Auto opens for gamepad/Steam Deck and stays hidden for PC keyboard users.", false, true };
+    case ACT_REBIND_KEY:
+        return { "REBIND", "REBIND KB+M ACTION",
+                 "Select to capture any keyboard key or Mouse button for this ACV action.",
+                 "Esc, F1, and F2 stay reserved. Rebinding a preset auto-clones a custom scheme.", false, false };
+    case ACT_RESET_KEYBINDS:
+        return { "LIVE", "RESET KB+M BINDS",
+                 "Clears custom keyboard/mouse overrides back to the active scheme's base preset.",
+                 "Leaves gamepad button remaps untouched.", false, false };
+    case ACT_REBIND_GAMEPAD:
+        return { "REBIND", "REBIND GAMEPAD BUTTON",
+                 "Select, then press any physical controller button/trigger to remap this action.",
+                 "Hold Start+Select or press ESC to cancel. Prompts update live automatically.", false, false };
+    case ACT_RESET_GAMEPAD_BINDS:
+        return { "LIVE", "RESET GAMEPAD BINDS",
+                 "Clears all custom gamepad button swaps back to the 1:1 stock controller layout.",
+                 "Leaves KB+M keybindings untouched.", false, false };
+    case ACT_CONTROL_SCROLL:
+        return { "ACTION", "SCROLL BINDINGS",
+                 "Page through the binding list (mouse wheel and D-pad also scroll directly).",
+                 "", false, false };
+
+    /* ---- Aim & Reticle Calibration ---- */
+    case ACT_TOGGLE_MOUSE_AIM_MODE:
+        return { "LIVE", "MOUSE AIM MODE",
+                 "Chase Reticle pulls the AC smoothly toward a cursor; Direct Stick is raw velocity.",
+                 "Scan Mode automatically switches to a centered pull-directional caret.", false, true };
+    case ACT_CYCLE_RETICLE_COLOR:
+        return { "LIVE", "RETICLE COLOR",
+                 "Changes the OveredV mouse aim reticle & Scan caret color (Cyan/Blue/Green/Orange/White).",
+                 "Preview updates live in the FCS Optics panel on the right.", false, true };
+    case ACT_CYCLE_RETICLE_OPACITY:
+        return { "LIVE", "RETICLE OPACITY",
+                 "Sets mouse aim reticle transparency from 25% (subtle) to 100% (solid).",
+                 "Lower opacity keeps ACV's native FCS lock brackets easy to read.", false, true };
+    case ACT_CYCLE_MOUSE_SENS:
+        return { "LIVE", "MOUSE SENSITIVITY",
+                 "Scales overall mouse-look turning speed from 50% to 300%.",
+                 "Note: AC turning speed is still physically bounded by your AC's leg turn rate.", false, true };
+    case ACT_CYCLE_ZOOM_SENS:
+        return { "LIVE", "SNIPER / ZOOM SENSITIVITY",
+                 "Multiplies mouse & gyro sensitivity while zoomed in with sniper/ready weapons.",
+                 "100% matches normal sensitivity; 50%-75% gives steadier long-range shots.", false, true };
+    case ACT_CYCLE_MOUSE_Y_SCALE:
+        return { "LIVE", "MOUSE VERTICAL (Y) SCALE",
+                 "Adjusts vertical pitch speed relative to horizontal yaw (50% to 200%).",
+                 "Useful for matching vertical aim feel on wide/ultrawide screens.", false, true };
+    case ACT_CYCLE_CHASE_ELASTICITY:
+        return { "LIVE", "CHASE ELASTICITY",
+                 "Sets how far the Chase Reticle stretches before commanding 100% turn speed.",
+                 "Lower = tighter snap & quicker turns; higher = wider fine-aim zone.", false, true };
+    case ACT_CYCLE_MOUSE_DEADZONE:
+        return { "LIVE", "STICK DEADZONE COMPENSATION",
+                 "Cancels ACV's internal right-stick deadzone (15%..45%) for crisp micro-aim.",
+                 "Raise if small mouse movements feel sluggish; lower if aim drifts or jitters.", false, true };
+    case ACT_CYCLE_MOUSE_GAMMA:
+        return { "LIVE", "AIM RESPONSE CURVE",
+                 "Shapes mouse-to-stick response exponent (0.45 snappy .. 1.00 linear).",
+                 "Lower values boost slow micro-tracking while keeping fast flicks intact.", false, true };
+    case ACT_TOGGLE_MOUSE_INVERT_Y:
+        return { "LIVE", "INVERT MOUSE Y",
+                 "Inverts vertical pitch for Mouse-Look camera movement.",
+                 "Independent from controller stick invert in ACV's Options menu.", false, true };
+    case ACT_RESET_AIM_DEFAULTS:
+        return { "LIVE", "RESET AIM DEFAULTS",
+                 "Restores Mouse Aim Mode, Reticle, Sensitivity, Elasticity, Deadzone, and Curve.",
+                 "Applied immediately and saved to acv_launcher.ini.", false, false };
+
+    /* ---- System, Performance Engine & Launcher ---- */
+    case ACT_CYCLE_GEOMETRY_THREADS:
+        return { in_game ? "RESTART" : "NEXT LAUNCH", "GEOMETRY JOB THREADS",
+                 "Native host thread pool running ACV Edge geometry jobs (Auto, Off, or 1..8).",
+                 "Auto scales to your CPU (6 on 16t, 5 on 12t, 3 on 8t, 2 on 6t). Off uses SPURS.", true, true };
+    case ACT_TOGGLE_SPURS:
+        return { in_game ? "RESTART" : "NEXT LAUNCH", "SPU MULTI-CORE BOOST",
+                 "Runs PS3 SPURS worker threads across 4 host cores instead of single-threaded.",
+                 "Strongly recommended ON for full framerate; disable only for debugging.", true, true };
+    case ACT_TOGGLE_PORTABLE:
+        return { "RESTART", "PORTABLE MODE",
+                 "Stores config, logs, and new data beside OveredV via portable.txt sentinel.",
+                 "Requires restart. Never moves or deletes existing saves automatically.", true, false };
+    case ACT_TOGGLE_SKIP_MENU:
+        return { "NEXT LAUNCH", "SKIP LAUNCHER ON BOOT",
+                 "Boots straight into ACV using your saved mode and profile next launch.",
+                 "World Mode save safety guards still prompt if needed. Open overlay via ESC/L3+R3.", true, true };
+    case ACT_TOGGLE_SKIP_BOOT_NAGS:
+        return { "LIVE", "SKIP BOOT NAGS",
+                 "Skips the 3 offline PS3 PSN sign-in pop-ups straight to the FromSoftware logo.",
+                 "Turn OFF only if you want vanilla PS3 boot dialogs.", false, true };
+    case ACT_TOGGLE_DISCORD_RPC:
+        return { "LIVE", "DISCORD RICH PRESENCE",
+                 "Optional local Discord IPC status (mode/sortie). Silent no-op if Discord is absent.",
+                 "Never transmits credentials or private server addresses.", false, true };
+    case ACT_TOGGLE_CHECK_UPDATES:
+        return { "LIVE", "CHECK UPDATES",
+                 "Non-blocking check against GitHub Releases on launch (paused in Offline mode).",
+                 "Updates are SHA-256 verified and only install when you click the Update button.", false, true };
+    case ACT_OPEN_FOLDER:
+        return { "ACTION", "OPEN FOLDER",
+                 "Opens this directory in your file manager (copies path in SteamOS Gaming Mode).",
+                 "Useful for backing up saves, checking logs, or inspecting shader cache.", false, false };
+    case ACT_UPDATE_ACTION:
+        return { "ACTION", "OVEREDV UPDATER",
+                 "Downloads, SHA-256 verifies, and stages the latest OveredV release automatically.",
+                 "Click twice to confirm restart once staged. Paused while Offline is selected.", false, false };
+
+    /* ---- Overlay Tabs, Bottom Bar & Social ---- */
+    case ACT_OVERLAY_PAGE:
+        if (param == kOverlayPageDisplay) {
+            return { "TAB", "DISPLAY & AUDIO",
+                     "Live resolution, aspect ratio, FOV, graphics presets, VSync, perf monitor & audio.",
+                     "Press A / Down to enter settings, or LB/RB (Tab) to switch pages.", false, false };
+        }
+        if (param == kOverlayPageControls) {
+            return { "TAB", "CONTROLS & KEYBINDS",
+                     "Full Control Schemes, KB+M toggle, Gyro, Button Glyphs, and live key/pad rebinding.",
+                     "All 17 KB+M and 16 Gamepad bindings apply immediately without restarting.", false, false };
+        }
+        if (param == kOverlayPageAim) {
+            return { "TAB", "AIM & RETICLE CALIBRATION",
+                     "Tune Chase Reticle vs Direct Stick, sensitivity, zoom, deadzone & optics preview.",
+                     "Test changes live right behind the overlay.", false, false };
+        }
+        return { "TAB", "ONLINE & FRIENDS (MINI-XMB)",
+                 "Manage friends, recent pilots, RPCS3/OveredV friend requests, and room invites.",
+                 "Invites never pause gameplay; click JOIN to enter a friend's lobby directly.", false, false };
+    case ACT_INGAME_RESUME:
+        return { "ACTION", "RESUME GAME",
+                 "Closes the OveredV overlay and returns control immediately to Armored Core V.",
+                 "Shortcut: B / Circle / ESC / L3+R3.", false, false };
+    case ACT_INGAME_RESTART_MENU:
+        return { "RESTART", "RETURN TO LAUNCHER MENU",
+                 "Saves settings and restarts OveredV into the Pre-Boot Launcher (switch mode/save).",
+                 "Two-tap guard: select twice within 4s to confirm.", true, false };
+    case ACT_REPORT_BUG:
+    case ACT_COPY_BUG_REPORT:
+    case ACT_OPEN_GITHUB_ISSUES:
+        return { "ACTION", "REPORT A BUG",
+                 "Copies scrubbed diagnostics (hardware/settings/crash tail) and opens GitHub Issues.",
+                 "Callsigns, emails, and private hosts are automatically redacted.", false, false };
+    case ACT_QUIT:
+        return { "ACTION", "QUIT OVEREDV",
+                 "Saves launcher settings and exits OveredV cleanly.",
+                 "Two-tap guard: select twice within 4s so stray presses never quit mid-sortie.", false, false };
+    case ACT_SOCIAL_SUBTAB:
+        return { "TAB", param == 0 ? "FRIENDS LIST" : "RECENT PILOTS",
+                 param == 0 ? "Shows your saved OveredLink RPCN friends and live online/lobby status."
+                            : "Shows pilots you recently met in Free Battle or Team lobbies.",
+                 "Select any pilot to view their Pilot Card, add/remove friend, or invite.", false, false };
+    case ACT_SOCIAL_ADD_FRIEND:
+        return { "ACTION", "ADD FRIEND BY CALLSIGN",
+                 "Send a mutual friend request to any OveredV or RPCS3 pilot on the server.",
+                 "Enter their exact callsign (3..16 chars).", false, false };
+    case ACT_SOCIAL_COPY_ROOM:
+        return { "ACTION", "COPY ROOM DETAILS",
+                 "Copies your active lobby Room ID & server details to the clipboard for sharing.",
+                 "Join or create a Free Battle lobby first.", false, false };
+    case ACT_SOCIAL_REFRESH:
+        return { "ACTION", "REFRESH ONLINE PRESENCE",
+                 "Polls live friend presence, pending invites, and the global pilot radar now.",
+                 "", false, false };
+    case ACT_SOCIAL_JOIN_INVITE:
+        return { "ACTION", "JOIN ROOM INVITE",
+                 "Closes the overlay and joins the sender's active ACV lobby immediately.",
+                 "", false, false };
+    case ACT_SOCIAL_ACCEPT_FRIEND_REQ:
+        return { "ACTION", "ACCEPT FRIEND REQUEST",
+                 "Accepts this OveredLink RPCN mutual friend request (works with RPCS3 too).",
+                 "", false, false };
+    case ACT_SOCIAL_DECLINE_FRIEND_REQ:
+        return { "ACTION", "DECLINE FRIEND REQUEST",
+                 "Dismisses this incoming friend request.",
+                 "", false, false };
+
+    /* ---- Launcher Play Modes, MOTD & Saves ---- */
+    case ACT_TOGGLE_WORLD_MODE:
+        return { "NEXT LAUNCH", "WORLD MODE (BETA)",
+                 "Connects to ACVSV World Server for Teams, Conquest Territory War & World Bosses.",
+                 "Each account binds one [WORLD] save; launch guards protect local progress.", false, false };
+    case ACT_LAUNCH:
+        return { "ACTION", "LAUNCH ARMORED CORE V",
+                 "Saves all settings and boots Armored Core V in the selected network mode.",
+                 "Press ESC or L3+R3 anytime in-game to open Live Settings & Controls.", false, false };
+    case ACT_OPEN_MOTD:
+        return { "ACTION", "SERVER ANNOUNCEMENT",
+                 "Opens the full server notice from OveredLink (events, boss surges, maintenance).",
+                 "Click X on the right to dismiss this announcement until the next update.", false, false };
+    case ACT_DISMISS_MOTD:
+        return { "ACTION", "DISMISS ANNOUNCEMENT",
+                 "Hides this server announcement for the rest of this session.",
+                 "", false, false };
+    case ACT_EXPORT_SAVE_ZIP:
+        return { "ACTION", "BACKUP SAVE (.ZIP)",
+                 "Creates a SHA-256 verified .zip snapshot of the selected profile in backups/.",
+                 "Copies the backup path to your clipboard automatically.", false, false };
+    case ACT_IMPORT_SAVE_ZIP:
+        return { "ACTION", "IMPORT SAVE (.ZIP)",
+                 "Restores a .zip backup from clipboard path (or newest in backups/) as a new profile.",
+                 "Never overwrites your existing profiles.", false, false };
+    case ACT_COPY_AC_CODE:
+        return { "ACTION", "COPY AC BUILD CODE",
+                 "Exports the selected profile's AC schematic as a shareable OVAC1-... clipboard code.",
+                 "", false, false };
+    case ACT_PASTE_AC_CODE:
+        return { "ACTION", "PASTE AC BUILD CODE",
+                 "Imports an OVAC1-... AC schematic from clipboard into the selected profile.",
+                 "Automatically writes a .bak safety backup before modifying GPROG.DAT.", false, false };
+    case ACT_COPY_EMBLEM_CODE:
+        return { "ACTION", "COPY EMBLEM CODE",
+                 "Exports an up-to-128-layer emblem as a shareable OVEM1-... clipboard code.",
+                 "", false, false };
+    case ACT_PASTE_EMBLEM_CODE:
+        return { "ACTION", "PASTE EMBLEM CODE",
+                 "Imports an OVEM1-... emblem from clipboard into the first free PAINT slot.",
+                 "Automatically writes a .bak safety backup before modifying save data.", false, false };
+    case ACT_TOGGLE_INDEP_MAP:
+        return { "LIVE", "AMBIENT PILOT MAP",
+                 "Toggles the live regional pilot dot radar in Independent mode.",
+                 "No region names or IPs are shown; pauses immediately when switched OFF.", false, true };
+    case ACT_SETTINGS_TAB:
+        if (param == 0) return { "TAB", "DISPLAY SETTINGS", "Window mode, monitor, resolution, aspect, FOV, graphics presets, VSync & audio.", "", false, false };
+        if (param == 1) return { "TAB", "CONTROLS SETTINGS", "Control schemes, KB+M, Gyro, Button Glyphs, and live key/gamepad rebinding.", "", false, false };
+        if (param == 2) return { "TAB", "AIM & RETICLE", "Mouse aim mode, reticle style, sensitivity, zoom, elasticity, deadzone & curve.", "", false, false };
+        if (param == 3) return { "TAB", "SAVE PROFILES", "Switch, clone, backup (.zip), create PvP saves, and share AC/Emblem codes.", "", false, false };
+        return { "TAB", "SYSTEM SETTINGS", "Portable mode, Geometry Job Threads, SPURS, file folders, updates & bug reports.", "", false, false };
+    default:
+        return {};
+    }
+}
+
+} // namespace acv

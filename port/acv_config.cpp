@@ -1194,6 +1194,23 @@ bool valid_shadow_scale(int scale)     { return scale == 50 || scale == 100 || s
 bool valid_mip_bias(int bias)          { return bias >= -100 && bias <= 100 && bias % 25 == 0; }
 bool valid_graphics_preset(int preset) { return preset >= 0 && preset <= 3; }
 bool valid_perf_overlay(int level)     { return level >= kPerfOverlayOff && level <= kPerfOverlayDetailed; }
+bool valid_geometry_threads(int threads) { return threads >= -1 && threads <= 8; }
+
+int resolve_auto_geometry_threads(unsigned hw_threads)
+{
+    const unsigned hw = hw_threads ? hw_threads : std::thread::hardware_concurrency();
+    return hw >= 16 ? 6 : hw >= 12 ? 5 : hw >= 8 ? 3 : hw >= 6 ? 2 : 0;
+}
+
+std::string geometry_threads_label(int threads, unsigned hw_threads)
+{
+    if (threads < 0) {
+        const int g = resolve_auto_geometry_threads(hw_threads);
+        return g > 0 ? ("Auto (" + std::to_string(g) + ")") : "Auto (Off)";
+    }
+    if (threads == 0) return "Off";
+    return std::to_string(std::clamp(threads, 1, 8));
+}
 
 int config_window_mode(const LauncherConfig& cfg)
 {
@@ -1536,6 +1553,12 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     const bool launcher_owned_ar = (ar_owned && std::strcmp(ar_owned, "1") == 0);
     if (ar_env && ar_env[0] && !launcher_owned_ar) {
         cfg.user_rsx_aspect_override = true;
+    }
+    const char* jq_env = std::getenv("ACV_JQ_NATIVE");
+    const char* jq_owned = std::getenv("ACV_LAUNCHER_JQ_NATIVE");
+    const bool launcher_owned_jq = (jq_owned && std::strcmp(jq_owned, "1") == 0);
+    if (jq_env && jq_env[0] && !launcher_owned_jq) {
+        cfg.user_jq_native_override = true;
     }
 
     init_default_servers(cfg);
@@ -2858,16 +2881,18 @@ void config_apply_env(const LauncherConfig& cfg)
     ps3_setenv("SPURS_BOOST_MULTI_SPUS", num);
 
     // Geometry jobs on host threads (acv_jq_native.c; Linux, Steam Deck, and Windows). An
-    // ACV_JQ_NATIVE already in the environment wins. Auto: 6 threads from 16 hw threads up,
-    // 5 from 12, 3 from 8, 2 from 6, off below that.
-    if (std::getenv("ACV_JQ_NATIVE") == nullptr) {
-        int g = cfg.geometry_threads;
-        if (g < 0) {
-            const unsigned hw = std::thread::hardware_concurrency();
-            g = hw >= 16 ? 6 : hw >= 12 ? 5 : hw >= 8 ? 3 : hw >= 6 ? 2 : 0;
-        }
+    // external ACV_JQ_NATIVE in the environment wins; launcher-owned values update cleanly
+    // when changed in Pre-Boot Settings -> System before launch.
+    const char* cur_jq_env = std::getenv("ACV_JQ_NATIVE");
+    const char* cur_jq_owned = std::getenv("ACV_LAUNCHER_JQ_NATIVE");
+    const bool launcher_owned_jq = (cur_jq_owned && std::strcmp(cur_jq_owned, "1") == 0);
+    if (!cfg.user_jq_native_override && (cur_jq_env == nullptr || launcher_owned_jq)) {
+        const int g = (cfg.geometry_threads < 0)
+            ? resolve_auto_geometry_threads()
+            : std::clamp(cfg.geometry_threads, 0, 8);
         std::snprintf(num, sizeof(num), "%d", g);
         ps3_setenv("ACV_JQ_NATIVE", num);
+        ps3_setenv("ACV_LAUNCHER_JQ_NATIVE", "1");
         std::fprintf(stderr, "[config] geometry job threads: %d%s\n", g, cfg.geometry_threads < 0 ? " (auto)" : "");
     }
 
@@ -3031,7 +3056,8 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
         << " | Distortion=" << dist_lbl
         << " | AudioLag=" << cfg.audio_lag_blocks
         << " | MuteUnfocused=" << (cfg.mute_unfocused ? "ON" : "OFF")
-        << " | SPURS=" << cfg.spurs_boost << "\n";
+        << " | SPURS=" << cfg.spurs_boost
+        << " | GeomThreads=" << geometry_threads_label(cfg.geometry_threads) << "\n";
     const char* preset_lbl = (cfg.kbm_preset == 1) ? "AC6" : "Type-A";
     const char* gyro_lbl = gyro_aim_mode_label(static_cast<GyroAimMode>(std::clamp(cfg.gyro_mode, 0, 3)));
     oss << "Controls: KB+M=" << (cfg.user_pad_keys_override ? "ENV" : (cfg.kbm_enabled ? preset_lbl : "OFF"))

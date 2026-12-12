@@ -89,6 +89,8 @@ jobs:
           /tmp/test_acv_osk
           clang++ $FLAGS port/tests/test_acv_menu_nav.cpp -o /tmp/test_acv_menu_nav
           /tmp/test_acv_menu_nav
+          clang++ $FLAGS port/tests/test_acv_menu_tooltips.cpp -o /tmp/test_acv_menu_tooltips
+          /tmp/test_acv_menu_tooltips
           clang++ $FLAGS port/tests/test_acv_welcome.cpp -o /tmp/test_acv_welcome
           /tmp/test_acv_welcome
           clang++ $FLAGS port/tests/test_acv_update_archive.cpp -o /tmp/test_acv_update_archive
@@ -206,6 +208,8 @@ jobs:
           Run-Checked .\test_acv_osk.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_menu_nav.cpp", "/Fe:test_acv_menu_nav.exe"))
           Run-Checked .\test_acv_menu_nav.exe @()
+          Run-Checked cl ($flags + @("port/tests/test_acv_menu_tooltips.cpp", "/Fe:test_acv_menu_tooltips.exe"))
+          Run-Checked .\test_acv_menu_tooltips.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_welcome.cpp", "/Fe:test_acv_welcome.exe"))
           Run-Checked .\test_acv_welcome.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_update_archive.cpp", "/Fe:test_acv_update_archive.exe"))
