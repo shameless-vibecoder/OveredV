@@ -3,6 +3,25 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.2-beta] - 2026-12-12
+
+### Async RSX Pipelining, Linux/vkd3d PSO Prebuild Cache & Stability Fixes
+- **Frame-Level Async RSX Pipeline & CPU Scaling (`patches/0083`, `patches/0084`, `port/acv_jq_native.c`, `port/acv_edge_hooks.c`, `port/acv_config.cpp`):**
+  - Pipelined D3D12 command recording/submit/present onto a dedicated worker thread (`RSX_ASYNC_RENDER=1` by default) with a triple-buffered upload parity ring (`patches/0085`), non-blocking async ZPASS report handling, and 64 KB texture-page tracking for 2D VRAM writes.
+  - Added SPURS idle JobQueue backoff (~7× less empty worker polling), auto-scaled native geometry threads up to 6 on 16+ thread CPUs with per-slot allocation-gate condvars, and vectorized hot Edge geometry transform/cull helpers.
+  - **Measured (Story Mission 00, 60 FPS mode, 150% render scale):** full 14-minute playthrough averaged **56.1 FPS** (`p95 = 23.8 ms`, `p99 = 27.3 ms`), **+6–8 FPS** over `v0.3.1-beta` in dense Night City scenes, with **0 frames ≥ 100 ms** during live gameplay and transitions.
+- **Linux/vkd3d & Wine PSO Prebuild Cache Fallback (`patches/0087-rsx-d3d12-vkd3d-pso-mem-prebuild.patch`):**
+  - Added an in-memory PSO cache fallback (`s_pso_mem`) backed by `pso_manifest.bin` + `pso_blobs/` whenever `ID3D12Device1::CreatePipelineLibrary` is unavailable (Linux/Steam Deck `vkd3d` and Wine), including `uvclamp_gs()` geometry-shader PSOs, prebuilt and prebaked in parallel at startup (~400 ms for 417 pipelines).
+  - Eliminates multi-second area-transition stutters on subsequent runs (Story 00 overground-to-underground transition worst frame dropped from ~3 s to `< 98 ms` on first record and `0` live compiles once cached).
+- **Rendering, Input & Crash Fixes (`patches/0085`, `patches/0086`, `patches/0088`, `port/acv_ui_mouse.cpp`, `port/acv_input.cpp`, `port/acv_menu.cpp`):**
+  - Eliminated random 1-frame dark-blue/geometry flashes under async RSX via triple-buffered parity fences and VRAM 2D-write synchronization; added `NV4097_SET_BLEND_COLOR` (`OMSetBlendFactor`) and NV40 fragment-program `RET` flow-control support (0 unhandled ops across all 1,170 `.fpo` and 205 `.vpo` ACV shaders).
+  - Fixed a Linux `sdl2-compat` multi-thread `JoystickList` double-free (`SIGABRT`) by routing all SDL gamepad init, enumeration, and pumping exclusively onto `window_thread`.
+  - Hardened mouse-capture 3D freshness timeout (`180 ms -> 600 ms`, plus a `5 s` grace window during shader/PSO compiles) so area transitions no longer drop mouse focus.
+  - Added opt-in `ACV_INIT_SCENE=<name>` override in `port/stubs.cpp` for testing FromSoftware's unstripped retail debug scenes (e.g. `ACV_INIT_SCENE=AppViewer`).
+  - **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`). Verified on both Linux and Windows (`OveredV-win64.zip` live 3D Story 00 + warm PSO prebuild under Wine).
+
+---
+
 ## [v0.3.1-beta] - 2026-12-12
 
 ### Native Windows D3D12 Right-Side Black Bar Fix & Runner Hardening
