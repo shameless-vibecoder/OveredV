@@ -3,6 +3,20 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.1-beta] - 2026-12-12
+
+### Native Windows D3D12 Right-Side Black Bar Fix & Runner Hardening
+- **Fixed Native Windows D3D12 `1024/1280` Right-Side Gameplay/Cutscene Crop (`patches/0082-rsx-d3d12-dsv-size-match-and-zeta-pitch.patch`):**
+  - Stopped `OMSetRenderTargets` from carrying a smaller depth-stencil buffer (`1024x720`, `1024x1024`, `640x360`, or `512x288` `ZetaRT`) onto `1280x720` colour render targets when depth testing is disabled (`DepthEnable=FALSE`). Native Direct3D 12 clips rasterization to `min(RTV, DSV)` (whereas `vkd3d` on Linux/Wine does not), cropping gameplay & in-engine cutscene frames to `1024/1280` on Windows 11.
+  - Also recorded `surface_zeta_pitch` into draw records for pitch-implied depth width matching and guarded AA restore / oversized colour targets against smaller DSVs.
+  - Removed the unused experimental `RSX_CL_THREAD` patch (`0082-d3d12-command-list-thread.patch`).
+- **Native Geometry Job Runner & Audit Fixes (`port/acv_jq_native.c`, `port/acv_edge_hooks.c`, `port/CMakeLists.txt`, `port/acv_fps.cpp`, `port/acv_menu.cpp`, `port/tests/test_acv_jq_native.c`):**
+  - Fixed ThreadSanitizer/C11 data races on `s_mode`, `s_ctxs`, `s_head`, `s_max_since_drain`, and `edge_ring_wait_impl` log counter; switched runner condvars to `CLOCK_MONOTONIC`, used portable `JQN_PAUSE()`, rejected unaligned `>=16 B` DMA input list entries in `jqn_desc_ok()`, and added `test_acv_jq_native` (ASan/UBSan + TSan verified).
+  - Fixed monolithic (`OVEREDV_SPLIT=OFF`) CMake builds missing `acv_jq_native.c`, bounds-checked `r[24]` in `ACV_JQ_NATIVE_STATS`, guarded `ACV_BENCH_PROF` against invalid/zero intervals, and fixed the reconnect attempt counter off-by-one in the Online overlay.
+  - **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.3.0-beta] - 2026-12-11
 
 ### Performance: Heavy Scenes Run About 30% Faster on PC

@@ -1983,7 +1983,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 68, 0.85f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
 #ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.3.0-beta"
+#  define OVEREDV_VERSION_STR "v0.3.1-beta"
 #endif
     font.draw(kWinW - 156, 46, 0.95f, kColCyan, OVEREDV_VERSION_STR);
 
