@@ -1,0 +1,210 @@
+rsx/d3d12 + cellPad: serialize SDL gamepad enumeration on window_thread
+
+Under sdl2-compat (SDL2-on-SDL3 on Linux), SDL_NumJoysticks() and the SDL3->SDL2
+joystick event translator both mutate an unlocked global JoystickList via
+SDL_free() + SDL3_GetJoysticks(). Calling SDL_NumJoysticks() or
+SDL_GameControllerUpdate() from cellPad (PPU thread) or the overlay render
+thread while window_thread runs SDL_WaitEvent() caused a double-free of
+JoystickList (tcache corruption / SIGABRT).
+
+- Add rsx_d3d12_sdl_set_pad_sync / kick_pad_sync / sync_pad_now and pump SDL
+  events with SDL_WaitEventTimeout(8 ms) on window_thread so joystick/gamepad
+  state updates and hotplug enumeration run exclusively on the SDL event thread.
+- Add cellPad_sdl_set_external_pump / cellPad_sdl_event_thread_sync so cellPad
+  reads already-open SDL_GameController handles under SDL_LockJoysticks()
+  without calling SDL_NumJoysticks() or SDL_GameControllerUpdate() off-thread.
+
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -904,14 +904,37 @@
+     pad_press_from_buttons(hs);
+ }
+ 
+-static void pad_poll_sdl2(void)
++static volatile int s_sdl_external_pump = 0;
++static void (*volatile s_sdl_sync_kick_fn)(void) = NULL;
++
++void cellPad_sdl_set_external_pump(void (*kick_fn)(void))
+ {
+-    SDL_GameControllerUpdate();
++    s_sdl_sync_kick_fn = kick_fn;
++    s_sdl_external_pump = kick_fn ? 1 : 0;
++}
+ 
++void cellPad_sdl_event_thread_sync(void)
++{
++    if (!s_sdl_inited) {
++        if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0) {
++            if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0)
++                return;
++        }
++        s_sdl_inited = 1;
++    }
+     pad_sdl_sync_slots(s_sdl_controllers, PAD_MAX_HOST_PORTS);
++}
++
++static void pad_poll_sdl2(void)
++{
++    if (!s_sdl_external_pump) {
++        SDL_GameControllerUpdate();
++        pad_sdl_sync_slots(s_sdl_controllers, PAD_MAX_HOST_PORTS);
++    }
++    SDL_LockJoysticks();
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+         SDL_GameController* gc = s_sdl_controllers[i];
+-        if (!gc) {
++        if (!gc || !SDL_GameControllerGetAttached(gc)) {
+             s_host_state[i].connected = 0;
+             s_poll_dev[i] = RUMBLE_NONE;
+             continue;
+@@ -921,6 +944,7 @@
+         s_poll_dev[i] = PAD_DEV(RUMBLE_SDL, i);
+         pad_sdl_read(gc, &s_host_state[i]);
+     }
++    SDL_UnlockJoysticks();
+ }
+ 
+ #ifndef _WIN32
+@@ -951,6 +975,14 @@
+ 
+ static void pad_init_backend(void)
+ {
++    if (s_sdl_external_pump) {
++        /* SDL_InitSubSystem(GAMECONTROLLER) and SDL_NumJoysticks() run on the
++         * SDL event thread (window_thread) so sdl2-compat's global JoystickList
++         * is never mutated concurrently with SDL_WaitEvent(). */
++        void (*kick)(void) = s_sdl_sync_kick_fn;
++        if (kick) kick();
++        return;
++    }
+     if (!s_sdl_inited) {
+         if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0) {
+             SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+@@ -964,14 +996,22 @@
+ 
+ static void pad_shutdown_backend(void)
+ {
++    if (s_sdl_external_pump) return;
++    SDL_LockJoysticks();
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+         if (s_sdl_controllers[i]) {
+             SDL_GameControllerClose(s_sdl_controllers[i]);
+             s_sdl_controllers[i] = NULL;
+         }
+     }
++    SDL_UnlockJoysticks();
+ }
+ 
++#else
++
++void cellPad_sdl_set_external_pump(void (*kick_fn)(void)) { (void)kick_fn; }
++void cellPad_sdl_event_thread_sync(void) {}
++
+ #endif /* PAD_BACKEND_SDL2 */
+ 
+ /* ---------------------------------------------------------------------------
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1470,10 +1470,12 @@
+  * the close at shutdown. */
+ static SDL_Window* s_sdl_window;
+ static Uint32      s_sdl_mail;            /* the event type win_post sends (SDL_RegisterEvents) */
+-enum { WIN_MAIL_TITLE, WIN_MAIL_BORDERLESS, WIN_MAIL_CLOSE, WIN_MAIL_WINDOW_MODE, WIN_MAIL_DISPLAY };
++enum { WIN_MAIL_TITLE, WIN_MAIL_BORDERLESS, WIN_MAIL_CLOSE, WIN_MAIL_WINDOW_MODE, WIN_MAIL_DISPLAY, WIN_MAIL_PAD_SYNC };
+ static SRWLOCK     s_win_title_lock;
+ static char        s_win_title[320];
+ static volatile LONG s_refresh_hz;        /* the window's display, 0 until known */
++static void (*volatile s_sdl_pad_sync_cb)(void);
++static volatile LONG s_sdl_pad_sync_gen;
+ 
+ /* Borderless fullscreen (Alt+Enter, rsx_d3d12_set_borderless): SDL's desktop
+  * fullscreen, the window covering its display. Window-thread state. */
+@@ -1914,9 +1916,21 @@
+      * chain still presents to this window until the backend shuts down and
+      * posts WIN_MAIL_CLOSE, so the window is hidden until then. The overlay
+      * sees each event first, as its messages (win_overlay_event); a close it
+-     * takes is not one. */
++     * takes is not one.
++     *
++     * SDL_WaitEventTimeout(8 ms) also pumps joystick/gamepad state on this
++     * thread exclusively so sdl2-compat's global JoystickList is never mutated
++     * concurrently by cellPad or the overlay render thread. */
++    {
++        void (*cb)(void) = s_sdl_pad_sync_cb;
++        if (cb) cb();
++    }
+     SDL_Event e;
+-    while (SDL_WaitEvent(&e)) {
++    for (;;) {
++        if (!SDL_WaitEventTimeout(&e, 8)) {
++            if (s_d3d.window_closed && (SDL_GetWindowFlags(w) & SDL_WINDOW_SHOWN)) SDL_HideWindow(w);
++            continue;
++        }
+         if (e.type == SDL_QUIT) {
+             s_d3d.window_closed = 1;
+         } else if (s_sdl_mail && e.type == s_sdl_mail) {
+@@ -1945,7 +1959,17 @@
+                 ReleaseSRWLockExclusive(&s_win_title_lock);
+                 SDL_SetWindowTitle(w, t);
+             }
++            if (e.user.code == WIN_MAIL_PAD_SYNC) {
++                void (*cb)(void) = s_sdl_pad_sync_cb;
++                if (cb) cb();
++                InterlockedIncrement(&s_sdl_pad_sync_gen);
++            }
+         } else {
++            if (e.type == SDL_JOYDEVICEADDED || e.type == SDL_JOYDEVICEREMOVED ||
++                e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED) {
++                void (*cb)(void) = s_sdl_pad_sync_cb;
++                if (cb) cb();
++            }
+ #if SDL_VERSION_ATLEAST(2, 0, 14)
+             if (e.type == SDL_DISPLAYEVENT) display_snapshot();   /* a display came, went or changed */
+ #endif
+@@ -20559,6 +20583,36 @@
+     SDL_PushEvent(&e);
+ #endif
+ }
++
++void rsx_d3d12_sdl_set_pad_sync(void (*fn)(void))
++{
++#ifndef _WIN32
++    s_sdl_pad_sync_cb = fn;
++#else
++    (void)fn;
++#endif
++}
++
++void rsx_d3d12_sdl_kick_pad_sync(void)
++{
++#ifndef _WIN32
++    if (s_sdl_mail && s_sdl_window) win_post(WIN_MAIL_PAD_SYNC, 0);
++#endif
++}
++
++void rsx_d3d12_sdl_sync_pad_now(void)
++{
++#ifndef _WIN32
++    if (!s_sdl_mail || !s_sdl_window) {
++        void (*cb)(void) = s_sdl_pad_sync_cb;
++        if (cb) cb();
++        return;
++    }
++    const LONG before = s_sdl_pad_sync_gen;
++    win_post(WIN_MAIL_PAD_SYNC, 0);
++    for (int i = 0; i < 250 && s_sdl_pad_sync_gen == before && s_sdl_window; i++) Sleep(1);
++#endif
++}
+ void*    rsx_d3d12_back_buffer(unsigned i) { return i < FRAME_COUNT ? s_d3d.swap_buffers[i] : NULL; }
+ unsigned rsx_d3d12_back_buffer_count(void)  { return s_d3d.initialized ? FRAME_COUNT : 0; }
+ unsigned rsx_d3d12_back_buffer_format(void)
+@@ -20817,6 +20871,9 @@
+ void*    rsx_d3d12_queue(void) { return NULL; }
+ void*    rsx_d3d12_hwnd(void) { return NULL; }
+ void     rsx_d3d12_post_message(unsigned msg, unsigned long long wp, long long lp) { (void)msg; (void)wp; (void)lp; }
++void     rsx_d3d12_sdl_set_pad_sync(void (*fn)(void)) { (void)fn; }
++void     rsx_d3d12_sdl_kick_pad_sync(void) {}
++void     rsx_d3d12_sdl_sync_pad_now(void) {}
+ void*    rsx_d3d12_back_buffer(unsigned i) { (void)i; return NULL; }
+ unsigned rsx_d3d12_back_buffer_count(void) { return 0; }
+ unsigned rsx_d3d12_back_buffer_format(void) { return 0; }

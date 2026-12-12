@@ -23,6 +23,7 @@ extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 #endif
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 void ps3_indirect_call(ppu_context* ctx);
+int  rsx_d3d12_shader_busy(void);
 }
 static inline void acv_drain_trampoline(ppu_context* ctx)
 {
@@ -2974,7 +2975,8 @@ struct LockSightShared {
 
 LockSightShared g_lock_sight;
 
-constexpr uint64_t kLockSightTimeoutUs = 180000ull; /* 180 ms 3D freshness guard */
+constexpr uint64_t kLockSightTimeoutUs           = 600000ull;  /* 600 ms 3D freshness guard (tolerates streaming hitches) */
+constexpr uint64_t kLockSightShaderBusyTimeoutUs = 5000000ull; /* 5 s grace while shaders/PSOs are compiling */
 
 void acv_locksight_mgr_update_hook(ppu_context* ctx)
 {
@@ -3249,9 +3251,12 @@ UiHoverOverlay ui_mouse_get_hover_overlay()
 LockSightState ui_get_lock_sight_state()
 {
     const uint64_t t_now = now_us();
+    const uint64_t timeout_us = rsx_d3d12_shader_busy()
+        ? kLockSightShaderBusyTimeoutUs
+        : kLockSightTimeoutUs;
     std::lock_guard<std::mutex> lk(g_lock_sight.mtx);
     if (g_lock_sight.last_us == 0u || t_now < g_lock_sight.last_us ||
-        (t_now - g_lock_sight.last_us) > kLockSightTimeoutUs) {
+        (t_now - g_lock_sight.last_us) > timeout_us) {
         return LockSightState{};
     }
     return g_lock_sight.state;

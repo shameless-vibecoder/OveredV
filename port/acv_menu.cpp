@@ -20,6 +20,12 @@
 #include "acv_world.h"
 #include "cellOskDialog.h"
 extern "C" void cellAudioSetHostMute(int mute);
+#ifndef _WIN32
+extern "C" void cellPad_sdl_set_external_pump(void (*kick_fn)(void));
+extern "C" void cellPad_sdl_event_thread_sync(void);
+extern "C" void rsx_d3d12_sdl_set_pad_sync(void (*fn)(void));
+extern "C" void rsx_d3d12_sdl_kick_pad_sync(void);
+#endif
 #include "ps3emu/ps3_knob.h"
 #include "rpcn/rpcn.h"
 #include "rpcn/np_rpcn.h"
@@ -6942,6 +6948,17 @@ extern "C" void acv_launcher_prework(void)
         apply_runtime_env_and_creds_locked(g_menu.cfg);
         return;
     }
+
+    /* On Linux (sdl2-compat/SDL3), route SDL gamepad init/enumeration/pumping
+     * exclusively through window_thread so sdl2-compat's global JoystickList
+     * is never mutated concurrently with SDL_WaitEvent(). */
+#ifndef _WIN32
+    cellPad_sdl_set_external_pump(rsx_d3d12_sdl_kick_pad_sync);
+    rsx_d3d12_sdl_set_pad_sync(cellPad_sdl_event_thread_sync);
+    if (!ps3_no_user_input()) {
+        rsx_d3d12_sdl_kick_pad_sync();
+    }
+#endif
 
     const bool skip = [&]() {
         std::lock_guard<std::mutex> lk(g_menu.mtx);
