@@ -5801,7 +5801,8 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
         } else if (net_st.reconnecting) {
             srv_col = kColTitleOrange;
             std::snprintf(srv_line, sizeof(srv_line), "CONNECTION LOST [%s]: reconnecting to %s (attempt %d)...",
-                          ep.mode_tag.c_str(), ep.host.c_str(), net_st.reconnect_attempts + 1);
+                          ep.mode_tag.c_str(), ep.host.c_str(),
+                          net_st.reconnect_attempts > 0 ? net_st.reconnect_attempts : 1);
         } else if (ep.mode == acv::NetMode::Offline) {
             std::snprintf(srv_line, sizeof(srv_line), "OFFLINE MODE  (Switch to OVERED or INDEPENDENT in Pre-Boot Menu)");
         } else if (rpcn_err_buf[0]) {

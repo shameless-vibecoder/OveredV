@@ -1735,10 +1735,13 @@ static int edge_ring_wait_impl(spu_context* ctx)
         static unsigned long long n;
         static int say = -1;
         if (say < 0) say = getenv("ACV_JQ_NATIVE_STATS") ? 1 : 0;
-        n++;
-        if (say && (n & (n - 1)) == 0)
+        const unsigned long long cur_n = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+        if (say && (cur_n & (cur_n - 1)) == 0) {
+            const uint32_t lbl_ea = r[24]._u32[0];
+            const uint32_t lbl_val = (lbl_ea >= 0x10000u && lbl_ea < 0xE0000000u) ? edge_vm_be32(lbl_ea) : 0u;
             fprintf(stderr, "[edge-ring] RSX parked on a waiting job (call site 0x%05X): ring free up to 0x%08X, label 0x%08X at 0x%08X, want 0x%X (%llu)\n",
-                    r[0]._u32[0] & 0x3FFFFu, bound, edge_vm_be32(r[24]._u32[0]), r[24]._u32[0], r[19]._u32[0] - start, n);
+                    r[0]._u32[0] & 0x3FFFFu, bound, lbl_val, lbl_ea, r[19]._u32[0] - start, cur_n);
+        }
         r[7] = spu_make_preferred_u32(bound);
         r[17] = spu_il(0);    /* use r7, do not read the label again */
         r[4] = spu_il(2400); r[5] = spu_il(2400);

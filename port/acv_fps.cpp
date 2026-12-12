@@ -331,7 +331,7 @@ static void bench_prof_start_once()
     const char* e = std::getenv("ACV_BENCH_PROF");
     if (!e || !*e) return;
     int delay = 0, secs = 0; char prefix[512] = "";
-    if (std::sscanf(e, "%d,%d,%511s", &delay, &secs, prefix) != 3) return;
+    if (std::sscanf(e, "%d,%d,%511s", &delay, &secs, prefix) != 3 || delay < 0 || secs <= 0) return;
     std::string pfx = prefix;
     std::thread([delay, secs, pfx]() {
         std::this_thread::sleep_for(std::chrono::seconds(delay));
@@ -343,7 +343,8 @@ static void bench_prof_start_once()
         std::this_thread::sleep_for(std::chrono::seconds(secs));
         g_waits_armed = 0;
         const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
-        const double tms = win_ms / static_cast<double>(ppu_waits_now() - w0);
+        const uint64_t dw = ppu_waits_now() - w0;
+        const double tms = (dw > 0 && win_ms > 0.0) ? (win_ms / static_cast<double>(dw)) : 0.0;
         char digest[256] = "";
         const int n = rsx_prof_end(digest, sizeof digest);
         std::FILE* f = std::fopen((pfx + "_waits.txt").c_str(), "w");

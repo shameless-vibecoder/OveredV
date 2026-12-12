@@ -1,0 +1,96 @@
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -284,9 +284,9 @@
+     u32   clr_flags;    /* CLEAR_SURFACE mask: bit0 Z, bit1 S, bits 4-7 RGBA */
+     float clr_z;        /* depth clear value, 0..1 */
+     u32   clr_s;        /* stencil clear value */
+-    /* Depth surface (SET_SURFACE_ZETA_OFFSET, raw) and its SET_SURFACE_FORMAT
+-     * depth field [7:5] (1 = Z16, 2 = Z24S8) at record time. */
+-    u32   zeta, zfmt;
++    /* Depth surface (SET_SURFACE_ZETA_OFFSET, raw), its SET_SURFACE_FORMAT
++     * depth field [7:5] (1 = Z16, 2 = Z24S8), and linear pitch at record time. */
++    u32   zeta, zfmt, zeta_pitch;
+     u32   ctgt;         /* SET_SURFACE_COLOR_TARGET at record time (0 = none) */
+     u32   depth;        /* packed guest depth state (rsx_depth_key, PSO key) */
+     /* GPU vertex fetch (VP_GPU_FETCH): the VS reads the guest's vertex arrays
+@@ -10574,6 +10574,7 @@
+         dr->rt_dma[i]   = st->surface_color_dma[i];
+     }
+     dr->zeta = st->surface_zeta_offset;
++    dr->zeta_pitch = st->surface_zeta_pitch;
+     dr->ctgt = st->color_target;
+     dr->zfmt = (st->surface_format >> 5) & 7u;
+ }
+@@ -14018,8 +14019,15 @@
+                 else         dr->rt_mrt_slot[_m - 1] = _s;
+             }
+         }
+-        if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u)))
++        if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u))) {
++            const u32 _zbpp = (dr->zfmt == 1u) ? 2u : 4u;
++            if (_is_lin && dr->zeta_pitch >= dr->rt_w * _zbpp &&
++                dr->zeta_pitch <= 4096u * _zbpp) {
++                u32 _zpw = dr->zeta_pitch / _zbpp;
++                if (_zpw > _zw && _zpw <= 4096u) _zw = _zpw;
++            }
+             dr->z_slot = zeta_get(dr->zeta, _zw, dr->rt_h, dr->ctgt == 0);
++        }
+     }
+ 
+     /* Per-frame VP textures + guest-FP pipelines: for each VP draw, upload the
+@@ -14741,9 +14749,15 @@
+                             for (int _m = 0; _m < 3 && cur_m[_m] >= 0; _m++)
+                                 rh[nrt++] = off_rt_rtv(cur_m[_m]);
+                         }
+-                        D3D12_CPU_DESCRIPTOR_HANDLE dz = cur_z < 0 ? dsv_handle
++                        const u32 cur_hw = (cur_rt >= 0) ? s_d3d.off_rt[cur_rt].hw : s_d3d.host_w;
++                        const u32 cur_hh = (cur_rt >= 0) ? s_d3d.off_rt[cur_rt].hh : s_d3d.host_h;
++                        const int z_fits = (cur_z < 0) || cur_nocol ||
++                            (s_zeta[cur_z].hw >= cur_hw && s_zeta[cur_z].hh >= cur_hh);
++                        D3D12_CPU_DESCRIPTOR_HANDLE dz = (cur_z < 0 || !z_fits) ? dsv_handle
+                                                        : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
+-                        cl->lpVtbl->OMSetRenderTargets(cl, nrt, nrt ? rh : NULL, FALSE, &dz);
++                        const int dz_fits = cur_nocol || (cur_z >= 0 && z_fits) ||
++                            (s_d3d.host_w >= cur_hw && s_d3d.host_h >= cur_hh);
++                        cl->lpVtbl->OMSetRenderTargets(cl, nrt, nrt ? rh : NULL, FALSE, dz_fits ? &dz : NULL);
+                         cur_pso = NULL;
+                         cur_srv_win = -1;
+                         cur_samp_tbl = -1;
+@@ -14826,11 +14840,20 @@
+                 for (int _m = 0; _m < 3; _m++)
+                     wantm[_m] = dr->rt_mrt[_m] ? dr->rt_mrt_slot[_m] : -1;
+                 /* Depth follows the op's zeta when it has one; ops without a
+-                 * depth surface (or not using depth) keep the shared buffer. */
++                 * depth surface (or not using depth) keep the shared buffer.
++                 * When depth is unused, only carry cur_z across if its host
++                 * dimensions match the bound colour target: native Direct3D 12
++                 * clips OMSetRenderTargets output to min(RTV, DSV) even when
++                 * DepthEnable=FALSE (vkd3d does not), so carrying a smaller
++                 * DSV (e.g. 1024x720/1024x1024/640x360) onto a 1280x720 RT
++                 * crops the right/bottom of the frame to black. */
++                const u32 want_hw = (want >= 0) ? s_d3d.off_rt[want].hw : s_d3d.host_w;
++                const u32 want_hh = (want >= 0) ? s_d3d.off_rt[want].hh : s_d3d.host_h;
+                 int wz = dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u))
+                        ? dr->z_slot : -1;
+-                if (wz < 0 && cur_z >= 0 && !(dr->depth & 1u) && !(dr->clr_flags & 3u))
+-                    wz = cur_z;   /* depth unused: don't rebind just to drop it */
++                if (wz < 0 && cur_z >= 0 && !(dr->depth & 1u) && !(dr->clr_flags & 3u) &&
++                    s_zeta[cur_z].hw == want_hw && s_zeta[cur_z].hh == want_hh)
++                    wz = cur_z;   /* depth unused: safe to keep matching-size DSV */
+                 /* A draw that samples the depth surface it is bound to and does
+                  * not write depth (Demon's Souls's light shafts test against
+                  * the scene depth and fade by it) binds it read-only, so it can
+@@ -14901,8 +14924,12 @@
+                     D3D12_RECT sc = {0, 0, (LONG)vp.Width, (LONG)vp.Height};
+                     vp_last_w = gw; vp_last_h = gh;
+                     tgt_sx = vp.Width / gw; tgt_sy = vp.Height / gh;
++                    const int dsv_covers = nocol || (wz >= 0) ||
++                        ((dr->depth & 1u) || (dr->clr_flags & 3u)) ||
++                        (s_d3d.host_w >= (u32)vp.Width && s_d3d.host_h >= (u32)vp.Height);
+                     s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, nrt,
+-                                                               nrt ? rh : NULL, FALSE, &dsv_op);
++                                                               nrt ? rh : NULL, FALSE,
++                                                               dsv_covers ? &dsv_op : NULL);
+                     s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &vp);
+                     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &sc);
+                     cur_dvp = vp;

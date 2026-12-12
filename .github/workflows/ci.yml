@@ -125,6 +125,8 @@ jobs:
           /tmp/test_acv_hooks_fma
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mno-fma -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c -lm -o /tmp/test_acv_hooks_nofma
           /tmp/test_acv_hooks_nofma
+          clang -std=gnu17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_jq_native.c -lpthread -o /tmp/test_acv_jq_native
+          /tmp/test_acv_jq_native
           clang -std=gnu17 -Wall -Wextra -Werror -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory -Ips3recomp/runtime/syscalls -Ips3recomp/libs/network -Ips3recomp/libs/audio -c port/tests/test_np_online_patch47.c -o /tmp/test_np47.o
           clang -std=gnu17 -w -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory -Ips3recomp/runtime/syscalls -Ips3recomp/libs/network -Ips3recomp/libs/audio /tmp/test_np47.o ps3recomp/libs/network/sceNpScore.c ps3recomp/libs/network/sceNpMatching2.c ps3recomp/libs/network/sceNp.c ps3recomp/libs/audio/cellVoice.c -lpthread -o /tmp/test_np_online_patch47
           /tmp/test_np_online_patch47
