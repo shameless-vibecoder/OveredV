@@ -3,6 +3,23 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.4-beta] - 2026-12-12
+
+### ACV Menu Aesthetics, Dedicated In-Game Controls, Controller Tooltips, Top Radar Map & Server MOTD
+- **Authentic Armored Core V Aesthetics (`port/acv_menu.cpp`):**
+  - Upgraded both the Pre-Boot Launcher and Running Game System Overlay to match Armored Core V's in-game monitor aesthetic: split-horizon 2-band metallic bevel bars, sapphire-cyan hover/focus gloss, burnt-amber primary & crimson danger buttons, faint blueprint technical grid, chamfered ice-cyan HUD outer frames, and metallic section headers.
+  - Repositioned the OVERED blade's world radar map to the **top** hero band (both expanded and collapsed) with crisp glowing pilot location dots (strictly without cluttering location names) unobstructed above the Pilot Card.
+- **Running Game Menu Overhaul (`port/acv_menu.cpp`, `port/acv_menu_tooltips.h`):**
+  - Promoted **`CONTROLS`** to a dedicated 4th folder tab (`DISPLAY & AUDIO` | `CONTROLS` | `AIM & RETICLE` | `ONLINE & FRIENDS`) with full Control Scheme CRUD (`NEW`/`CLONE`/`RENAME`/`DELETE`), live `KB+M Controls` / `Mouse-Look` / `Mouse Menus` / `Gyro` / `Glyphs` / `OSK` toggles, and 2-column live grids displaying all **17 KB+M** actions and all **16 Gamepad** buttons simultaneously without pagination.
+  - Added a dedicated **Controller + Mouse Contextual Help Bar** across both the Running Game Overlay and Pre-Boot Launcher showing `[LIVE]` / `[NEXT LAUNCH]` / `[RESTART]` badges, plain-English option explanations, and adaptive PlayStation / Xbox / KB+M adjustment cues on hover or D-pad/stick focus.
+  - Fixed in-game `Tab` / `Shift+Tab` / `PgUp` / `PgDn` page cycling across all 4 tabs, modal close focus restoration (returning focus to the triggering control/bind row), `ESC` rebind modal cleanup, and controller auto-scroll on Launcher bind lists.
+- **Geometry Job Threads Setting & Server Announcements (`port/acv_config.{h,cpp}`, `port/acv_tactical_map.{h,cpp}`):**
+  - Added a **`Geom Threads`** selector (`Auto`, `Off`, `1`..`8`) in `SETTINGS -> SYSTEM` with launcher-owned env tracking (`ACV_LAUNCHER_JQ_NATIVE`) so pre-boot changes take effect immediately on launch while explicit `ACV_JQ_NATIVE` overrides still win.
+  - Added the Launcher top-bar **Server Announcements / MOTD Banner** (fetched from OveredLink `/api/world/status` with severity styling, clickable wrapped detail modal, optional `OPEN LINK`, per-ID dismiss, and zero network traffic in Offline mode).
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.3.3-beta] - 2026-12-12
 
 ### Native Windows Edge Geometry Job Runner (+59% Heavy-Scene FPS)
