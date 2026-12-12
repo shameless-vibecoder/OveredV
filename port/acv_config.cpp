@@ -2859,13 +2859,13 @@ void config_apply_env(const LauncherConfig& cfg)
 
 #ifndef _WIN32
     // Geometry jobs on host threads (acv_jq_native.c; Linux and Steam Deck). An ACV_JQ_NATIVE
-    // already in the environment wins. Auto: 4 threads from 12 hardware threads up, 3 from 8,
-    // 2 from 6, off below that (the jobs would only take cores from the game's own threads).
+    // already in the environment wins. Auto: 6 threads from 16 hw threads up, 5 from 12,
+    // 3 from 8, 2 from 6, off below that.
     if (std::getenv("ACV_JQ_NATIVE") == nullptr) {
         int g = cfg.geometry_threads;
         if (g < 0) {
             const unsigned hw = std::thread::hardware_concurrency();
-            g = hw >= 12 ? 4 : hw >= 8 ? 3 : hw >= 6 ? 2 : 0;
+            g = hw >= 16 ? 6 : hw >= 12 ? 5 : hw >= 8 ? 3 : hw >= 6 ? 2 : 0;
         }
         std::snprintf(num, sizeof(num), "%d", g);
         ps3_setenv("ACV_JQ_NATIVE", num);

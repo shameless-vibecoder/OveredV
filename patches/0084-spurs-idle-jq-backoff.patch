@@ -1,0 +1,27 @@
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2315,8 +2315,13 @@
+ 
+             if (has_kick) idle[wid] = 0;
+             u8 eff_idle = idle[wid];
+-            if (eff_idle > 6) eff_idle = 6;
+-            if (idle_passes >= 64 && eff_idle > 2) eff_idle = 2;
++            if (idle_passes >= 200) {
++                if (eff_idle > 2) eff_idle = 2;      /* 1 ms sleep * 4 = 4 ms */
++            } else if (idle_passes >= 64) {
++                if (eff_idle > 5) eff_idle = 5;      /* 50 us sleep * 32 = 1.6 ms */
++            } else {
++                if (eff_idle > 9) eff_idle = 9;      /* hot spin: every 512 passes */
++            }
+             u32 cad = 1u << eff_idle;
+             if (!has_kick && (pass_no & (cad - 1)) != 0) continue;
+ 
+@@ -2397,7 +2402,7 @@
+ 
+             int did_work = (pm_image_id == 100) ? (agg_work != 0) : (agg_polls != 0);
+             if (!did_work) {
+-                u8 max_idle = (pm_image_id == 100) ? 6 : 8;
++                u8 max_idle = (pm_image_id == 100) ? 9 : 8;
+                 if (idle[wid] < max_idle) idle[wid]++;
+             } else {
+                 idle[wid] = 0;

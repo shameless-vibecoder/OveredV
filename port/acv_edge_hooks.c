@@ -125,8 +125,16 @@ static inline void eg_put_bef32(uint8_t* p, float f)
 }
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define EG_INLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define EG_INLINE static __forceinline
+#else
+#define EG_INLINE static inline
+#endif
+
 #if defined(ACV_EDGE_SSE)
-static inline __m128 eg_fmadd_ps(__m128 a, __m128 b, __m128 c)
+EG_INLINE __m128 eg_fmadd_ps(__m128 a, __m128 b, __m128 c)
 {
 #if defined(__FMA__)
     return _mm_fmadd_ps(a, b, c);
@@ -140,7 +148,7 @@ static inline __m128 eg_fmadd_ps(__m128 a, __m128 b, __m128 c)
 #endif
 }
 
-static inline __m128 eg_fmsub_ps(__m128 a, __m128 b, __m128 c)
+EG_INLINE __m128 eg_fmsub_ps(__m128 a, __m128 b, __m128 c)
 {
 #if defined(__FMA__)
     return _mm_fmsub_ps(a, b, c);
@@ -154,32 +162,41 @@ static inline __m128 eg_fmsub_ps(__m128 a, __m128 b, __m128 c)
 #endif
 }
 
-static inline __m128i eg_exp255_mask(__m128 v)
+EG_INLINE __m128 eg_fnmadd_ps(__m128 a, __m128 b, __m128 c)
+{
+#if defined(__FMA__)
+    return _mm_fnmadd_ps(a, b, c);
+#else
+    return _mm_sub_ps(c, _mm_mul_ps(a, b));
+#endif
+}
+
+EG_INLINE __m128i eg_exp255_mask(__m128 v)
 {
     const __m128i exp_m = _mm_set1_epi32(0x7F800000);
     return _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), exp_m), exp_m);
 }
 
-static inline u128 eg_m128_to_u128(__m128 v)
+EG_INLINE u128 eg_m128_to_u128(__m128 v)
 {
     u128 r;
     _mm_storeu_ps(r._f32, v);
     return r;
 }
 
-static inline __m128 eg_u128_to_m128(u128 v)
+EG_INLINE __m128 eg_u128_to_m128(u128 v)
 {
     return _mm_loadu_ps(v._f32);
 }
 
-static inline u128 eg_u128_splat_f32(float f)
+EG_INLINE u128 eg_u128_splat_f32(float f)
 {
     u128 r;
     r._f32[0] = r._f32[1] = r._f32[2] = r._f32[3] = f;
     return r;
 }
 
-static inline __m128 eg_load_be_daz_ps(const uint8_t* p)
+EG_INLINE __m128 eg_load_be_daz_ps(const uint8_t* p)
 {
     const __m128i bswap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
     const __m128i exp_m = _mm_set1_epi32(0x7F800000);
@@ -189,7 +206,7 @@ static inline __m128 eg_load_be_daz_ps(const uint8_t* p)
     return _mm_castsi128_ps(v);
 }
 
-static inline void eg_store_be_ps(uint8_t* p, __m128 v)
+EG_INLINE void eg_store_be_ps(uint8_t* p, __m128 v)
 {
     const __m128i bswap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
     const __m128i exp_m = _mm_set1_epi32(0x7F800000);
@@ -200,10 +217,19 @@ static inline void eg_store_be_ps(uint8_t* p, __m128 v)
     _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(nz, bswap));
 }
 
-static inline void eg_store_be_si128(uint8_t* p, __m128i v)
+EG_INLINE void eg_store_be_si128(uint8_t* p, __m128i v)
 {
     const __m128i bswap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
     _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(v, bswap));
+}
+
+EG_INLINE __m128i eg_cflts_sat_ps(__m128 v)
+{
+    /* Exact match to SPU cflts(..., 173): truncate toward zero with signed 32-bit saturation. */
+    const __m128 vmax = _mm_set1_ps(2147483648.0f);
+    __m128i r = _mm_cvttps_epi32(v);
+    __m128i hi = _mm_castps_si128(_mm_cmpnlt_ps(v, vmax)); /* v >= 2^31 or NaN */
+    return _mm_blendv_epi8(r, _mm_set1_epi32(0x7FFFFFFF), hi);
 }
 #endif
 
@@ -257,9 +283,8 @@ static void eg_normalize_table_raw(uint8_t* p, uint32_t n)
         __m128 x = v0, y = v1, z = v2, w = v3;
         _MM_TRANSPOSE4_PS(x, y, z, w);
         __m128 d2 = eg_fmadd_ps(z, z, eg_fmadd_ps(y, y, _mm_mul_ps(x, x)));
-        __m128i ext = _mm_or_si128(_mm_or_si128(eg_exp255_mask(x), eg_exp255_mask(y)),
-                                   _mm_or_si128(eg_exp255_mask(z), eg_exp255_mask(d2)));
-        if (__builtin_expect(_mm_movemask_epi8(ext) != 0, 0)) {
+        /* If any of x,y,z has exp==255 (Inf/NaN), d2 = x^2+y^2+z^2 also has exp==255. */
+        if (__builtin_expect(_mm_movemask_epi8(eg_exp255_mask(d2)) != 0, 0)) {
             /* Cold path: SPU extended-exponent (exp == 255) input or d2 >= FLT_MAX.
              * Match 0x8760 exact SPU arithmetic (spu_fm/fma/frsqest/fi) so extended lanes
              * never turn into IEEE Inf/NaN. */
@@ -281,11 +306,11 @@ static void eg_normalize_table_raw(uint8_t* p, uint32_t n)
             __m128 inv = _mm_rsqrt_ps(safe_d2);
             /* One Newton-Raphson step: inv = inv * 0.5 * (3 - (d2 * inv) * inv).
              * Grouping (d2 * inv) * inv avoids FTZ underflow of inv*inv when d2 > 8.5e37. */
-            inv = _mm_mul_ps(_mm_mul_ps(inv, half), _mm_sub_ps(three, _mm_mul_ps(_mm_mul_ps(safe_d2, inv), inv)));
+            inv = _mm_mul_ps(_mm_mul_ps(inv, half), eg_fnmadd_ps(_mm_mul_ps(safe_d2, inv), inv, three));
             inv = _mm_and_ps(inv, valid);
-            x = _mm_and_ps(_mm_mul_ps(x, inv), valid);
-            y = _mm_and_ps(_mm_mul_ps(y, inv), valid);
-            z = _mm_and_ps(_mm_mul_ps(z, inv), valid);
+            x = _mm_mul_ps(x, inv);
+            y = _mm_mul_ps(y, inv);
+            z = _mm_mul_ps(z, inv);
         }
         /* w was already DAZ-flushed by eg_load_be_daz_ps and will be FTZ-flushed on store. */
         _MM_TRANSPOSE4_PS(x, y, z, w);
@@ -377,13 +402,24 @@ int acv_hook_edge_norm_b(spu_context* ctx) { return edge_norm_impl(ctx, jq_edgeg
 static SPU_THREAD_LOCAL unsigned long long t_xf_cnt, t_xf_chk, t_xf_bad;
 static SPU_THREAD_LOCAL float t_xf_maxerr;
 
-typedef struct {
-    float sx;
-    float sy;
-    uint32_t fl;
-} EgScreenVtx;
+static inline int32_t eg_cflts_sat(float v)
+{
+    /* Match SPU cflts(..., 173): truncate toward zero with signed 32-bit saturation. */
+    if (!(v < 2147483648.0f)) return 0x7FFFFFFF;
+    if (!(v > -2147483648.0f)) return (int32_t)0x80000000u;
+    return (int32_t)v;
+}
 
-static int edge_xform_core(spu_context* ctx, uint32_t eg, EgScreenVtx* out_sv, uint32_t out_sv_cap)
+#define EG_SV_CACHE_CAP 2048u
+typedef struct {
+    float    sx[EG_SV_CACHE_CAP];
+    float    sy[EG_SV_CACHE_CAP];
+    uint32_t fl[EG_SV_CACHE_CAP];
+    int32_t  ix[EG_SV_CACHE_CAP];
+    int32_t  iy[EG_SV_CACHE_CAP];
+} EgScreenCache;
+
+static int edge_xform_core(spu_context* ctx, uint32_t eg, EgScreenCache* out_sv, uint32_t out_sv_cap, float cull_scale)
 {
     if ((eg & 15u) != 0u || eg > SPU_LS_SIZE - 0x140u) return 0;
 
@@ -539,40 +575,43 @@ static int edge_xform_core(spu_context* ctx, uint32_t eg, EgScreenVtx* out_sv, u
         isx = _mm_andnot_si128(_mm_cmpeq_epi32(isx, v_nz), isx);
         isy = _mm_andnot_si128(_mm_cmpeq_epi32(isy, v_nz), isy);
 
-        /* 7-bit frustum clip flags per vertex (SPU gbh bit order). */
-        int m_xhi = _mm_movemask_ps(_mm_cmpgt_ps(sx, v_maxX));
-        int m_xlo = _mm_movemask_ps(_mm_cmpgt_ps(v_minX, sx));
-        int m_yhi = _mm_movemask_ps(_mm_cmpgt_ps(sy, v_maxY));
-        int m_ylo = _mm_movemask_ps(_mm_cmpgt_ps(v_minY, sy));
-        int m_zhi = _mm_movemask_ps(_mm_cmpgt_ps(sz, v_maxZ));
-        int m_zlo = _mm_movemask_ps(_mm_cmpgt_ps(v_minZ, sz));
-        int m_wp  = _mm_movemask_ps(_mm_cmpgt_ps(cw, v_zero));
+        /* 7-bit frustum clip flags per vertex in pure SIMD (SPU gbh bit order). */
+        __m128i flv = _mm_or_si128(
+            _mm_or_si128(
+                _mm_or_si128(
+                    _mm_and_si128(_mm_castps_si128(_mm_cmpgt_ps(sx, v_maxX)), _mm_set1_epi32(0x80)),
+                    _mm_and_si128(_mm_castps_si128(_mm_cmpgt_ps(v_minX, sx)), _mm_set1_epi32(0x40))),
+                _mm_or_si128(
+                    _mm_and_si128(_mm_castps_si128(_mm_cmpgt_ps(sy, v_maxY)), _mm_set1_epi32(0x20)),
+                    _mm_and_si128(_mm_castps_si128(_mm_cmpgt_ps(v_minY, sy)), _mm_set1_epi32(0x10)))),
+            _mm_or_si128(
+                _mm_or_si128(
+                    _mm_and_si128(_mm_castps_si128(_mm_cmpgt_ps(sz, v_maxZ)), _mm_set1_epi32(0x08)),
+                    _mm_and_si128(_mm_castps_si128(_mm_cmpgt_ps(v_minZ, sz)), _mm_set1_epi32(0x04))),
+                _mm_and_si128(_mm_castps_si128(_mm_cmpgt_ps(cw, v_zero)), _mm_set1_epi32(0x02))));
 
-        uint32_t sxa[4], sya[4];
-        _mm_storeu_si128((__m128i*)sxa, isx);
-        _mm_storeu_si128((__m128i*)sya, isy);
-
-        uint8_t* dp = dst + i * 16u;
-        for (int k = 0; k < 4; k++) {
-            const uint32_t fl =
-                (((uint32_t)(m_xhi >> k) & 1u) << 7) |
-                (((uint32_t)(m_xlo >> k) & 1u) << 6) |
-                (((uint32_t)(m_yhi >> k) & 1u) << 5) |
-                (((uint32_t)(m_ylo >> k) & 1u) << 4) |
-                (((uint32_t)(m_zhi >> k) & 1u) << 3) |
-                (((uint32_t)(m_zlo >> k) & 1u) << 2) |
-                (((uint32_t)(m_wp  >> k) & 1u) << 1);
-            __m128i outv = _mm_setr_epi32((int)sxa[k], (int)sya[k], (int)fl, 0);
-            eg_store_be_si128(dp + k * 16, outv);
-            if (out_sv && (i + (uint32_t)k) < out_sv_cap) {
-                float fsx, fsy;
-                memcpy(&fsx, &sxa[k], 4);
-                memcpy(&fsy, &sya[k], 4);
-                out_sv[i + (uint32_t)k].sx = fsx;
-                out_sv[i + (uint32_t)k].sy = fsy;
-                out_sv[i + (uint32_t)k].fl = fl;
-            }
+        if (out_sv && i + 4u <= out_sv_cap) {
+            const __m128 fsx = _mm_castsi128_ps(isx);
+            const __m128 fsy = _mm_castsi128_ps(isy);
+            const __m128 v_cs = _mm_set1_ps(cull_scale);
+            const __m128 v_half = _mm_set1_ps(0.5f);
+            _mm_storeu_ps(&out_sv->sx[i], fsx);
+            _mm_storeu_ps(&out_sv->sy[i], fsy);
+            _mm_storeu_si128((__m128i*)&out_sv->fl[i], flv);
+            _mm_storeu_si128((__m128i*)&out_sv->ix[i], eg_cflts_sat_ps(eg_fmadd_ps(fsx, v_cs, v_half)));
+            _mm_storeu_si128((__m128i*)&out_sv->iy[i], eg_cflts_sat_ps(eg_fmadd_ps(fsy, v_cs, v_half)));
         }
+
+        __m128 r0 = _mm_castsi128_ps(isx);
+        __m128 r1 = _mm_castsi128_ps(isy);
+        __m128 r2 = _mm_castsi128_ps(flv);
+        __m128 r3 = v_zero;
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+        uint8_t* dp = dst + i * 16u;
+        eg_store_be_si128(dp + 0,  _mm_castps_si128(r0));
+        eg_store_be_si128(dp + 16, _mm_castps_si128(r1));
+        eg_store_be_si128(dp + 32, _mm_castps_si128(r2));
+        eg_store_be_si128(dp + 48, _mm_castps_si128(r3));
     }
 #else
     if (in_ls == out_ls) {
@@ -610,9 +649,11 @@ static int edge_xform_core(spu_context* ctx, uint32_t eg, EgScreenVtx* out_sv, u
         eg_put_be32(dp + 8, fl);
         eg_put_be32(dp + 12, 0u);
         if (out_sv && i < out_sv_cap) {
-            out_sv[i].sx = sx;
-            out_sv[i].sy = sy;
-            out_sv[i].fl = fl;
+            out_sv->sx[i] = sx;
+            out_sv->sy[i] = sy;
+            out_sv->fl[i] = fl;
+            out_sv->ix[i] = eg_cflts_sat(fmaf(sx, cull_scale, 0.5f));
+            out_sv->iy[i] = eg_cflts_sat(fmaf(sy, cull_scale, 0.5f));
         }
     }
 #endif
@@ -636,7 +677,7 @@ static int edge_xform_impl(spu_context* ctx, void (*lifted_fn)(spu_context*))
         }
     }
 
-    if (!edge_xform_core(ctx, eg, NULL, 0u)) return 0;
+    if (!edge_xform_core(ctx, eg, NULL, 0u, 1.0f)) return 0;
 
     const uint32_t num_verts = eg_be16(ctx->ls + eg + 0x08u);
     const uint32_t out_idx = ctx->ls[eg + 0x00u] & 0x0Fu;
@@ -733,10 +774,10 @@ typedef struct {
     __m128 t;  /* (m03, m13, m23, 0.0f) */
 } EgDiagMat;
 
-static inline __m128 eg_rot1_xyz(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)); }
-static inline __m128 eg_rot2_xyz(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)); }
+EG_INLINE __m128 eg_rot1_xyz(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)); }
+EG_INLINE __m128 eg_rot2_xyz(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)); }
 
-static inline void eg_raw_to_diag(__m128 raw0, __m128 raw1, __m128 raw2,
+EG_INLINE void eg_raw_to_diag(__m128 raw0, __m128 raw1, __m128 raw2,
                                   __m128* out_m0, __m128* out_m1, __m128* out_m2, __m128* out_t)
 {
     const __m128 one  = _mm_set_ss(1.0f);
@@ -750,7 +791,7 @@ static inline void eg_raw_to_diag(__m128 raw0, __m128 raw1, __m128 raw2,
     *out_m2 = _mm_blend_ps(raw2, zero, 0x8);
 }
 
-static inline void eg_diag_cofactor(__m128 m0, __m128 m1, __m128 m2,
+EG_INLINE void eg_diag_cofactor(__m128 m0, __m128 m1, __m128 m2,
                                     __m128* c0, __m128* c1, __m128* c2)
 {
     /* Matches loc_00010590 exact cofactor formula (m0.w = 1, m1.w = 0, m2.w = 0 -> c0.w = 1, c1.w = c2.w = 0). */
@@ -807,14 +848,14 @@ static inline void eg_load_skin_mat_raw(const uint8_t* mp, uint32_t mf, EgDiagMa
     }
 }
 
-static inline __m128 eg_xform_pos(__m128 p, __m128 m0, __m128 m1, __m128 m2, __m128 t)
+EG_INLINE __m128 eg_xform_pos(__m128 p, __m128 m0, __m128 m1, __m128 m2, __m128 t)
 {
     __m128 p1 = eg_rot1_xyz(p);
     __m128 p2 = eg_rot2_xyz(p);
     return eg_fmadd_ps(p2, m2, eg_fmadd_ps(p1, m1, eg_fmadd_ps(p, m0, t)));
 }
 
-static inline __m128 eg_xform_vec(__m128 v, __m128 m0, __m128 m1, __m128 m2)
+EG_INLINE __m128 eg_xform_vec(__m128 v, __m128 m0, __m128 m1, __m128 m2)
 {
     __m128 v1 = eg_rot1_xyz(v);
     __m128 v2 = eg_rot2_xyz(v);
@@ -840,7 +881,7 @@ static __attribute__((noinline)) __m128 eg_xform_vec_spu(__m128 v, __m128 m0, __
     return eg_u128_to_m128(spu_fma(uv2, um2, spu_fma(uv1, um1, spu_fm(uv, um0))));
 }
 
-static inline __m128 eg_xform_pos_safe(__m128 p, __m128 m0, __m128 m1, __m128 m2, __m128 t)
+EG_INLINE __m128 eg_xform_pos_safe(__m128 p, __m128 m0, __m128 m1, __m128 m2, __m128 t)
 {
     __m128 r = eg_xform_pos(p, m0, m1, m2, t);
     __m128i bad = _mm_or_si128(eg_exp255_mask(p), eg_exp255_mask(r));
@@ -849,7 +890,7 @@ static inline __m128 eg_xform_pos_safe(__m128 p, __m128 m0, __m128 m1, __m128 m2
     return r;
 }
 
-static inline __m128 eg_xform_vec_safe(__m128 v, __m128 m0, __m128 m1, __m128 m2)
+EG_INLINE __m128 eg_xform_vec_safe(__m128 v, __m128 m0, __m128 m1, __m128 m2)
 {
     __m128 r = eg_xform_vec(v, m0, m1, m2);
     __m128i bad = _mm_or_si128(eg_exp255_mask(v), eg_exp255_mask(r));
@@ -1185,14 +1226,6 @@ static int edge_skin_impl(spu_context* ctx, void (*lifted_fn)(spu_context*))
  * ===========================================================================*/
 static SPU_THREAD_LOCAL unsigned long long t_cull_cnt, t_cull_chk, t_cull_bad;
 
-static inline int32_t eg_cflts_sat(float v)
-{
-    /* Match SPU cflts(..., 173): truncate toward zero with signed 32-bit saturation. */
-    if (!(v < 2147483648.0f)) return 0x7FFFFFFF;
-    if (!(v > -2147483648.0f)) return (int32_t)0x80000000u;
-    return (int32_t)v;
-}
-
 static int edge_cull_impl(spu_context* ctx, void (*lifted_fn)(spu_context*))
 {
     const int mode = acv_edge_cull_mode();
@@ -1245,10 +1278,27 @@ static int edge_cull_impl(spu_context* ctx, void (*lifted_fn)(spu_context*))
     /* Preflight all triangle vertex indices before modifying anything in LS. */
     const uint32_t max_v = (SPU_LS_SIZE - vtx_base) / 16u;
     const uint8_t* idx_in = ls + indexes_ls;
-    for (uint32_t t = 0; t < num_tris; t++) {
-        const uint8_t* tp = idx_in + t * 6u;
-        if (eg_be16(tp + 0) >= max_v || eg_be16(tp + 2) >= max_v || eg_be16(tp + 4) >= max_v)
-            return 0;
+    {
+        const uint32_t total_idx = num_tris * 3u;
+        uint32_t ii = 0u;
+#if defined(ACV_EDGE_SSE)
+        const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
+        __m128i vmax = _mm_setzero_si128();
+        for (; ii + 8u <= total_idx; ii += 8u) {
+            __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(idx_in + ii * 2u)), bswap16);
+            vmax = _mm_max_epu16(vmax, v);
+        }
+        if (max_v <= 0xFFFFu) {
+            /* Horizontal max of 8 u16 lanes */
+            vmax = _mm_max_epu16(vmax, _mm_srli_si128(vmax, 8));
+            vmax = _mm_max_epu16(vmax, _mm_srli_si128(vmax, 4));
+            vmax = _mm_max_epu16(vmax, _mm_srli_si128(vmax, 2));
+            if ((uint32_t)(uint16_t)_mm_extract_epi16(vmax, 0) >= max_v) return 0;
+        }
+#endif
+        for (; ii < total_idx; ii++) {
+            if (eg_be16(idx_in + ii * 2u) >= max_v) return 0;
+        }
     }
 
     int do_check = 0;
@@ -1260,17 +1310,18 @@ static int edge_cull_impl(spu_context* ctx, void (*lifted_fn)(spu_context*))
         }
     }
 
-    /* Run edgeGeomTransformVertexesForCull (0xC1E0) directly, populating an L1 host-endian cache. */
-    EgScreenVtx sv_cache[2048];
-    const int use_cache = (start_idx == 0u && num_verts <= 2048u);
-    if (!edge_xform_core(ctx, eg, use_cache ? sv_cache : NULL, use_cache ? 2048u : 0u))
-        return 0;
-
     const int backface_en = (cmode != 1u);
     const uint32_t idx_flavor = (ls[eg + 0x06u] >> 4) & 0x0Fu;
     const int flip_idx = (idx_flavor == 0u || idx_flavor == 2u) ? 1 : 0;
     const int sign_flip = ((cmode == 3u) ? 1 : 0) ^ flip_idx;
     const float scale = (sample_flavor == 3u || sample_flavor == 4u) ? 2.0f : 1.0f;
+
+    /* Run edgeGeomTransformVertexesForCull (0xC1E0) directly, populating an L1 SoA cache
+     * including precomputed saturated screen-pixel coords (ix, iy) per vertex. */
+    EgScreenCache sv_cache;
+    const int use_cache = (start_idx == 0u && num_verts <= EG_SV_CACHE_CAP);
+    if (!edge_xform_core(ctx, eg, use_cache ? &sv_cache : NULL, use_cache ? EG_SV_CACHE_CAP : 0u, scale))
+        return 0;
 
     uint8_t* idx_out = ctx->ls + indexes_ls;
     uint32_t out_tris = 0u;
@@ -1281,40 +1332,36 @@ static int edge_cull_impl(spu_context* ctx, void (*lifted_fn)(spu_context*))
         const uint32_t i1 = eg_be16(tp + 2);
         const uint32_t i2 = eg_be16(tp + 4);
 
-        float x0, y0, x1, y1, x2, y2;
-        uint32_t fl0, fl1, fl2;
         if (use_cache && i0 < num_verts && i1 < num_verts && i2 < num_verts) {
-            fl0 = sv_cache[i0].fl; fl1 = sv_cache[i1].fl; fl2 = sv_cache[i2].fl;
+            const uint32_t fl0 = sv_cache.fl[i0], fl1 = sv_cache.fl[i1], fl2 = sv_cache.fl[i2];
             const uint32_t fl_and = fl0 & fl1 & fl2;
             if (fl_and & 0xFCu) continue;
             const uint32_t fl_or = fl0 | fl1 | fl2;
             if ((fl_or & 0x04u) == 0u && (fl_and & 0x02u) != 0u) {
-                x0 = sv_cache[i0].sx; y0 = sv_cache[i0].sy;
-                x1 = sv_cache[i1].sx; y1 = sv_cache[i1].sy;
-                x2 = sv_cache[i2].sx; y2 = sv_cache[i2].sy;
                 if (backface_en) {
+                    const float x0 = sv_cache.sx[i0], y0 = sv_cache.sy[i0];
+                    const float x1 = sv_cache.sx[i1], y1 = sv_cache.sy[i1];
+                    const float x2 = sv_cache.sx[i2], y2 = sv_cache.sy[i2];
                     float area = fmaf(x1 - x0, y2 - y0, -((y1 - y0) * (x2 - x0)));
                     if (sign_flip ? (area < 0.0f) : (area > 0.0f)) continue;
                 }
-                int32_t ix0 = eg_cflts_sat(fmaf(x0, scale, 0.5f));
-                int32_t ix1 = eg_cflts_sat(fmaf(x1, scale, 0.5f));
-                if (ix0 == ix1 && ix1 == eg_cflts_sat(fmaf(x2, scale, 0.5f))) continue;
-                int32_t iy0 = eg_cflts_sat(fmaf(y0, scale, 0.5f));
-                int32_t iy1 = eg_cflts_sat(fmaf(y1, scale, 0.5f));
-                if (iy0 == iy1 && iy1 == eg_cflts_sat(fmaf(y2, scale, 0.5f))) continue;
+                const int32_t ix1 = sv_cache.ix[i1];
+                if (sv_cache.ix[i0] == ix1 && ix1 == sv_cache.ix[i2]) continue;
+                const int32_t iy1 = sv_cache.iy[i1];
+                if (sv_cache.iy[i0] == iy1 && iy1 == sv_cache.iy[i2]) continue;
             }
         } else {
             const uint8_t* v0 = ctx->ls + vtx_base + i0 * 16u;
             const uint8_t* v1 = ctx->ls + vtx_base + i1 * 16u;
             const uint8_t* v2 = ctx->ls + vtx_base + i2 * 16u;
-            fl0 = eg_be32(v0 + 8); fl1 = eg_be32(v1 + 8); fl2 = eg_be32(v2 + 8);
+            const uint32_t fl0 = eg_be32(v0 + 8), fl1 = eg_be32(v1 + 8), fl2 = eg_be32(v2 + 8);
             const uint32_t fl_and = fl0 & fl1 & fl2;
             if (fl_and & 0xFCu) continue;
             const uint32_t fl_or = fl0 | fl1 | fl2;
             if ((fl_or & 0x04u) == 0u && (fl_and & 0x02u) != 0u) {
-                x0 = eg_bef32(v0 + 0); y0 = eg_bef32(v0 + 4);
-                x1 = eg_bef32(v1 + 0); y1 = eg_bef32(v1 + 4);
-                x2 = eg_bef32(v2 + 0); y2 = eg_bef32(v2 + 4);
+                const float x0 = eg_bef32(v0 + 0), y0 = eg_bef32(v0 + 4);
+                const float x1 = eg_bef32(v1 + 0), y1 = eg_bef32(v1 + 4);
+                const float x2 = eg_bef32(v2 + 0), y2 = eg_bef32(v2 + 4);
                 if (backface_en) {
                     float area = fmaf(x1 - x0, y2 - y0, -((y1 - y0) * (x2 - x0)));
                     if (sign_flip ? (area < 0.0f) : (area > 0.0f)) continue;

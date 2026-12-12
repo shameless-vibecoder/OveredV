@@ -102,36 +102,60 @@ static unsigned        s_alloc_next;
 static uint8_t*        s_adone;
 static int             s_alloc_lock;
 static uint8_t         s_holding[JQN_MAX_THREADS];
-/* Sleepers: s_wcv for the feeder (room in the queue, queue empty), s_acv for jobs waiting
- * for their ring turn. The counts are read without the mutex; a missed wake costs one
- * timeout, every wait has one. */
-static pthread_mutex_t s_wmu = PTHREAD_MUTEX_INITIALIZER, s_amu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  s_wcv = PTHREAD_COND_INITIALIZER, s_acv = PTHREAD_COND_INITIALIZER;
+/* Sleepers: s_wcv for the feeder (room in the queue, queue empty), s_acv[seq & 7] for
+ * jobs waiting for their ring turn (bucketed to avoid thundering-herd wakeups). The
+ * counts are read without the mutex; SEQ_CST Dekker ordering guarantees no lost wakeups,
+ * and every wait has a bounded timeout as a safety net. */
+#define JQN_ALLOC_BUCKETS 8u
+static pthread_mutex_t s_wmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_wcv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t s_amu[JQN_ALLOC_BUCKETS] = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+};
+static pthread_cond_t  s_acv[JQN_ALLOC_BUCKETS] = {
+    PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
+    PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
+    PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
+    PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
+};
 static int             s_cond_mono;
-static int             s_wwaiters, s_awaiters;
+static int             s_wwaiters;
+static int             s_awaiters[JQN_ALLOC_BUCKETS];
 static void jqn_init_conds(void)
 {
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr) == 0) {
         if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
-            pthread_cond_init(&s_wcv, &attr) == 0 &&
-            pthread_cond_init(&s_acv, &attr) == 0) {
-            s_cond_mono = 1;
+            pthread_cond_init(&s_wcv, &attr) == 0) {
+            int ok = 1;
+            for (unsigned i = 0; i < JQN_ALLOC_BUCKETS; i++)
+                if (pthread_cond_init(&s_acv[i], &attr) != 0) ok = 0;
+            if (ok) s_cond_mono = 1;
         }
         pthread_condattr_destroy(&attr);
     }
 }
-/* Whether waiting threads sleep or spin. Spinning is quicker where there are cores to
- * spare (16 threads: 42 fps against 36 in Story 00) and takes cores from the work being
- * waited for where there are not (a 4-core Steam Deck). ACV_JQ_NATIVE_SLEEP=0|1 overrides
- * the choice: sleep with 8 hardware threads or fewer. */
-static int jqn_sleepy(void)
+/* Wait policy for feeder and alloc-gate waits:
+ *   0 = spin (default on >8 hw threads: avoids ~25 us futex wakeup latency on tight
+ *       15-30 us Edge job chains; ACV_JQ_NATIVE_SLEEP=0 forces this anywhere)
+ *   1 = short-spin (~2.5 us) then sleep on per-seq bucketed condvars (default on <=8
+ *       hw threads / Steam Deck where cores are scarce; ACV_JQ_NATIVE_SLEEP=1)
+ *   2 = adaptive spin (~30 us next-in-line, ~1 us >=2 behind) then sleep (opt-in) */
+static int jqn_wait_mode(void)
 {
     static int v = -1;
     int cur = __atomic_load_n(&v, __ATOMIC_ACQUIRE);
     if (cur < 0) {
         const char* e = getenv("ACV_JQ_NATIVE_SLEEP");
-        cur = e ? (atoi(e) != 0) : (sysconf(_SC_NPROCESSORS_ONLN) <= 8);
+        if (e) {
+            int iv = atoi(e);
+            cur = (iv <= 0) ? 0 : (iv >= 2 ? 2 : 1);
+        } else {
+            cur = (sysconf(_SC_NPROCESSORS_ONLN) <= 8) ? 1 : 0;
+        }
         __atomic_store_n(&v, cur, __ATOMIC_RELEASE);
     }
     return cur;
@@ -249,7 +273,8 @@ static void jqn_alloc_release(unsigned idx, unsigned seq)
         s_adone[seq & (JQN_RING - 1u)] = 1;
         while (s_adone[next & (JQN_RING - 1u)]) s_adone[next++ & (JQN_RING - 1u)] = 0;
         __atomic_store_n(&s_alloc_next, next, __ATOMIC_SEQ_CST);
-        jqn_wake(&s_amu, &s_acv, &s_awaiters);
+        const unsigned b = next & (JQN_ALLOC_BUCKETS - 1u);
+        jqn_wake(&s_amu[b], &s_acv[b], &s_awaiters[b]);
     }
     s_holding[idx] = 0;
     __atomic_store_n(&s_alloc_lock, 0, __ATOMIC_RELEASE);
@@ -411,7 +436,9 @@ int acv_jqn_submit(const uint8_t* desc, uint32_t size)
 static int jqn_wait_until(int limit, unsigned usec)
 {
     if (__atomic_load_n(&s_mode, __ATOMIC_ACQUIRE) <= 0) return 0;
-    if (!jqn_sleepy()) {
+    if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit) return 1;
+    const int wm = jqn_wait_mode();
+    if (wm == 0) {
         unsigned spin = 16u;
         for (unsigned i = 0; i < usec / 8u; i++) {
             for (unsigned k = 0; k < spin; k++) JQN_PAUSE();
@@ -420,6 +447,12 @@ static int jqn_wait_until(int limit, unsigned usec)
             else if ((i & 7u) == 7u) sched_yield();
         }
         return __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit;
+    }
+    /* Hybrid spin-then-sleep: catch fast completions lock-free before sleeping. */
+    const unsigned spin_max = (wm >= 2) ? 1500u : 128u;
+    for (unsigned k = 0; k < spin_max; k++) {
+        JQN_PAUSE();
+        if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit) return 1;
     }
     struct timespec ts; jqn_deadline(&ts, usec);
     pthread_mutex_lock(&s_wmu);
@@ -460,17 +493,29 @@ int acv_jqn_alloc_gate(spu_context* ctx)
                 fprintf(stderr, "[acv-jqn] warning: job seq %u re-entered ring allocator after turn passed (next %u)\n",
                         seq, next0);
         }
+        const int wm = jqn_wait_mode();
+        const unsigned b = seq & (JQN_ALLOC_BUCKETS - 1u);
         unsigned spins = 0;
-        while ((int)(seq - __atomic_load_n(&s_alloc_next, __ATOMIC_ACQUIRE)) > 0) {
-            if (++spins < 64u) { JQN_PAUSE(); continue; }
-            if (!jqn_sleepy()) { if (spins < 2000u) JQN_PAUSE(); else sched_yield(); continue; }
+        for (;;) {
+            const int gap = (int)(seq - __atomic_load_n(&s_alloc_next, __ATOMIC_ACQUIRE));
+            if (gap <= 0) break;
+            if (wm == 0) {
+                if (++spins < 2000u) JQN_PAUSE(); else sched_yield();
+                continue;
+            }
+            /* Only spin the full budget when literally next in line (gap == 1).
+             * Workers 2+ slots behind sleep quickly on their own seq bucket so they
+             * do not burn cores or wake spuriously when earlier turns complete. */
+            const unsigned spin_lim = (gap == 1) ? ((wm >= 2) ? 1500u : 128u) : 64u;
+            if (++spins < spin_lim) { JQN_PAUSE(); continue; }
             struct timespec ts; jqn_deadline(&ts, 1000u);
-            pthread_mutex_lock(&s_amu);
-            __atomic_add_fetch(&s_awaiters, 1, __ATOMIC_SEQ_CST);
+            pthread_mutex_lock(&s_amu[b]);
+            __atomic_add_fetch(&s_awaiters[b], 1, __ATOMIC_SEQ_CST);
             if ((int)(seq - __atomic_load_n(&s_alloc_next, __ATOMIC_SEQ_CST)) > 0)
-                pthread_cond_timedwait(&s_acv, &s_amu, &ts);
-            __atomic_sub_fetch(&s_awaiters, 1, __ATOMIC_SEQ_CST);
-            pthread_mutex_unlock(&s_amu);
+                pthread_cond_timedwait(&s_acv[b], &s_amu[b], &ts);
+            __atomic_sub_fetch(&s_awaiters[b], 1, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&s_amu[b]);
+            spins = 0;
         }
         jqn_alloc_lock();
         s_holding[t] = 1;
