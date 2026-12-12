@@ -216,8 +216,137 @@ class Json {
         } while (take(','));
         return false;
     }
+    bool skip_literal(std::string_view lit) {
+        whitespace();
+        if (text_.substr(pos_, lit.size()) != lit) return false;
+        pos_ += lit.size();
+        return true;
+    }
+    bool skip_value(int depth) {
+        if (depth > 16) return false;
+        whitespace();
+        if (pos_ == text_.size()) return false;
+        const char c = text_[pos_];
+        if (c == '"') {
+            std::string dummy;
+            return string(dummy);
+        }
+        if (c == '{') {
+            ++pos_;
+            if (take('}')) return true;
+            do {
+                std::string k;
+                if (!string(k) || !take(':') || !skip_value(depth + 1)) return false;
+                if (take('}')) return true;
+            } while (take(','));
+            return false;
+        }
+        if (c == '[') {
+            ++pos_;
+            if (take(']')) return true;
+            do {
+                if (!skip_value(depth + 1)) return false;
+                if (take(']')) return true;
+            } while (take(','));
+            return false;
+        }
+        if (c == 't') return skip_literal("true");
+        if (c == 'f') return skip_literal("false");
+        if (c == 'n') return skip_literal("null");
+        std::string_view num_tok;
+        return number(num_tok, false);
+    }
+    static bool has_control_char(std::string_view s) {
+        for (unsigned char ch : s) {
+            if (ch < 0x20u || ch == 0x7fu) return true;
+        }
+        return false;
+    }
+    static std::string normalize_level(std::string_view s) {
+        if (s == "event" || s == "EVENT") return "event";
+        if (s == "warn" || s == "warning" || s == "alert" || s == "WARN") return "warn";
+        if (s == "maint" || s == "maintenance" || s == "MAINT") return "maint";
+        return "info";
+    }
+    static bool valid_http_url(std::string_view u) {
+        if (u.empty() || u.size() > 256 || has_control_char(u)) return false;
+        const bool is_https = u.starts_with("https://");
+        const bool is_http  = u.starts_with("http://");
+        if (!is_https && !is_http) return false;
+        const size_t host_start = is_https ? 8u : 7u;
+        if (host_start >= u.size()) return false;
+        for (char ch : u) {
+            if (ch == ' ' || ch == '\t' || ch == '"' || ch == '<' || ch == '>') return false;
+        }
+        return u[host_start] != '/' && u[host_start] != '?';
+    }
+    bool parse_announcement_obj(ServerAnnouncement& out, int64_t now_unix) {
+        if (skip_literal("null")) {
+            out = {};
+            return true;
+        }
+        if (!take('{')) return false;
+        ServerAnnouncement a;
+        if (!take('}')) {
+            do {
+                std::string key;
+                if (!string(key) || !take(':')) return false;
+                if (key == "id") {
+                    if (!string(a.id)) return false;
+                } else if (key == "level") {
+                    if (!string(a.level)) return false;
+                } else if (key == "title") {
+                    if (!string(a.title)) return false;
+                } else if (key == "message") {
+                    if (!string(a.message)) return false;
+                } else if (key == "url") {
+                    if (!string(a.url)) return false;
+                } else if (key == "updated_unix") {
+                    if (!count(a.updated_unix)) return false;
+                } else if (key == "expires_unix") {
+                    if (!count(a.expires_unix)) return false;
+                } else {
+                    if (!skip_value(1)) return false;
+                }
+                if (take('}')) break;
+                if (!take(',')) return false;
+            } while (true);
+        }
+        if (a.message.empty() || a.message.size() > 240 || has_control_char(a.message)) {
+            out = {};
+            return true;
+        }
+        if (a.title.size() > 64 || has_control_char(a.title)) a.title.clear();
+        if (a.id.size() > 64 || has_control_char(a.id)) a.id.clear();
+        if (a.id.empty()) a.id = a.message;
+        a.level = normalize_level(a.level);
+        if (!valid_http_url(a.url)) a.url.clear();
+        if (now_unix > 0 && a.expires_unix > 0 && now_unix >= a.expires_unix) {
+            out = {};
+            return true;
+        }
+        a.active = true;
+        out = std::move(a);
+        return true;
+    }
 public:
     explicit Json(std::string_view text) : text_(text) {}
+    bool parse_world_status(ServerAnnouncement& out, int64_t now_unix) {
+        out = {};
+        if (!take('{')) return false;
+        if (take('}')) { whitespace(); return pos_ == text_.size(); }
+        do {
+            std::string key;
+            if (!string(key) || !take(':')) return false;
+            if (key == "announcement") {
+                if (!parse_announcement_obj(out, now_unix)) return false;
+            } else {
+                if (!skip_value(1)) return false;
+            }
+            if (take('}')) { whitespace(); return pos_ == text_.size(); }
+        } while (take(','));
+        return false;
+    }
     bool parse(TacticalMapSnapshot& out) {
         if (!take('{')) return false;
         unsigned seen = 0;
@@ -310,7 +439,9 @@ bool fetch(const std::string& url, std::string& body, const std::atomic<bool>& s
     const auto completion = std::make_shared<HttpCompletion>();
     if (!completion->event) return false;
     // Declared after completion, so it closes before the worker's state reference.
-    const wchar_t* req_path = (url.ends_with("?v=2")) ? L"/api/map?v=2" : L"/api/map";
+    const wchar_t* req_path = url.ends_with("/api/world/status") ? L"/api/world/status"
+                            : url.ends_with("?v=2")               ? L"/api/map?v=2"
+                                                                  : L"/api/map";
     InternetHandle request(WinHttpOpenRequest(connection.handle, L"GET", req_path, nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
         parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
@@ -513,17 +644,51 @@ struct Client {
     }
 };
 Client& client() { static Client value; return value; }
-} // namespace
 
-bool tactical_map_parse_json(const std::string& text, TacticalMapSnapshot& out) {
-    TacticalMapSnapshot parsed;
-    const bool ok = text.size() <= max_response && Json(text).parse(parsed);
-    out = ok ? std::move(parsed) : TacticalMapSnapshot{};
-    out.valid = ok;
-    return ok;
-}
+struct AnnouncementClient {
+    std::mutex mutex;
+    std::condition_variable cv;
+    ServerAnnouncement snapshot;
+    std::map<std::string, Clock::time_point> attempts;
+    std::string selected, pending;
+    uint64_t generation = 0;
+    std::atomic<bool> stop{false};
+    std::thread worker;
+    void run() {
+        std::unique_lock lock(mutex);
+        while (!stop.load()) {
+            cv.wait(lock, [&] { return stop.load() || !pending.empty(); });
+            if (stop.load()) break;
+            const auto url = std::exchange(pending, {});
+            const auto ticket = generation;
+            attempts[url] = Clock::now();
+            lock.unlock();
+            ServerAnnouncement result;
+            bool parsed_ok = false;
+            try {
+                std::string body;
+                if (fetch(url, body, stop)) {
+                    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    parsed_ok = server_announcement_parse_json(body, result, now_s);
+                }
+            } catch (...) { parsed_ok = false; }
+            lock.lock();
+            if (generation == ticket && parsed_ok) snapshot = std::move(result);
+        }
+    }
+    ~AnnouncementClient() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop.store(true);
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+};
+AnnouncementClient& ann_client() { static AnnouncementClient value; return value; }
 
-bool tactical_map_build_url(const std::string& host, int port, bool https, std::string& out) {
+bool build_validated_url(const std::string& host, int port, bool https, const char* path, std::string& out) {
     // Copy first so callers may use the same string for input and output.
     const std::string name = host;
     out.clear();
@@ -566,8 +731,32 @@ bool tactical_map_build_url(const std::string& host, int port, bool https, std::
         }
         if (previous == '-') return false;
     }
-    out = (https ? "https://" : "http://") + name + (https ? "" : ":" + std::to_string(port)) + "/api/map";
+    out = (https ? "https://" : "http://") + name + (https ? "" : ":" + std::to_string(port)) + path;
     return true;
+}
+} // namespace
+
+bool tactical_map_parse_json(const std::string& text, TacticalMapSnapshot& out) {
+    TacticalMapSnapshot parsed;
+    const bool ok = text.size() <= max_response && Json(text).parse(parsed);
+    out = ok ? std::move(parsed) : TacticalMapSnapshot{};
+    out.valid = ok;
+    return ok;
+}
+
+bool tactical_map_build_url(const std::string& host, int port, bool https, std::string& out) {
+    return build_validated_url(host, port, https, "/api/map", out);
+}
+
+bool server_announcement_parse_json(const std::string& text, ServerAnnouncement& out, int64_t now_unix) {
+    ServerAnnouncement parsed;
+    const bool ok = text.size() <= max_response && Json(text).parse_world_status(parsed, now_unix);
+    out = ok ? std::move(parsed) : ServerAnnouncement{};
+    return ok;
+}
+
+bool server_announcement_build_url(const std::string& host, int port, bool https, std::string& out) {
+    return build_validated_url(host, port, https, "/api/world/status", out);
 }
 
 void tactical_map_project(float lon, float lat, float x, float y, float w, float h,
@@ -662,6 +851,63 @@ TacticalMapSnapshot tactical_map_snapshot() {
     auto& state = client();
     std::lock_guard lock(state.mutex);
     return state.snapshot;
+}
+
+void server_announcement_start_fetch(const std::string& host, int port, bool https) {
+    std::string url;
+    const bool valid = server_announcement_build_url(host, port, https, url);
+    auto& state = ann_client();
+    std::lock_guard lock(state.mutex);
+    if (!valid) {
+        ++state.generation;
+        state.selected.clear();
+        state.pending.clear();
+        state.snapshot = {};
+        return;
+    }
+    if (state.selected != url) {
+        ++state.generation;
+        state.selected = url;
+        state.pending.clear();
+        state.snapshot = {};
+    }
+    const auto now = Clock::now();
+    for (auto it = state.attempts.begin(); it != state.attempts.end();) {
+        if (now - it->second >= std::chrono::seconds(60)) it = state.attempts.erase(it);
+        else ++it;
+    }
+    if (state.attempts.contains(url)) return;
+    if (state.attempts.size() >= 128) return;
+    state.attempts[url] = now;
+    ++state.generation;
+    state.pending = url;
+    try {
+        if (!state.worker.joinable()) state.worker = std::thread([&state] { state.run(); });
+        state.cv.notify_one();
+    } catch (...) {
+        state.pending.clear();
+    }
+}
+
+void server_announcement_clear() {
+    auto& state = ann_client();
+    std::lock_guard lock(state.mutex);
+    ++state.generation;
+    state.selected.clear();
+    state.pending.clear();
+    state.snapshot = {};
+}
+
+ServerAnnouncement server_announcement_snapshot() {
+    auto& state = ann_client();
+    std::lock_guard lock(state.mutex);
+    auto snap = state.snapshot;
+    if (snap.active && snap.expires_unix > 0) {
+        const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        if (now_s >= snap.expires_unix) snap = {};
+    }
+    return snap;
 }
 
 namespace {

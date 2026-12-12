@@ -178,6 +178,7 @@ enum class ModalKind {
     CloneControlScheme,
     RenameControlScheme,
     DeleteControlSchemeConfirm,
+    MotdDetail,
 };
 
 struct HitRect {
@@ -308,6 +309,9 @@ enum ActionId {
     ACT_UPDATE_ACTION,
     ACT_REPORT_BUG,
     ACT_DISMISS_CRASH,
+    ACT_OPEN_MOTD,
+    ACT_DISMISS_MOTD,
+    ACT_OPEN_MOTD_URL,
     ACT_MODAL_WORLD_SWITCH_SAVE,
     ACT_MODAL_WORLD_OFF,
     ACT_MODAL_WORLD_SWITCH_ACCOUNT,
@@ -397,6 +401,7 @@ struct MenuState {
              confirm_cancel_update_until_ms = 0;
     acv::WorldSaveGuardResult world_guard;
     bool confirm_world_overwrite = false;
+    std::string dismissed_motd_id;
     Tab                 tab = Tab::Profiles;
     int                 overlay_page = 0; /* 0 = Display/Controls, 1 = Aim & Reticle, 2 = Online & Friends */
     int                 selected_profile_row = 0;
@@ -960,8 +965,8 @@ void open_text_modal_locked(ModalKind mk, const std::string& initial)
 bool is_confirm_modal(ModalKind mk)
 {
     return mk == ModalKind::DeleteConfirm || mk == ModalKind::DeleteControlSchemeConfirm ||
-           mk == ModalKind::WorldSyncWarn || mk == ModalKind::RebindKey ||
-           mk == ModalKind::RebindGamepad;
+           mk == ModalKind::WorldSyncWarn || mk == ModalKind::MotdDetail ||
+           mk == ModalKind::RebindKey || mk == ModalKind::RebindGamepad;
 }
 
 void push_modal_char_locked(unsigned ch)
@@ -1399,6 +1404,9 @@ void commit_modal_locked()
         g_menu.launch_requested = true;
         g_menu.cv.notify_all();
         break;
+    case ModalKind::MotdDetail:
+        close_modal_locked();
+        break;
     case ModalKind::RebindKey:
         /* Clicking "BIND LMB (MOUSE1)" inside the RebindKey modal binds mouse1 cleanly. */
         if (g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount) {
@@ -1679,6 +1687,21 @@ void start_tactical_map_fetch_for_host(const std::string& raw_host)
     acv::tactical_map_start_fetch(raw_host, use_https ? 443 : 36101, use_https, /*use_v2=*/true);
 }
 
+void start_announcement_fetch_for_host(const std::string& raw_host)
+{
+    if (ps3_no_user_input() || raw_host.empty() ||
+        (g_menu.mode == Mode::PrebootMenu &&
+         (g_menu.launch_blade == 2 || now_steady_ms() - g_menu.play_blade_since_ms < 400)))
+    {
+        acv::server_announcement_clear();
+        return;
+    }
+    const bool is_ip_or_local = (raw_host == "localhost") ||
+                                std::isdigit(static_cast<unsigned char>(raw_host[0])) != 0;
+    const bool use_https = !is_ip_or_local;
+    acv::server_announcement_start_fetch(raw_host, use_https ? 443 : 36101, use_https);
+}
+
 void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                            uint64_t* osk_finish_gen = nullptr, bool* resume_req = nullptr)
 {
@@ -1767,6 +1790,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             if (next == 2)
             {
                 acv::tactical_map_clear();
+                acv::server_announcement_clear();
                 acv::updater_cancel_install();
             }
             save_config_locked();
@@ -2520,6 +2544,27 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_DISMISS_CRASH:
         acv::diagnostics_dismiss_crash();
         break;
+    case ACT_OPEN_MOTD: {
+        const auto motd = acv::server_announcement_snapshot();
+        if (motd.active && !motd.message.empty()) {
+            g_menu.modal = ModalKind::MotdDetail;
+            g_menu.modal_err.clear();
+        }
+        break;
+    }
+    case ACT_DISMISS_MOTD: {
+        const auto motd = acv::server_announcement_snapshot();
+        if (!motd.id.empty()) g_menu.dismissed_motd_id = motd.id;
+        if (g_menu.modal == ModalKind::MotdDetail) close_modal_locked();
+        break;
+    }
+    case ACT_OPEN_MOTD_URL: {
+        const auto motd = acv::server_announcement_snapshot();
+        if (motd.active && !motd.url.empty()) {
+            g_menu.pending_open_url = motd.url;
+        }
+        break;
+    }
     case ACT_OPEN_FOLDER:
     {
         const auto paths = acv::resolve_active_paths(g_menu.cfg);
@@ -5007,6 +5052,28 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
         d.acv_button(724, 12, 96, 24, "REPORT", ACT_REPORT_BUG, 0, 0, .8f);
         d.acv_button(832, 12, 24, 24, "X", ACT_DISMISS_CRASH, 0, 0, .8f);
     }
+    else if (g_menu.launch_blade != 2)
+    {
+        const auto motd = acv::server_announcement_snapshot();
+        if (motd.active && !motd.message.empty() && motd.id != g_menu.dismissed_motd_id)
+        {
+            const bool is_maint = (motd.level == "maint");
+            const bool is_warn  = (motd.level == "warn");
+            const bool is_event = (motd.level == "event");
+            const uint32_t accent = is_maint ? kOlErr : is_warn ? 0xF5B841FFu : is_event ? kOlOr : kOlCy;
+            const uint32_t bg     = is_maint ? kOlErrBg : is_warn ? 0x2B2210E8u : is_event ? 0x2A1A0EE8u : 0x0E222AE8u;
+            const char *tag       = is_maint ? "MAINT" : is_warn ? "ALERT" : is_event ? "EVENT" : "NOTICE";
+            d.rect(304, 8, 560, 32, bg);
+            d.border(304, 8, 560, 32, 1, accent);
+            d.rect(305, 9, 4, 30, accent);
+            d.add_hit(304, 8, 526, 32, ACT_OPEN_MOTD, 0);
+            d.add_focus_hit(304, 8, 526, 32, ACT_OPEN_MOTD, 0);
+            d.text(315, 17, .8f, accent, tag, 54);
+            const std::string line = motd.title.empty() ? motd.message : (motd.title + ": " + motd.message);
+            d.text(372, 17, .82f, kOlFg, line.c_str(), 454);
+            d.acv_button(832, 12, 24, 24, "X", ACT_DISMISS_MOTD, 0, 0, .8f);
+        }
+    }
     d.rect(880, 8, 384, 32, kOlPanel);
     d.border(880, 8, 384, 32, 1, kOlLine);
     const std::string pilot = "PILOT " + effective_pilot_name(g_menu.cfg);
@@ -5018,8 +5085,10 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
     const bool map_enabled = g_menu.launch_blade != 2;
     if (map_enabled && now - g_menu.play_blade_since_ms >= 400)
     {
+        const std::string host = map_host_for_cfg(g_menu.cfg);
         if (g_menu.launch_blade == 0 || g_menu.indep_map)
-            start_tactical_map_fetch_for_host(map_host_for_cfg(g_menu.cfg));
+            start_tactical_map_fetch_for_host(host);
+        start_announcement_fetch_for_host(host);
         acv::updater_start_check(OVEREDV_VERSION_STR, g_menu.cfg.check_updates && !ps3_no_user_input());
     }
     const int pi = acv::active_profile_index(g_menu.cfg);
@@ -5424,6 +5493,58 @@ void draw_modal_dialog_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
             d.acv_button(336, 432, 300, 40, "TURN WORLD MODE OFF", ACT_MODAL_WORLD_OFF, 0, 0, .9f, 41);
         }
         d.acv_button(644, 432, 300, 40, "CANCEL", ACT_MODAL_CANCEL, 0, 0, .9f, 41);
+        return;
+    }
+    if (g_menu.modal == ModalKind::MotdDetail)
+    {
+        const auto motd = acv::server_announcement_snapshot();
+        const bool is_maint = (motd.level == "maint");
+        const bool is_warn  = (motd.level == "warn");
+        const bool is_event = (motd.level == "event");
+        const uint32_t accent = is_maint ? kOlErr : is_warn ? 0xF5B841FFu : is_event ? kOlOr : kOlCy;
+        const char *tag       = is_maint ? "MAINTENANCE" : is_warn ? "ALERT" : is_event ? "EVENT" : "SERVER NOTICE";
+        d.rect(316, 208, 648, 260, kOlPanel);
+        d.border(316, 208, 648, 260, 2, accent);
+        d.rect(316, 208, 648, 3, accent);
+        const std::string heading = motd.title.empty() ? std::string(tag) : (std::string(tag) + " // " + motd.title);
+        d.text(336, 226, 1.05f, accent, heading.c_str(), 608);
+        d.rect(336, 256, 608, 1, kOlLineSub);
+        // Word-wrap message cleanly across up to 4 lines (~64 chars/line)
+        std::vector<std::string> lines;
+        std::string cur;
+        size_t pos = 0;
+        while (pos < motd.message.size() && lines.size() < 4)
+        {
+            while (pos < motd.message.size() && motd.message[pos] == ' ') ++pos;
+            size_t end = motd.message.find(' ', pos);
+            if (end == std::string::npos) end = motd.message.size();
+            const std::string word = motd.message.substr(pos, end - pos);
+            if (!word.empty())
+            {
+                if (cur.empty()) cur = word;
+                else if (cur.size() + 1 + word.size() <= 64) cur += " " + word;
+                else { lines.push_back(cur); cur = word; }
+            }
+            pos = end;
+        }
+        if (!cur.empty() && lines.size() < 4) lines.push_back(cur);
+        for (size_t li = 0; li < lines.size(); ++li)
+            d.text(336, 274.f + 24.f * static_cast<float>(li), .95f, kOlFg, lines[li].c_str(), 608);
+        if (!motd.url.empty())
+            d.text(336, 378, .8f, kOlMuted, motd.url.c_str(), 608);
+        else
+            d.text(336, 378, .8f, kOlMuted, "ESC / B closes this announcement.", 608);
+        if (!motd.url.empty())
+        {
+            d.acv_button(336, 408, 196, 40, "OPEN LINK", ACT_OPEN_MOTD_URL, 0, 1, .9f, 40);
+            d.acv_button(542, 408, 196, 40, "DISMISS", ACT_DISMISS_MOTD, 0, 0, .9f, 40);
+            d.acv_button(748, 408, 196, 40, "CLOSE", ACT_MODAL_CANCEL, 0, 0, .9f, 40);
+        }
+        else
+        {
+            d.acv_button(336, 408, 298, 40, "DISMISS", ACT_DISMISS_MOTD, 0, 0, .9f, 40);
+            d.acv_button(646, 408, 298, 40, "CLOSE", ACT_MODAL_CANCEL, 0, 1, .9f, 40);
+        }
         return;
     }
     const bool is_del = (g_menu.modal == ModalKind::DeleteConfirm ||

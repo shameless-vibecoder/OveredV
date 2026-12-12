@@ -275,11 +275,75 @@ void runtime_tests() {
     tactical_map_start_fetch("a;injection");
     assert(!tactical_map_snapshot().valid && tactical_map_snapshot().error == "Invalid map host or port");
     tactical_map_clear();
+
+    // Runtime MOTD fetch test against /api/world/status
+    {
+        std::ofstream file(script);
+        file << "#!/bin/sh\n"
+                "case \"$*\" in */api/world/status*) "
+                "printf '%s' '{\"enabled\":true,\"online_pilots\":5,\"announcement\":{\"id\":\"abc123\",\"level\":\"event\",\"title\":\"BOSS SURGE\",\"message\":\"All 6 World Bosses live!\",\"url\":\"https://overed.link/\",\"updated_unix\":1700000000,\"expires_unix\":0}}';; "
+                "*) printf '%s' '" << document(dot) << "';; esac\n";
+    }
+    assert(chmod(script.c_str(), 0700) == 0);
+    server_announcement_clear();
+    assert(!server_announcement_snapshot().active);
+    server_announcement_start_fetch("motd.example", 36101, false);
+    const auto motd_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!server_announcement_snapshot().active && std::chrono::steady_clock::now() < motd_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const auto motd = server_announcement_snapshot();
+    assert(motd.active && motd.id == "abc123" && motd.level == "event" &&
+           motd.title == "BOSS SURGE" && motd.message == "All 6 World Bosses live!" &&
+           motd.url == "https://overed.link/");
+    server_announcement_clear();
+    assert(!server_announcement_snapshot().active);
 }
 #endif
+
+void announcement_tests() {
+    std::string url;
+    assert(server_announcement_build_url("overed.link", 443, true, url) &&
+           url == "https://overed.link/api/world/status");
+    assert(server_announcement_build_url("127.0.0.1", 36101, false, url) &&
+           url == "http://127.0.0.1:36101/api/world/status");
+    assert(!server_announcement_build_url("bad host", 36101, false, url));
+
+    ServerAnnouncement a;
+    // Full /api/world/status payload with nested objects/arrays + active event announcement
+    const std::string rich =
+        "{\"enabled\":true,\"online_pilots\":12,\"season\":{\"number\":2,\"name\":\"Season 2\"},"
+        "\"active_bosses\":[{\"id\":1,\"name\":\"Exusia\"}],\"conquest\":null,"
+        "\"announcement\":{\"id\":\"m42\",\"level\":\"event\",\"title\":\"ALL-BOSS SURGE\","
+        "\"message\":\"All 6 World Bosses live this weekend!\",\"url\":\"https://overed.link/\","
+        "\"updated_unix\":1797000000,\"expires_unix\":1797100000,\"future_field\":[1,true,null]}}";
+    assert(server_announcement_parse_json(rich, a, 1797050000));
+    assert(a.active && a.id == "m42" && a.level == "event" && a.title == "ALL-BOSS SURGE" &&
+           a.message == "All 6 World Bosses live this weekend!" && a.url == "https://overed.link/");
+
+    // Expired announcement is suppressed
+    assert(server_announcement_parse_json(rich, a, 1797100000));
+    assert(!a.active);
+
+    // Absent or null announcement parses cleanly as inactive
+    assert(server_announcement_parse_json("{\"enabled\":true,\"online_pilots\":0}", a, 100) && !a.active);
+    assert(server_announcement_parse_json("{\"enabled\":false,\"announcement\":null}", a, 100) && !a.active);
+
+    // Unsafe URLs are stripped; control chars invalidate announcement
+    assert(server_announcement_parse_json(
+        "{\"enabled\":false,\"announcement\":{\"level\":\"maint\",\"message\":\"Restarting at 04:00 UTC\",\"url\":\"javascript:alert(1)\"}}",
+        a, 100));
+    assert(a.active && a.level == "maint" && a.url.empty() && a.id == "Restarting at 04:00 UTC");
+    assert(server_announcement_parse_json(
+        "{\"enabled\":false,\"announcement\":{\"level\":\"warn\",\"message\":\"line1\\nline2\"}}",
+        a, 100));
+    assert(!a.active);
+
+    // Malformed JSON fails closed
+    assert(!server_announcement_parse_json("{bad json", a, 100) && !a.active);
+}
 } // namespace
 int main() {
-    parser_tests(); url_tests(); geometry_tests();
+    parser_tests(); url_tests(); geometry_tests(); announcement_tests();
 #ifndef _WIN32
     runtime_tests();
 #endif

@@ -57,4 +57,27 @@ void tactical_map_start_fetch(const std::string& host, int http_port = 36101,
 // Does not reset throttling. Worker is stopped and joined at normal exit.
 void tactical_map_clear();
 TacticalMapSnapshot tactical_map_snapshot();
+
+struct ServerAnnouncement {
+    bool        active = false;
+    std::string id;
+    std::string level;       // "info", "event", "warn", or "maint"
+    std::string title;
+    std::string message;
+    std::string url;         // empty or validated http(s)://...
+    int64_t     updated_unix = 0;
+    int64_t     expires_unix = 0;
+};
+
+// Parses /api/world/status JSON, extracting optional "announcement" while safely skipping
+// unknown fields. now_unix > 0 suppresses expired banners; returns false only on bad JSON.
+bool server_announcement_parse_json(const std::string& status_json, ServerAnnouncement& out,
+                                    int64_t now_unix = 0);
+bool server_announcement_build_url(const std::string& host, int http_port, bool use_https,
+                                   std::string& out_url);
+// Background non-blocking fetch throttled to once per 60 seconds per URL.
+void server_announcement_start_fetch(const std::string& host, int http_port = 36101,
+                                     bool use_https = false);
+void server_announcement_clear();
+ServerAnnouncement server_announcement_snapshot();
 } // namespace acv
