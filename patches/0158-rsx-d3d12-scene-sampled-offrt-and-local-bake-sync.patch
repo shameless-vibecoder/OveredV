@@ -1,0 +1,149 @@
+Subject: [PATCH] rsx(d3d12): track scene-sampled OffRTs so local bakes and thumbnails sync on scene frames
+
+Patch 0147 suppressed local pow2 RGBA8 bake writeback and label-sync on any
+batch with >128 draws to avoid stalling combat frames on ACVD's in-scene
+512x256 RGBA8 ping-pong post RT (0x389DE00/0x391DE00). However, ACVD also
+runs TexCreateThread AC texture bakes (#19, Mission 06-3) and Workshop
+AC/UNAC thumbnail captures (#26) on 3D scene frames (>128 draws), causing
+black AC part textures and corrupted/stale thumbnails.
+
+Track `sampled_scene_frame` on each OffRT whenever a display or non-pow2
+scene draw (or a ping-pong peer) samples it in the SRV pre-pass. Exclude
+scene-sampled OffRTs from `off_rt_is_local_bake()` and `is_16_9_post`, and
+in `d3d12_backend_label_sync()` only suppress local-bake sync on EdgeGeom's
+mid-frame ring fence (0x810) while keeping 0xFF0 GCM-finish sync active for
+genuine non-scene-sampled bakes and thumbnails.
+---
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -371,6 +371,7 @@
+     u32                   gpu_dst;     /* used == 3: the GPU stored it at this guest address */
+     int                   gpu_check;   /* RSX_WB_GPU=2: the CPU store goes to a scratch copy to compare */
+     u64                   color_write_gen; /* monotonic seq of last GPU color write/clear (c2d sync) */
++    u64                   sampled_scene_frame; /* last frame_count when sampled by a display/non-pow2 scene draw */
+     uint8_t               is_nv3089_tex;   /* 1 when populated by NV3089 GPU blit (e.g. baked emblem) */
+ } OffRT;
+ #define MAX_OFF_RTS  256 /* titles reuse VRAM offsets + dynamic cubemap faces + NV3089 GPU-blitted targets */
+@@ -12256,6 +12257,7 @@
+     r->used = 1;
+     r->gsum_ok = 0;
+     r->color_write_gen = 0;
++    r->sampled_scene_frame = 0;
+     r->is_nv3089_tex = 0;
+ 
+     /* Populate the new RT from guest memory: titles CPU-initialise their
+@@ -12814,14 +12816,38 @@
+ static volatile LONG s_wb_has_host = 0;
+ static volatile LONG s_wb_has_local_bake = 0;
+ 
++/* True when OffRT r was recently sampled by a display or non-pow2 scene draw
++ * (or a ping-pong peer of one). Distinguishes GPU-only in-scene lighting/post
++ * RTs (e.g. ACVD combat 512x256 ping-pong 0x389DE00/0x391DE00) from CPU/SPU-
++ * readback local bakes (TexCreateThread AC textures #19, Workshop thumbnails #26). */
++static int off_rt_sampled_by_scene(const OffRT* r)
++{
++    return r && r->sampled_scene_frame != 0 &&
++           s_d3d.frame_count >= r->sampled_scene_frame &&
++           (s_d3d.frame_count - r->sampled_scene_frame) <= 4ull;
++}
++
++static int off_rt_off_sampled_by_scene(u32 off, u32 w, u32 h)
++{
++    if (!off) return 0;
++    for (int i = 0; i < MAX_OFF_RTS; i++) {
++        const OffRT* r = &s_d3d.off_rt[i];
++        if (r->res && r->off == off && r->w == w && r->h == h &&
++            off_rt_sampled_by_scene(r))
++            return 1;
++    }
++    return 0;
++}
++
+ /* Non-scene power-of-two RGBA8 local texture bakes / NV3089 atlases (e.g. ACV/ACVD
+  * TexCreateThread 1024x512 / 512x256 / 256x128 / 512x512 / 1024x1024 / 32x32 decal
+  * bakes compressed by SPURS, or the 512x512 custom emblem atlas). Normal 16:9
+  * scene/post RTs (1280x720, 1024x720, 640x360, 320x180, 160x90) are non-pow2 and
+- * stay excluded from local bake writeback. */
++ * GPU-only in-scene pow2 RTs (sampled_by_scene) stay excluded from local bake writeback. */
+ static int off_rt_is_local_bake(const OffRT* r)
+ {
+     if (!r || !r->res || r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) return 0;
++    if (off_rt_sampled_by_scene(r)) return 0;
+     if (r->gdxgi != DXGI_FORMAT_R8G8B8A8_UNORM) return 0;
+     const int w_pow2 = (r->w >= 32u && r->w <= 1024u && (r->w & (r->w - 1u)) == 0u);
+     const int h_pow2 = (r->h >= 32u && r->h <= 1024u && (r->h & (r->h - 1u)) == 0u);
+@@ -12840,7 +12866,7 @@
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || !r->used) continue;
+         r->gpu_check = 0;
+-        const int is_local_bake = !(s_rf_present && s_rf_draw_count > 128u) && off_rt_is_local_bake(r);
++        const int is_local_bake = off_rt_is_local_bake(r);
+         /* Honour RSX_WRITE_COLOR_MAX_LOCAL_PX BEFORE GPU-direct write-back too:
+          * on Windows, wbg_record() otherwise bypassed the local-size cap and
+          * asynchronously DMA-wrote full-screen OffRTs into live guest VRAM in
+@@ -12848,10 +12874,11 @@
+          * local bakes / NV3089 atlases through so SPURS DXT5 compression and
+          * CPU-touched emblem atlases see GPU-rendered pixels instead of zeros.
+          * Also skip 16:9 scene post-process RTs (e.g. 320x180 / 160x90 DoF/bloom
+-         * buffers) which otherwise trigger scaled GPU downscale + CPU readback
+-         * every frame at 300% RSX_SCALE during cutscenes (Issue #16). */
++         * buffers sampled by the scene) which otherwise trigger scaled GPU
++         * downscale + CPU readback every frame at 300% RSX_SCALE (Issue #16). */
+         const int max_local_px = write_color_max_local_px();
+         const int is_16_9_post = (!is_local_bake &&
++                                  off_rt_sampled_by_scene(r) &&
+                                   r->gdma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER &&
+                                   r->w >= 160u && (u64)r->w * 9u == (u64)r->h * 16u);
+         if (max_local_px > 0 &&
+@@ -17437,6 +17464,17 @@
+                     dr->tex_rt[_u] = rt;
+                     dr->tex_rt_mask |= (u16)(1u << _u);
+                     OffRT* _ort = &s_d3d.off_rt[rt];
++                    {
++                        const int _dst_pow2 = (dr->rt_off != 0 &&
++                            dr->rt_w >= 32u && dr->rt_w <= 1024u && (dr->rt_w & (dr->rt_w - 1u)) == 0u &&
++                            dr->rt_h >= 32u && dr->rt_h <= 1024u && (dr->rt_h & (dr->rt_h - 1u)) == 0u);
++                        if (!_dst_pow2) {
++                            _ort->sampled_scene_frame = s_d3d.frame_count;
++                        } else if (dr->rt_slot >= 0 && dr->rt_slot < MAX_OFF_RTS &&
++                                   off_rt_sampled_by_scene(_ort)) {
++                            s_d3d.off_rt[dr->rt_slot].sampled_scene_frame = s_d3d.frame_count;
++                        }
++                    }
+                     if (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS &&
+                         dr->tex[_u].w && dr->tex[_u].h &&
+                         (_ort->w != dr->tex[_u].w || _ort->h != dr->tex[_u].h) &&
+@@ -19904,7 +19942,8 @@
+                 } else if (!dr->is_clear && dr->ctgt &&
+                     dr->rt_w >= 32u && dr->rt_w <= 1024u && (dr->rt_w & (dr->rt_w - 1u)) == 0u &&
+                     dr->rt_h >= 32u && dr->rt_h <= 1024u && (dr->rt_h & (dr->rt_h - 1u)) == 0u &&
+-                    (dr->rt_fmt & 0x1Fu) == 8u) {
++                    (dr->rt_fmt & 0x1Fu) == 8u &&
++                    !off_rt_off_sampled_by_scene(dr->rt_off, dr->rt_w, dr->rt_h)) {
+                     s_label_sync_found = 2;
+                     s_ls_why_off = dr->rt_off; s_ls_why_w = dr->rt_w; s_ls_why_h = dr->rt_h;
+                     s_ls_why_clr = dr->is_clear; s_ls_why_dma = dr->rt_dma[0]; s_ls_why_idx = i;
+@@ -19923,8 +19962,13 @@
+         s_label_sync_cursor = n_draws;
+     }
+     const int is_scene_batch = (s_zq_nev != 0 || s_zq_cur_has_report != 0 || n_draws > 128u);
++    /* EdgeGeometry's mid-frame ring fence (label 0x810) only tracks FIFO vertex
++     * consumption and never reads back color RTs; skip local-bake flushes on it
++     * while still flushing genuine non-scene-sampled bakes (TexCreateThread #19,
++     * Workshop AC/UNAC thumbnails #26) on GCM finish labels such as 0xFF0. */
++    const int skip_local_on_lbl = (is_scene_batch && masked_off == 0x810u);
+     const int has_sync_draw = (s_label_sync_found == 1) ||
+-                              (s_label_sync_found == 2 && !is_scene_batch);
++                              (s_label_sync_found == 2 && !skip_local_on_lbl);
+     static int ls_log = -1;
+     PS3_KNOB(ls_log, ps3_env_int("RSX_LABEL_FLUSH_LOG", 0));
+ 
+@@ -19992,7 +20036,7 @@
+     }
+ 
+     const LONG wb_host_flag = InterlockedCompareExchange(&s_wb_has_host, 0, 0);
+-    const LONG wb_local_flag = is_scene_batch ? 0 : InterlockedCompareExchange(&s_wb_has_local_bake, 0, 0);
++    const LONG wb_local_flag = skip_local_on_lbl ? 0 : InterlockedCompareExchange(&s_wb_has_local_bake, 0, 0);
+     int has_sync_wb = 0;
+     double _ls_t0 = 0.0, _ls_t1 = 0.0, _ls_t2 = 0.0, _ls_t3 = 0.0;
+     if (has_sync_draw || wb_host_flag || wb_local_flag) {

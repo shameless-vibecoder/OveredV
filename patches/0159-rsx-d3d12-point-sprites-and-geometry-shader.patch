@@ -1,0 +1,396 @@
+Subject: [PATCH] rsx(d3d12): implement RSX_PRIMITIVE_POINTS and hardware point-sprite GS
+
+ACVD's ffx_shader.bnd uses Sfx_PointSpriteType0/1/2 (writing o[6].x PSIZE
+and relying on NV4097_SET_POINT_SPRITE_CONTROL for TEXCOORD0 generation)
+for large volumetric explosion/smoke clouds such as Giga Missile (#25).
+Previously, NV4097_SET_POINT_SIZE/PARAMS_ENABLE/SPRITE_CONTROL were
+unhandled and RSX_PRIMITIVE_POINTS fell through d3d12_draw_arrays into the
+fixed-function fallback, rendering point-sprite VFX completely invisible.
+
+Wire NV4097_SET_POINT_SIZE (0x1EE0), NV4097_SET_POINT_PARAMS_ENABLE (0x1EE4),
+and NV4097_SET_POINT_SPRITE_CONTROL (0x1EE8) in rsx_commands, expose b0
+(VPConst + vp_psprite) to GS, add a lazy-compiled gs_5_0 quad-expansion
+geometry shader, and route RSX_PRIMITIVE_POINTS through the VP/FP pipeline
+in both d3d12_draw_arrays and d3d12_draw_indexed.
+---
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -148,6 +148,9 @@
+ #define NV4097_SET_VERTEX_TEXTURE_BORDER_COLOR  0x0000091C
+ 
+ /* Shader programs */
++#define NV4097_SET_POINT_SIZE                   0x00001EE0
++#define NV4097_SET_POINT_PARAMS_ENABLE          0x00001EE4
++#define NV4097_SET_POINT_SPRITE_CONTROL         0x00001EE8
+ #define NV4097_SET_SHADER_PROGRAM               0x000008E4
+ #define NV4097_SET_SHADER_CONTROL               0x00001D60
+ #define NV4097_SET_RESTART_INDEX_ENABLE         0x00001DAC
+@@ -362,6 +365,11 @@
+     u32 restart_index_enable; /* SET_RESTART_INDEX_ENABLE: an index equal to   */
+     u32 restart_index;        /* restart_index ends the strip/fan in progress  */
+ 
++    /* Point sprite state (SET_POINT_SIZE / _PARAMS_ENABLE / _SPRITE_CONTROL) */
++    float point_size;
++    u32 point_params_enable;
++    u32 point_sprite_control;
++
+     /* Shader state */
+     /* RSX viewport transform (SET_VIEWPORT_OFFSET 0x0A20 / _SCALE 0x0A30,
+      * 4 floats each): window = ndc * scale + offset (pixels; z [0,1]). */
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -151,6 +151,7 @@
+     /* Default shader control: 32-bit colour exports (r0..) -- matches every
+      * title that never programs the register. */
+     state->shader_control = CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS;
++    state->point_size = 1.0f;
+ 
+     /* Mark everything dirty */
+     state->surface_dirty = 1;
+@@ -707,6 +708,15 @@
+     }
+ 
+     /* Shaders & transform state */
++    case NV4097_SET_POINT_SIZE:
++        memcpy(&state->point_size, &data, sizeof(float));
++        return 0;
++    case NV4097_SET_POINT_PARAMS_ENABLE:
++        state->point_params_enable = data;
++        return 0;
++    case NV4097_SET_POINT_SPRITE_CONTROL:
++        state->point_sprite_control = data;
++        return 0;
+     case NV4097_SET_SHADER_PROGRAM:
+         state->shader_program = data;
+         state->fragment_program_addr = data & ~0x3u;
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -4263,9 +4263,9 @@
+         srv_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+ 
+         D3D12_ROOT_PARAMETER rp[6] = {0};
+-        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;   /* b0 = vp_c bank */
++        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;   /* b0 = vp_c bank (+ vp_psprite for GS) */
+         rp[0].Descriptor.ShaderRegister = 0;
+-        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
++        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+         rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         rp[1].DescriptorTable.NumDescriptorRanges = 1;
+         rp[1].DescriptorTable.pDescriptorRanges = &srv_range;
+@@ -7755,7 +7755,7 @@
+     static int en = -1;
+     PS3_KNOB(en, ps3_env_int("RSX_SCALE_UVCLAMP", 1));
+     const u32 pct = rsx_scale_pct();
+-    if (!en || pct == 100 || (dr->depth & 1u) || dr->topology == RSX_TOPOLOGY_LINES) return 0;
++    if (!en || pct == 100 || (dr->depth & 1u) || dr->topology == RSX_TOPOLOGY_LINES || dr->topology == RSX_TOPOLOGY_POINTS) return 0;
+     if (dr->rt_off) {   /* an offscreen target: scaled unless it is small (rt_host_dim) */
+         const u32 w = dr->rt_w ? dr->rt_w : s_d3d.width, h = dr->rt_h ? dr->rt_h : s_d3d.height;
+         if (rt_host_dim(w, h, w) == w && rt_host_dim(w, h, h) == h) return 0;
+@@ -7813,6 +7813,70 @@
+     return gs;
+ }
+ 
++/* Geometry shader that expands RSX_PRIMITIVE_POINTS (including hardware point
++ * sprites such as ACVD Sfx_PointSpriteType0/1/2 for Giga Missile explosions)
++ * into screen-aligned quads. Reads guest viewport pixel-to-NDC scale, fallback
++ * point size, and NV4097_SET_POINT_SPRITE_CONTROL texcoord replace mask from
++ * vp_psprite in b0 (offset 8224, inside the 8448-byte VP_CB_STRIDE). */
++static ID3DBlob* vp_psprite_gs_blob(void)
++{
++    static ID3DBlob* gs = NULL;
++    static int done = 0;
++    if (done) return gs;
++    done = 1;
++    static const char src[] =
++        "cbuffer VPConst : register(b0) {\n"
++        "    float4 vp_c[512];\n"
++        "    float4 vp_posscale;\n"
++        "    float4 vp_posoffset;\n"
++        "    float4 vp_psprite;\n"
++        "};\n"
++        "struct VSOutput {\n"
++        "    float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n"
++        "    float4 fog:FOG;\n"
++        "    float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3;\n"
++        "    float4 t4:TEXCOORD4; float4 t5:TEXCOORD5; float4 t6:TEXCOORD6; float4 t7:TEXCOORD7;\n"
++        "    float4 t8:TEXCOORD8; float4 t9:TEXCOORD9;\n"
++        "};\n"
++        "[maxvertexcount(4)]\n"
++        "void main(point VSOutput inp[1], inout TriangleStream<VSOutput> tri) {\n"
++        "    VSOutput v = inp[0];\n"
++        "    if (v.pos.w <= 0.0) return;\n"
++        "    float sz = (vp_psprite.z > 0.0) ? v.t9.x : -vp_psprite.z;\n"
++        "    if (sz <= 0.0) return;\n"
++        "    float hx = 0.5 * sz * vp_psprite.x * v.pos.w;\n"
++        "    float hy = 0.5 * sz * vp_psprite.y * v.pos.w;\n"
++        "    uint mask = (uint)vp_psprite.w;\n"
++        "    const float2 offs[4] = { float2(-1, 1), float2(1, 1), float2(-1, -1), float2(1, -1) };\n"
++        "    const float2 uvs[4]  = { float2(0, 0),  float2(1, 0), float2(0, 1),   float2(1, 1)  };\n"
++        "    [unroll] for (int i = 0; i < 4; i++) {\n"
++        "        VSOutput o = v;\n"
++        "        o.pos.x += offs[i].x * hx;\n"
++        "        o.pos.y += offs[i].y * hy;\n"
++        "        float4 uv = float4(uvs[i].x, uvs[i].y, 0.0, 1.0);\n"
++        "        if (mask & 1u)   o.t0 = uv;\n"
++        "        if (mask & 2u)   o.t1 = uv;\n"
++        "        if (mask & 4u)   o.t2 = uv;\n"
++        "        if (mask & 8u)   o.t3 = uv;\n"
++        "        if (mask & 16u)  o.t4 = uv;\n"
++        "        if (mask & 32u)  o.t5 = uv;\n"
++        "        if (mask & 64u)  o.t6 = uv;\n"
++        "        if (mask & 128u) o.t7 = uv;\n"
++        "        if (mask & 256u) o.t8 = uv;\n"
++        "        if (mask & 512u) o.t9 = uv;\n"
++        "        tri.Append(o);\n"
++        "    }\n"
++        "    tri.RestartStrip();\n"
++        "}\n";
++    ID3DBlob* err = NULL;
++    if (FAILED(D3DCompile(src, sizeof src - 1, "psprite_gs", NULL, NULL, "main", "gs_5_0", 0, 0, &gs, &err))) {
++        if (err) { fprintf(stderr, "[D3D12] RSX_PSPRITE_GS: %s%c", (const char*)err->lpVtbl->GetBufferPointer(err), 10);
++                   err->lpVtbl->Release(err); }
++        gs = NULL;
++    }
++    return gs;
++}
++
+ /* The pixel-shader half of the above, on a translated program's HLSL: the
+  * bounds as inputs after TEXCOORD9 (declared here if the program did not read
+  * it, so the inputs line up with the geometry shader's outputs), and the clamp
+@@ -8063,11 +8127,20 @@
+         il[_i].InstanceDataStepRate = 0;
+     }
+     memset(pd, 0, sizeof *pd);   /* zeroed whole: pso_desc_key hashes its bytes */
+-    const int is_line = (cull & 0x10u) != 0;
++    const int is_line  = (cull & 0x10u) != 0;
++    const int is_point = (depth & 0x100u) != 0;
+     pd->pRootSignature = s_d3d.vp_root_sig;
+     pd->VS.pShaderBytecode = vs; pd->VS.BytecodeLength = vs_len;
+     pd->PS.pShaderBytecode = ps; pd->PS.BytecodeLength = ps_len;
+-    if (gs && !is_line) { pd->GS.pShaderBytecode = gs; pd->GS.BytecodeLength = gs_len; }
++    if (is_point) {
++        ID3DBlob* pgs = vp_psprite_gs_blob();
++        if (pgs) {
++            pd->GS.pShaderBytecode = pgs->lpVtbl->GetBufferPointer(pgs);
++            pd->GS.BytecodeLength  = pgs->lpVtbl->GetBufferSize(pgs);
++        }
++    } else if (gs && !is_line) {
++        pd->GS.pShaderBytecode = gs; pd->GS.BytecodeLength = gs_len;
++    }
+     if (fetch) {
+         pd->InputLayout.pInputElementDescs = NULL;
+         pd->InputLayout.NumElements = 0;   /* SV_VertexID only */
+@@ -8081,7 +8154,7 @@
+      * unconditional behaviour -- geometry that vanishes under culling is a
+      * winding/front-face problem, not a missing draw. */
+     { static int _co = -1; PS3_KNOB(_co, getenv("CULL_OFF") ? 1 : 0);
+-      pd->RasterizerState.CullMode = (!_co && (cull & 1u))
++      pd->RasterizerState.CullMode = (!is_point && !_co && (cull & 1u))
+           ? ((cull & 2u) ? D3D12_CULL_MODE_FRONT : D3D12_CULL_MODE_BACK)
+           : D3D12_CULL_MODE_NONE;
+       /* CULL_FLIP=1: invert the front-face convention. Our VP path may hand
+@@ -8115,11 +8188,12 @@
+     pd->BlendState.RenderTarget[0].BlendOpAlpha   = (blend & 1) ? (D3D12_BLEND_OP)((blend >> 24) & 0x7) : D3D12_BLEND_OP_ADD;
+     pd->BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+     pd->SampleMask = UINT_MAX;
+-    pd->PrimitiveTopologyType = is_line ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+-                                        : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+-    /* Strip draws (vf_strip_native) cut at 0xFFFFFFFF; list/line draws disable cut. */
+-    pd->IBStripCutValue = is_line ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED
+-                                  : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
++    pd->PrimitiveTopologyType = is_point ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
++                              : is_line  ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
++                                         : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    /* Strip draws (vf_strip_native) cut at 0xFFFFFFFF; list/line/point draws disable cut. */
++    pd->IBStripCutValue = (is_line || is_point) ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED
++                                                : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+     pd->NumRenderTargets = (UINT)nrt;
+     for (int _r = 0; _r < nrt; _r++) {
+         pd->RTVFormats[_r] = rtfmt;
+@@ -11276,6 +11350,21 @@
+     } else {
+         vpx[2] = 1.0f;   vpx[6] = 0.0f;
+     }
++    /* vp_psprite (b0 offset 8224, inside VP_CB_STRIDE=8448): guest-pixel-to-NDC
++     * scale, point size (+ => VP writes o[6].x, - => fixed NV4097_SET_POINT_SIZE),
++     * and NV4097_SET_POINT_SPRITE_CONTROL texcoord replace mask. */
++    {
++        const float gvw = (dr && dr->vp_w > 0) ? (float)dr->vp_w : (float)(s_d3d.width ? s_d3d.width : 1280u);
++        const float gvh = (dr && dr->vp_h > 0) ? (float)dr->vp_h : (float)(s_d3d.height ? s_d3d.height : 720u);
++        const float ps  = (st->point_size > 0.0f) ? st->point_size : 1.0f;
++        const int vp_ps = (st->vertex_attrib_output_mask & 0x40u) != 0;
++        vpx[8]  = 2.0f / gvw;
++        vpx[9]  = 2.0f / gvh;
++        vpx[10] = vp_ps ? ps : -ps;
++        vpx[11] = (st->point_sprite_control & 1u)
++                  ? (float)((st->point_sprite_control >> 8) & 0x3FFu)
++                  : 0.0f;
++    }
+     /* DBG_ZOOM=<k> with DBG_CENTER="cx,cy": a debug camera applied in CLIP space,
+      * not a framebuffer crop -- the geometry is re-rasterized at full resolution.
+      * The shader epilogue already computes
+@@ -18368,13 +18457,14 @@
+                         dpso = look;
+                     }
+                 }
+-                if ((dr->fetch || dr->topology == RSX_TOPOLOGY_LINES) && !dpso) {
+-                    /* Never fall back to non-fetch triangle vpso on a VP_GPU_FETCH or
+-                     * LINE draw: vpso has triangle topology & 16-attrib vp_vb layout. */
++                if ((dr->fetch || dr->topology == RSX_TOPOLOGY_LINES || dr->topology == RSX_TOPOLOGY_POINTS) && !dpso) {
++                    /* Never fall back to non-fetch triangle vpso on a VP_GPU_FETCH,
++                     * LINE, or POINT draw: vpso has triangle topology & 16-attrib vp_vb layout. */
+                     static int _skf = 0;
+                     if (_skf < 16 && ++_skf)
+                         fprintf(stderr, "[FP] skipping %s draw %u: guest PSO unavailable (fp=0x%08X vs=%d)\n",
+-                                dr->topology == RSX_TOPOLOGY_LINES ? "line" : "fetch",
++                                dr->topology == RSX_TOPOLOGY_POINTS ? "point"
++                              : dr->topology == RSX_TOPOLOGY_LINES  ? "line" : "fetch",
+                                 d, dr->fp_addr, dr->vs_idx);
+                     continue;
+                 }
+@@ -18641,14 +18731,16 @@
+                         cur_fdesc_valid = 1;
+                     }
+                 }
+-                /* Match D3D12 primitive topology to the draw: line list (2),
+-                 * native triangle strip (1), or triangle list (0). */
+-                { const int want_topo = (dr->topology == RSX_TOPOLOGY_LINES) ? 2
++                /* Match D3D12 primitive topology to the draw: point list (3),
++                 * line list (2), native triangle strip (1), or triangle list (0). */
++                { const int want_topo = (dr->topology == RSX_TOPOLOGY_POINTS) ? 3
++                                      : (dr->topology == RSX_TOPOLOGY_LINES)  ? 2
+                                       : (dr->fetch == 2 ? 1 : 0);
+                   if (want_topo != s_vp_topo_mode) {
+                       s_vp_topo_mode = want_topo;
+                       s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list,
+-                          want_topo == 2 ? D3D_PRIMITIVE_TOPOLOGY_LINELIST
++                          want_topo == 3 ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST
++                        : want_topo == 2 ? D3D_PRIMITIVE_TOPOLOGY_LINELIST
+                         : want_topo == 1 ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+                                          : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                   } }
+@@ -21414,6 +21506,47 @@
+ 
+ /* Indexed LINES / LINE_LOOP / LINE_STRIP expanded to a non-indexed line list
+  * through the VP path (honouring primitive_restart_enable on strips/loops). */
++static u32 upload_points_vp(const rsx_state* state, u32 first, u32 count)
++{
++    extern uint8_t* vm_base;
++    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state->vertex_attribs[0].enabled || count == 0) return 0;
++    vp_attrs_dbg(state);
++    vp_plan_begin(state);
++    u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    s_vp_want += count;
++    if (count > maxv) count = maxv;
++    if (count == 0) return 0;
++    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
++        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    for (u32 i = 0; i < count; i++)
++        read_vp_vertex_c(state, first + i, &out[i * 16]);
++    dbg_vtx_dump(state, out, first, count);
++    s_d3d.vp_vb_offset += count * VP_VERT_STRIDE;
++    return count;
++}
++
++static u32 upload_points_vp_indexed(const rsx_state* state, u32 first, u32 count)
++{
++    extern uint8_t* vm_base;
++    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state->vertex_attribs[0].enabled || count == 0) return 0;
++    vp_attrs_dbg(state);
++    vp_plan_begin(state);
++    u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    s_vp_want += count;
++    if (count > maxv) count = maxv;
++    if (count == 0) return 0;
++    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
++        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    for (u32 i = 0; i < count; i++) {
++        u32 idx = read_guest_index(state, first + i);
++        read_vp_vertex_c(state, idx, &out[i * 16]);
++    }
++    s_d3d.vp_vb_offset += count * VP_VERT_STRIDE;
++    return count;
++}
++
+ static u32 upload_lines_vp_indexed(const rsx_state* state, u32 primitive, u32 first, u32 count)
+ {
+     extern uint8_t* vm_base;
+@@ -22728,14 +22861,18 @@
+      * go down the fixed-function passthrough below instead. */
+     if ((primitive == RSX_PRIMITIVE_TRIANGLES || primitive == RSX_PRIMITIVE_TRIANGLE_STRIP
+          || primitive == RSX_PRIMITIVE_TRIANGLE_FAN || primitive == RSX_PRIMITIVE_LINES
+-         || primitive == RSX_PRIMITIVE_LINE_LOOP || primitive == RSX_PRIMITIVE_LINE_STRIP) &&
++         || primitive == RSX_PRIMITIVE_LINE_LOOP || primitive == RSX_PRIMITIVE_LINE_STRIP
++         || primitive == RSX_PRIMITIVE_POINTS) &&
+         s_d3d.vp_vb_mapped && s_d3d.vp_root_sig &&
+         s_d3d.current_rsx_state && s_d3d.current_rsx_state->vp_ucode_bytes >= 16) {
+-        const int is_line = (primitive == RSX_PRIMITIVE_LINES ||
+-                             primitive == RSX_PRIMITIVE_LINE_LOOP ||
+-                             primitive == RSX_PRIMITIVE_LINE_STRIP);
++        const int is_line  = (primitive == RSX_PRIMITIVE_LINES ||
++                              primitive == RSX_PRIMITIVE_LINE_LOOP ||
++                              primitive == RSX_PRIMITIVE_LINE_STRIP);
++        const int is_point = (primitive == RSX_PRIMITIVE_POINTS);
+         u32 rec = s_d3d.vp_vb_offset;
+-        u32 emitted = is_line
++        u32 emitted = is_point
++            ? upload_points_vp(s_d3d.current_rsx_state, first, count)
++            : is_line
+             ? upload_lines_vp(s_d3d.current_rsx_state, primitive, first, count)
+             : (primitive == RSX_PRIMITIVE_TRIANGLES)
+             ? upload_tris_vp(s_d3d.current_rsx_state, first, count)
+@@ -22773,14 +22910,14 @@
+             D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
+             dr->vb_byte_offset = rec; dr->index_count = 0;
+             dr->vertex_count   = emitted;
+-            dr->topology       = is_line ? RSX_TOPOLOGY_LINES : RSX_TOPOLOGY_TRIANGLES;
++            dr->topology       = is_point ? RSX_TOPOLOGY_POINTS : (is_line ? RSX_TOPOLOGY_LINES : RSX_TOPOLOGY_TRIANGLES);
+             dr->textured       = s_d3d.tex_bound;
+             dr->is_vp          = 1;
+             dr->fp_addr = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_program : 0; if (!dr->fp_addr && (!s_d3d.current_rsx_state || s_d3d.current_rsx_state->color_target != 0)) s_batch_has_nofp = 1;
+             dr->fp_exp32 = s_d3d.current_rsx_state ?
+                 ((s_d3d.current_rsx_state->shader_control & 0x40) != 0) : 1;
+             dr->cull = rsx_cull_key(s_d3d.current_rsx_state) | (is_line ? 0x10u : 0u);
+-            dr->depth = rsx_depth_key(s_d3d.current_rsx_state);
++            dr->depth = rsx_depth_key(s_d3d.current_rsx_state) | (is_point ? 0x100u : 0u);
+         dr->stencil = rsx_stencil_key(s_d3d.current_rsx_state);
+         dr->stencil_ref = s_d3d.current_rsx_state ? (u8)(s_d3d.current_rsx_state->stencil_ref & 0xFFu) : 0;
+         dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+@@ -22985,6 +23122,7 @@
+     else if (primitive == RSX_PRIMITIVE_TRIANGLE_FAN)   emitted = upload_strip_vp_indexed(s_d3d.current_rsx_state, first, count, 1);
+     else if (primitive == RSX_PRIMITIVE_LINES || primitive == RSX_PRIMITIVE_LINE_LOOP ||
+              primitive == RSX_PRIMITIVE_LINE_STRIP)     emitted = upload_lines_vp_indexed(s_d3d.current_rsx_state, primitive, first, count);
++    else if (primitive == RSX_PRIMITIVE_POINTS)         emitted = upload_points_vp_indexed(s_d3d.current_rsx_state, first, count);
+     else {
+         static int _skip = 0;
+         if (_skip < 3 && ++_skip)
+@@ -23027,21 +23165,22 @@
+     }
+     }
+     if (emitted && draw_room()) {
+-        const int is_line = (primitive == RSX_PRIMITIVE_LINES ||
+-                             primitive == RSX_PRIMITIVE_LINE_LOOP ||
+-                             primitive == RSX_PRIMITIVE_LINE_STRIP);
++        const int is_line  = (primitive == RSX_PRIMITIVE_LINES ||
++                              primitive == RSX_PRIMITIVE_LINE_LOOP ||
++                              primitive == RSX_PRIMITIVE_LINE_STRIP);
++        const int is_point = (primitive == RSX_PRIMITIVE_POINTS);
+         D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
+         dr->vb_byte_offset = rec;
+         dr->index_count = s_up_icount; dr->ib_first = s_up_ifirst;
+         dr->vertex_count   = emitted;
+-        dr->topology       = is_line ? RSX_TOPOLOGY_LINES : RSX_TOPOLOGY_TRIANGLES;
++        dr->topology       = is_point ? RSX_TOPOLOGY_POINTS : (is_line ? RSX_TOPOLOGY_LINES : RSX_TOPOLOGY_TRIANGLES);
+         dr->textured       = s_d3d.tex_bound;
+         dr->is_vp          = 1;
+         dr->fp_addr = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_program : 0; if (!dr->fp_addr && (!s_d3d.current_rsx_state || s_d3d.current_rsx_state->color_target != 0)) s_batch_has_nofp = 1;
+         dr->fp_exp32 = s_d3d.current_rsx_state ?
+             ((s_d3d.current_rsx_state->shader_control & 0x40) != 0) : 1;
+         dr->cull = rsx_cull_key(s_d3d.current_rsx_state) | (is_line ? 0x10u : 0u);
+-        dr->depth = rsx_depth_key(s_d3d.current_rsx_state);
++        dr->depth = rsx_depth_key(s_d3d.current_rsx_state) | (is_point ? 0x100u : 0u);
+         dr->stencil = rsx_stencil_key(s_d3d.current_rsx_state);
+         dr->stencil_ref = s_d3d.current_rsx_state ? (u8)(s_d3d.current_rsx_state->stencil_ref & 0xFFu) : 0;
+         dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
