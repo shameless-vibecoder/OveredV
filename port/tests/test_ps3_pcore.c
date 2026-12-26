@@ -46,10 +46,10 @@ int main(void)
     /* 3. 3-tier hybrid (P=2, E=1, LP-E=0) with 2 parked P-threads: selects unparked P-threads only */
     {
         ps3_cpuset_desc d[14] = {
-            { 10, 2, 0 }, { 11, 2, 0 }, { 12, 2, 1 }, { 13, 2, 1 },
-            { 14, 2, 0 }, { 15, 2, 0 }, { 16, 2, 0 }, { 17, 2, 0 },
-            { 20, 1, 0 }, { 21, 1, 0 }, { 22, 1, 0 }, { 23, 1, 0 },
-            { 30, 0, 0 }, { 31, 0, 0 },
+            { 10, 2, 0, 0 }, { 11, 2, 0, 0 }, { 12, 2, 1, 0 }, { 13, 2, 1, 0 },
+            { 14, 2, 0, 0 }, { 15, 2, 0, 0 }, { 16, 2, 0, 0 }, { 17, 2, 0, 0 },
+            { 20, 1, 0, 0 }, { 21, 1, 0, 0 }, { 22, 1, 0, 0 }, { 23, 1, 0, 0 },
+            { 30, 0, 0, 0 }, { 31, 0, 0, 0 },
         };
         unsigned n = ps3_select_pcore_cpusets(d, 14, out, 64);
         CHECK(n == 6u);
@@ -60,22 +60,45 @@ int main(void)
     /* 4. Small hybrid (only 2 P-core threads + 8 E-core threads): returns 0 (< 4 P-core guard) */
     {
         ps3_cpuset_desc d[10];
-        d[0] = (ps3_cpuset_desc){ 1, 1, 0 };
-        d[1] = (ps3_cpuset_desc){ 2, 1, 0 };
+        d[0] = (ps3_cpuset_desc){ 1, 1, 0, 0 };
+        d[1] = (ps3_cpuset_desc){ 2, 1, 0, 0 };
         for (unsigned i = 2; i < 10; i++)
-            d[i] = (ps3_cpuset_desc){ 10u + i, 0, 0 };
+            d[i] = (ps3_cpuset_desc){ 10u + i, 0, 0, 0 };
         CHECK(ps3_select_pcore_cpusets(d, 10, out, 64) == 0u);
     }
 
     /* 5. Capacity overflow & NULL safety */
     {
         ps3_cpuset_desc d[8] = {
-            { 1, 1, 0 }, { 2, 1, 0 }, { 3, 1, 0 }, { 4, 1, 0 },
-            { 5, 0, 0 }, { 6, 0, 0 }, { 7, 0, 0 }, { 8, 0, 0 },
+            { 1, 1, 0, 0 }, { 2, 1, 0, 0 }, { 3, 1, 0, 0 }, { 4, 1, 0, 0 },
+            { 5, 0, 0, 0 }, { 6, 0, 0, 0 }, { 7, 0, 0, 0 }, { 8, 0, 0, 0 },
         };
         CHECK(ps3_select_pcore_cpusets(d, 8, out, 3) == 0u);
         CHECK(ps3_select_pcore_cpusets(NULL, 8, out, 8) == 0u);
         CHECK(ps3_select_pcore_cpusets(d, 0, out, 8) == 0u);
+    }
+
+    /* 6. Windows 10 + Intel i7-12700K fallback (#14): EfficiencyClass == 0 on all
+     *    20 threads, but 8 SMT P-cores (smt_siblings == 2, 16 threads) + 4 non-SMT
+     *    E-cores (smt_siblings == 1, 4 threads) -> selects all 16 P-core threads. */
+    {
+        ps3_cpuset_desc d[20];
+        for (unsigned i = 0; i < 16; i++)
+            d[i] = (ps3_cpuset_desc){ 0x200u + i, 0u, 0u, 2u };
+        for (unsigned i = 16; i < 20; i++)
+            d[i] = (ps3_cpuset_desc){ 0x200u + i, 0u, 0u, 1u };
+        unsigned n = ps3_select_pcore_cpusets(d, 20, out, 64);
+        CHECK(n == 16u);
+        for (unsigned i = 0; i < 16; i++) CHECK(out[i] == 0x200u + i);
+    }
+
+    /* 7. Windows 10 homogeneous SMT CPU (e.g. Ryzen 7 8C/16T: eff == 0, all
+     *    smt_siblings == 2) -> untouched (0). */
+    {
+        ps3_cpuset_desc d[16];
+        for (unsigned i = 0; i < 16; i++)
+            d[i] = (ps3_cpuset_desc){ 0x300u + i, 0u, 0u, 2u };
+        CHECK(ps3_select_pcore_cpusets(d, 16, out, 64) == 0u);
     }
 
     printf("ALL PS3_PCORE TESTS PASSED!\n");

@@ -1,0 +1,194 @@
+Subject: [PATCH] rsx(d3d12): prevent deferred writeback clobber on streamed Workshop cubemaps (#18) and propagate NV3089 scene sampling
+
+Fixes three bugs behind ACVD's rare Workshop AC glow (#18) plus ACV's intra-
+frame NV3089 post-RT chain:
+  1. Record baseline guest checksums before deferring OffRT writeback and skip
+     overwriting guest RAM in `rt_writeback_store()` when the title streamed
+     new assets (such as the Workshop's static RGBM cubemap) into freed VRAM
+     between frames; also mark overlapping `VPTexSlot`s `cpu_dirty` when
+     `off_rt_drop_rewritten()` drops a rewritten OffRT.
+  2. Require `vp_upload_tex_slot()`'s same-frame `used` fast-path to satisfy
+     the requested mip level count so multi-mip cubemaps are not truncated to
+     1 mip when an earlier pass bound mip 0 only.
+  3. Clamp PS3 RSX extended-range s10e5 exponent-31 FP16 half-floats to
+     +-65504.0 (0x7BFF) in `rsx_texture_decode()` instead of passing IEEE
+     Inf/NaN to D3D12/Vulkan.
+  4. Propagate `sampled_scene_frame` backward across NV3089 GPU blits
+     (`is_clear == 2`) so ACV's per-frame `0x32B6B00 -> NV3089 -> 0x3336B00`
+     chain stays excluded from local-bake label sync.
+---
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -9740,7 +9740,9 @@
+     /* Fast-path: >90% of calls hit a texture already bound/validated this frame.
+      * Check vp_tex_find() BEFORE layout / 12-level mip-chain / knob overhead. */
+     const int found_slot = vp_tex_find(key_off, w, h, fmt, cube, pitch_in);
+-    if (found_slot >= 0 && s_d3d.vp_tex[found_slot].used) {
++    if (found_slot >= 0 && s_d3d.vp_tex[found_slot].used &&
++        (s_d3d.vp_tex[found_slot].ov_active || mips <= 1u || !rsx_mips_on() ||
++         s_d3d.vp_tex[found_slot].mips >= mips)) {
+         static int budget = -1;
+         PS3_KNOB(budget, ps3_env_int("TEX_BUDGET", 0));
+         if (!budget) return found_slot;
+@@ -12928,6 +12930,17 @@
+     return 0;
+ }
+ 
++static int off_rt_any_sampled_by_scene(u32 off)
++{
++    if (!off) return 0;
++    for (int i = 0; i < MAX_OFF_RTS; i++) {
++        const OffRT* r = &s_d3d.off_rt[i];
++        if (r->res && r->off == off && off_rt_sampled_by_scene(r))
++            return 1;
++    }
++    return 0;
++}
++
+ /* Non-scene power-of-two RGBA8 local texture bakes / NV3089 atlases (e.g. ACV/ACVD
+  * TexCreateThread 1024x512 / 512x256 / 256x128 / 512x512 / 1024x1024 / 32x32 decal
+  * bakes compressed by SPURS, or the 512x512 custom emblem atlas). Normal 16:9
+@@ -13044,6 +13057,33 @@
+         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
+         off_rt_transition(i, prior);
++        /* Record baseline guest checksum before deferring writeback so
++         * rt_writeback_store() can detect if the guest streams new assets into
++         * [gaddr, +glen) before the next frame (#18 Workshop cubemap clobber). */
++        if (!r->gsum_ok) {
++            extern uint8_t* vm_base;
++            extern u32 cellGcmResolveLocated(int local, u32 offset);
++            if (vm_base) {
++                const u32 bpp = rt_guest_bpp(r->gdxgi);
++                const u32 swz = ((r->gfmt >> 8) & 0xF) == 2;
++                const u32 lw = (r->gfmt >> 16) & 0xFF, lh = (r->gfmt >> 24) & 0xFF;
++                const u32 gp = r->gpitch;
++                const int ok_dim = swz ? (lw < 14 && lh < 14 && (1u << lw) >= r->w && (1u << lh) >= r->h)
++                                       : (gp >= r->w * bpp && gp <= 0x10000);
++                if (ok_dim) {
++                    const u32 gdst = cellGcmResolveLocated(
++                        r->gdma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, r->off);
++                    const u64 len64 = swz ? ((u64)1u << (lw + lh)) * bpp : (u64)gp * r->h;
++                    if (gdst && gdst != 0xFFFFFFFFu && len64 > 0 &&
++                        (u64)gdst + len64 <= 0x100000000ull) {
++                        r->gaddr = gdst;
++                        r->glen = (u32)len64;
++                        r->gsum = tex_csum(vm_base + gdst, (u32)len64);
++                        r->gsum_ok = 1;
++                    }
++                }
++            }
++        }
+         r->used = 2;   /* copy pending */
+         recorded++;
+         if (r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) any_host = 1;
+@@ -13211,6 +13251,16 @@
+         if (cw_ovf) { r->gsum_ok = 0; continue; }
+         const int has_cpu_overlap = (cw_n > 0) &&
+             cpu_wrote_overlaps(cw, cw_n, (u64)dst, (u64)dst + (u64)surf_len);
++        /* If the guest CPU/SPU streamed new asset bytes into [dst, +surf_len)
++         * after this OffRT was seeded/last stored (e.g. ACVD streaming the
++         * Workshop static RGBM cubemap into freed @Top_Offline VRAM with no
++         * intermediate flip, #18), do NOT overwrite guest RAM with stale
++         * deferred readback; leave r->gsum mismatched so off_rt_drop_rewritten()
++         * drops r immediately afterward. */
++        if (!has_cpu_overlap && r->gsum_ok && r->gaddr == dst && r->glen == surf_len &&
++            tex_csum(vm_base + dst, surf_len) != r->gsum) {
++            continue;
++        }
+         { static int lg = -1; PS3_KNOB(lg, ps3_env_int("RSX_WRITE_COLOR_LOG", 0));
+           if (lg > 0) { lg--;
+             /* Did anything else write the surface since our last store? */
+@@ -13448,6 +13498,19 @@
+           if (n < 40 && ++n) fprintf(stderr, "[RT] 0x%X (%ux%u) rewritten by the title: "
+                                 "dropped (frame %llu)%c", r->off, r->w, r->h,
+                                 (unsigned long long)s_d3d.frame_count, 10); }
++        {
++            const u64 ra = (u64)r->gaddr;
++            const u64 re = ra + (u64)r->glen;
++            for (int t = 0; t < VP_TEX_SLOTS; t++) {
++                VPTexSlot* c = &s_d3d.vp_tex[t];
++                if (!c->res || c->cpu_dirty) continue;
++                const u32 cl = c->csum_bytes ? c->csum_bytes : (c->cube ? c->face_bytes * 6u : c->face_bytes);
++                if (!cl) continue;
++                const u64 ca = (u64)c->off;
++                const u64 ce = ca + (u64)cl;
++                if (ca < re && ra < ce) c->cpu_dirty = 1;
++            }
++        }
+         off_rt_defer_release_ex(r->res,  1); r->res = NULL;
+         off_rt_defer_release_ex(r->up,   0); r->up = NULL;
+         off_rt_defer_release_ex(r->snap, 1); r->snap = NULL;
+@@ -17673,6 +17736,26 @@
+     }
+ #undef LW_RECORD_SLOT
+ #undef LW_RECORD_ZETA
++    /* Propagate sampled_scene_frame backward across intra-frame NV3089 GPU blits
++     * (e.g. ACV renders 512x256 into 0x32B6B00, NV3089-blits -> 0x3336B00, and
++     * display draw 0xA30000 samples 0x3336B00): mark 0x32B6B00 scene-sampled too
++     * so rt_writeback_record() and d3d12_backend_label_sync() do not stall every
++     * ACV combat frame reading back 0x32B6B00. */
++    for (u32 _bi = s_rf_draw_count < MAX_DRAWS ? s_rf_draw_count : MAX_DRAWS; _bi > 0; _bi--) {
++        const D3D12DrawRecord* _bd = &s_rf_draws[_bi - 1];
++        if (!_bd->is_vp || _bd->is_clear != 2 || !_bd->tex[0].raw) continue;
++        const int _dst_s = _bd->rt_slot;
++        const int _dst_scene = (_dst_s >= 0 && _dst_s < MAX_OFF_RTS &&
++                                off_rt_sampled_by_scene(&s_d3d.off_rt[_dst_s])) ||
++                               off_rt_any_sampled_by_scene(_bd->rt_off);
++        if (_dst_scene) {
++            for (int _si = 0; _si < MAX_OFF_RTS; _si++) {
++                OffRT* _sr = &s_d3d.off_rt[_si];
++                if (_sr->res && _sr->off == _bd->tex[0].raw)
++                    _sr->sampled_scene_frame = s_d3d.frame_count;
++            }
++        }
++    }
+     s_psj_defer = 0;
+     psj_finish();
+     drawprint_batch();
+@@ -20027,7 +20110,9 @@
+                 if (dr->is_clear == 2 &&
+                     dr->vp_w >= 32u && dr->vp_w <= 1024u && (dr->vp_w & (dr->vp_w - 1u)) == 0u &&
+                     dr->vp_h >= 32u && dr->vp_h <= 1024u && (dr->vp_h & (dr->vp_h - 1u)) == 0u &&
+-                    dr->rt_w <= 1024u && dr->rt_h <= 1024u) {
++                    dr->rt_w <= 1024u && dr->rt_h <= 1024u &&
++                    !off_rt_any_sampled_by_scene(dr->rt_off) &&
++                    !off_rt_any_sampled_by_scene(dr->tex[0].raw)) {
+                     s_label_sync_found = 2;
+                     s_ls_why_off = dr->rt_off; s_ls_why_w = dr->rt_w; s_ls_why_h = dr->rt_h;
+                     s_ls_why_clr = dr->is_clear; s_ls_why_dma = dr->rt_dma[0]; s_ls_why_idx = i;
+--- a/libs/video/rsx_texture_layout.c
++++ b/libs/video/rsx_texture_layout.c
+@@ -178,6 +178,19 @@
+             d[c * width + b] = s[c * width + (width - 1u - b)];
+ }
+ 
++static void swap_fp16_ps3(u8* d, const u8* s, u32 count)
++{
++    /* PS3 RSX s10e5 half-float has no Inf/NaN (exponent 31 is extended finite
++     * +-65536..131008), whereas IEEE-754 D3D12/Vulkan treats exponent 31 as
++     * Inf/NaN. Clamp exponent 31 to +-65504.0 (0x7BFF) on upload (#18). */
++    for (u32 i = 0; i < count; i++) {
++        u16 h = (u16)(((u16)s[i * 2] << 8) | (u16)s[i * 2 + 1]);
++        if ((h & 0x7C00u) == 0x7C00u) h = (u16)((h & 0x8000u) | 0x7BFFu);
++        d[i * 2 + 0] = (u8)(h & 0xFFu);
++        d[i * 2 + 1] = (u8)(h >> 8);
++    }
++}
++
+ /* One source texel at `s` to one host texel at `d`, which receives
+  * tl->dst_bytes_per_texel bytes. */
+ static void decode_texel(const rsx_tex_layout* tl, const u8* s, u8* d,
+@@ -246,9 +259,9 @@
+      * done to it; wider components are swapped out of big-endian. */
+     switch (tl->fmt) {
+     case RSX_TEXFMT_R16:             swap_components(d, s, 1, 2); return;
+-    case RSX_TEXFMT_R16G16:
+-    case RSX_TEXFMT_R16G16F:         swap_components(d, s, 2, 2); return;
+-    case RSX_TEXFMT_R16G16B16A16F:   swap_components(d, s, 4, 2); return;
++    case RSX_TEXFMT_R16G16:          swap_components(d, s, 2, 2); return;
++    case RSX_TEXFMT_R16G16F:         swap_fp16_ps3(d, s, 2); return;
++    case RSX_TEXFMT_R16G16B16A16F:   swap_fp16_ps3(d, s, 4); return;
+     case RSX_TEXFMT_R32F:            swap_components(d, s, 1, 4); return;
+     case RSX_TEXFMT_R32G32B32A32F:   swap_components(d, s, 4, 4); return;
+     default:

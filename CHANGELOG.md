@@ -3,6 +3,36 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.4-beta] - 2026-12-26
+
+### RSX Point-Sprite Explosions, Workshop/Thumbnail & Texture-Bake Sync, Enemy-Density & Windows Hybrid-CPU Fixes
+- **Giga Missile & Volumetric Point-Sprite VFX (`#25`, `patches/0159`):**
+  - Wired `NV4097_SET_POINT_SIZE` (`0x1EE0`), `NV4097_SET_POINT_PARAMS_ENABLE` (`0x1EE4`), and `NV4097_SET_POINT_SPRITE_CONTROL` (`0x1EE8`), added a `gs_5_0` point-sprite quad-expansion geometry shader, and routed `RSX_PRIMITIVE_POINTS` through the D3D12 VP/FP pipeline so `Sfx_PointSpriteType0/1/2` explosion/smoke clouds (such as ACVD's Giga Missile fireball and mushroom cloud) render properly.
+- **Enemy AC Texture Bakes & AC/UNAC Data Thumbnails (`#19`, `#26`, `patches/0158`, `patches/0160`):**
+  - Replaced the blanket `>128`-draw scene cutoff from `v0.9.3-beta` with per-`OffRT` `sampled_scene_frame` tracking (including `NV3089` ping-pong chain propagation) so GPU-only in-scene post RTs stay stall-free while `TexCreateThread` AC part bakes (`#19`) and Workshop AC/UNAC save thumbnails (`#26`) always write back and synchronize on label `0xFF0`.
+- **Workshop AC Glow Fix (`#18`, `patches/0160`):**
+  - Guarded deferred `rt_writeback_store()` against overwriting newly streamed guest VRAM assets (preventing stale world-map/debriefing translucent pixels from poisoning the Workshop's 1-shot reciprocal-alpha RGBM cubemap `CubeMapBlur` pass), enforced mip-count checks on `vp_upload_tex_slot()`'s same-frame fast-path, and clamped PS3 `s10e5` exponent-31 `FP16` values to `±65504.0` on upload.
+- **EdgeGeom SPURS Fallback Ring Serialization (`#21`, `port/acv_jq_native.c`, `port/acv_spu_hooks.c`, `port/titles/acvd/acvd_spu_hooks.c`):**
+  - Serialized non-runner SPURS fallback workers against `acv_jq_native`'s 512 KB VRAM output ring allocator and drained outstanding native jobs before fallback to prevent ring wraparound corruption.
+- **High-Enemy-Density FPS & Windows Hybrid-CPU / 8 GB GPU Fixes (`#14`, `#10`, `patches/0161`, `port/acv_jq_native.c`):**
+  - Raised `VP_TEX_SLOTS` from `1024` to `4096` (`VP_TEX_HASH` `16384`) and properly retired evicted texture resources so high-enemy-density missions never cross a 1,024-texture eviction/SRV-cache-drain cliff.
+  - Released one-time `OffRT.up` staging buffers immediately after seeding (saving ~1.2–2.5 GB of committed memory at 300% / 4K scale on 8 GB GPUs) and reduced `d3d12_zq_poll` idle ZPASS flush timeout from `150 ms` to `15 ms`.
+  - Added `(Group, CoreIndex)` SMT-sibling asymmetry P-core detection for Windows 10 on Intel 12th/13th/14th-gen hybrid CPUs (where `EfficiencyClass` reports `0`), applied P-core preference to `acv_jq_native` and SPURS workers, and raised `RSX_FIFO` / `RSX_SUB` to `THREAD_PRIORITY_ABOVE_NORMAL` on Windows.
+- **No game module rebuild required** for existing `v0.6.0`–`v0.9.3` ACV or `v0.7.0`–`v0.9.3` ACVD builds (`spu_schema=5`, `abi=4` unchanged).
+
+---
+
+## [v0.9.3-beta] - 2026-12-25
+
+### 120 FPS (Offline), Live Performance Mode, Model & Shadow Detail, 1:1 Sniper Aim, Diagnostics & Standalone Audio
+- **120 FPS (Offline) & High-Frame-Rate Optimizations (`port/`, `patches/0146`–`0155`):**
+  - Added an experimental **120 FPS (Offline)** mode for both Armored Core V and Armored Core: Verdict Day with high-resolution vblank pacing, `0.1 ms` delta-time precision, AVX2 EdgeGeom hooks, SPU1 flush hooks, div-free texture checksums, sparse SRV prepass, and `-O3` / `x86-64-v3` host & module optimizations.
+  - Added live **Performance Mode** (`Off` / `Balanced` / `Max`) and **Model & Shadow Detail** controls, plus hardware polygon-offset depth bias and hardware stencil test support (`#23`).
+- **Controls, Visual Clarity, Audio & Bug Reporting (`#19`, `#20`, `#21`, `#22`, `#24`):**
+  - Added 1:1 sniper scope mouse aim scaling, mouse wheel & OEM punctuation key rebinding, dark-map Scan Mode clarity filter support (`#22`), multi-TOC `setjmp` lifter support for ACVD Lua unwinding (`#20`), main-memory dynamic vertex fetch bypass (`#21`), non-square pow2 texture bake label-sync (`#19`), standalone `flashMP3.pic` setup copy (`#24`), and automatic scrubbed log attachments in **Report a Bug**.
+
+---
+
 ## [v0.9.2-beta] - 2026-12-22
 
 ### RSX Shader Cache Isolation, Workshop & Cutscene Fixes, ACVD Playtime Tracking

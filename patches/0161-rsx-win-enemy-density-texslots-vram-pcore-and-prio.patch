@@ -1,0 +1,213 @@
+Subject: [PATCH] rsx/win: fix enemy-density texture slot thrash, 4K OffRT upload retention, and Win10 hybrid P-core detection (#14)
+
+Addresses high-enemy-density frame drops and single-digit freezes on Windows +
+hybrid Intel CPUs + 8 GB GPUs (#14 / #10):
+  1. Raise `VP_TEX_SLOTS` from 1024 -> 4096 (`VP_TEX_HASH` 4096 -> 16384) and
+     release evicted texture resources instead of overwriting them in-place,
+     eliminating the >1024 unique-texture thrash cliff and repeated SRV cache
+     drains when many enemy meshes/materials are loaded.
+  2. Release one-time `OffRT.up` upload staging buffers immediately after
+     queuing initial seed copies (saving 1.2-2.5 GB of committed memory at
+     `RSX_SCALE=300%` on 8 GB GPUs like RX 6650 XT).
+  3. Reduce `d3d12_zq_poll(1)` idle ZPASS flush timeout from 150 ms -> 15 ms.
+  4. Detect Intel 12th/13th/14th-gen P-cores on Windows 10 via `(Group,
+     CoreIndex)` SMT sibling asymmetry when `EfficiencyClass` is uniformly 0,
+     apply P-core preference to SPURS worker/taskset threads, and raise
+     `RSX_FIFO` / `RSX_SUB` to `THREAD_PRIORITY_ABOVE_NORMAL` on Windows.
+---
+--- a/include/ps3emu/ps3_pcore.h
++++ b/include/ps3emu/ps3_pcore.h
+@@ -20,13 +20,18 @@
+     uint32_t id;
+     uint8_t  efficiency_class;
+     uint8_t  parked;
++    uint8_t  smt_siblings; /* unparked logical threads sharing this physical core (0 = unknown) */
+ } ps3_cpuset_desc;
+ 
+ /* Pure selection logic (unit-testable on all platforms):
+- * Selects all unparked logical processors in the highest EfficiencyClass when
+- * the CPU has >= 2 distinct EfficiencyClass tiers (hybrid CPU) and at least 4
+- * unparked P-core logical threads exist. Returns 0 on homogeneous CPUs or
+- * insufficient P-core threads so OS scheduling stays completely untouched. */
++ * 1. Selects all unparked logical processors in the highest EfficiencyClass
++ *    when >= 2 distinct EfficiencyClass tiers exist (Win11 Thread Director).
++ * 2. Fallback for Windows 10 on Intel 12th/13th/14th-gen hybrid CPUs (where
++ *    GetSystemCpuSetInformation reports EfficiencyClass == 0 across all cores,
++ *    #14 i7-12700K): detects SMT asymmetry across physical cores (e.g. 8 SMT
++ *    P-cores with smt_siblings == 2 vs 4 non-SMT E-cores with smt_siblings == 1)
++ *    and selects the higher-sibling (SMT P-core) tier.
++ * Returns 0 on homogeneous CPUs or if < 4 P-core threads exist. */
+ static inline unsigned ps3_select_pcore_cpusets(const ps3_cpuset_desc* sets,
+                                                 unsigned count,
+                                                 uint32_t* out_ids,
+@@ -34,16 +39,25 @@
+ {
+     if (!sets || !out_ids || count == 0u || out_cap == 0u) return 0u;
+     uint8_t min_eff = 255u, max_eff = 0u;
++    uint8_t min_sib = 255u, max_sib = 0u;
+     for (unsigned i = 0; i < count; i++) {
+         if (sets[i].parked) continue;
+         if (sets[i].efficiency_class < min_eff) min_eff = sets[i].efficiency_class;
+         if (sets[i].efficiency_class > max_eff) max_eff = sets[i].efficiency_class;
++        if (sets[i].smt_siblings > 0u) {
++            if (sets[i].smt_siblings < min_sib) min_sib = sets[i].smt_siblings;
++            if (sets[i].smt_siblings > max_sib) max_sib = sets[i].smt_siblings;
++        }
+     }
+-    if (min_eff >= max_eff) return 0u; /* homogeneous CPU */
++    const int use_eff = (min_eff < max_eff);
++    const int use_smt = (!use_eff && min_sib < max_sib && max_sib >= 2u);
++    if (!use_eff && !use_smt) return 0u; /* homogeneous CPU */
+     unsigned n = 0u;
+     for (unsigned i = 0; i < count; i++) {
+         if (sets[i].parked) continue;
+-        if (sets[i].efficiency_class == max_eff) {
++        const int match = use_eff ? (sets[i].efficiency_class == max_eff)
++                                  : (sets[i].smt_siblings == max_sib);
++        if (match) {
+             if (n < out_cap) out_ids[n] = sets[i].id;
+             n++;
+         }
+@@ -107,6 +121,8 @@
+                     if (pGet((PSYSTEM_CPU_SET_INFORMATION)buf, need, &need,
+                              GetCurrentProcess(), 0)) {
+                         ps3_cpuset_desc descs[PS3_PCORE_MAX_IDS];
++                        uint16_t groups[PS3_PCORE_MAX_IDS];
++                        uint8_t  cores[PS3_PCORE_MAX_IDS];
+                         unsigned nd = 0;
+                         ULONG off = 0;
+                         while (off + sizeof(DWORD) <= need && nd < PS3_PCORE_MAX_IDS) {
+@@ -117,10 +133,21 @@
+                                 descs[nd].id = (uint32_t)info->CpuSet.Id;
+                                 descs[nd].efficiency_class = info->CpuSet.EfficiencyClass;
+                                 descs[nd].parked = (info->CpuSet.AllFlags & 0x01u) ? 1u : 0u;
++                                descs[nd].smt_siblings = 0u;
++                                groups[nd] = info->CpuSet.Group;
++                                cores[nd]  = info->CpuSet.CoreIndex;
+                                 nd++;
+                             }
+                             off += info->Size;
+                         }
++                        for (unsigned i = 0; i < nd; i++) {
++                            unsigned sib = 0u;
++                            for (unsigned j = 0; j < nd; j++) {
++                                if (!descs[j].parked && groups[j] == groups[i] && cores[j] == cores[i])
++                                    sib++;
++                            }
++                            descs[i].smt_siblings = (sib > 255u) ? 255u : (uint8_t)sib;
++                        }
+                         uint32_t chosen[PS3_PCORE_MAX_IDS];
+                         unsigned nc = ps3_select_pcore_cpusets(descs, nd, chosen, PS3_PCORE_MAX_IDS);
+                         if (nc > 0u) {
+@@ -131,6 +158,10 @@
+                                     "[win] hybrid CPU detected: preferring %u P-core thread(s) "
+                                     "of %u total for critical threads (PS3_WIN_PCORE_PREF=1)\n",
+                                     nc, nd);
++                        } else {
++                            fprintf(stderr,
++                                    "[win] homogeneous CPU topology (%u logical processors; P-core pinning inactive)\n",
++                                    nd);
+                         }
+                     }
+                     free(buf);
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -11,6 +11,7 @@
+ 
+ #include "cellSpurs.h"
+ #include "ps3emu/ps3_knob.h"
++#include "ps3emu/ps3_pcore.h"
+ #include "../../runtime/platform/win32_compat.h"
+ #include "../../runtime/ps3_log.h"
+ #include "spu_workload.h"   /* SPU image -> lifted-entry dispatch (runtime/spu) */
+@@ -2225,6 +2226,7 @@
+ {
+ #ifdef _WIN32
+     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
++    ps3_win_prefer_pcores(GetCurrentThread());
+ #endif
+     struct SpursSpuArg* sa = (struct SpursSpuArg*)p;
+     struct SpursInst* si = sa->si;
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -477,8 +477,8 @@
+  * came last in the frame -- the HUD, always -- vanished whenever the view
+  * was busy. Lookups go through a hash index (vp_tex_find), so the count can
+  * be generous; a slot only holds a resource once a texture lands in it. */
+-#define VP_TEX_SLOTS 1024
+-#define VP_TEX_HASH  4096   /* power of two, > 2 x VP_TEX_SLOTS */
++#define VP_TEX_SLOTS 4096
++#define VP_TEX_HASH  16384  /* power of two, > 2 x VP_TEX_SLOTS */
+ 
+ /* Decompiled-VS cache: one entry per distinct vertex-program ucode seen at
+  * draw time (hashed). Apps switch VPs between draws (gcm/cube: its MVP cube VP
+@@ -9976,7 +9976,12 @@
+           }
+           fprintf(stderr, "[TEXSRC]    data starts at off%+ld (level0=%u bytes)%c",
+                   start_delta, w * h * bpp, 10); } } }
+-    if (slot < 0) slot = freeslot;
++    if (slot < 0) {
++        slot = freeslot;
++        /* Never overwrite an evicted slot's D3D12 resource in-place: an earlier
++         * in-flight parity may still sample it, and SrvWinKey caches by pointer. */
++        if (s_d3d.vp_tex[slot].res) tex_res_release(&s_d3d.vp_tex[slot]);
++    }
+     VPTexSlot* t = &s_d3d.vp_tex[slot];
+     {
+         rsx_d3d12_tex_override_cb ov_cb =
+@@ -12437,6 +12442,10 @@
+             }
+         }
+         free(wide);
++        /* One-time initial seed copy is recorded on cmd_list; defer-release
++         * the upload buffer now instead of retaining 33-66 MB per 4K OffRT
++         * across ~40 RTs (1.2-2.5 GB on 8 GB GPUs at RSX_SCALE=300%, #14). */
++        if (r->up) { off_rt_defer_release_ex(r->up, 0); r->up = NULL; }
+         {
+             D3D12_RESOURCE_BARRIER b = {0};
+             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -16604,6 +16613,7 @@
+         if (!s_sub_thread) return 0;
+ #ifdef _WIN32
+         ps3_win_prefer_pcores(s_sub_thread);
++        SetThreadPriority(s_sub_thread, THREAD_PRIORITY_ABOVE_NORMAL);
+ #endif
+         s_sub_started = 1;
+         printf("[D3D12] async render pipeline active (RSX_ASYNC_RENDER=1)\n");
+@@ -20384,7 +20394,7 @@
+     } else if (fifo_mode == 1 && s_zq_lbl_cur_n > 0) {
+         const ULONGLONG now = GetTickCount64();
+         if (!s_zq_idle_since) s_zq_idle_since = now;
+-        else if (now - s_zq_idle_since >= 150) {
++        else if (now - s_zq_idle_since >= 15) {
+             s_zq_idle_since = 0;
+             int prev_present = s_present_this_frame;
+             s_present_this_frame = 0;
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -781,6 +781,7 @@
+     fprintf(stderr, "[rsx] backend init %s\n", rsx_ok ? "OK -- window open" : "FAILED");
+ #ifdef _WIN32
+     ps3_win_prefer_pcores(GetCurrentThread());
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+ #endif
+     unsigned last_flip = 0;
+     /* The game's frame pacing (vblank/flip handlers -> display frame counter) must
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -7,6 +7,7 @@
+  */
+ #include "spu_workload.h"
+ #include "ps3emu/ps3_knob.h"
++#include "ps3emu/ps3_pcore.h"
+ #include "spu_lifted_job.h"   /* spu_run_lifted_job */
+ #include "../../libs/spurs/spurs_taskset.h"   /* taskset bitset layout + atomic set/clear */
+ #include "../ps3_log.h"      /* ps3_log_verbose */
+@@ -1741,6 +1742,7 @@
+           t_prio_raised = 1;
+ #ifdef _WIN32
+           SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
++          ps3_win_prefer_pcores(GetCurrentThread());
+ #elif defined(__linux__)
+           struct rlimit rl;
+           int target = -6;

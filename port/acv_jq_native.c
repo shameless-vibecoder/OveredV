@@ -35,6 +35,9 @@
 #include <string.h>
 
 #include "spu_context.h"
+#ifdef _WIN32
+#include "ps3emu/ps3_pcore.h"
+#endif
 
 #ifndef VM_HLE_INJECT_BASE
 #define VM_HLE_INJECT_BASE 0x20000000u
@@ -568,6 +571,7 @@ static void jqn_watchdog_main(void);
 #ifdef _WIN32
 static DWORD WINAPI jqn_worker_entry(LPVOID arg)
 {
+    ps3_win_prefer_pcores(GetCurrentThread());
     jqn_worker_main((unsigned)(uintptr_t)arg);
     return 0;
 }
