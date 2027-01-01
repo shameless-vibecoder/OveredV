@@ -9225,9 +9225,6 @@ void tick_acvd_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
             if (!g_menu.acvd_preview) {
                 g_menu.acvd_preview = acv_ac_preview_create(
                     rsx_d3d12_device(), rsx_d3d12_queue(), rsx_d3d12_back_buffer_count());
-                if (g_menu.acvd_preview) {
-                    acv_ac_preview_set_head_yaw(g_menu.acvd_preview, -0.46f);
-                }
             }
             if (g_menu.acvd_preview) {
                 std::vector<AcvAcPreviewSubmesh> sms;
@@ -9409,8 +9406,12 @@ int get_profile_emblem_tex_locked(AcvUiDraw* ui, const acv::SaveProfileInfo& p)
     const bool has_blob = p.has_save && read_gprog_emblem_blob(p.path, blob);
     std::vector<uint8_t> rgba;
     const std::string label = !p.pilot_name.empty() ? p.pilot_name : p.display_name;
+    const std::string& emb_gd = !g_menu.cfg.acv_gamedata_root.empty()
+        ? g_menu.cfg.acv_gamedata_root : g_menu.cfg.gamedata_root;
+    const std::string& emb_ud = !g_menu.ac_preview_usrdir.empty()
+        ? g_menu.ac_preview_usrdir : g_menu.acvd_preview_usrdir;
     acv::render_emblem_rgba8(has_blob ? blob.data() : nullptr, has_blob ? blob.size() : 0,
-                             label, 192, rgba, g_menu.cfg.gamedata_root);
+                             label, 192, rgba, emb_gd, emb_ud);
     if (rgba.size() != 192u * 192u * 4u) return 0;
     const int uploaded = acv_ui_tex_upload_rgba8(ui, slot, 192, 192, rgba.data());
     if (uploaded > 0) {
@@ -9465,25 +9466,55 @@ void draw_v_vd_mfd_shell_locked(const DrawCtx& base_d, const DrawCtx& sd, unsign
     base_d.raw_text(1248.0f, 232.0f, 0.64f, 0x56616DFFu, "3R");
     base_d.raw_text(1248.0f, 476.0f, 0.64f, 0x56616DFFu, "5A");
 
-    /* 2. Recessed Top Hardware Trench (x=36, y=12, w=1208, h=40) */
+    /* 2. Recessed Top Hardware Trench (x=36, y=12, w=1208, h=40; optical center y=32) */
+    (void)show_watermark;
     base_d.rect(36.0f, 12.0f, 1208.0f, 40.0f, kColInsetBg);
     base_d.border(36.0f, 12.0f, 1208.0f, 40.0f, 1.0f, 0x2C3640FFu);
     base_d.rect(37.0f, 13.0f, 1206.0f, 1.0f, 0x000000D0u);
-    if (title && title[0]) {
+    if (!title || !title[0]) {
+        /* Centered [OVEREDV] [VERSION] lockup with orange trailing 'V' */
+        const float brand_sc = 0.96f;
+        const float ver_sc   = 0.74f;
+        const float w_overed = base_d.measure("OVERED", brand_sc, true);
+        const float w_v      = base_d.measure("V", brand_sc, true);
+        const float w_ver_t  = base_d.measure(OVEREDV_VERSION_STR, ver_sc, true);
+        const float pill_w   = w_ver_t + 16.0f;
+        const float pill_h   = 22.0f;
+        const float gap      = 10.0f;
+        const float total_w  = w_overed + w_v + gap + pill_w;
+        const float start_x  = 640.0f - total_w * 0.5f;
+        const float bh_px    = static_cast<float>(ACV_UI_FONT_H) * brand_sc * base_d.text_scale;
+        const float vh_px    = static_cast<float>(ACV_UI_FONT_H) * ver_sc   * base_d.text_scale;
+        const float by       = 32.0f - bh_px * 0.5f;
+        base_d.raw_text(start_x, by, brand_sc, 0xEDF4F8FFu, "OVERED");
+        base_d.raw_text(start_x + w_overed, by, brand_sc, kColTitleOrange, "V");
+        const float px = start_x + w_overed + w_v + gap;
+        const float py = 32.0f - pill_h * 0.5f;
+        base_d.rect(px, py, pill_w, pill_h, 0x0A1118F0u);
+        base_d.border(px, py, pill_w, pill_h, 1.0f, 0x2F4454FFu);
+        base_d.raw_text(px + (pill_w - w_ver_t) * 0.5f, 32.0f - vh_px * 0.5f, ver_sc, kColCyanSoft,
+                        OVEREDV_VERSION_STR);
+    } else {
         const char* tr_t = acv::i18n_ui(title);
-        const float tw = base_d.measure(tr_t, 0.94f, true);
-        const float th = static_cast<float>(ACV_UI_FONT_H) * 0.94f * base_d.text_scale;
-        const float tx = std::clamp(640.0f - tw * 0.5f, 380.0f, 890.0f);
-        base_d.rect(tx - 11.0f, 32.0f - 2.5f, 5.0f, 5.0f, kColTitleOrange);
-        base_d.raw_text(tx, 12.0f + (40.0f - th) * 0.5f, 0.94f, 0xEDF4F8FFu, tr_t, 500.0f);
+        const float sc = 0.90f;
+        const float tw = base_d.measure(tr_t, sc, true);
+        const float th = static_cast<float>(ACV_UI_FONT_H) * sc * base_d.text_scale;
+        const float tx = std::clamp(640.0f - tw * 0.5f, 366.0f, 914.0f - tw);
+        const float ty = 32.0f - th * 0.5f;
+        if (std::strncmp(tr_t, "OVEREDV", 7) == 0) {
+            const float w_ov = base_d.measure("OVERED", sc, true);
+            const float w_v  = base_d.measure("V", sc, true);
+            base_d.raw_text(tx, ty, sc, 0xEDF4F8FFu, "OVERED");
+            base_d.raw_text(tx + w_ov, ty, sc, kColTitleOrange, "V");
+            base_d.raw_text(tx + w_ov + w_v, ty, sc, 0xEDF4F8FFu, tr_t + 7, 460.0f);
+        } else {
+            base_d.raw_text(tx, ty, sc, 0xEDF4F8FFu, tr_t, 520.0f);
+        }
     }
 
     /* 3. Main CRT Glass Cavity (x=36, y=58, w=1208, h=590) */
     base_d.grad(36.0f, 58.0f, 1208.0f, 590.0f, kColScreenTop, kColScreenBot);
     base_d.acv_blueprint_grid(38.0f, 60.0f, 1204.0f, 586.0f, 32.0f);
-    if (show_watermark) {
-        draw_v_chevron(base_d, 640.0f, 250.0f, 4.4f, false, 0x52CBE80Cu);
-    }
     for (float sy_ln = 60.0f; sy_ln < 646.0f; sy_ln += 4.0f) {
         base_d.rect(38.0f, sy_ln, 1204.0f, 1.0f, 0x00000018u);
     }
@@ -10114,26 +10145,36 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, unsigned win_w, unsigned win
 
     draw_v_vd_mfd_shell_locked(
         d, sd, win_w, win_h, now,
-        "OVEREDV  //  TACTICAL SORTIE HUB",
+        "",
         "SELECT A TITLE HANGAR BAY TO ENTER WORKSHOP & PLAY MODES, OR OPEN LIVE RADAR MAP",
         /*show_watermark=*/false);
 
-    /* Top Hardware Trench left & right indicators */
+    /* Top Hardware Trench: [_[# Pilots Online/Offline]_..._[OVEREDV]_[VERSION]_..._[LANG:EN]_] */
     const auto msnap = acv::tactical_map_snapshot();
     {
         DrawCtx hd = sd;
         hd.dx = 0.0f;
         hd.focus_zone = acv::kNavZoneTopBar;
-        draw_v_chevron(hd, 62.0f, 18.0f, 0.68f, false, kColTitleOrange);
-        hd.raw_text(82.0f, 23.0f, 0.84f, 0xEDF4F8FFu, "OVEREDV " OVEREDV_VERSION_STR);
-        if (msnap.valid) {
-            const uint32_t led = msnap.total_pilots > 0 ? kColAmberTicker : kColSeafoam;
-            hd.rect(236.0f, 29.0f, 6.0f, 6.0f, led);
-            const std::string ptxt = format_pilots_online_count(msnap.total_pilots);
-            hd.text(248.0f, 24.0f, 0.76f, led, ptxt.c_str(), 180.0f);
-        }
+
+        const bool is_offline = (g_menu.cfg.active_server_idx == 0) || !msnap.valid;
+        const std::string ptxt = is_offline
+            ? std::string(acv::i18n_ui("OFFLINE"))
+            : format_pilots_online_count(msnap.total_pilots);
+        const uint32_t led_col = is_offline
+            ? 0x7A8C9CFFu
+            : (msnap.total_pilots > 0 ? kColAmberTicker : kColSeafoam);
+        const float p_sc = 0.76f;
+        const float p_tw = hd.measure(ptxt.c_str(), p_sc, true);
+        const float p_th = static_cast<float>(ACV_UI_FONT_H) * p_sc * hd.text_scale;
+        const float pill_x = 46.0f, pill_y = 18.0f, pill_h = 28.0f;
+        const float pill_w = std::max(108.0f, 26.0f + p_tw + 12.0f);
+        hd.rect(pill_x, pill_y, pill_w, pill_h, 0x091017F0u);
+        hd.border(pill_x, pill_y, pill_w, pill_h, 1.0f, 0x263846FFu);
+        hd.rect(pill_x + 10.0f, 32.0f - 3.0f, 6.0f, 6.0f, led_col);
+        hd.raw_text(pill_x + 23.0f, 32.0f - p_th * 0.5f, p_sc, led_col, ptxt.c_str(), 220.0f);
+
         const char* lang_pill = (acv::i18n_locale() == acv::UiLocale::ZhCn) ? "LANG: 中文" : "LANG: EN";
-        hd.acv_button(1118.0f, 18.0f, 118.0f, 28.0f, lang_pill, ACT_CYCLE_UI_LANGUAGE, +1, 0, 0.76f, 3);
+        hd.acv_button(1234.0f - 118.0f, 18.0f, 118.0f, 28.0f, lang_pill, ACT_CYCLE_UI_LANGUAGE, +1, 0, 0.76f, 3);
     }
 
     /* Alert banners inside upper CRT cavity if Safe Mode, missing flashMP3, or last-run crash */
@@ -10201,7 +10242,6 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, unsigned win_w, unsigned win
         sd.grad(bx, cy, bay_w, bay_h, 0x101820FAu, 0x060A0FFCu);
 
         const auto& td = overed::title_descriptor(tid);
-        const std::string pver = overed::title_port_version(tid, OVEREDV_VERSION_STR);
         const std::string sku  = overed::title_sku_patch_label(tid);
 
         if (files_ok && has_3d && tex_3d > 0) {
@@ -10252,17 +10292,17 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, unsigned win_w, unsigned win
             }
         }
 
-        /* Top-right military maturity & version stencil tags */
+        /* Top-right military maturity stencil tag ([BETA] / [ALPHA], no duplicate version string) */
         {
-            const std::string tag_str = std::string(td.maturity_badge) + "  " + pver;
-            const float tw = sd.measure(tag_str.c_str(), 0.72f, true);
+            const std::string tag_str = std::string("[") + td.maturity_badge + "]";
+            const float tw = sd.measure(tag_str.c_str(), 0.74f, true);
             const float pw = tw + 20.0f, ph = 22.0f;
             const float px = bx + bay_w - pw - 14.0f, py = cy + 14.0f;
             sd.rect(px, py, pw, ph, 0x060B10E8u);
             sd.border(px, py, pw, ph, 1.0f, title_acc);
             sd.rect(px + 1.0f, py + 1.0f, 3.0f, ph - 2.0f, title_acc);
-            const float th = static_cast<float>(ACV_UI_FONT_H) * 0.72f * sd.text_scale;
-            sd.raw_text(px + 11.0f, py + (ph - th) * 0.5f, 0.72f, 0xF4FAFFFFu, tag_str.c_str());
+            const float th = static_cast<float>(ACV_UI_FONT_H) * 0.74f * sd.text_scale;
+            sd.raw_text(px + 11.0f, py + (ph - th) * 0.5f, 0.74f, 0xF4FAFFFFu, tag_str.c_str());
         }
 
         /* Lower Hangar ACVD ┌ ┐ └ ┘ Micro-Reticle Dossier Strip (h=74) */
@@ -10411,13 +10451,13 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, unsigned win_w, unsigned
         const PrebootScreen back_scr = (g_menu.preboot_prev_screen == PrebootScreen::PlaySelect && built_ready)
             ? PrebootScreen::PlaySelect : PrebootScreen::GameHub;
         const char* back_lbl = (back_scr == PrebootScreen::PlaySelect) ? "< WORKSHOP" : "< BACK TO GAMES";
-        hd.acv_button(44.0f, 17.0f, 168.0f, 30.0f, back_lbl, ACT_PREBOOT_SCREEN,
-                      static_cast<int>(back_scr), 0, 0.80f, 1);
+        hd.acv_button(46.0f, 18.0f, 166.0f, 28.0f, back_lbl, ACT_PREBOOT_SCREEN,
+                      static_cast<int>(back_scr), 0, 0.78f, 1);
         if (vm != acv::setup::ViewMode::Building) {
-            hd.acv_button(936.0f, 17.0f, 154.0f, 30.0f, "INSTALL FOLDER...",
+            hd.acv_button(934.0f, 18.0f, 154.0f, 28.0f, "INSTALL FOLDER...",
                           ACT_SETUP_CHANGE_DATA_DIR, 0, 0, 0.76f, 2);
-            hd.acv_button(1098.0f, 17.0f, 138.0f, 30.0f, worker_busy ? "SCANNING..." : "RE-SCAN",
-                          ACT_SETUP_RESCAN, 0, 0, 0.80f, 2);
+            hd.acv_button(1096.0f, 18.0f, 138.0f, 28.0f, worker_busy ? "SCANNING..." : "RE-SCAN",
+                          ACT_SETUP_RESCAN, 0, 0, 0.78f, 2);
         }
     }
 
@@ -10645,30 +10685,39 @@ void draw_preboot_play_select_locked(const DrawCtx& d, unsigned win_w, unsigned 
 
     const bool is_vd = (g_menu.selected_title == overed::TitleId::Acvd);
     const auto& td = overed::title_descriptor(g_menu.selected_title);
-    const std::string hdr_title = std::string(td.display_name) + "  [" + td.maturity_badge + " " +
-                                  overed::title_port_version(g_menu.selected_title, OVEREDV_VERSION_STR) + "]  //  WORKSHOP";
+    const std::string hdr_title = std::string(td.display_name) + "  [" + td.maturity_badge + "]  //  WORKSHOP";
     draw_v_vd_mfd_shell_locked(
         d, sd, win_w, win_h, now, hdr_title.c_str(),
         "HOVER OR FOCUS ANY SORTIE MODE OR LOCAL SAVE TO INSPECT ITS 3D AC IN THE HANGAR BAY",
         /*show_watermark=*/false);
 
-    /* Top Hardware Trench: < GAMES | SETUP / FILES | Title | Live OveredLink LED */
+    /* Top Hardware Trench: < BACK | SETUP | Centered Workshop Title | Pilots Online/Offline + LANG */
     const auto msnap = acv::tactical_map_snapshot();
     {
         DrawCtx hd = sd;
         hd.dx = 0.0f;
         hd.focus_zone = acv::kNavZoneTopBar;
-        hd.acv_button(44.0f, 17.0f, 148.0f, 30.0f, "< BACK TO GAMES", ACT_PREBOOT_SCREEN,
+        hd.acv_button(46.0f, 18.0f, 146.0f, 28.0f, "< BACK TO GAMES", ACT_PREBOOT_SCREEN,
                       static_cast<int>(PrebootScreen::GameHub), 0, 0.76f, 1);
-        hd.acv_button(198.0f, 17.0f, 152.0f, 30.0f, "SETUP / GAME FILES", ACT_PREBOOT_SCREEN,
+        hd.acv_button(198.0f, 18.0f, 152.0f, 28.0f, "SETUP / GAME FILES", ACT_PREBOOT_SCREEN,
                       static_cast<int>(PrebootScreen::InlineSetup), 0, 0.74f, 2);
-        if (msnap.valid) {
-            const std::string pstr = format_pilots_online_count(msnap.total_pilots);
-            const float pw = hd.measure(pstr.c_str(), 0.74f);
-            const uint32_t led = msnap.total_pilots > 0 ? kColAmberTicker : kColSeafoam;
-            hd.rect(1230.0f - pw - 14.0f, 29.0f, 6.0f, 6.0f, led);
-            hd.text(1230.0f - pw, 24.0f, 0.74f, led, pstr.c_str());
-        }
+
+        const char* lang_pill = (acv::i18n_locale() == acv::UiLocale::ZhCn) ? "LANG: 中文" : "LANG: EN";
+        hd.acv_button(1234.0f - 110.0f, 18.0f, 110.0f, 28.0f, lang_pill, ACT_CYCLE_UI_LANGUAGE, +1, 0, 0.74f, 3);
+
+        const bool is_offline = (g_menu.cfg.active_server_idx == 0) || !msnap.valid;
+        const std::string pstr = is_offline
+            ? std::string(acv::i18n_ui("OFFLINE"))
+            : format_pilots_online_count(msnap.total_pilots);
+        const uint32_t led = is_offline
+            ? 0x7A8C9CFFu
+            : (msnap.total_pilots > 0 ? kColAmberTicker : kColSeafoam);
+        const float p_sc = 0.74f;
+        const float pw = hd.measure(pstr.c_str(), p_sc, true);
+        const float pth = static_cast<float>(ACV_UI_FONT_H) * p_sc * hd.text_scale;
+        const float right_x = 1234.0f - 110.0f - 12.0f;
+        hd.rect(right_x - pw - 13.0f, 32.0f - 3.0f, 6.0f, 6.0f, led);
+        hd.raw_text(right_x - pw, 32.0f - pth * 0.5f, p_sc, led, pstr.c_str());
     }
 
     sd.focus_zone = acv::kNavZoneContent;
@@ -11169,7 +11218,7 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
         hd.focus_zone = acv::kNavZoneTopBar;
         const char* back_lbl = (g_menu.preboot_prev_screen == PrebootScreen::PlaySelect)
             ? "< BACK TO WORKSHOP" : "< BACK TO GAMES";
-        hd.acv_button(44.0f, 17.0f, 196.0f, 30.0f, back_lbl, ACT_PREBOOT_SCREEN,
+        hd.acv_button(46.0f, 18.0f, 194.0f, 28.0f, back_lbl, ACT_PREBOOT_SCREEN,
                       static_cast<int>(g_menu.preboot_prev_screen), 0, 0.78f, 1);
 
         /* Active Title Context Switcher in Options (SAVES / SYSTEM) & SaveManager */
@@ -11179,10 +11228,13 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
              (g_menu.settings_tab == 3 || g_menu.settings_tab == 4));
         if (show_title_ctx) {
             const bool is_vd_ctx = g_menu.cfg.save_title_is_acvd;
-            hd.acv_button(964.0f, 17.0f, 132.0f, 30.0f, "ACV (V)",
+            hd.acv_button(964.0f, 18.0f, 132.0f, 28.0f, "ACV (V)",
                           ACT_HUB_SELECT_GAME, 10, !is_vd_ctx ? 1 : 0, 0.76f, 2);
-            hd.acv_button(1102.0f, 17.0f, 134.0f, 30.0f, "ACVD (VD)",
+            hd.acv_button(1102.0f, 18.0f, 132.0f, 28.0f, "ACVD (VD)",
                           ACT_HUB_SELECT_GAME, 11, is_vd_ctx ? 1 : 0, 0.76f, 2);
+        } else {
+            const char* lang_pill = (acv::i18n_locale() == acv::UiLocale::ZhCn) ? "LANG: 中文" : "LANG: EN";
+            hd.acv_button(1234.0f - 118.0f, 18.0f, 118.0f, 28.0f, lang_pill, ACT_CYCLE_UI_LANGUAGE, +1, 0, 0.76f, 3);
         }
     }
 

@@ -35,11 +35,11 @@ extern void rsx_d3d12_queue_unlock(void);
 #define ACV_PREV_MAX_TEX     128
 #define ACV_PREV_SRVS_PER_MAT 5u
 #define ACV_PREV_CB_STRIDE   256u
-/* 1.5x-2.0x supersampled offscreen render targets (sampled via 4-tap SSAA in AcvUiDraw). */
-#define ACV_PREV_HEAD_W      1152u
-#define ACV_PREV_HEAD_H      864u
-#define ACV_PREV_FULL_W      1254u
-#define ACV_PREV_FULL_H      858u
+/* 2.0x supersampled offscreen render targets exact-aspect-matched to Hangar Bay viewports. */
+#define ACV_PREV_HEAD_W      1140u
+#define ACV_PREV_HEAD_H      964u
+#define ACV_PREV_FULL_W      1552u
+#define ACV_PREV_FULL_H      1136u
 
 typedef struct {
     float m[16]; /* row-major 4x4 */
@@ -179,34 +179,11 @@ static const char s_bg_ps[] =
     "    float2 rim_l = (uv - float2(cx_spot, 0.46)) * float2(1.15, 1.25);\n"
     "    col += float3(0.090, 0.070, 0.050) * exp(-dot(rim_l, rim_l) * 3.4);\n"
     "    col += (accent.rgb * 0.35 + float3(0.42, 0.20, 0.07)) * 0.09 * exp(-dot(rim_l, rim_l) * 5.0);\n"
-    "    /* Concrete hangar floor + perspective ACVD [X] sortie-pad markings */\n"
-    "    float horizon = (is_full > 0.5) ? 0.67 : 0.72;\n"
-    "    if (uv.y > horizon) {\n"
-    "        float fy = saturate((uv.y - horizon) / max(1.0 - horizon, 0.01));\n"
-    "        float z = 1.0 / max(fy + 0.16, 0.16);\n"
-    "        float fx = (uv.x - cx_spot) * z * (is_full > 0.5 ? 1.55 : 1.85);\n"
-    "        float fz = (z - 2.35) * 0.68;\n"
-    "        float3 deck = lerp(float3(0.045, 0.043, 0.041), float3(0.018, 0.018, 0.019), saturate(fy * 1.15));\n"
-    "        /* Subtle hangar concrete slab grid */\n"
-    "        float gx = smoothstep(0.035, 0.0, abs(frac(fx * 0.85 + 0.5) - 0.5));\n"
-    "        float gz = smoothstep(0.045, 0.0, abs(frac(fz * 0.85 + 0.5) - 0.5));\n"
-    "        deck *= (1.0 - max(gx, gz) * 0.26);\n"
-    "        /* Painted ACVD Workshop sortie box + diagonal [X] hazard cross */\n"
-    "        float2 fp = float2(fx, fz);\n"
-    "        float2 bext = float2(0.96, 0.88);\n"
-    "        float box_edge = max(abs(fp.x) - bext.x, abs(fp.y) - bext.y);\n"
-    "        float box_line = smoothstep(0.045, 0.012, abs(box_edge)) * step(abs(fp.x), bext.x + 0.06) * step(abs(fp.y), bext.y + 0.06);\n"
-    "        float d1 = seg_dist(fp, float2(-bext.x, -bext.y), float2(bext.x, bext.y));\n"
-    "        float d2 = seg_dist(fp, float2(-bext.x,  bext.y), float2(bext.x, -bext.y));\n"
-    "        float x_line = smoothstep(0.040, 0.010, min(d1, d2));\n"
-    "        float fade_pad = smoothstep(0.0, 0.14, fy) * smoothstep(1.02, 0.72, fy);\n"
-    "        deck = lerp(deck, float3(0.58, 0.20, 0.11), saturate(box_line) * 0.52 * fade_pad);\n"
-    "        deck = lerp(deck, float3(0.62, 0.66, 0.70), saturate(x_line * (1.0 - box_line * 0.6)) * 0.26 * fade_pad);\n"
-    "        /* Warm floor pool light beneath AC feet */\n"
-    "        float pool = exp(-dot(fp * float2(0.85, 0.95), fp * float2(0.85, 0.95)) * 1.35);\n"
-    "        deck += (accent.rgb * 0.22 + float3(0.32, 0.22, 0.12)) * pool * 0.18;\n"
-    "        col = lerp(col, deck, smoothstep(0.0, 0.08, fy));\n"
-    "    }\n"
+    "    /* Upper hangar bay structural gantry & subtle warm lower bay shadow (portrait framing) */\n"
+    "    float gantry_y = smoothstep(0.008, 0.0, abs(uv.y - 0.18)) + smoothstep(0.006, 0.0, abs(uv.y - 0.82));\n"
+    "    col *= (1.0 - saturate(gantry_y) * 0.18);\n"
+    "    float bot_shade = smoothstep(0.76, 1.0, uv.y);\n"
+    "    col = lerp(col, float3(0.016, 0.018, 0.021), bot_shade * 0.55);\n"
     "    /* Subtle horizontal CRT scanline modulation (<= 2%) + vignette */\n"
     "    float scan = 0.986 + 0.014 * sin(uv.y * 432.0);\n"
     "    float2 v = uv * 2.0 - 1.0;\n"
@@ -1272,52 +1249,44 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
         p->cl->lpVtbl->DrawInstanced(p->cl, 3, 1, 0, 0);
     }
 
-    /* 2. Auto-framed camera & subtle hero motion (ACV faces -Z) */
+    /* 2. Front-facing Head + Shoulders + Core portrait framing (zero rotation, leg-height invariant) */
     const float aspect = (float)w / (float)h;
     float target[3], eye[3];
     const float up[3] = { 0.0f, 1.0f, 0.0f };
-    float fov_deg = 32.0f;
-    float yaw = 0.0f;
-    float pivot_x = 0.0f, pivot_z = 0.0f;
+    float fov_deg = 26.0f;
+    const float yaw = 0.0f;
+    const float bw = fmaxf(p->bust_bb_max[0] - p->bust_bb_min[0], 2.2f);
+    const float bh = fmaxf(p->bust_bb_max[1] - p->bust_bb_min[1], 1.6f);
+    const float bcx = 0.5f * (p->bust_bb_min[0] + p->bust_bb_max[0]);
+    const float pivot_x = bcx, pivot_z = 0.0f;
 
     if (view_idx == 0) {
-        /* GameHub Hangar Bay Shot: full-color painted 3/4 stance framed cleanly right-of-logo */
-        const float fw = p->full_bb_max[0] - p->full_bb_min[0];
-        const float fh = p->full_bb_max[1] - p->full_bb_min[1];
-        target[0] = 0.5f * (p->full_bb_min[0] + p->full_bb_max[0]) + fw * 0.08f;
-        target[1] = p->full_bb_min[1] + fh * 0.54f;
-        target[2] = 0.10f * (p->full_bb_min[2] + p->full_bb_max[2]);
-        pivot_x = 0.5f * (p->full_bb_min[0] + p->full_bb_max[0]);
-        pivot_z = 0.0f;
-        fov_deg = 30.0f;
+        /* GameHub Hangar Bay Portrait: straight-on Head, Shoulders & Core bust */
+        target[0] = bcx;
+        target[1] = p->bust_bb_min[1] + bh * 0.50f;
+        target[2] = 0.5f * (p->bust_bb_min[2] + p->bust_bb_max[2]);
+        fov_deg = 26.0f;
         const float half_fov_v = (fov_deg * 0.5f) * 0.01745329f;
-        const float dist_v = (fh * 0.62f) / tanf(half_fov_v);
-        const float dist_h = (fw * 0.62f) / (tanf(half_fov_v) * aspect);
-        const float dist = fmaxf(fmaxf(dist_v, dist_h), 10.6f);
-        yaw = ((p->head_yaw != 0.0f) ? p->head_yaw : 0.34f) + 0.05f * sinf(time_sec * 0.30f);
+        const float dist_v = (bh * 0.72f) / tanf(half_fov_v);
+        const float dist_h = (bw * 0.56f) / (tanf(half_fov_v) * aspect);
+        const float dist = fmaxf(fmaxf(dist_v, dist_h), 4.2f);
         eye[0] = target[0];
-        eye[1] = target[1] - fh * 0.03f;
-        eye[2] = target[2] - dist;
+        eye[1] = target[1] + bh * 0.03f;
+        eye[2] = p->bust_bb_min[2] - dist;
     } else {
-        /* ACVD Workshop Full-Stage Hangar Hero Shot (Play Select): grounded feet on [X] sortie pad,
-         * shifted slightly left-of-center so the lower-right micro-reticle dossier sits in clear space. */
-        const float fw = p->full_bb_max[0] - p->full_bb_min[0];
-        const float fh = p->full_bb_max[1] - p->full_bb_min[1];
-        const float cx_mid = 0.5f * (p->full_bb_min[0] + p->full_bb_max[0]);
-        target[0] = cx_mid - fw * 0.10f;
-        target[1] = p->full_bb_min[1] + fh * 0.51f;
-        target[2] = 0.10f * (p->full_bb_min[2] + p->full_bb_max[2]);
-        pivot_x = cx_mid;
-        pivot_z = 0.0f;
-        fov_deg = 31.0f;
+        /* ACVD Workshop Hangar Portrait (Play Select): straight-on Head, Shoulders & Core bust,
+         * shifted slightly left-of-center so the lower-right micro-reticle dossier sits cleanly. */
+        target[0] = bcx - bw * 0.07f;
+        target[1] = p->bust_bb_min[1] + bh * 0.46f;
+        target[2] = 0.5f * (p->bust_bb_min[2] + p->bust_bb_max[2]);
+        fov_deg = 26.0f;
         const float half_fov_v = (fov_deg * 0.5f) * 0.01745329f;
-        const float dist_v = (fh * 0.64f) / tanf(half_fov_v);
-        const float dist_h = (fw * 0.64f) / (tanf(half_fov_v) * aspect);
-        const float dist = fmaxf(fmaxf(dist_v, dist_h), 11.8f);
-        yaw = -0.22f + 0.14f * sinf(time_sec * 0.32f);
+        const float dist_v = (bh * 0.70f) / tanf(half_fov_v);
+        const float dist_h = (bw * 0.54f) / (tanf(half_fov_v) * aspect);
+        const float dist = fmaxf(fmaxf(dist_v, dist_h), 4.2f);
         eye[0] = target[0];
-        eye[1] = target[1] + fh * 0.03f;
-        eye[2] = target[2] - dist;
+        eye[1] = target[1] + bh * 0.03f;
+        eye[2] = p->bust_bb_min[2] - dist;
     }
 
     const Mat4 M_model = mat4_rot_y(yaw, pivot_x, pivot_z);

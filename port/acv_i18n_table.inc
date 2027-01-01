@@ -2100,3 +2100,5 @@ ACV_I18N_ENTRY("ui.mfd.note_v0916_07", "- Multiplayer: Added Community Server Bo
 ACV_I18N_ENTRY("ui.mfd.note_v0916_08", "- Stability: Fixed rare mission-exit crash & auto-staged PS3 MP3 audio (#70)", "- 稳定性：修复罕见结算退场崩溃并自动部署 PS3 MP3 音频解码模块 (#70)")
 ACV_I18N_ENTRY("ui.mfd.note_v0916_09", "- Stability: Expanded graphics command buffer (4 MB -> 32 MB) for long sessions", "- 稳定性：将图形命令缓冲区扩展至 32 MB，保障长时间游玩稳定")
 ACV_I18N_ENTRY("ui.mfd.note_v0916_10", "- Launcher: Built-in one-click self-updater & Dual-Title Health Inspector (#40)", "- 启动器：内置一键在线自更新与双作构建健康检查器 (#40)")
+ACV_I18N_ENTRY("ui.mfd.hdr_ws_acv_86", "Armored Core V  [BETA]  //  WORKSHOP", "装甲核心 V  [BETA]  //  机库整备")
+ACV_I18N_ENTRY("ui.mfd.hdr_ws_acvd_87", "Armored Core: Verdict Day  [ALPHA]  //  WORKSHOP", "装甲核心：裁决日  [ALPHA]  //  机库整备")

@@ -631,7 +631,8 @@ void render_emblem_rgba8(const uint8_t* emblem_blob_or_null,
                          const std::string& pilot_name,
                          int size_px,
                          std::vector<uint8_t>& out_rgba,
-                         const std::string& gamedata_root)
+                         const std::string& gamedata_root,
+                         const std::string& usrdir_override)
 {
     size_px = std::clamp(size_px, 24, 256);
     out_rgba.assign(static_cast<size_t>(size_px) * static_cast<size_t>(size_px) * 4u, 0u);
@@ -645,7 +646,7 @@ void render_emblem_rgba8(const uint8_t* emblem_blob_or_null,
     }
 
     const int drawn_layers = composite_emblem_layers(
-        emblem_blob_or_null, emblem_bytes, size_px, out_rgba, gamedata_root, {});
+        emblem_blob_or_null, emblem_bytes, size_px, out_rgba, gamedata_root, usrdir_override);
     if (drawn_layers == 0) {
         render_fallback_monogram_crest(pilot_name, size_px, out_rgba);
     }

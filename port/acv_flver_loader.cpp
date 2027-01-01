@@ -1203,31 +1203,42 @@ int classify_arm_mesh_side(const ParsedFlver& flv, const FlverMesh& mesh) {
     return 1;
 }
 
-/* Bake all placed decals for one AC decal part onto a 512x512 premultiplied RGBA8 atlas
- * mapped to UV1, using ACV's exact orthographic bind-pose projection and depth occlusion. */
-bool bake_part_decal_atlas(const fs::path& usrdir,
-                           const AcEquippedLoadout& loadout,
-                           const ParsedFlver& flv,
-                           const std::vector<Mat4>& bind_world,
-                           int base_bone_idx,
-                           const std::vector<uint8_t>& mesh_mask,
-                           const std::vector<AcPlacedDecal>& decals,
-                           std::array<AcTextureRgba, 12>* emblem_cache,
-                           std::array<uint8_t, 12>* emblem_cache_state,
-                           AcTextureRgba* out_atlas) {
-    if (decals.empty() || flv.meshes.empty() || bind_world.empty()) return false;
+/* Bake all placed decals for one AC decal part onto per-mesh 512x512 premultiplied RGBA8
+ * atlases mapped to UV1, using ACV's exact orthographic posed-skeleton projection and
+ * cross-mesh 2x2 max-depth occlusion (matching BLUS30516 func_01062938 & Flver_ACPartsPaint).
+ * Each FLVER submesh has its own independent [0, 1]^2 UV1 unwrap (e.g. lg0111 mesh 0 = left leg
+ * + shield, mesh 1 = right leg; am0311 mesh 0 = bicep/forearm, mesh 1 = shoulder block), so
+ * atlases MUST be baked per-mesh while sharing the full-part depth occlusion buffer. */
+bool bake_part_decal_atlases(const fs::path& usrdir,
+                             const AcEquippedLoadout& loadout,
+                             const ParsedFlver& flv,
+                             const std::vector<Mat4>& posed_world,
+                             int base_bone_idx,
+                             const std::vector<uint8_t>& mesh_mask,
+                             const std::vector<AcPlacedDecal>& decals,
+                             std::array<AcTextureRgba, 12>* emblem_cache,
+                             std::array<uint8_t, 12>* emblem_cache_state,
+                             std::vector<AcTextureRgba>* scene_textures,
+                             std::vector<int32_t>* io_per_mesh_decal_tex) {
+    if (decals.empty() || flv.meshes.empty() || posed_world.empty() ||
+        !scene_textures || !io_per_mesh_decal_tex) {
+        return false;
+    }
+    if (io_per_mesh_decal_tex->size() < flv.meshes.size()) {
+        io_per_mesh_decal_tex->resize(flv.meshes.size(), -1);
+    }
 
     constexpr uint32_t kAtlasSz = 512u;
     constexpr uint32_t kDepthSz = 256u;
     constexpr uint32_t kEmbSz   = 256u;
 
-    /* Inverse rigid transform of base bone in bind pose: p_local = R^T * (p_world - t). */
-    const Mat4& B = (base_bone_idx >= 0 && static_cast<size_t>(base_bone_idx) < bind_world.size())
-                        ? bind_world[static_cast<size_t>(base_bone_idx)]
+    /* Inverse rigid transform of base bone in Garage Workshop pose: p_local = R^T * (p_world - t). */
+    const Mat4& B = (base_bone_idx >= 0 && static_cast<size_t>(base_bone_idx) < posed_world.size())
+                        ? posed_world[static_cast<size_t>(base_bone_idx)]
                         : mat4_identity();
     const float bt[3] = { B.m[0][3], B.m[1][3], B.m[2][3] };
 
-    /* Precompute base-bone-local bind-pose positions once for all included meshes. */
+    /* Precompute base-bone-local posed positions once for all included meshes. */
     struct PartMeshGeom {
         size_t mesh_idx = 0;
         std::vector<std::array<float, 3>> local_pos;
@@ -1243,7 +1254,7 @@ bool bake_part_decal_atlas(const fs::path& usrdir,
         pg.local_pos.resize(mesh.verts.size());
         for (size_t vi = 0; vi < mesh.verts.size(); ++vi) {
             const auto& mv = mesh.verts[vi];
-            const Mat4& M = (mv.bone_idx < bind_world.size()) ? bind_world[mv.bone_idx] : mat4_identity();
+            const Mat4& M = (mv.bone_idx < posed_world.size()) ? posed_world[mv.bone_idx] : mat4_identity();
             float wp[3];
             xf_point(M, mv.pos, wp);
             const float dx = wp[0] - bt[0];
@@ -1257,9 +1268,10 @@ bool bake_part_decal_atlas(const fs::path& usrdir,
     }
     if (geoms.empty()) return false;
 
-    std::vector<float> atlas_f(static_cast<size_t>(kAtlasSz) * kAtlasSz * 4u, 0.0f);
+    std::vector<std::vector<float>> mesh_atlas_f(geoms.size());
+    std::vector<bool> mesh_painted(geoms.size(), false);
     std::vector<float> depth_buf(static_cast<size_t>(kDepthSz) * kDepthSz, 1.0f);
-    bool any_painted = false;
+    bool any_part_painted = false;
 
     struct ProjVert { float du, dv, z; };
     std::vector<std::vector<ProjVert>> proj(geoms.size());
@@ -1300,7 +1312,7 @@ bool bake_part_decal_atlas(const fs::path& usrdir,
             }
         }
 
-        /* Pass 1: Software depth buffer mapped tightly over decal_uv [0, 1]^2. */
+        /* Pass 1: Software depth buffer across ALL part submeshes over decal_uv [0, 1]^2. */
         std::fill(depth_buf.begin(), depth_buf.end(), 1.0f);
         for (size_t gi = 0; gi < geoms.size(); ++gi) {
             const auto& mesh = flv.meshes[geoms[gi].mesh_idx];
@@ -1345,7 +1357,7 @@ bool bake_part_decal_atlas(const fs::path& usrdir,
             }
         }
 
-        /* Pass 2: Rasterize covered triangles into UV1 atlas with 2x2 max-depth occlusion test. */
+        /* Pass 2: Rasterize covered triangles into each mesh's own UV1 atlas with 2x2 max-depth occlusion test. */
         for (size_t gi = 0; gi < geoms.size(); ++gi) {
             const auto& mesh = flv.meshes[geoms[gi].mesh_idx];
             const auto& pv = proj[gi];
@@ -1366,14 +1378,15 @@ bool bake_part_decal_atlas(const fs::path& usrdir,
                 const float u0 = mesh.verts[i0].uv1[0], v0 = mesh.verts[i0].uv1[1];
                 const float u1 = mesh.verts[i1].uv1[0], v1 = mesh.verts[i1].uv1[1];
                 const float u2 = mesh.verts[i2].uv1[0], v2 = mesh.verts[i2].uv1[1];
-                if (std::max({u0, u1, u2}) < 0.0f || std::min({u0, u1, u2}) > 1.0f ||
-                    std::max({v0, v1, v2}) < 0.0f || std::min({v0, v1, v2}) > 1.0f) continue;
+                /* Reject out-of-atlas or degenerate UV1 triangles (such as non-decalable frame strips). */
+                if (std::min({u0, u1, u2}) < -0.01f || std::max({u0, u1, u2}) > 1.01f ||
+                    std::min({v0, v1, v2}) < -0.01f || std::max({v0, v1, v2}) > 1.01f) continue;
 
                 const float x0 = u0 * kAtlasSz, y0 = v0 * kAtlasSz;
                 const float x1 = u1 * kAtlasSz, y1 = v1 * kAtlasSz;
                 const float x2 = u2 * kAtlasSz, y2 = v2 * kAtlasSz;
                 const float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-                if (std::fabs(area) < 1e-5f) continue;
+                if (std::fabs(area) < 1e-3f) continue;
                 const float inv_area = 1.0f / area;
 
                 const int ix0 = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
@@ -1415,29 +1428,39 @@ bool bake_part_decal_atlas(const fs::path& usrdir,
                         sample_rgba_bilinear_local(emb, du, dv, smp);
                         if (smp[3] <= 0.002f) continue;
 
+                        auto& af = mesh_atlas_f[gi];
+                        if (af.empty()) {
+                            af.assign(static_cast<size_t>(kAtlasSz) * kAtlasSz * 4u, 0.0f);
+                        }
                         /* Premultiplied Porter-Duff Over: src_premul + dst_premul * (1 - src_a). */
-                        float* dst = &atlas_f[(static_cast<size_t>(py) * kAtlasSz + static_cast<size_t>(px)) * 4u];
+                        float* dst = &af[(static_cast<size_t>(py) * kAtlasSz + static_cast<size_t>(px)) * 4u];
                         const float inv_sa = 1.0f - smp[3];
                         dst[0] = smp[0] + dst[0] * inv_sa;
                         dst[1] = smp[1] + dst[1] * inv_sa;
                         dst[2] = smp[2] + dst[2] * inv_sa;
                         dst[3] = smp[3] + dst[3] * inv_sa;
-                        any_painted = true;
+                        mesh_painted[gi] = true;
+                        any_part_painted = true;
                     }
                 }
             }
         }
     }
 
-    if (!any_painted) return false;
+    if (!any_part_painted) return false;
 
-    /* Premultiplied RGBA8 output: transparent (0,0,0,0) texels adjacent to painted
-     * pixels interpolate cleanly under bilinear filtering without dark fringes. */
-    out_atlas->width  = kAtlasSz;
-    out_atlas->height = kAtlasSz;
-    out_atlas->rgba.resize(static_cast<size_t>(kAtlasSz) * kAtlasSz * 4u);
-    for (size_t i = 0; i < out_atlas->rgba.size(); ++i) {
-        out_atlas->rgba[i] = static_cast<uint8_t>(std::clamp(atlas_f[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+    for (size_t gi = 0; gi < geoms.size(); ++gi) {
+        if (!mesh_painted[gi] || mesh_atlas_f[gi].empty()) continue;
+        AcTextureRgba atlas;
+        atlas.width  = kAtlasSz;
+        atlas.height = kAtlasSz;
+        atlas.rgba.resize(static_cast<size_t>(kAtlasSz) * kAtlasSz * 4u);
+        const auto& af = mesh_atlas_f[gi];
+        for (size_t i = 0; i < atlas.rgba.size(); ++i) {
+            atlas.rgba[i] = static_cast<uint8_t>(std::clamp(af[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+        }
+        (*io_per_mesh_decal_tex)[geoms[gi].mesh_idx] = static_cast<int32_t>(scene_textures->size());
+        scene_textures->push_back(std::move(atlas));
     }
     return true;
 }
@@ -2134,15 +2157,18 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
     scene.fingerprint = ac_loadout_fingerprint(loadout);
     scene.ac_name     = loadout.ac_name.empty() ? "ARMORED CORE" : loadout.ac_name;
 
-    float full_min[3] = {  1e9f,  1e9f,  1e9f };
-    float full_max[3] = { -1e9f, -1e9f, -1e9f };
-    float bust_min[3] = {  1e9f,  1e9f,  1e9f };
-    float bust_max[3] = { -1e9f, -1e9f, -1e9f };
-    float head_min[3] = {  1e9f,  1e9f,  1e9f };
-    float head_max[3] = { -1e9f, -1e9f, -1e9f };
-    bool  has_full    = false;
-    bool  has_bust    = false;
-    bool  has_head    = false;
+    float full_min[3]     = {  1e9f,  1e9f,  1e9f };
+    float full_max[3]     = { -1e9f, -1e9f, -1e9f };
+    float core_min[3]     = {  1e9f,  1e9f,  1e9f };
+    float core_max[3]     = { -1e9f, -1e9f, -1e9f };
+    float head_min[3]     = {  1e9f,  1e9f,  1e9f };
+    float head_max[3]     = { -1e9f, -1e9f, -1e9f };
+    float shoulder_min[3] = {  1e9f,  1e9f,  1e9f };
+    float shoulder_max[3] = { -1e9f, -1e9f, -1e9f };
+    bool  has_full        = false;
+    bool  has_core_bb     = false;
+    bool  has_head        = false;
+    bool  has_shoulder_bb = false;
 
     std::array<AcTextureRgba, 12> decal_emblem_cache{};
     std::array<uint8_t, 12>       decal_emblem_state{}; /* 0=unloaded, 1=empty, 2=ready */
@@ -2155,7 +2181,8 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                            bool is_core,
                            int32_t decal_tex_default = -1,
                            const std::vector<int32_t>* per_mesh_decal_tex = nullptr,
-                           uint32_t extra_rgba = 0x808080FFu) {
+                           uint32_t extra_rgba = 0x808080FFu,
+                           const std::vector<uint8_t>* shoulder_bone_mask = nullptr) {
         /* Register this part's textures and build stem -> texture index map. */
         std::unordered_map<std::string, int32_t> tex_map;
         tex_map.reserve(tpfs.size());
@@ -2205,13 +2232,7 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
             scene.materials.push_back(mat);
         }
 
-        /* Compute core top Y threshold for bust framing if this is the core. */
-        float core_top_y = -1e9f;
-        if (is_core && !bone_world.empty()) {
-            core_top_y = bone_world[0].m[1][3] + 0.55f;
-        }
-
-        /* Cache cloned materials when distinct meshes (e.g., Left/Right arm) share one
+        /* Cache cloned materials when distinct meshes (e.g., Left/Right arm or leg) share one
          * FLVER material index but need different decal atlases. */
         std::unordered_map<uint64_t, uint32_t> decal_mat_variants;
         for (size_t mesh_i = 0; mesh_i < flv.meshes.size(); ++mesh_i) {
@@ -2252,9 +2273,14 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                     expand_bb(head_min, head_max, outv.pos);
                     has_head = true;
                 }
-                if (is_head || (is_core && outv.pos[1] >= core_top_y)) {
-                    expand_bb(bust_min, bust_max, outv.pos);
-                    has_bust = true;
+                if (is_core) {
+                    expand_bb(core_min, core_max, outv.pos);
+                    has_core_bb = true;
+                }
+                if (shoulder_bone_mask && mv.bone_idx < shoulder_bone_mask->size() &&
+                    (*shoulder_bone_mask)[mv.bone_idx]) {
+                    expand_bb(shoulder_min, shoulder_max, outv.pos);
+                    has_shoulder_bb = true;
                 }
                 scene.vertices.push_back(outv);
             }
@@ -2328,30 +2354,29 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                                   l_momo02 >= 0 && r_momo02 >= 0 && l_hiza >= 0 && r_hiza >= 0;
 
             if (is_biped) {
-                /* Authentic ACV Garage wide A-stance (matched to live Garage Workshop):
-                 * broad outward hip splay (~16-20 deg), slight left-forward / right-planted
-                 * stagger with matched vertical drop so both soles sit flat on the deck. */
-                leg_rot[static_cast<size_t>(l_momo02)] = {  0.26f, -0.14f,  0.28f };
-                leg_rot[static_cast<size_t>(l_hiza)]   = { -0.38f,  0.00f,  0.00f };
+                /* Authentic symmetric ACV Garage Workshop stance (splay ~0.13 rad = 7.5-9 deg,
+                 * matched to live Workshop Decal Editor & View Mode). */
+                leg_rot[static_cast<size_t>(l_momo02)] = {  0.15f, -0.06f,  0.13f };
+                leg_rot[static_cast<size_t>(l_hiza)]   = { -0.24f,  0.00f,  0.00f };
                 if (l_asik01 >= 0) {
-                    leg_rot[static_cast<size_t>(l_asik01)] = {  0.12f,  0.00f, -0.28f };
+                    leg_rot[static_cast<size_t>(l_asik01)] = {  0.09f,  0.00f, -0.13f };
                 }
-                leg_rot[static_cast<size_t>(r_momo02)] = {  0.16f,  0.16f, -0.34f };
-                leg_rot[static_cast<size_t>(r_hiza)]   = { -0.26f,  0.00f,  0.00f };
+                leg_rot[static_cast<size_t>(r_momo02)] = {  0.15f,  0.06f, -0.13f };
+                leg_rot[static_cast<size_t>(r_hiza)]   = { -0.24f,  0.00f,  0.00f };
                 if (r_asik01 >= 0) {
-                    leg_rot[static_cast<size_t>(r_asik01)] = {  0.10f,  0.00f,  0.34f };
+                    leg_rot[static_cast<size_t>(r_asik01)] = {  0.09f,  0.00f,  0.13f };
                 }
             } else if (is_rj && l_momo02 >= 0 && r_momo02 >= 0 && l_hiza >= 0 && r_hiza >= 0) {
-                /* Reverse-joint wide grounded garage stance (already digitigrade in bind pose). */
-                leg_rot[static_cast<size_t>(l_momo02)] = { -0.04f, -0.12f,  0.22f };
-                leg_rot[static_cast<size_t>(l_hiza)]   = {  0.10f,  0.00f,  0.00f };
+                /* Reverse-joint symmetric grounded garage stance (already digitigrade in bind pose). */
+                leg_rot[static_cast<size_t>(l_momo02)] = { -0.06f, -0.08f,  0.14f };
+                leg_rot[static_cast<size_t>(l_hiza)]   = {  0.12f,  0.00f,  0.00f };
                 if (l_asik01 >= 0) {
-                    leg_rot[static_cast<size_t>(l_asik01)] = { -0.06f,  0.00f, -0.22f };
+                    leg_rot[static_cast<size_t>(l_asik01)] = { -0.06f,  0.00f, -0.14f };
                 }
-                leg_rot[static_cast<size_t>(r_momo02)] = { -0.08f,  0.14f, -0.24f };
-                leg_rot[static_cast<size_t>(r_hiza)]   = {  0.14f,  0.00f,  0.00f };
+                leg_rot[static_cast<size_t>(r_momo02)] = { -0.06f,  0.08f, -0.14f };
+                leg_rot[static_cast<size_t>(r_hiza)]   = {  0.12f,  0.00f,  0.00f };
                 if (r_asik01 >= 0) {
-                    leg_rot[static_cast<size_t>(r_asik01)] = { -0.06f,  0.00f,  0.24f };
+                    leg_rot[static_cast<size_t>(r_asik01)] = { -0.06f,  0.00f,  0.14f };
                 }
             }
 
@@ -2361,27 +2386,22 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                 leg_kosi[1] = leg_world[0].m[1][3];
                 leg_kosi[2] = leg_world[0].m[2][3];
             }
-            int32_t leg_decal_tex = -1;
+            std::vector<int32_t> leg_mesh_decals(leg_flv.meshes.size(), -1);
             if (!loadout.part_decals[4].empty()) {
-                std::vector<Mat4> leg_bind;
-                compute_bone_world_matrices(leg_flv.bones, zero3, no_ov, no_ov, nullptr, &leg_bind);
                 std::vector<uint8_t> all_meshes(leg_flv.meshes.size(), 1u);
-                AcTextureRgba atlas;
-                if (bake_part_decal_atlas(usrdir, loadout, leg_flv, leg_bind, 0, all_meshes,
-                                          loadout.part_decals[4], &decal_emblem_cache,
-                                          &decal_emblem_state, &atlas)) {
-                    leg_decal_tex = static_cast<int32_t>(scene.textures.size());
-                    scene.textures.push_back(std::move(atlas));
-                }
+                bake_part_decal_atlases(usrdir, loadout, leg_flv, leg_world, 0, all_meshes,
+                                        loadout.part_decals[4], &decal_emblem_cache,
+                                        &decal_emblem_state, &scene.textures, &leg_mesh_decals);
             }
-            append_part(leg_flv, leg_tpfs, leg_world, loadout.leg_paint, false, false, leg_decal_tex);
+            append_part(leg_flv, leg_tpfs, leg_world, loadout.leg_paint, false, false,
+                        -1, &leg_mesh_decals);
             has_leg = true;
         }
     }
 
-    /* 2. CORE (attached to leg kosi socket, upright heroic Garage posture) */
-    const float core_pose_rx = -0.02f;
-    const float core_pose_ry = -0.06f;
+    /* 2. CORE (attached to leg kosi socket, front-facing straight at camera) */
+    const float core_pose_rx = -0.015f;
+    const float core_pose_ry =  0.00f;
     ParsedFlver core_flv;
     std::vector<TpfNamedTexture> core_tpfs;
     std::vector<Mat4> core_world;
@@ -2401,25 +2421,20 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                 }
             }
             compute_bone_world_matrices(core_flv.bones, core_offset, no_ov, core_rot, nullptr, &core_world);
-            int32_t core_decal_tex = -1;
+            std::vector<int32_t> core_mesh_decals(core_flv.meshes.size(), -1);
             if (!loadout.part_decals[1].empty()) {
-                std::vector<Mat4> core_bind;
-                compute_bone_world_matrices(core_flv.bones, zero3, no_ov, no_ov, nullptr, &core_bind);
                 std::vector<uint8_t> all_meshes(core_flv.meshes.size(), 1u);
-                AcTextureRgba atlas;
-                if (bake_part_decal_atlas(usrdir, loadout, core_flv, core_bind, 0, all_meshes,
-                                          loadout.part_decals[1], &decal_emblem_cache,
-                                          &decal_emblem_state, &atlas)) {
-                    core_decal_tex = static_cast<int32_t>(scene.textures.size());
-                    scene.textures.push_back(std::move(atlas));
-                }
+                bake_part_decal_atlases(usrdir, loadout, core_flv, core_world, 0, all_meshes,
+                                        loadout.part_decals[1], &decal_emblem_cache,
+                                        &decal_emblem_state, &scene.textures, &core_mesh_decals);
             }
-            append_part(core_flv, core_tpfs, core_world, loadout.core_paint, false, true, core_decal_tex);
+            append_part(core_flv, core_tpfs, core_world, loadout.core_paint, false, true,
+                        -1, &core_mesh_decals);
             has_core = true;
         }
     }
 
-    /* 3. HEAD (attached to posed core dummy tag 4, counter-turned cleanly toward viewer) */
+    /* 3. HEAD (attached to posed core dummy tag 4, facing straight at camera) */
     {
         AcPartAssetPaths paths;
         ParsedFlver head_flv;
@@ -2435,35 +2450,27 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                 if (use_sock) {
                     head_ov[0u] = { 0.0f, 0.0f, 0.0f };
                 }
-                head_rot[0u] = { -0.03f, 0.10f, 0.0f };
+                head_rot[0u] = { 0.01f, 0.00f, 0.0f };
             }
             float head_off[3] = { core_offset[0], core_offset[1], core_offset[2] };
             std::vector<Mat4> head_world;
             compute_bone_world_matrices(head_flv.bones, use_sock ? nullptr : head_off,
                                         head_ov, head_rot, use_sock ? &head_sock : nullptr, &head_world);
-            int32_t head_decal_tex = -1;
+            std::vector<int32_t> head_mesh_decals(head_flv.meshes.size(), -1);
             if (!loadout.part_decals[0].empty()) {
-                std::vector<Mat4> head_bind;
-                compute_bone_world_matrices(head_flv.bones, zero3, no_ov, no_ov, nullptr, &head_bind);
                 std::vector<uint8_t> all_meshes(head_flv.meshes.size(), 1u);
-                AcTextureRgba atlas;
-                if (bake_part_decal_atlas(usrdir, loadout, head_flv, head_bind, 0, all_meshes,
-                                          loadout.part_decals[0], &decal_emblem_cache,
-                                          &decal_emblem_state, &atlas)) {
-                    head_decal_tex = static_cast<int32_t>(scene.textures.size());
-                    scene.textures.push_back(std::move(atlas));
-                }
+                bake_part_decal_atlases(usrdir, loadout, head_flv, head_world, 0, all_meshes,
+                                        loadout.part_decals[0], &decal_emblem_cache,
+                                        &decal_emblem_state, &scene.textures, &head_mesh_decals);
             }
             append_part(head_flv, head_tpfs, head_world, loadout.head_paint, true, false,
-                        head_decal_tex, nullptr, loadout.head_extra_rgba);
+                        -1, &head_mesh_decals, loadout.head_extra_rgba);
         }
     }
 
     /* 4. ARMS (l_kata -> core dummy tag 5, r_kata -> core dummy tag 6,
-     *          matched to ACV's authentic Garage Workshop stance: shoulder armor blocks
-     *          (l_shoul / r_shoul under arm01) stay upright and proud above the biceps,
-     *          upper arms drop cleanly down-and-outward, and elbows bend horizontally
-     *          outward-forward holding both weapons level across the silhouette). */
+     *          symmetric front-facing Garage Workshop stance; shoulder armor bones
+     *          recorded for tight Head+Shoulders portrait framing). */
     ParsedFlver arm_flv;
     std::vector<TpfNamedTexture> arm_tpfs;
     std::vector<Mat4> arm_world;
@@ -2493,20 +2500,16 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
             if (has_core && r_kata >= 0 && find_dummy_world_pos(core_flv, core_world, 6u, sock_r)) {
                 arm_ov[static_cast<size_t>(r_kata)] = { sock_r[0], sock_r[1], sock_r[2] };
                 arm_rot[static_cast<size_t>(r_kata)] = {
-                    core_pose_rx + (r_arm02 < 0 ? -0.22f : 0.0f),
-                    core_pose_ry + (r_arm02 < 0 ?  0.38f : 0.0f), 0.0f
+                    core_pose_rx + (r_arm02 < 0 ? -0.25f : 0.0f),
+                    core_pose_ry + (r_arm02 < 0 ?  0.35f : 0.0f), 0.0f
                 };
             }
-            /* Tilt shoulder mounts slightly forward so l_shoul / r_shoul cap the biceps
-             * cleanly just like ACV's Garage Workshop stance. */
-            if (l_arm01 >= 0) arm_rot[static_cast<size_t>(l_arm01)] = { -0.16f, -0.06f,  0.06f };
-            if (r_arm01 >= 0) arm_rot[static_cast<size_t>(r_arm01)] = { -0.16f,  0.06f, -0.06f };
-            /* Upper arms drop cleanly ~70 deg down & slightly out under the shoulder armor. */
-            if (l_arm02 >= 0) arm_rot[static_cast<size_t>(l_arm02)] = { -1.24f, -0.16f,  0.10f };
-            if (r_arm02 >= 0) arm_rot[static_cast<size_t>(r_arm02)] = { -1.16f,  0.18f, -0.12f };
-            /* Elbows raise forearms horizontally at waist-to-chest height, aimed outward-forward. */
-            if (l_arm04 >= 0) arm_rot[static_cast<size_t>(l_arm04)] = {  1.16f, -0.34f,  0.00f };
-            if (r_arm04 >= 0) arm_rot[static_cast<size_t>(r_arm04)] = {  1.08f,  0.38f,  0.00f };
+            if (l_arm01 >= 0) arm_rot[static_cast<size_t>(l_arm01)] = { -0.14f, -0.04f,  0.05f };
+            if (r_arm01 >= 0) arm_rot[static_cast<size_t>(r_arm01)] = { -0.14f,  0.04f, -0.05f };
+            if (l_arm02 >= 0) arm_rot[static_cast<size_t>(l_arm02)] = { -1.22f, -0.12f,  0.10f };
+            if (r_arm02 >= 0) arm_rot[static_cast<size_t>(r_arm02)] = { -1.22f,  0.12f, -0.10f };
+            if (l_arm04 >= 0) arm_rot[static_cast<size_t>(l_arm04)] = {  1.12f, -0.26f,  0.00f };
+            if (r_arm04 >= 0) arm_rot[static_cast<size_t>(r_arm04)] = {  1.12f,  0.26f,  0.00f };
 
             float arm_fallback_off[3] = {
                 core_offset[0],
@@ -2515,10 +2518,35 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
             };
             compute_bone_world_matrices(arm_flv.bones, arm_ov.empty() ? arm_fallback_off : zero3,
                                         arm_ov, arm_rot, nullptr, &arm_world);
+
+            /* Mark shoulder & upper-bicep armor bones (excluding elbow/forearm/hand subtrees)
+             * so portrait camera framing includes broad shoulder blocks without rifle barrels. */
+            std::vector<uint8_t> shoulder_bones(arm_flv.bones.size(), 0u);
+            for (size_t bi = 0; bi < arm_flv.bones.size(); ++bi) {
+                bool is_lower_arm = false;
+                int cur = static_cast<int>(bi);
+                int guard = 0;
+                while (cur >= 0 && static_cast<size_t>(cur) < arm_flv.bones.size() && guard++ < 64) {
+                    if (cur == l_arm04 || cur == r_arm04) {
+                        is_lower_arm = true;
+                        break;
+                    }
+                    const std::string bnl = to_lower_ascii(arm_flv.bones[static_cast<size_t>(cur)].name);
+                    if (bnl.find("arm03") != std::string::npos ||
+                        bnl.find("arm04") != std::string::npos ||
+                        bnl.find("hand")  != std::string::npos) {
+                        is_lower_arm = true;
+                        break;
+                    }
+                    cur = arm_flv.bones[static_cast<size_t>(cur)].parent;
+                }
+                if (!is_lower_arm) {
+                    shoulder_bones[bi] = 1u;
+                }
+            }
+
             std::vector<int32_t> arm_mesh_decals(arm_flv.meshes.size(), -1);
             if (!loadout.part_decals[2].empty() || !loadout.part_decals[3].empty()) {
-                std::vector<Mat4> arm_bind;
-                compute_bone_world_matrices(arm_flv.bones, zero3, no_ov, no_ov, nullptr, &arm_bind);
                 std::vector<uint8_t> r_mask(arm_flv.meshes.size(), 0u);
                 std::vector<uint8_t> l_mask(arm_flv.meshes.size(), 0u);
                 for (size_t mi = 0; mi < arm_flv.meshes.size(); ++mi) {
@@ -2528,33 +2556,21 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                         l_mask[mi] = 1u;
                     }
                 }
-                int32_t arm_r_tex = -1, arm_l_tex = -1;
                 if (!loadout.part_decals[2].empty()) {
-                    AcTextureRgba atlas;
                     const int r_base = (r_kata >= 0) ? r_kata : 0;
-                    if (bake_part_decal_atlas(usrdir, loadout, arm_flv, arm_bind, r_base, r_mask,
-                                              loadout.part_decals[2], &decal_emblem_cache,
-                                              &decal_emblem_state, &atlas)) {
-                        arm_r_tex = static_cast<int32_t>(scene.textures.size());
-                        scene.textures.push_back(std::move(atlas));
-                    }
+                    bake_part_decal_atlases(usrdir, loadout, arm_flv, arm_world, r_base, r_mask,
+                                            loadout.part_decals[2], &decal_emblem_cache,
+                                            &decal_emblem_state, &scene.textures, &arm_mesh_decals);
                 }
                 if (!loadout.part_decals[3].empty()) {
-                    AcTextureRgba atlas;
                     const int l_base = (l_kata >= 0) ? l_kata : 0;
-                    if (bake_part_decal_atlas(usrdir, loadout, arm_flv, arm_bind, l_base, l_mask,
-                                              loadout.part_decals[3], &decal_emblem_cache,
-                                              &decal_emblem_state, &atlas)) {
-                        arm_l_tex = static_cast<int32_t>(scene.textures.size());
-                        scene.textures.push_back(std::move(atlas));
-                    }
-                }
-                for (size_t mi = 0; mi < arm_flv.meshes.size(); ++mi) {
-                    arm_mesh_decals[mi] = r_mask[mi] ? arm_r_tex : arm_l_tex;
+                    bake_part_decal_atlases(usrdir, loadout, arm_flv, arm_world, l_base, l_mask,
+                                            loadout.part_decals[3], &decal_emblem_cache,
+                                            &decal_emblem_state, &scene.textures, &arm_mesh_decals);
                 }
             }
             append_part(arm_flv, arm_tpfs, arm_world, loadout.arm_paint, false, false,
-                        -1, &arm_mesh_decals);
+                        -1, &arm_mesh_decals, 0x808080FFu, &shoulder_bones);
             has_arm = true;
         }
     }
@@ -2615,21 +2631,68 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
         scene.full_bb_min[k] = full_min[k];
         scene.full_bb_max[k] = full_max[k];
     }
-    if (has_bust) {
+
+    /* Compute Head + Core + Shoulders portrait box completely independent of Leg height
+     * and outstretched rifle barrel length, clamping extreme wire antennae vertically. */
+    if (has_core_bb || has_head) {
+        float bmin[3] = {  1e9f,  1e9f,  1e9f };
+        float bmax[3] = { -1e9f, -1e9f, -1e9f };
+        if (has_core_bb) {
+            const float core_h = std::max(0.4f, core_max[1] - core_min[1]);
+            const float c_top = has_head ? std::min(core_max[1], head_min[1] + 0.85f) : core_max[1];
+            const float c_lo[3] = { core_min[0], core_min[1] + core_h * 0.14f, core_min[2] };
+            const float c_hi[3] = { core_max[0], std::max(c_lo[1] + 0.4f, c_top), core_max[2] };
+            expand_bb(bmin, bmax, c_lo);
+            expand_bb(bmin, bmax, c_hi);
+        }
+        if (has_head) {
+            /* Clamp thin vertical whip-antennae (> 0.92m above head neck) for portrait framing
+             * so tall antennae never push the AC's visor/shoulders down out of center. */
+            const float h_top = std::min(head_max[1], head_min[1] + 0.92f);
+            const float h_lo[3] = { head_min[0], head_min[1], head_min[2] };
+            const float h_hi[3] = { head_max[0], h_top,       head_max[2] };
+            expand_bb(bmin, bmax, h_lo);
+            expand_bb(bmin, bmax, h_hi);
+        }
+        if (has_shoulder_bb) {
+            const float y_floor = has_core_bb
+                ? (core_min[1] + (core_max[1] - core_min[1]) * 0.18f)
+                : shoulder_min[1];
+            const float s_lo[3] = {
+                std::max(shoulder_min[0], -2.85f),
+                std::max(shoulder_min[1], y_floor),
+                std::max(shoulder_min[2], -2.40f)
+            };
+            const float s_hi[3] = {
+                std::min(shoulder_max[0],  2.85f),
+                std::min(shoulder_max[1], (has_head ? head_min[1] + 0.95f : shoulder_max[1])),
+                std::min(shoulder_max[2],  2.40f)
+            };
+            if (s_lo[0] <= s_hi[0] && s_lo[1] <= s_hi[1]) {
+                expand_bb(bmin, bmax, s_lo);
+                expand_bb(bmin, bmax, s_hi);
+            }
+        }
+        /* Keep horizontal portrait center symmetrically anchored on Core/Head centerline. */
+        const float cx = has_core_bb
+            ? 0.5f * (core_min[0] + core_max[0])
+            : 0.5f * (head_min[0] + head_max[0]);
+        const float half_w = std::max({1.35f, cx - bmin[0], bmax[0] - cx});
+        bmin[0] = cx - half_w;
+        bmax[0] = cx + half_w;
         for (int k = 0; k < 3; ++k) {
-            scene.bust_bb_min[k] = bust_min[k];
-            scene.bust_bb_max[k] = bust_max[k];
+            scene.bust_bb_min[k] = bmin[k];
+            scene.bust_bb_max[k] = bmax[k];
         }
         scene.has_bust_bb = true;
     } else {
-        /* Fallback bust box: upper 35% of full AC bounding box. */
         const float h = full_max[1] - full_min[1];
-        scene.bust_bb_min[0] = full_min[0] * 0.6f;
-        scene.bust_bb_max[0] = full_max[0] * 0.6f;
+        scene.bust_bb_min[0] = full_min[0] * 0.5f;
+        scene.bust_bb_max[0] = full_max[0] * 0.5f;
         scene.bust_bb_min[1] = full_max[1] - h * 0.35f;
         scene.bust_bb_max[1] = full_max[1];
-        scene.bust_bb_min[2] = full_min[2] * 0.6f;
-        scene.bust_bb_max[2] = full_max[2] * 0.6f;
+        scene.bust_bb_min[2] = full_min[2] * 0.5f;
+        scene.bust_bb_max[2] = full_max[2] * 0.5f;
         scene.has_bust_bb = true;
     }
 

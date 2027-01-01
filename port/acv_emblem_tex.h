@@ -27,7 +27,8 @@ void render_emblem_rgba8(const uint8_t* emblem_blob_or_null,
                          const std::string& pilot_name,
                          int size_px,
                          std::vector<uint8_t>& out_rgba,
-                         const std::string& gamedata_root = {});
+                         const std::string& gamedata_root = {},
+                         const std::string& usrdir_override = {});
 
 /* Load hero AC card art at runtime from the player's own installed game files
  * (USRDIR/image/install/00.tpf or PS3_GAME/PIC1.PNG), cropped cleanly to (w x h)
