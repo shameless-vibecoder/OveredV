@@ -3336,6 +3336,47 @@ index a7a7e02a..14d71b30 100644
      return n;
  }
  
+diff --git a/libs/video/rsx_null_backend.c b/libs/video/rsx_null_backend.c
+index 2abe54de..22cf0d04 100644
+--- a/libs/video/rsx_null_backend.c
++++ b/libs/video/rsx_null_backend.c
+@@ -346,6 +346,11 @@ void rsx_null_backend_suppress_present(int on)
+     s_present_suppressed = on;
+ }
+ 
++void rsx_null_backend_present(void)
++{
++    null_present(&s_state, 0);
++}
++
+ #else /* !_WIN32 */
+ 
+ /* ---------------------------------------------------------------------------
+diff --git a/libs/video/rsx_null_backend.h b/libs/video/rsx_null_backend.h
+index 21e8cc47..109f50e3 100644
+--- a/libs/video/rsx_null_backend.h
++++ b/libs/video/rsx_null_backend.h
+@@ -34,6 +34,10 @@ void rsx_null_backend_shutdown(void);
+  * return 0. */
+ int rsx_null_backend_pump_messages(void);
+ 
++/* Present the current null-backend frame (GDI InvalidateRect on Win32,
++ * software centre-pixel latch on headless POSIX). */
++void rsx_null_backend_present(void);
++
+ #ifndef _WIN32
+ /* --- headless software build only ---------------------------------------
+  * Off Windows this backend has no window: it renders into a host-memory
+@@ -42,9 +46,6 @@ int rsx_null_backend_pump_messages(void);
+  * actually came out of the guest command stream.
+  * ---------------------------------------------------------------------- */
+ 
+-/* Copy the framebuffer's centre pixel out as the presented frame. */
+-void rsx_null_backend_present(void);
+-
+ /* The clear colour most recently set via NV4097_SET_COLOR_CLEAR_VALUE, in the
+  * RSX's native ARGB8888. Lets a host assert the command stream arrived. */
+ u32 rsx_null_backend_debug_color(void);
 diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
 index e1a41808..b249a96f 100644
 --- a/runtime/ppu/ppu_hle.cpp
