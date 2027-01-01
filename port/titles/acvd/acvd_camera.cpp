@@ -2,6 +2,7 @@
 
 #ifdef PS3_GAME_SPLIT
 #include "acv_camera.h"
+#include "acv_perf_hooks.h"
 #include "acvd_devtools.h"
 #include "acvd_game_calls.h"
 #include "overed_title.h"
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 extern "C" {
 extern uint8_t* vm_base;
@@ -501,8 +503,260 @@ constexpr uint64_t kAcvdPerfMaskMax      = kAcvdPerfMaskBalanced |
                                            (1ULL << 2u) | (1ULL << 3u) | (1ULL << 4u) |
                                            (1ULL << 39u) | (1ULL << 40u);
 
+void native_exec_render_queue_f74cf0(ppu_context* ctx, uint32_t rq, uint32_t draw_ctx,
+                                     void (*fn_00F675DC)(ppu_context*),
+                                     void (*fn_00F69B20)(ppu_context*))
+{
+    using acv::perf_hooks::fast_read32;
+    using acv::perf_hooks::fast_write32;
+    using acv::perf_hooks::fast_write64;
+    using acv::perf_hooks::range_unreserved_wr;
+
+    const int32_t cnt = static_cast<int32_t>(fast_read32(rq + 0x08u));
+    if (cnt == 0) return;
+
+    const uint64_t saved_r23 = ctx->gpr[23];
+    const uint64_t saved_r24 = ctx->gpr[24];
+    const uint64_t saved_r25 = ctx->gpr[25];
+    const uint64_t saved_r26 = ctx->gpr[26];
+    const uint64_t saved_r27 = ctx->gpr[27];
+    const uint64_t saved_r28 = ctx->gpr[28];
+    const uint64_t saved_r29 = ctx->gpr[29];
+    const uint64_t saved_r30 = ctx->gpr[30];
+    const uint64_t saved_r31 = ctx->gpr[31];
+    const uint64_t saved_lr  = ctx->lr;
+    const uint8_t  saved_cr4 = ctx->crf[4];
+    const uint64_t sp0       = ctx->gpr[1];
+    const uint64_t sp1       = sp0 - 0xC0ULL;
+    fast_write64(static_cast<uint32_t>(sp1), sp0);
+    fast_write64(static_cast<uint32_t>(sp1 + 0xD0ULL), saved_lr);
+    ctx->gpr[1] = sp1;
+
+    const uint32_t tasks_ea   = fast_read32(rq + 0x24u);
+    const uint32_t keys_ea    = fast_read32(rq + 0x28u);
+    const uint32_t idx_out_ea = fast_read32(static_cast<uint32_t>(ctx->gpr[2]) - 0x6D04u);
+
+    if (cnt > 0 && cnt <= 65536 &&
+        valid_guest_ptr(tasks_ea) && valid_guest_ptr(keys_ea) && valid_guest_ptr(idx_out_ea)) {
+        const uint32_t ucnt = static_cast<uint32_t>(cnt);
+        thread_local std::vector<uint32_t> tl_keys;
+        thread_local std::vector<uint32_t> tl_idx;
+        thread_local std::vector<uint32_t> tl_tmp;
+        if (tl_keys.size() < ucnt) {
+            tl_keys.resize(ucnt);
+            tl_idx.resize(ucnt);
+            tl_tmp.resize(ucnt);
+        }
+        if (__builtin_expect(keys_ea - 0x10000u < g_vm_inl_rd_lim &&
+                             (keys_ea + ucnt * 4u) - 0x10000u < g_vm_inl_rd_lim, 1)) {
+            const uint8_t* kp = vm_base + keys_ea;
+            for (uint32_t i = 0; i < ucnt; ++i) {
+                uint32_t v;
+                std::memcpy(&v, kp + i * 4u, 4u);
+                tl_keys[i] = bswap32_u(v);
+            }
+        } else {
+            for (uint32_t i = 0; i < ucnt; ++i) {
+                tl_keys[i] = fast_read32(keys_ea + i * 4u);
+            }
+        }
+
+        acv::radix_sort_render_keys(tl_keys.data(), ucnt, tl_idx.data(), tl_tmp.data());
+
+        if (__builtin_expect(range_unreserved_wr(idx_out_ea, ucnt * 4u), 1)) {
+            uint8_t* ip = vm_base + idx_out_ea;
+            for (uint32_t i = 0; i < ucnt; ++i) {
+                const uint32_t be = bswap32_u(tl_idx[i]);
+                std::memcpy(ip + i * 4u, &be, 4u);
+            }
+        } else {
+            for (uint32_t i = 0; i < ucnt; ++i) {
+                fast_write32(idx_out_ea + i * 4u, tl_idx[i]);
+            }
+        }
+
+        fast_write32(rq + 0x10u, 0xFFFFFFFFu);
+
+        int32_t cur_phase = -1;
+        for (uint32_t step = 0; step < ucnt; ++step) {
+            uint32_t idx = fast_read32(idx_out_ea + step * 4u);
+            const uint32_t cur_keys_ea = fast_read32(rq + 0x28u);
+            const uint32_t key = fast_read32(cur_keys_ea + idx * 4u);
+            const int32_t phase = static_cast<int32_t>(key >> 26u);
+            if (cur_phase != phase) {
+                cur_phase = phase;
+                const uint32_t phase_tbl = fast_read32(rq + 0x1Cu);
+                fast_write32(rq + 0x10u, static_cast<uint32_t>(cur_phase));
+                const uint32_t phase_val = valid_guest_ptr(phase_tbl)
+                    ? fast_read32(phase_tbl + static_cast<uint32_t>(cur_phase) * 12u + 4u)
+                    : 0u;
+                fast_write64(draw_ctx + 0x8E8u,
+                             (static_cast<uint64_t>(phase_val) << 32) | static_cast<uint32_t>(cur_phase));
+                ctx->gpr[3] = draw_ctx;
+                ctx->lr = 0x00F74E14u;
+                fn_00F675DC(ctx);
+                drain_trampoline(ctx);
+                idx = fast_read32(idx_out_ea + step * 4u);
+            }
+
+            const uint32_t task_ea = tasks_ea + idx * 12u;
+            const uint32_t obj_ea  = fast_read32(task_ea + 0u);
+            const uint32_t arg1    = fast_read32(task_ea + 4u);
+            const uint32_t arg2    = fast_read32(task_ea + 8u);
+            fast_write64(draw_ctx + 0x934u, (static_cast<uint64_t>(arg1) << 32) | arg2);
+            if (!valid_guest_ptr(obj_ea)) continue;
+            const uint32_t vtbl_ea = fast_read32(obj_ea);
+            if (!valid_guest_ptr(vtbl_ea)) continue;
+            const uint32_t opd_ea  = fast_read32(vtbl_ea + 8u);
+            if (!valid_guest_ptr(opd_ea)) continue;
+            const uint32_t fn_ea   = fast_read32(opd_ea + 0u);
+            const uint32_t fn_toc  = fast_read32(opd_ea + 4u);
+
+            const uint64_t caller_toc = ctx->gpr[2];
+            fast_write64(static_cast<uint32_t>(sp1 + 0x28ULL), caller_toc);
+            ctx->gpr[3] = obj_ea;
+            ctx->gpr[4] = arg1;
+            ctx->gpr[5] = draw_ctx;
+            ctx->gpr[6] = arg2;
+            ctx->ctr    = fn_ea;
+            ctx->gpr[2] = fn_toc;
+            ctx->lr     = 0x00F74E70u;
+            acv::perf_hooks::dispatch_render_task_fast_acvd(ctx, fn_ea);
+            ctx->gpr[2] = caller_toc;
+        }
+    } else {
+        fast_write32(rq + 0x10u, 0xFFFFFFFFu);
+    }
+
+    ctx->gpr[3] = draw_ctx;
+    ctx->gpr[4] = 0;
+    ctx->lr = 0x00F74E88u;
+    fn_00F69B20(ctx);
+    drain_trampoline(ctx);
+
+    ctx->crf[4]  = saved_cr4;
+    ctx->lr      = saved_lr;
+    ctx->gpr[23] = saved_r23;
+    ctx->gpr[24] = saved_r24;
+    ctx->gpr[25] = saved_r25;
+    ctx->gpr[26] = saved_r26;
+    ctx->gpr[27] = saved_r27;
+    ctx->gpr[28] = saved_r28;
+    ctx->gpr[29] = saved_r29;
+    ctx->gpr[30] = saved_r30;
+    ctx->gpr[31] = saved_r31;
+    ctx->gpr[1]  = sp0;
+}
+
+bool try_native_draw_exec_f76c18(ppu_context* ctx)
+{
+    using acv::perf_hooks::fast_read32;
+    using acv::perf_hooks::fast_write32;
+    using acv::perf_hooks::fast_write64;
+
+    static void (*s_fn_00F6EA70)(ppu_context*) = nullptr;
+    static void (*s_fn_011BBE78)(ppu_context*) = nullptr;
+    static void (*s_fn_00F675DC)(ppu_context*) = nullptr;
+    static void (*s_fn_00F69B20)(ppu_context*) = nullptr;
+    static void (*s_fn_00F6EE58)(ppu_context*) = nullptr;
+    static bool s_resolved = false;
+    if (__builtin_expect(!s_resolved, 0)) {
+        s_fn_00F6EA70 = ppu_lookup_function(0x00F6EA70ull);
+        s_fn_011BBE78 = ppu_lookup_function(0x011BBE78ull);
+        s_fn_00F675DC = ppu_lookup_function(0x00F675DCull);
+        s_fn_00F69B20 = ppu_lookup_function(0x00F69B20ull);
+        s_fn_00F6EE58 = ppu_lookup_function(0x00F6EE58ull);
+        s_resolved = true;
+    }
+    if (!s_fn_00F6EA70 || !s_fn_011BBE78 || !s_fn_00F675DC || !s_fn_00F69B20 || !s_fn_00F6EE58) {
+        return false;
+    }
+
+    const uint32_t toc        = static_cast<uint32_t>(ctx->gpr[2]);
+    const uint32_t r27_ptr    = fast_read32(toc - 0x6CE8u);
+    const uint32_t mgr_probe  = fast_read32(toc - 0x6CD0u);
+    const uint32_t dst_probe  = fast_read32(toc - 0x6CC8u);
+    const uint32_t post_probe = fast_read32(toc - 0x6CECu);
+    if (!valid_guest_ptr(r27_ptr) || !valid_guest_ptr(mgr_probe) ||
+        !valid_guest_ptr(dst_probe) || !valid_guest_ptr(post_probe)) {
+        return false;
+    }
+
+    const uint64_t saved_r27 = ctx->gpr[27];
+    const uint64_t saved_r28 = ctx->gpr[28];
+    const uint64_t saved_r29 = ctx->gpr[29];
+    const uint64_t saved_r30 = ctx->gpr[30];
+    const uint64_t saved_r31 = ctx->gpr[31];
+    const uint64_t saved_lr  = ctx->lr;
+    const uint64_t sp0       = ctx->gpr[1];
+    const uint64_t sp1       = sp0 - 0xA0ULL;
+    fast_write64(static_cast<uint32_t>(sp1), sp0);
+    fast_write64(static_cast<uint32_t>(sp1 + 0xB0ULL), saved_lr);
+    ctx->gpr[1] = sp1;
+
+    ctx->gpr[3] = fast_read32(r27_ptr);
+    ctx->lr = 0x00F76C44u;
+    s_fn_00F6EA70(ctx);
+    drain_trampoline(ctx);
+
+    ctx->lr = 0x00F76C4Cu;
+    s_fn_011BBE78(ctx);
+    drain_trampoline(ctx);
+
+    const uint32_t r11_mgr  = fast_read32(static_cast<uint32_t>(ctx->gpr[2]) - 0x6CD0u);
+    const uint32_t r10_dst  = fast_read32(static_cast<uint32_t>(ctx->gpr[2]) - 0x6CC8u);
+    const uint32_t buf_idx  = fast_read32(r11_mgr + 0x14u);
+    const uint32_t draw_ctx = fast_read32(r11_mgr + 0x0Cu);
+    fast_write32(r10_dst, static_cast<uint32_t>(ctx->gpr[3]));
+    const int64_t idx_off = static_cast<int32_t>((buf_idx << 2) & 0xFFFFFFFCu);
+    const uint32_t buf = fast_read32(static_cast<uint32_t>(idx_off + r11_mgr + 4u));
+    if (valid_guest_ptr(buf)) {
+        const int32_t n_queues = static_cast<int32_t>(fast_read32(buf + 0x1408u));
+        if (n_queues > 0 && n_queues <= 64) {
+            uint32_t rq = buf + 8u;
+            for (int32_t q = 0; q < n_queues; ++q, rq += 0x50u) {
+                const uint32_t cnt = fast_read32(rq + 0x08u);
+                if (cnt == 0u) continue;
+                const uint32_t owner = fast_read32(rq + 0x14u);
+                if (!valid_guest_ptr(owner)) continue;
+                fast_write32(owner + 0x38Cu, rq);
+                native_exec_render_queue_f74cf0(ctx, rq, draw_ctx, s_fn_00F675DC, s_fn_00F69B20);
+            }
+        }
+    }
+
+    const uint32_t post_ea = fast_read32(static_cast<uint32_t>(ctx->gpr[2]) - 0x6CECu);
+    if (valid_guest_ptr(post_ea) && fast_read32(post_ea + 0x2C8u) != 0u) {
+        const uint32_t r27_obj = fast_read32(r27_ptr);
+        if (valid_guest_ptr(r27_obj)) {
+            const uint64_t caller_toc = ctx->gpr[2];
+            ctx->gpr[3] = r27_obj;
+            acv::perf_hooks::call_vtable_method(
+                ctx, static_cast<uint32_t>(sp1), caller_toc, fast_read32(r27_obj), 0x10u);
+        }
+    }
+
+    ctx->gpr[3] = fast_read32(r27_ptr);
+    ctx->lr = 0x00F76D0Cu;
+    s_fn_00F6EE58(ctx);
+    drain_trampoline(ctx);
+
+    ctx->lr      = saved_lr;
+    ctx->gpr[27] = saved_r27;
+    ctx->gpr[28] = saved_r28;
+    ctx->gpr[29] = saved_r29;
+    ctx->gpr[30] = saved_r30;
+    ctx->gpr[31] = saved_r31;
+    ctx->gpr[1]  = sp0;
+    return true;
+}
+
 void hook_draw_exec_f76c18(ppu_context* ctx)
 {
+    static const bool s_native_en = []() {
+        const char* e = std::getenv("ACV_NATIVE_DRAW_EXEC");
+        return !e || !e[0] || e[0] != '0';
+    }();
     const int mode = acv::camera_get_performance_mode();
     const uint64_t skip_mask = (mode >= 2) ? kAcvdPerfMaskMax
                              : (mode == 1) ? kAcvdPerfMaskBalanced : 0ULL;
@@ -560,8 +814,10 @@ void hook_draw_exec_f76c18(ppu_context* ctx)
             }
         }
     }
-    ACVD_LIFTED_FN(00F76C18)(ctx);
-    drain_trampoline(ctx);
+    if (!s_native_en || !try_native_draw_exec_f76c18(ctx)) {
+        ACVD_LIFTED_FN(00F76C18)(ctx);
+        drain_trampoline(ctx);
+    }
 }
 
 void hook_scene_cull_a47a58(ppu_context* ctx)

@@ -16,7 +16,7 @@ int main(void)
 
     /* 1. Homogeneous 16-thread CPU (e.g. Ryzen 7): all EfficiencyClass == 0 -> untouched (0) */
     {
-        ps3_cpuset_desc d[16];
+        ps3_cpuset_desc d[16] = {0};
         for (unsigned i = 0; i < 16; i++) {
             d[i].id = 256u + i;
             d[i].efficiency_class = 0u;
@@ -27,7 +27,7 @@ int main(void)
 
     /* 2. Intel i7-12700K (8P/16T eff=1 + 4E/4T eff=0): selects all 16 P-core threads */
     {
-        ps3_cpuset_desc d[20];
+        ps3_cpuset_desc d[20] = {0};
         for (unsigned i = 0; i < 16; i++) {
             d[i].id = 0x100u + i;
             d[i].efficiency_class = 1u;

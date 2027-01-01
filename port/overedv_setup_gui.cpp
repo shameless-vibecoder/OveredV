@@ -1782,7 +1782,9 @@ bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_
                                L"RSX_AA",           L"RSX_OUTFILTER",
                                L"RSX_ANISO",        L"ACV_60FPS",
                                L"ACV_90FPS",        L"ACV_120FPS",
-                               L"ACV_SP_60FPS",
+                               L"ACV_SP_60FPS",     L"VBLANK_MHZ",
+                               L"ACV_GAMEPLAY_VBLANK_MHZ",
+                               L"ACV_REGULATION_URL", L"ACV_REGULATION_PUBKEY",
                                L"ACV_LAUNCHER_PAD_KEYS",
                                L"ACV_LAUNCHER_PAD_MAP", L"ACV_LAUNCHER_JQ_NATIVE",
                                L"PS3_GAME_MODULE",  L"ACV_EBOOT",
@@ -2087,8 +2089,15 @@ int win_launch_host(const std::filesystem::path& host_exe,
     {
         const bool skip_menu_relaunch = (ec_host == 45 || ec_host == 47);
         const wchar_t* title_key = (ec_host == 47) ? L"acvd" : (ec_host == 45 ? L"acv" : nullptr);
+        std::vector<std::string> relaunch_args;
+        relaunch_args.reserve(extra_args.size());
+        for (const auto& a : extra_args) {
+            if (!a.empty() && a[0] == '-') {
+                relaunch_args.push_back(a);
+            }
+        }
         return win_relaunch_updated_setup(host_exe.parent_path().parent_path(), skip_menu_relaunch,
-                                          extra_args, title_key)
+                                          relaunch_args, title_key)
                    ? 0
                    : 1;
     }

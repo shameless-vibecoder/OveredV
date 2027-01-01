@@ -14,12 +14,12 @@ inline constexpr uint32_t kWelcomeNoticeBodyId   = 1008u;
 
 /* Keep kWelcomeNotesVersion and kWelcomeNoticeBodyText updated on every release
  * (enforced by test_acv_welcome and scripts/test_extract_release_notes.py; body <= 191 UTF-16 units). */
-inline constexpr const char* kWelcomeNotesVersion     = "v0.9.15-beta";
+inline constexpr const char* kWelcomeNotesVersion     = "v0.9.16-beta";
 inline constexpr const char* kWelcomeNoticeHeaderText = "OveredV - Welcome";
 inline constexpr const char* kWelcomeNoticeBodyText =
     "OveredV " OVEREDV_VERSION_STR "\n"
-    "EN/zh-CN UI, 8GB/Deck VRAM Budgeting, Dual-Audio\n"
-    "VFS, Mods/UNAC/Replay Tools & RSX/SPURS Fixes!\n"
+    "Native SPURS JQ 90FPS Push, ACVD Verdict War\n"
+    "Sortie & Regulation Fixes, KT-3N4 Hangar Fix!\n"
     "https://github.com/shameless-vibecoder/OveredV";
 
 /* Pure ordered gate. Disabling or any unexpected message fails closed.

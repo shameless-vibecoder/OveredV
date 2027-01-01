@@ -307,9 +307,9 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Adjusts 3D gameplay camera FOV (-10 to +25 deg; 0 = vanilla PS3).",
                  "Applied live across all modes; sniper zoom FOV is always preserved.", false, true };
     case ACT_TOGGLE_60FPS:
-        return { "LIVE", "FRAME RATE",
-                 "Cycles 30 FPS (PS3 Native), 60 FPS (Recommended), 90 FPS, and 120 FPS (Unstable).",
-                 "Online modes support up to 90 FPS (3x physics tick); 120 FPS is Offline Singleplayer only.", false, true };
+        return { "LIVE", "FRAME CAP",
+                 "Cycles 30 (Vanilla), 60, 90 (Unstable), and 120 (Unstable, Offline Only).",
+                 "Online modes support up to 90 (3x physics tick); 120 is Offline Singleplayer only.", false, true };
     case ACT_CYCLE_PERF_MODE:
         return { "LIVE", "COMBAT PASS BUDGET",
                  "Controls heavy CPU render passes in combat: Full, Fast, or Max FPS (live).",
@@ -703,8 +703,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         if (param == 6) return { "NAV", "SETUP & GAME FILES", "Install disc/ISO, update 01.03, RPCS3 saves, PS3 firmware, or rebuild.", "", false, false };
         return { "NAV", "MANAGE SAVES", "Create, clone, backup (.zip), import RPCS3 saves, or share AC & Emblem codes.", "", false, false };
     case ACT_PLAY_OVERED:
-        return { "PLAY", "PLAY WORLD MODE",
-                 "Launch Armored Core V into World Mode (Conquest, Teams, Mercs, 5 Bosses).",
+        return { "PLAY", "PLAY WORLD / VERDICT WAR",
+                 "Launch into World Mode (ACV) or Verdict War (ACVD) with Teams, Mercs & Bosses.",
                  "Uses your isolated [WORLD] slot; Independent local saves are untouched.", false, false };
     case ACT_PLAY_FREE_BATTLE:
         return { "PLAY", "PLAY FREE BATTLE",

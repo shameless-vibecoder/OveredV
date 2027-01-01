@@ -68,6 +68,8 @@
     "0x12500=0x12504:4"
    ],
    "native_hooks": [
+    "0x3D80=acv_hook_spu1_alloc_fifo",
+    "0x60C0=acv_hook_spu1_flush_all",
     "0x6178=acv_hook_spu1_flush_rs0",
     "0x6680=acv_hook_spu1_flush_rs",
     "0x6E58=acv_hook_spu1_flush_fp",
@@ -78,6 +80,7 @@
     "0x9D50=acv_hook_spu1_flush_vp",
     "0xA580=spu_hook_put_wait",
     "0xA6F0=acv_hook_get_wait",
+    "0xADE8=acv_hook_spu1_draw_edge",
     "0x12F90=acv_hook_jq_push",
     "0x131E0=acv_hook_jq_trysync"
    ],
@@ -97,7 +100,12 @@
    "img_size": 76104,
    "fnv": "0x282AFCE5EA4F7FA9",
    "sha256": "76b3cce5adbd0d0dc6f765ffa75526c2565147622b1709f9e64c7b9bae161359",
-   "role": "FMOD Ex SPURS master mixer (relifted with call-return extra_funcs)"
+   "role": "FMOD Ex SPURS master mixer (relifted with --regions, call-return extra_funcs, and native mix8/throttle blocks)",
+   "regions": true,
+   "native_blocks": [
+    "0x5160-0x51E8=acv_hook_fmod_mix8",
+    "0xF97C-0xF994=acv_hook_fmod_throttle"
+   ]
   },
   "spu_0004_at_01AB3B80": {
    "file_size": 43648,

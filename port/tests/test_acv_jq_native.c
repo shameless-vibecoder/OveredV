@@ -13,6 +13,8 @@ uint8_t* vm_base = NULL;
 uint32_t g_gcm_park_ea = 0;
 uint32_t g_gcm_park_sync_req = 0;
 uint32_t g_gcm_park_synced = 0;
+void (*g_gcm_park_wake_fn)(void) = NULL;
+int (*g_spurs_jq_host_allow_bin)(uint32_t, uint32_t) = NULL;
 
 static uint8_t s_guest_mem[0x01A40000u];
 
@@ -187,6 +189,50 @@ static void test_multithread_push_order(void)
     assert(acv_jqn_rsx_parked(&other) == 0);
     acv_jqn_alloc_done(&other);
     assert(__atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE) == 0);
+
+    /* Verify direct native 0x09B28 fast ring allocator (JQN_FAST_ALLOC_MAGIC) */
+    {
+        const uint32_t buf_info_ea = 0x00030000u;
+        const uint32_t rec_ea      = buf_info_ea + 128u;
+        const uint32_t lbl_ea      = 0x00030200u;
+        uint8_t* rec = s_guest_mem + rec_ea;
+        memset(rec, 0, 128u);
+        jqn_put32(rec + 0x00u, 0xC0020080u); /* startEa */
+        jqn_put32(rec + 0x04u, 0x08020080u); /* startIoOffset */
+        jqn_put32(rec + 0x08u, 0xC00A0000u); /* endEa */
+        jqn_put32(rec + 0x0Cu, 0xC0021000u); /* currentEa */
+        jqn_put32(rec + 0x10u, 0u);          /* locationId = LOCAL */
+        jqn_put32(rec + 0x14u, lbl_ea);      /* rsxLabelEa */
+        jqn_put32(rec + 0x18u, 0xC0021200u); /* stale cachedFreeEa blocking +0x400 */
+        jqn_put32(s_guest_mem + lbl_ea, 0xC0040000u); /* live RSX label advanced! */
+
+        spu_context fctx;
+        spu_context_init(&fctx, 77);
+        fctx.gpr[4]._u32[0] = buf_info_ea;
+        fctx.gpr[5]._u32[0] = 0x350u; /* -> aligned 0x380 */
+        fctx.gpr[6]._u32[0] = 0x1000u;
+        fctx.gpr[7]._u32[0] = 0u;
+        memset(fctx.ls + 0x1000u, 0xAB, 32u);
+
+        assert(jqn_try_fast_ring_alloc(&fctx) == 1);
+        assert(fctx.gpr[3]._u32[0] == 1u && fctx.gpr[3]._u32[3] == 1u);
+        assert(jqn_be32(rec + 0x0Cu) == 0xC0021380u);
+        assert(jqn_be32(rec + 0x18u) == 0xC0040000u);
+        assert(jqn_be32(fctx.ls + 0x1000u + 0x00u) == 0xC0021000u);
+        assert(jqn_be32(fctx.ls + 0x1000u + 0x04u) == 0x08021000u);
+        assert(jqn_be32(fctx.ls + 0x1000u + 0x08u) == 0u);
+        assert(jqn_be32(fctx.ls + 0x1000u + 0x0Cu) == 0xC0021380u);
+        assert(jqn_be32(fctx.ls + 0x1000u + 0x10u) == lbl_ea);
+        assert(fctx.ls[0x1014u] == 0u && fctx.ls[0x1015u] == 0u);
+        assert(fctx.ls[0x1016u] == 0xABu); /* bytes 6..15 preserved */
+
+        /* Also verify repush-watermark flag clears s_need_flush cleanly */
+        __atomic_store_n(&s_need_flush, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_unflushed, 32u, __ATOMIC_RELEASE);
+        assert(acv_jqn_wait_drained(1000u | 0x80000000u) == 1);
+        assert(__atomic_load_n(&s_need_flush, __ATOMIC_ACQUIRE) == 0);
+        assert(__atomic_load_n(&s_unflushed, __ATOMIC_ACQUIRE) == 0u);
+    }
 
     printf("  [PASS] test_multithread_push_order (%u jobs strictly ordered across 4 threads, wait_mode=%d)\n",
            N, jqn_wait_mode());

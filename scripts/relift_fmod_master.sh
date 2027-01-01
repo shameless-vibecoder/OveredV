@@ -19,6 +19,13 @@ PY
 python3 ps3recomp/tools/build_spu_workloads.py --images work/spu --lifted work/spu-lifted \
     --out work/spu-lifted/spu_workloads.c --register-fn acv_spu_register_all --constructor --title acv \
     --extra-funcs "spu_0003_at_01AA1200=$addrs" --relift
+# Re-lift FMOD master mixer (spu_0003) with --regions, call-return extra_funcs, and native mix8/throttle blocks.
+python3 ps3recomp/tools/spu_lifter.py --auto-functions work/spu/spu_0003_at_01AA1200.elf --regions \
+    --symbol-prefix spu_0003_at_01AA1200_ \
+    --extra-funcs "$addrs" \
+    --native-block 0x5160-0x51E8=acv_hook_fmod_mix8 \
+    --native-block 0xF97C-0xF994=acv_hook_fmod_throttle \
+    -o work/spu-lifted/spu_0003_at_01AA1200
 # Re-lift Edge zlib decompressor (spu_0000) with native inflate_ls hook (0x8768).
 python3 ps3recomp/tools/spu_lifter.py --auto-functions work/spu/spu_0000_at_01A06C00.elf \
     --symbol-prefix spu_0000_at_01A06C00_ \
@@ -32,6 +39,8 @@ python3 ps3recomp/tools/spu_lifter.py --auto-functions work/spu/spu_0001_at_01A2
     --bi-switch 0x9230=0x9234:16 \
     --bi-switch 0x11958=0x1195C:4 \
     --bi-switch 0x12500=0x12504:4 \
+    --native-hook 0x3D80=acv_hook_spu1_alloc_fifo \
+    --native-hook 0x60C0=acv_hook_spu1_flush_all \
     --native-hook 0x6178=acv_hook_spu1_flush_rs0 \
     --native-hook 0x6680=acv_hook_spu1_flush_rs \
     --native-hook 0x6E58=acv_hook_spu1_flush_fp \
@@ -42,6 +51,7 @@ python3 ps3recomp/tools/spu_lifter.py --auto-functions work/spu/spu_0001_at_01A2
     --native-hook 0x9D50=acv_hook_spu1_flush_vp \
     --native-hook 0xA580=spu_hook_put_wait \
     --native-hook 0xA6F0=acv_hook_get_wait \
+    --native-hook 0xADE8=acv_hook_spu1_draw_edge \
     --native-hook 0x12F90=acv_hook_jq_push \
     --native-hook 0x131E0=acv_hook_jq_trysync \
     --native-block 0x5420-0x5524=acv_hook_ring_fetch \

@@ -612,6 +612,21 @@ static void test_wave3_acvd_world_host_and_backup()
     set_env_var("ACV_WORLD_SERVER", nullptr);
     set_env_var("ACV_WORLD_PUBKEY", nullptr);
     fs::remove_all(base, ec);
+
+    /* Non-World ACVD Online Regulation CDN helper: resolves vd.overed.link + official ACVD PEM
+     * even when ACV_WORLD_SERVER is unset, and rejects builtin:overed for untrusted hosts. */
+    set_env_var("ACV_REGULATION_URL", "http://vd.overed.link/regulation/contents_101.bin");
+    set_env_var("ACV_REGULATION_PUBKEY", "builtin:overed");
+    std::string r_url, r_pem;
+    assert(acv::load_regulation_cdn_config_from_env(r_url, r_pem));
+    assert(r_url == "http://vd.overed.link/regulation/contents_101.bin");
+    assert(r_pem == acv::official_overed_acvd_world_pubkey_pem());
+    assert(!acv::load_world_config_from_env().enabled);
+
+    set_env_var("ACV_REGULATION_URL", "http://evil.example/regulation/contents_101.bin");
+    assert(!acv::load_regulation_cdn_config_from_env(r_url, r_pem));
+    set_env_var("ACV_REGULATION_URL", nullptr);
+    set_env_var("ACV_REGULATION_PUBKEY", nullptr);
 }
 
 int main()

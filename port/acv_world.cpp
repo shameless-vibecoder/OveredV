@@ -357,6 +357,67 @@ WorldModeConfig load_world_config_from_env()
     return cfg;
 }
 
+bool load_regulation_cdn_config_from_env(std::string& url_out, std::string& pem_out)
+{
+    url_out.clear();
+    pem_out.clear();
+
+    const char* raw_url = std::getenv("ACV_WORLD_REGULATION_URL");
+    if (!raw_url || !raw_url[0]) {
+        raw_url = std::getenv("ACV_REGULATION_URL");
+    }
+    if (!raw_url || !raw_url[0]) {
+        return false;
+    }
+
+    std::string cand(raw_url);
+    if (!validate_world_regulation_url(cand)) {
+        std::fprintf(stderr,
+                     "[acv-world] ignoring invalid ACV_REGULATION_URL (must be http(s):// and <=71 chars)\n");
+        return false;
+    }
+
+    const size_t scheme_sep = cand.find("://");
+    if (scheme_sep == std::string::npos) return false;
+    const size_t host_beg = scheme_sep + 3u;
+    size_t host_end = cand.find_first_of(":/?#", host_beg);
+    if (host_end == std::string::npos) host_end = cand.size();
+    const std::string url_host = cand.substr(host_beg, host_end - host_beg);
+    if (url_host.empty() || url_host.size() > kMaxHostLen) return false;
+
+    const char* raw_pubkey = std::getenv("ACV_REGULATION_PUBKEY");
+    if (!raw_pubkey || !raw_pubkey[0]) {
+        raw_pubkey = std::getenv("ACV_WORLD_PUBKEY");
+    }
+    if (!raw_pubkey || !raw_pubkey[0]) {
+        std::fprintf(stderr,
+                     "[acv-world] ACV_REGULATION_URL set without ACV_REGULATION_PUBKEY; skipping CDN patch\n");
+        return false;
+    }
+
+    std::string pem;
+    if (std::strcmp(raw_pubkey, "builtin:overed") == 0) {
+        if (!is_official_overed_world_host(url_host)) {
+            std::fprintf(stderr,
+                         "[acv-world] builtin:overed pubkey is only permitted for v.overed.link / vd.overed.link\n");
+            return false;
+        }
+        const bool use_acvd_key = is_official_overed_acvd_host(url_host) ||
+                                  overed::active_title_from_env() == overed::TitleId::Acvd;
+        pem = use_acvd_key ? kOfficialOveredAcvdWorldPubKeyPem
+                           : kOfficialOveredWorldPubKeyPem;
+    } else if (!read_file_bounded(raw_pubkey, kMaxPemBytes, pem) ||
+               !validate_world_pubkey_pem(pem)) {
+        std::fprintf(stderr,
+                     "[acv-world] failed to load valid RSA PEM public key from ACV_REGULATION_PUBKEY\n");
+        return false;
+    }
+
+    url_out = std::move(cand);
+    pem_out = std::move(pem);
+    return true;
+}
+
 namespace {
 
 WorldModeConfig g_world_cfg;

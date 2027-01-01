@@ -558,7 +558,17 @@ TITLE_SPECS: dict[str, dict] = {
         "data_subdir": "",
         "module_stem": "overedv_game",
         "paths_env_name": "acv_paths.env",
-        "ppu_native_hooks": ("0x0016BE94=acv_hook_ppu_memcpy",),
+        "ppu_native_hooks": (
+            "0x0016BE94=acv_hook_ppu_memcpy",
+            "0x0020FEF8=acv_hook_aabb_empty_0020fef8",
+            "0x006CED08=acv_hook_hg_matrix5_006ced08",
+            "0x010CCC60=acv_hook_bucket_empty",
+            "0x010CD218=acv_hook_bucket_empty",
+            "0x010CD7E8=acv_hook_bucket_empty",
+            "0x010CE0F8=acv_hook_bucket_empty",
+            "0x0105B188=acv_hook_null_r4_0105b188",
+            "0x01057A10=acv_hook_zero_r6_01057a10",
+        ),
         "spu_hooks_src": "port/acv_spu_hooks.c",
         "edge_hooks_src": "port/acv_edge_hooks.c",
         "ppu_hooks_src": "port/acv_ppu_hooks.c",
@@ -578,6 +588,8 @@ TITLE_SPECS: dict[str, dict] = {
             "0x12500=0x12504:4",
         ),
         "spu_disp_native_hooks": (
+            "0x3D80=acv_hook_spu1_alloc_fifo",
+            "0x60C0=acv_hook_spu1_flush_all",
             "0x6178=acv_hook_spu1_flush_rs0",
             "0x6680=acv_hook_spu1_flush_rs",
             "0x6E58=acv_hook_spu1_flush_fp",
@@ -588,6 +600,7 @@ TITLE_SPECS: dict[str, dict] = {
             "0x9D50=acv_hook_spu1_flush_vp",
             "0xA580=spu_hook_put_wait",
             "0xA6F0=acv_hook_get_wait",
+            "0xADE8=acv_hook_spu1_draw_edge",
             "0x12F90=acv_hook_jq_push",
             "0x131E0=acv_hook_jq_trysync",
         ),
@@ -633,6 +646,15 @@ TITLE_SPECS: dict[str, dict] = {
             "0x01A64B14=acvd_hook_scene_cull_frustum",
             "0x01A5AD34=acvd_hook_world_frustum_rebuild",
             "0x01A55C34=acvd_hook_garage_frustum",
+            "0x00F8EAF8=acvd_hook_aabb_empty_00f8eaf8",
+            "0x00F805C0=acvd_hook_hg_push_matrix_00f805c0",
+            "0x011DD6F8=acvd_hook_layer_filter_common",
+            "0x011DDA30=acvd_hook_layer_filter_common",
+            "0x011DDD7C=acvd_hook_layer_filter_common",
+            "0x011DE290=acvd_hook_bucket_empty",
+            "0x011DE390=acvd_hook_bucket_empty",
+            "0x011DE490=acvd_hook_bucket_empty",
+            "0x011DE590=acvd_hook_bucket_empty",
         ),
         "spu_hooks_src": "port/titles/acvd/acvd_spu_hooks.c",
         "edge_hooks_src": "port/titles/acvd/acvd_edge_hooks.c",
@@ -653,6 +675,8 @@ TITLE_SPECS: dict[str, dict] = {
             "0x12680=0x12684:4",
         ),
         "spu_disp_native_hooks": (
+            "0x3D80=acv_hook_spu1_alloc_fifo",
+            "0x6178=acv_hook_spu1_flush_all",
             "0x6230=acv_hook_spu1_flush_rs0",
             "0x67E0=acv_hook_spu1_flush_rs",
             "0x6FB8=acv_hook_spu1_flush_fp",
@@ -663,6 +687,7 @@ TITLE_SPECS: dict[str, dict] = {
             "0x9EA8=acv_hook_spu1_flush_vp",
             "0xA6D8=spu_hook_put_wait",
             "0xA848=acv_hook_get_wait",
+            "0xAF68=acv_hook_spu1_draw_edge",
             "0x13110=acv_hook_jq_push",
             "0x13360=acv_hook_jq_trysync",
         ),
@@ -3546,12 +3571,12 @@ def compile_freestanding_game_module(
     use_v3 = host_has_x86_64_v3()
     use_fma = use_v3 or host_has_fma()
 
-    # Optimisation level of the lifted PPU sources. -O2 costs about 8% more build time than
-    # -O1 at the same peak compiler memory, and the two guest threads that set the frame rate
-    # in dense scenes run about 6% faster. OVEREDV_PPU_OPT=-O1 restores the old level.
+    # Optimisation level of the lifted PPU sources. -O3 with __restrict ctx/_vb,
+    # PPU_FAST_FP, and basic-block XMM VMX caching maximizes DrawThread/MainThread
+    # single-core throughput toward the 90 FPS target. OVEREDV_PPU_OPT=-O1|-O2 overrides.
     ppu_opt = os.environ.get("OVEREDV_PPU_OPT", "").strip()
     if ppu_opt not in ("-O1", "-O2", "-O3"):
-        ppu_opt = "-O2"
+        ppu_opt = "-O3"
 
     lto_mode = os.environ.get("OVEREDV_LTO", "").strip().lower()
     use_thinlto = lto_mode in ("1", "thin", "thinlto", "on", "true")
@@ -3559,12 +3584,13 @@ def compile_freestanding_game_module(
     if is_win:
         arch_flags = (
             ["/clang:-march=x86-64-v3", "/clang:-mprefer-vector-width=128"]
-            if use_v3 else ["/clang:-msse4.1"]
+            if use_v3 else (["/clang:-msse4.1", "/clang:-mfma"] if use_fma else ["/clang:-msse4.1"])
         )
         lto_flags = ["/clang:-flto=thin"] if use_thinlto else []
         common = [
             "-DDS_NO_SHADOW_STACK",
             "-DPS3_GAME_FREESTANDING",
+            "-DPPU_FAST_FP",
             f"-I{game_libc_inc}",
             f"-I{ps3recomp_dir / 'include'}",
             f"-I{ps3recomp_dir / 'runtime' / 'ppu'}",
@@ -3590,16 +3616,17 @@ def compile_freestanding_game_module(
             "/clang:-fdenormal-fp-math=positive-zero",
         ]
         if use_fma and not use_v3:
-            spu_extra.extend(["/clang:-mfma", "/clang:-mprefer-vector-width=128"])
+            spu_extra.extend(["/clang:-mprefer-vector-width=128"])
     else:
         arch_flags = (
             ["-march=x86-64-v3", "-mprefer-vector-width=128"]
-            if use_v3 else ["-msse4.1"]
+            if use_v3 else (["-msse4.1", "-mfma"] if use_fma else ["-msse4.1"])
         )
         lto_flags = ["-flto=thin"] if use_thinlto else []
         common = [
             "-DDS_NO_SHADOW_STACK",
             "-DPS3_GAME_FREESTANDING",
+            "-DPPU_FAST_FP",
             "-D_GNU_SOURCE",
             f"-I{game_libc_inc}",
             f"-I{ps3recomp_dir / 'include'}",
@@ -3629,7 +3656,7 @@ def compile_freestanding_game_module(
             "-fdenormal-fp-math=positive-zero",
         ]
         if use_fma and not use_v3:
-            spu_extra.extend(["-mfma", "-mprefer-vector-width=128"])
+            spu_extra.extend(["-mprefer-vector-width=128"])
 
     # Gather every TU for the freestanding game module
     tasks: list[tuple[str, Path, list[str]]] = []
@@ -4849,6 +4876,19 @@ def main(argv: list[str] | None = None) -> int:
                     recommended_jobs(args.jobs), em, step_index=0, total_steps=2,
                     title=title_key,
                 )
+                mf_path = title_dir / "build_manifest.json"
+                if mf_path.is_file():
+                    try:
+                        mf_obj = json.loads(mf_path.read_text(encoding="utf-8"))
+                        if isinstance(mf_obj, dict):
+                            mf_obj["game_module"] = str(mod)
+                            mf_obj["game_module_sha256"] = sha256_file(mod)
+                            mf_obj["built_at"] = int(time.time())
+                            mf_tmp = mf_path.with_suffix(".json.tmp")
+                            mf_tmp.write_text(json.dumps(mf_obj, indent=2) + "\n", encoding="utf-8")
+                            _retry_replace(mf_tmp, mf_path)
+                    except Exception as mf_exc:
+                        em.emit("log", line=f"WARNING: failed updating build_manifest.json: {mf_exc}")
             em.emit("done", title=title_key, game_module=str(mod), data_dir=str(data_dir), title_dir=str(title_dir))
             return 0
 

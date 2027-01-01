@@ -695,10 +695,12 @@ void InputController::set_overlay_visible(bool visible, void* hwnd)
     if (visible) {
         restore_capture_after_menu_ = false;
         set_capture(hwnd, false);
+        if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
         if (ops_.ui_menu_reset_pulses) ops_.ui_menu_reset_pulses();
         if (ops_.set_host_hold) ops_.set_host_hold(1);
     } else {
         clear_mouse_state(hwnd);
+        if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
         if (ops_.ui_menu_reset_pulses) ops_.ui_menu_reset_pulses();
         if (ops_.set_host_hold) ops_.set_host_hold(0);
     }
@@ -1055,7 +1057,7 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
             sync_logical_viewport(0, 0);
             int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
             int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
-#if defined(_WIN32) && !defined(ACV_INPUT_UNIT_TEST)
+#if !defined(ACV_INPUT_UNIT_TEST)
             if ((wp & 0x0001u) == 0u && ops_.ui_menu_lbutton_up) {
                 ops_.ui_menu_lbutton_up();
             }
@@ -1215,9 +1217,15 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
         switch (msg) {
         case kMsgKillFocus:
             clear_orbit_drag(hwnd);
+            if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
+            if (mouse_mask_ != 0) {
+                mouse_mask_ = 0;
+                if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+            }
             return 0;
         case kMsgCaptureChanged:
             clear_orbit_drag(hwnd, false);
+            if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
             return 0;
         case kMsgMouseLeave:
             if (orbit_drag_active_ && !orbit_drag_captured_) {
@@ -1234,6 +1242,7 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
         }
         case kMsgLButtonUp:
             if (orbit_drag_active_ && orbit_drag_btn_ == 1u) clear_orbit_drag(hwnd);
+            if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
             if (mouse_mask_ != 0) {
                 mouse_mask_ = 0;
                 if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
@@ -1256,10 +1265,14 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
         case kMsgMouseMove: {
             int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
             int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
-#if defined(_WIN32) && !defined(ACV_INPUT_UNIT_TEST)
+#if !defined(ACV_INPUT_UNIT_TEST)
+            if ((wp & 0x0001u) == 0u && ops_.ui_menu_lbutton_up) {
+                ops_.ui_menu_lbutton_up();
+            }
             if (orbit_drag_active_ &&
                 ((orbit_drag_btn_ == 1u && (wp & 0x0001u) == 0u) ||
-                 (orbit_drag_btn_ == 2u && (wp & 0x0010u) == 0u))) {
+                 (orbit_drag_btn_ == 2u && (wp & 0x0010u) == 0u) ||
+                 (orbit_drag_btn_ == 3u && (wp & 0x0002u) == 0u))) {
                 clear_orbit_drag(hwnd);
             }
 #endif
@@ -1320,6 +1333,7 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
         return 1;
 
     case kMsgLButtonUp:
+        if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
         if (mouse_mask_ & (1u << 0)) {
             mouse_mask_ &= ~(1u << 0);
             if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(mouse_mask_);

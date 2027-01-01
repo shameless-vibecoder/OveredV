@@ -155,11 +155,14 @@ jobs:
           python3 -B ps3recomp/tools/test_ppu_jumptables.py
           python3 -B ps3recomp/tools/test_ppu_vmx_helpers.py
           python3 -B ps3recomp/tools/test_ppu_vmx_int_be.py
+          python3 -B ps3recomp/tools/test_ppu_vmx_float_runs.py
           python3 -B ps3recomp/tools/test_ppu_lift_header.py
           python3 -B ps3recomp/tools/test_ppu_stack_stores.py
           python3 -B ps3recomp/tools/test_ppu_setjmp.py
           clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Iport -Ips3recomp/include port/tests/test_acv_particle_sort_fix.cpp -o /tmp/test_acv_particle_sort_fix
           /tmp/test_acv_particle_sort_fix
+          clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Iport -Ips3recomp/include port/tests/test_acv_material_fallback_fix.cpp -o /tmp/test_acv_material_fallback_fix
+          /tmp/test_acv_material_fallback_fix
           clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Iport -Ips3recomp/include port/tests/test_vfs_mod_loader.cpp port/acv_config.cpp -o /tmp/test_vfs_mod_loader
           /tmp/test_vfs_mod_loader
           clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Iport -Ips3recomp/include port/tests/test_vfs_dual_audio.cpp port/acv_config.cpp -o /tmp/test_vfs_dual_audio
@@ -187,13 +190,21 @@ jobs:
           /tmp/test_acv_jpgenc
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu -c port/titles/acvd/acvd_spu_hooks.c -o /tmp/acvd_spu_hooks.o
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu -c port/titles/acvd/acvd_edge_hooks.c -o /tmp/acvd_edge_hooks.o
+          clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/ppu -c port/acv_ppu_hooks.c -o /tmp/acv_ppu_hooks.o
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/ppu -c port/titles/acvd/acvd_ppu_hooks.c -o /tmp/acvd_ppu_hooks.o
-          clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu port/tests/test_acvd_ppu_hooks.c port/titles/acvd/acvd_ppu_hooks.c -o /tmp/test_acvd_ppu_hooks
+          clang -std=gnu17 -Wall -Wextra -Werror -msse4.1 -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -c -Dacv_hook_ppu_memcpy=acv_only_hook_ppu_memcpy port/acv_ppu_hooks.c -o /tmp/acv_ppu_hooks_asan.o
+          clang -std=gnu17 -Wall -Wextra -Werror -msse4.1 -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu port/tests/test_acvd_ppu_hooks.c port/titles/acvd/acvd_ppu_hooks.c /tmp/acv_ppu_hooks_asan.o -o /tmp/test_acvd_ppu_hooks
           /tmp/test_acvd_ppu_hooks
           clang -std=gnu17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_jq_native.c -lpthread -o /tmp/test_acv_jq_native
           ACV_JQ_NATIVE_SLEEP=1 /tmp/test_acv_jq_native
           ACV_JQ_NATIVE_SLEEP=0 /tmp/test_acv_jq_native
           ACV_JQ_NATIVE_SLEEP=2 /tmp/test_acv_jq_native
+          clang -std=gnu17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_spurs_jq_host.c -lpthread -o /tmp/test_spurs_jq_host
+          /tmp/test_spurs_jq_host
+          clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -msse4.1 -fsanitize=address,undefined -Iport -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory port/tests/test_acv_perf_hooks.cpp -o /tmp/test_acv_perf_hooks
+          /tmp/test_acv_perf_hooks
+          clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -mno-sse4.1 -fsanitize=address,undefined -Iport -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory port/tests/test_acv_perf_hooks.cpp -o /tmp/test_acv_perf_hooks_scalar
+          /tmp/test_acv_perf_hooks_scalar
           clang -std=gnu17 -Wall -Wextra -Werror -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory -Ips3recomp/runtime/syscalls -Ips3recomp/libs/network -Ips3recomp/libs/audio -c port/tests/test_np_online_patch47.c -o /tmp/test_np47.o
           clang -std=gnu17 -w -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory -Ips3recomp/runtime/syscalls -Ips3recomp/libs/network -Ips3recomp/libs/audio /tmp/test_np47.o ps3recomp/libs/network/sceNpScore.c ps3recomp/libs/network/sceNpMatching2.c ps3recomp/libs/network/sceNp.c ps3recomp/libs/audio/cellVoice.c -lpthread -o /tmp/test_np_online_patch47
           /tmp/test_np_online_patch47
@@ -359,6 +370,14 @@ jobs:
           .\test_acv_jq_native.exe
           if ($LASTEXITCODE -ne 0) { throw "test_acv_jq_native (adaptive) failed" }
           Remove-Item Env:ACV_JQ_NATIVE_SLEEP -ErrorAction SilentlyContinue
+          & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/spu port/tests/test_spurs_jq_host.c /Fe:test_spurs_jq_host.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_spurs_jq_host failed" }
+          .\test_spurs_jq_host.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_spurs_jq_host failed" }
+          & $clangCl /utf-8 /std:c++20 /EHsc /W3 /WX /O1 /clang:-msse4.1 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /Iport /Ips3recomp/include /Ips3recomp/runtime/ppu /Ips3recomp/runtime/memory port/tests/test_acv_perf_hooks.cpp /Fe:test_acv_perf_hooks.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_perf_hooks failed" }
+          .\test_acv_perf_hooks.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_acv_perf_hooks failed" }
           & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include port/tests/test_ps3_pcore.c /Fe:test_ps3_pcore.exe
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_ps3_pcore failed" }
           .\test_ps3_pcore.exe
@@ -367,6 +386,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_particle_sort_fix failed" }
           .\test_acv_particle_sort_fix.exe
           if ($LASTEXITCODE -ne 0) { throw "test_acv_particle_sort_fix failed" }
+          & $clangCl /utf-8 /std:c++20 /EHsc /W3 /WX /O1 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /Iport /Ips3recomp/include port/tests/test_acv_material_fallback_fix.cpp /Fe:test_acv_material_fallback_fix.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_material_fallback_fix failed" }
+          .\test_acv_material_fallback_fix.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_acv_material_fallback_fix failed" }
           & $clangCl /utf-8 /std:c++20 /EHsc /W3 /WX /O1 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /Iport /Ips3recomp/include port/tests/test_vfs_mod_loader.cpp port/acv_config.cpp /Fe:test_vfs_mod_loader.exe
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_vfs_mod_loader failed" }
           .\test_vfs_mod_loader.exe
@@ -411,7 +434,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_hooks failed" }
           .\test_acv_hooks.exe
           if ($LASTEXITCODE -ne 0) { throw "test_acv_hooks failed" }
-          & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/ppu port/tests/test_acvd_ppu_hooks.c port/titles/acvd/acvd_ppu_hooks.c /Fe:test_acvd_ppu_hooks.exe
+          & $clangCl /W3 /WX /O1 /clang:-msse4.1 /D_CRT_SECURE_NO_WARNINGS /Dacv_hook_ppu_memcpy=acv_only_hook_ppu_memcpy /Ips3recomp/include /Ips3recomp/runtime/ppu /c port/acv_ppu_hooks.c /Fo:acv_ppu_hooks_test.obj
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile acv_ppu_hooks_test.obj failed" }
+          & $clangCl /W3 /WX /O1 /clang:-msse4.1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/ppu port/tests/test_acvd_ppu_hooks.c port/titles/acvd/acvd_ppu_hooks.c acv_ppu_hooks_test.obj /Fe:test_acvd_ppu_hooks.exe
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acvd_ppu_hooks failed" }
           .\test_acvd_ppu_hooks.exe
           if ($LASTEXITCODE -ne 0) { throw "test_acvd_ppu_hooks failed" }
@@ -425,15 +450,15 @@ jobs:
           #include "ps3emu/ppu_lift.h"
           void test_win_ppu_lift(ppu_context* ctx) { ctx->gpr[3] = vm_read32(ctx->gpr[4]); vm_write32_stk(ctx->gpr[1] + 16, (uint32_t)ctx->gpr[3]); }
           '@ | Set-Content -Path test_win_ppu_lift.cpp -Encoding utf8
-          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/ppu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c++20 /EHs-c- /GR- /clang:-O2 /clang:-msse4.1 /c test_win_ppu_lift.cpp /Fo:test_win_ppu_lift.obj
+          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -DPPU_FAST_FP -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/ppu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c++20 /EHs-c- /GR- /clang:-O3 /clang:-msse4.1 /clang:-mfma /c test_win_ppu_lift.cpp /Fo:test_win_ppu_lift.obj
           if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding ppu_lift.h check failed" }
-          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/ppu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /c port/acv_ppu_hooks.c /Fo:acv_ppu_hooks_win.obj
+          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -DPPU_FAST_FP -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/ppu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /clang:-mfma /c port/acv_ppu_hooks.c /Fo:acv_ppu_hooks_win.obj
           if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acv_ppu_hooks.c check failed" }
-          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/spu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /c port/titles/acvd/acvd_spu_hooks.c /Fo:acvd_spu_hooks_win.obj
+          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/spu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /clang:-mfma /c port/titles/acvd/acvd_spu_hooks.c /Fo:acvd_spu_hooks_win.obj
           if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acvd_spu_hooks.c check failed" }
-          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/spu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /c port/titles/acvd/acvd_edge_hooks.c /Fo:acvd_edge_hooks_win.obj
+          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/spu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /clang:-mfma /c port/titles/acvd/acvd_edge_hooks.c /Fo:acvd_edge_hooks_win.obj
           if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acvd_edge_hooks.c check failed" }
-          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/ppu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /c port/titles/acvd/acvd_ppu_hooks.c /Fo:acvd_ppu_hooks_win.obj
+          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -DPPU_FAST_FP -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/ppu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /clang:-mfma /c port/titles/acvd/acvd_ppu_hooks.c /Fo:acvd_ppu_hooks_win.obj
           if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acvd_ppu_hooks.c check failed" }
 
       - name: Run Python test suites on Windows
@@ -445,6 +470,12 @@ jobs:
           python -B ps3recomp/tools/test_ppu_jumptables.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B ps3recomp/tools/test_ppu_vmx_helpers.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B ps3recomp/tools/test_ppu_vmx_int_be.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B ps3recomp/tools/test_ppu_vmx_float_runs.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B ps3recomp/tools/test_ppu_lift_header.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B ps3recomp/tools/test_ppu_stack_stores.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

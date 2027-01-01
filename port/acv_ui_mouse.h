@@ -157,6 +157,24 @@ int compute_mission_map_cursor(float mouse_vx, float mouse_vy,
                                const MissionMapNode* nodes, int node_count,
                                float snap_radius, float* out_x, float* out_y);
 
+/* Decide whether mouse input on a dormant WorldMissionMapDialog (visible && !modal_active &&
+ * !cur_enabled && !cur_visible && nodes_enabled != 0) should pulse Cross (0x4000) and re-hook
+ * the tactical map crosshair (Layer 1 -> Layer 2):
+ *  - When no_scene_widgets is true (e.g. 1-region Story Mission save with no visible Region List),
+ *    either left-clicking inside the map OR moving >= 18 px after a 250 ms post-RMB grace window
+ *    re-grabs the crosshair (preserving double-RMB exit to World Top when stationary).
+ *  - When no_scene_widgets is false (multi-region list visible on the left at x <= left_panel_right_x),
+ *    mouse movement stays free to browse the Region List, while left-clicking directly on the
+ *    tactical map (lc_x > left_panel_right_x) immediately re-grabs the crosshair. */
+bool should_regrab_dormant_mission_map(bool no_scene_widgets,
+                                       bool did_lclick, float lc_x, float lc_y,
+                                       bool move_armed, float mv_x, float mv_y,
+                                       uint64_t now_us, uint64_t last_regrab_us,
+                                       uint64_t last_rclick_us,
+                                       float rclick_anchor_x, float rclick_anchor_y,
+                                       float area_l, float area_t, float area_r, float area_b,
+                                       float left_panel_right_x = 315.0f);
+
 /* Decide whether hovering a list/grid cell should move ACV's cursor to that cell.
  * Non-scrolling cells respond immediately when the list is settled; view-shifting cells
  * (which would scroll items out from under the cursor and cause runaway scrolling in

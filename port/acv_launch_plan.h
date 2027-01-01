@@ -92,9 +92,7 @@ inline LaunchPlan resolve_launch_plan(LaunchIntent intent,
         plan.net_mode = NetMode::Overed;
         plan.world_mode = (intent == LaunchIntent::WorldMode);
         plan.account = !active_world_account(cfg).empty() ? active_world_account(cfg) : cfg.rpcn_username;
-        plan.host = !active_world_host(cfg).empty()
-            ? active_world_host(cfg)
-            : (!cfg.rpcn_cred_host.empty() ? cfg.rpcn_cred_host : default_host);
+        plan.host = default_host;
 
         if (intent == LaunchIntent::WorldMode && !tdesc.world_enabled) {
             plan.ready = false;

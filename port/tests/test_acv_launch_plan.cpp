@@ -161,21 +161,39 @@ void test_acvd_title_derived_defaults_and_world_gate()
 {
     auto cfg = make_base_cfg();
     cfg.save_title_is_acvd = true;
+    /* Even when returning from Offline/Independent with shared RPCN creds scoped to v.overed.link,
+     * ACVD WorldMode & FreeBattleOvered MUST resolve vd.overed.link (and match ACVD world slots). */
+    cfg.active_server_idx = static_cast<int>(acv::NetMode::Offline);
+    cfg.rpcn_cred_host = "v.overed.link";
     cfg.world_server_host.clear();
-    cfg.rpcn_cred_host.clear();
+    cfg.profiles[1].world_host = "vd.overed.link";
+    cfg.profiles[1].world_title = "acvd";
 
-    /* ACVD WorldMode is unlocked in Phase M4 and derives vd.overed.link */
     const auto wplan = acv::resolve_launch_plan(
-        acv::LaunchIntent::WorldMode, cfg, 0, "", false, false, false);
+        acv::LaunchIntent::WorldMode, cfg, 0, "", true, true, true);
     assert(wplan.ready);
     assert(wplan.world_mode);
     assert(wplan.host == "vd.overed.link");
+    assert(wplan.profile_id == "world_Gilgamesh");
+    assert(!wplan.will_create_slot);
+    assert(!wplan.needs_world_guard);
 
-    /* ACVD Independent official relay derives vd.overed.link */
+    /* ACVD FreeBattleOvered also resolves vd.overed.link and refuses [WORLD] slots */
+    cfg.active_profile = "world_Gilgamesh";
+    const auto fbplan = acv::resolve_launch_plan(
+        acv::LaunchIntent::FreeBattleOvered, cfg, 0, "world_Gilgamesh", false, false, false);
+    assert(fbplan.ready);
+    assert(!fbplan.world_mode);
+    assert(fbplan.host == "vd.overed.link");
+    assert(fbplan.profile_id == "default");
+
+    /* ACVD Independent official relay derives vd.overed.link and refuses [WORLD] slots */
     const auto iplan = acv::resolve_launch_plan(
-        acv::LaunchIntent::Independent, cfg, 0, "default", false, false, false);
+        acv::LaunchIntent::Independent, cfg, 0, "world_Gilgamesh", false, false, false);
     assert(iplan.ready);
+    assert(!iplan.world_mode);
     assert(iplan.host == "vd.overed.link");
+    assert(iplan.profile_id == "default");
     std::printf("  [PASS] test_acvd_title_derived_defaults_and_world_gate\n");
 }
 

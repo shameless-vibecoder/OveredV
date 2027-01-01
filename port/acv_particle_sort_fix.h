@@ -42,6 +42,16 @@
 #  include <unistd.h>
 #endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#  define PSF_FORCE_INLINE __forceinline
+#else
+#  define PSF_FORCE_INLINE __attribute__((always_inline)) inline
+#endif
+#if defined(__SSE4_1__) || (defined(_M_X64) && !defined(__clang__))
+#  include <smmintrin.h>
+#  define PSF_HAS_SSE41 1
+#endif
+
 extern "C" {
 extern uint8_t* vm_base;
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
@@ -101,8 +111,13 @@ inline uint64_t psf_rldicl(uint64_t rs, int sh, int mb)
     return rot & mask;
 }
 
-inline void psf_vldf4(const void* v, float o[4])
+PSF_FORCE_INLINE void psf_vldf4(const void* v, float o[4])
 {
+#ifdef PSF_HAS_SSE41
+    const __m128i bswap = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+    const __m128i raw   = _mm_loadu_si128(static_cast<const __m128i*>(v));
+    _mm_storeu_ps(o, _mm_castsi128_ps(_mm_shuffle_epi8(raw, bswap)));
+#else
     const uint8_t* p = static_cast<const uint8_t*>(v);
     for (int i = 0; i < 4; i++) {
         uint32_t b;
@@ -110,10 +125,16 @@ inline void psf_vldf4(const void* v, float o[4])
         b = psf_bswap32(b);
         std::memcpy(&o[i], &b, 4);
     }
+#endif
 }
 
-inline void psf_vstf4(void* v, const float in[4])
+PSF_FORCE_INLINE void psf_vstf4(void* v, const float in[4])
 {
+#ifdef PSF_HAS_SSE41
+    const __m128i bswap = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+    const __m128i raw   = _mm_castps_si128(_mm_loadu_ps(in));
+    _mm_storeu_si128(static_cast<__m128i*>(v), _mm_shuffle_epi8(raw, bswap));
+#else
     uint8_t* p = static_cast<uint8_t*>(v);
     for (int i = 0; i < 4; i++) {
         uint32_t b;
@@ -121,6 +142,7 @@ inline void psf_vstf4(void* v, const float in[4])
         b = psf_bswap32(b);
         std::memcpy(p + i * 4, &b, 4);
     }
+#endif
 }
 
 inline void psf_vldu4(const void* v, uint32_t o[4])
@@ -247,7 +269,7 @@ inline void acvd_fixed_func_0179BB40(ppu_context* ctx)
     const uint64_t cs_31 = ctx->gpr[31];
 
     ctx->gpr[0] = 0xE0;
-    { uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[10]); d[0] = d[1] = d[2] = d[3] = 0xFFFFFFFFu; }
+    { uint32_t* d = ctx->vr[10].w; d[0] = d[1] = d[2] = d[3] = 0xFFFFFFFFu; }
     vm_write64(ctx->gpr[1] - 0x1E0, ctx->gpr[1]);
     ctx->gpr[1] -= 0x1E0;
     ctx->gpr[11] = ctx->gpr[2] - 21108;
@@ -261,7 +283,7 @@ inline void acvd_fixed_func_0179BB40(ppu_context* ctx)
     {
         const uint64_t ea = ctx->gpr[11];
         psf_lvlx(&ctx->vr[8], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[8]);
+        uint32_t* d = ctx->vr[8].w;
         const uint32_t val = d[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
@@ -285,8 +307,8 @@ inline void acvd_fixed_func_0179BB40(ppu_context* ctx)
     {
         const uint64_t ea = ctx->gpr[8] + 0xC;
         psf_lvlx(&ctx->vr[3], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[25]);
-        const uint32_t val = reinterpret_cast<uint32_t*>(&ctx->vr[3])[0];
+        uint32_t* d = ctx->vr[25].w;
+        const uint32_t val = ctx->vr[3].w[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
     ctx->gpr[23] = ctx->gpr[3];
@@ -295,8 +317,8 @@ inline void acvd_fixed_func_0179BB40(ppu_context* ctx)
     {
         const uint64_t ea = ctx->gpr[8] + 4;
         psf_lvlx(&ctx->vr[4], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[23]);
-        const uint32_t val = reinterpret_cast<uint32_t*>(&ctx->vr[4])[0];
+        uint32_t* d = ctx->vr[23].w;
+        const uint32_t val = ctx->vr[4].w[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
     ctx->gpr[27] = ctx->gpr[6];
@@ -306,8 +328,8 @@ inline void acvd_fixed_func_0179BB40(ppu_context* ctx)
     {
         const uint64_t ea = ctx->gpr[8] + 8;
         psf_lvlx(&ctx->vr[5], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[24]);
-        const uint32_t val = reinterpret_cast<uint32_t*>(&ctx->vr[5])[0];
+        uint32_t* d = ctx->vr[24].w;
+        const uint32_t val = ctx->vr[5].w[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
     { const uint64_t ea = (ctx->gpr[1] + 0x90) & ~0xFULL; std::memcpy(vm_base + static_cast<uint32_t>(ea), &ctx->vr[1], 16); }
@@ -325,14 +347,14 @@ inline void acvd_fixed_func_0179BB40(ppu_context* ctx)
     {
         const uint64_t ea = ctx->gpr[1] + 0xA8;
         psf_lvlx(&ctx->vr[9], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[9]);
+        uint32_t* d = ctx->vr[9].w;
         const uint32_t val = d[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
     {
         const uint64_t ea = ctx->gpr[1] + 0x98;
         psf_lvlx(&ctx->vr[1], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[1]);
+        uint32_t* d = ctx->vr[1].w;
         const uint32_t val = d[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
@@ -346,9 +368,9 @@ inline void acvd_fixed_func_0179BB40(ppu_context* ctx)
     {
         const uint64_t ea = (ctx->gpr[1] + 0xD0) & ~3ULL;
         std::memset(&ctx->vr[13], 0, 16);
-        std::memcpy(reinterpret_cast<uint8_t*>(&ctx->vr[13]) + (ea & 15ULL), vm_base + static_cast<uint32_t>(ea), 4);
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[22]);
-        const uint32_t val = reinterpret_cast<uint32_t*>(&ctx->vr[13])[0];
+        std::memcpy(ctx->vr[13].b + (ea & 15ULL), vm_base + static_cast<uint32_t>(ea), 4);
+        uint32_t* d = ctx->vr[22].w;
+        const uint32_t val = ctx->vr[13].w[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
 
@@ -368,10 +390,10 @@ inline void acvd_fixed_func_0179BB40(ppu_context* ctx)
     psf_vcmpeqfp(&ctx->vr[13], &ctx->vr[0], &ctx->vr[0]);
     psf_vmaddfp(&ctx->vr[0], &ctx->vr[0], &ctx->vr[0], &ctx->vr[1]);
     {
-        uint64_t* d = reinterpret_cast<uint64_t*>(&ctx->vr[12]);
-        const uint64_t* a = reinterpret_cast<const uint64_t*>(&ctx->vr[12]);
-        const uint64_t* b = reinterpret_cast<const uint64_t*>(&ctx->vr[0]);
-        const uint64_t* c = reinterpret_cast<const uint64_t*>(&ctx->vr[13]);
+        uint64_t* d = ctx->vr[12].d;
+        const uint64_t* a = ctx->vr[12].d;
+        const uint64_t* b = ctx->vr[0].d;
+        const uint64_t* c = ctx->vr[13].d;
         d[0] = (a[0] & ~c[0]) | (b[0] & c[0]);
         d[1] = (a[1] & ~c[1]) | (b[1] & c[1]);
     }
@@ -396,10 +418,10 @@ inline void acvd_fixed_func_0179BB40(ppu_context* ctx)
         { const uint64_t ea = (ctx->gpr[1] + ctx->gpr[25]) & ~0xFULL; std::memcpy(&ctx->vr[0], vm_base + static_cast<uint32_t>(ea), 16); }
         std::memcpy(&ctx->vr[11], &ctx->vr[30], 16);
         {
-            uint64_t* d = reinterpret_cast<uint64_t*>(&ctx->vr[31]);
-            const uint64_t* a = reinterpret_cast<const uint64_t*>(&ctx->vr[30]);
-            const uint64_t* b = reinterpret_cast<const uint64_t*>(&ctx->vr[0]);
-            const uint64_t* c = reinterpret_cast<const uint64_t*>(&ctx->vr[27]);
+            uint64_t* d = ctx->vr[31].d;
+            const uint64_t* a = ctx->vr[30].d;
+            const uint64_t* b = ctx->vr[0].d;
+            const uint64_t* c = ctx->vr[27].d;
             d[0] = (a[0] & ~c[0]) | (b[0] & c[0]);
             d[1] = (a[1] & ~c[1]) | (b[1] & c[1]);
         }
@@ -442,7 +464,7 @@ inline void acv_fixed_func_0167D560(ppu_context* ctx)
     const uint64_t cs_30 = ctx->gpr[30], cs_31 = ctx->gpr[31];
 
     ctx->gpr[0] = 0xE0;
-    { uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[10]); d[0] = d[1] = d[2] = d[3] = 0xFFFFFFFFu; }
+    { uint32_t* d = ctx->vr[10].w; d[0] = d[1] = d[2] = d[3] = 0xFFFFFFFFu; }
     vm_write64(ctx->gpr[1] - 0x1E0, ctx->gpr[1]);
     ctx->gpr[1] -= 0x1E0;
     std::memset(&ctx->vr[6], 0, 16);
@@ -474,8 +496,8 @@ inline void acv_fixed_func_0167D560(ppu_context* ctx)
     {
         const uint64_t ea = ctx->gpr[8] + 0xC;
         psf_lvlx(&ctx->vr[3], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[25]);
-        const uint32_t val = reinterpret_cast<uint32_t*>(&ctx->vr[3])[0];
+        uint32_t* d = ctx->vr[25].w;
+        const uint32_t val = ctx->vr[3].w[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
     ctx->gpr[22] = ctx->gpr[3];
@@ -483,14 +505,14 @@ inline void acv_fixed_func_0167D560(ppu_context* ctx)
     {
         const uint64_t ea = ctx->gpr[8] + 4;
         psf_lvlx(&ctx->vr[4], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[23]);
-        const uint32_t val = reinterpret_cast<uint32_t*>(&ctx->vr[4])[0];
+        uint32_t* d = ctx->vr[23].w;
+        const uint32_t val = ctx->vr[4].w[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
     {
         const uint64_t ea = ctx->gpr[11];
         psf_lvlx(&ctx->vr[8], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[8]);
+        uint32_t* d = ctx->vr[8].w;
         const uint32_t val = d[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
@@ -501,8 +523,8 @@ inline void acv_fixed_func_0167D560(ppu_context* ctx)
     {
         const uint64_t ea = ctx->gpr[8] + 8;
         psf_lvlx(&ctx->vr[5], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[24]);
-        const uint32_t val = reinterpret_cast<uint32_t*>(&ctx->vr[5])[0];
+        uint32_t* d = ctx->vr[24].w;
+        const uint32_t val = ctx->vr[5].w[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
     { const uint64_t ea = (ctx->gpr[1] + 0x90) & ~0xFULL; std::memcpy(vm_base + static_cast<uint32_t>(ea), &ctx->vr[1], 16); }
@@ -521,14 +543,14 @@ inline void acv_fixed_func_0167D560(ppu_context* ctx)
     {
         const uint64_t ea = ctx->gpr[1] + 0xA8;
         psf_lvlx(&ctx->vr[9], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[9]);
+        uint32_t* d = ctx->vr[9].w;
         const uint32_t val = d[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
     {
         const uint64_t ea = ctx->gpr[1] + 0x98;
         psf_lvlx(&ctx->vr[1], vm_base + static_cast<uint32_t>(ea & ~0xFULL), static_cast<uint32_t>(ea & 0xFULL));
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[1]);
+        uint32_t* d = ctx->vr[1].w;
         const uint32_t val = d[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
@@ -542,9 +564,9 @@ inline void acv_fixed_func_0167D560(ppu_context* ctx)
     {
         const uint64_t ea = (ctx->gpr[1] + 0xD0) & ~3ULL;
         std::memset(&ctx->vr[13], 0, 16);
-        std::memcpy(reinterpret_cast<uint8_t*>(&ctx->vr[13]) + (ea & 15ULL), vm_base + static_cast<uint32_t>(ea), 4);
-        uint32_t* d = reinterpret_cast<uint32_t*>(&ctx->vr[22]);
-        const uint32_t val = reinterpret_cast<uint32_t*>(&ctx->vr[13])[0];
+        std::memcpy(ctx->vr[13].b + (ea & 15ULL), vm_base + static_cast<uint32_t>(ea), 4);
+        uint32_t* d = ctx->vr[22].w;
+        const uint32_t val = ctx->vr[13].w[0];
         d[0] = d[1] = d[2] = d[3] = val;
     }
 
@@ -564,10 +586,10 @@ inline void acv_fixed_func_0167D560(ppu_context* ctx)
     psf_vcmpeqfp(&ctx->vr[13], &ctx->vr[0], &ctx->vr[0]);
     psf_vmaddfp(&ctx->vr[0], &ctx->vr[0], &ctx->vr[0], &ctx->vr[1]);
     {
-        uint64_t* d = reinterpret_cast<uint64_t*>(&ctx->vr[12]);
-        const uint64_t* a = reinterpret_cast<const uint64_t*>(&ctx->vr[12]);
-        const uint64_t* b = reinterpret_cast<const uint64_t*>(&ctx->vr[0]);
-        const uint64_t* c = reinterpret_cast<const uint64_t*>(&ctx->vr[13]);
+        uint64_t* d = ctx->vr[12].d;
+        const uint64_t* a = ctx->vr[12].d;
+        const uint64_t* b = ctx->vr[0].d;
+        const uint64_t* c = ctx->vr[13].d;
         d[0] = (a[0] & ~c[0]) | (b[0] & c[0]);
         d[1] = (a[1] & ~c[1]) | (b[1] & c[1]);
     }
@@ -592,10 +614,10 @@ inline void acv_fixed_func_0167D560(ppu_context* ctx)
         { const uint64_t ea = (ctx->gpr[1] + ctx->gpr[24]) & ~0xFULL; std::memcpy(&ctx->vr[0], vm_base + static_cast<uint32_t>(ea), 16); }
         std::memcpy(&ctx->vr[11], &ctx->vr[30], 16);
         {
-            uint64_t* d = reinterpret_cast<uint64_t*>(&ctx->vr[31]);
-            const uint64_t* a = reinterpret_cast<const uint64_t*>(&ctx->vr[30]);
-            const uint64_t* b = reinterpret_cast<const uint64_t*>(&ctx->vr[0]);
-            const uint64_t* c = reinterpret_cast<const uint64_t*>(&ctx->vr[27]);
+            uint64_t* d = ctx->vr[31].d;
+            const uint64_t* a = ctx->vr[30].d;
+            const uint64_t* b = ctx->vr[0].d;
+            const uint64_t* c = ctx->vr[27].d;
             d[0] = (a[0] & ~c[0]) | (b[0] & c[0]);
             d[1] = (a[1] & ~c[1]) | (b[1] & c[1]);
         }
@@ -634,8 +656,6 @@ inline bool patch_x64_entry(void (*target_fn)(ppu_context*), void (*replacement_
     if (!target_fn || !replacement_fn || target_fn == replacement_fn) return false;
 #if defined(__x86_64__) || defined(_M_X64)
     auto* code = reinterpret_cast<uint8_t*>(target_fn);
-    /* Avoid patching tiny stubs (<32 bytes) if an immediate ret/jmp sits at entry. */
-    if (code[0] == 0xC3u || code[0] == 0xE9u || code[0] == 0xEBu) return false;
     uint8_t patch[14];
     patch[0] = 0xFFu;
     patch[1] = 0x25u;
@@ -646,6 +666,13 @@ inline bool patch_x64_entry(void (*target_fn)(ppu_context*), void (*replacement_
     const uint64_t dst = reinterpret_cast<uintptr_t>(replacement_fn);
     std::memcpy(patch + 6, &dst, sizeof(dst));
     if (std::memcmp(code, patch, sizeof(patch)) == 0) return true;
+    /* Refuse 6-byte PE/PLT import thunks (FF 25 disp32) and tiny stubs starting with ret/jmp. */
+    if (code[0] == 0xC3u || code[0] == 0xE9u || code[0] == 0xEBu ||
+        (code[0] == 0xFFu && code[1] == 0x25u))
+        return false;
+    if (code[0] == 0xF3u && code[1] == 0x0Fu && code[2] == 0x1Eu && code[3] == 0xFAu &&
+        (code[4] == 0xC3u || code[4] == 0xE9u || code[4] == 0xEBu))
+        return false;
 #  if defined(_WIN32)
     DWORD old_prot = 0;
     if (!VirtualProtect(code, sizeof(patch), PAGE_EXECUTE_READWRITE, &old_prot)) return false;

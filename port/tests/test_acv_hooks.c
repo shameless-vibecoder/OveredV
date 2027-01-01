@@ -42,7 +42,11 @@ void jq_edgegeom_a_spu_func_0000D808(spu_context* ctx) { (void)ctx; }
 void jq_edgegeom_b_spu_func_00039F88(spu_context* ctx) { (void)ctx; }
 uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa)
 { (void)ctx; (void)start_lsa; (void)stop_lsa; return 0u; }
+void spu_0001_at_01A20380_spu_func_00003100(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_000035A8(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_00003D80(spu_context* ctx) { (void)ctx; }
 void spu_0001_at_01A20380_spu_func_00005420(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_000060C0(spu_context* ctx) { (void)ctx; }
 void spu_0001_at_01A20380_spu_func_00006178(spu_context* ctx) { (void)ctx; }
 void spu_0001_at_01A20380_spu_func_00006680(spu_context* ctx) { (void)ctx; }
 void spu_0001_at_01A20380_spu_func_00006E58(spu_context* ctx) { (void)ctx; }
@@ -51,6 +55,9 @@ void spu_0001_at_01A20380_spu_func_00007928(spu_context* ctx) { (void)ctx; }
 void spu_0001_at_01A20380_spu_func_00008128(spu_context* ctx) { (void)ctx; }
 void spu_0001_at_01A20380_spu_func_00008DA8(spu_context* ctx) { (void)ctx; }
 void spu_0001_at_01A20380_spu_func_00009D50(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_0000ADE8(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_00012F90(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_000131E0(spu_context* ctx) { (void)ctx; }
 
 SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*) = NULL;
 void spu_call_invoke(spu_context* ctx, void (*fn)(spu_context*), uint32_t return_pc) { (void)return_pc; fn(ctx); }
@@ -150,6 +157,9 @@ extern int acv_hook_spu1_flush_rs3(spu_context* ctx);
 extern int acv_hook_spu1_flush_rs2(spu_context* ctx);
 extern int acv_hook_spu1_flush_tex(spu_context* ctx);
 extern int acv_hook_spu1_flush_vp_rt(spu_context* ctx);
+extern int acv_hook_spu1_flush_all(spu_context* ctx);
+extern int acv_hook_spu1_alloc_fifo(spu_context* ctx);
+extern int acv_hook_spu1_draw_edge(spu_context* ctx);
 
 static void put_be16(uint8_t* p, uint16_t v)
 {
@@ -1534,6 +1544,127 @@ static void test_edge_ring_wait_issue21(void)
     printf("  [PASS] test_edge_ring_wait_issue21\n");
 }
 
+static void test_spu1_ade8_and_alloc_fifo(void)
+{
+    spu_context* ctx = make_ctx();
+    memset(s_fake_vm, 0, sizeof(s_fake_vm));
+    s_coh_reserved = 0;
+
+    uint8_t* ls = ctx->ls;
+    const uint32_t gcm_ctx = 0x167D0u;
+    const uint32_t wrap    = 0x16900u;
+    const uint32_t seg_ls  = 0x166E0u;
+    const uint32_t st_base = 0x18000u;
+    const uint32_t dt_base = 0x20000u;
+    const uint32_t cmd_ls  = 0x16970u;
+    const uint32_t r81     = 0x24000u;
+    const uint32_t sub_buf = 0x25000u;
+    const uint32_t port_ea = 0x00010000u;
+
+    /* Populate SPU 0x16160..0x16400 shuffle/mask constants used by 0xADE8. */
+    put_be32(ls + 0x16160u + 0u,  0x00FFFFFFu);
+    put_be32(ls + 0x16160u + 4u,  0x00FFFFFFu);
+    put_be32(ls + 0x16160u + 8u,  0x00FFFFFFu);
+    put_be32(ls + 0x16160u + 12u, 0x00FFFFFFu);
+    put_be32(ls + 0x16180u + 0u,  0x0000FFFFu);
+    put_be32(ls + 0x16180u + 4u,  0xFFFFFFFFu);
+    put_be32(ls + 0x16180u + 8u,  0xFFFFFFFFu);
+    put_be32(ls + 0x16180u + 12u, 0xFFFFFFFFu);
+    put_be32(ls + 0x161A0u, 0x00000FF0u);
+    put_be32(ls + 0x162D0u + 0u, 0x80800E0Fu);
+    put_be32(ls + 0x162A0u + 0u, 0x08090A0Bu);
+    put_be32(ls + 0x162A0u + 4u, 0x08090A0Bu);
+    put_be32(ls + 0x162A0u + 8u, 0x08090A0Bu);
+    put_be32(ls + 0x162A0u + 12u, 0x80808080u);
+    put_be32(ls + 0x163D0u + 0u,  0x00010203u);
+    put_be32(ls + 0x163D0u + 4u,  0x10111213u);
+    put_be32(ls + 0x163D0u + 8u,  0x04050607u);
+    put_be32(ls + 0x163D0u + 12u, 0x14151617u);
+    put_be32(ls + 0x163E0u + 0u,  0x08090A0Bu);
+    put_be32(ls + 0x163E0u + 4u,  0x18191A1Bu);
+    put_be32(ls + 0x163E0u + 8u,  0x0C0D0E0Fu);
+    put_be32(ls + 0x163E0u + 12u, 0x1C1D1E1Fu);
+    put_be32(ls + 0x163F0u + 0u,  0x00010203u);
+    put_be32(ls + 0x163F0u + 4u,  0x04050607u);
+    put_be32(ls + 0x163F0u + 8u,  0x10111213u);
+    put_be32(ls + 0x163F0u + 12u, 0x14151617u);
+    put_be32(ls + 0x16400u + 0u,  0x08090A0Bu);
+    put_be32(ls + 0x16400u + 4u,  0x0C0D0E0Fu);
+    put_be32(ls + 0x16400u + 8u,  0x18191A1Bu);
+    put_be32(ls + 0x16400u + 12u, 0x1C1D1E1Fu);
+
+    put_be32(ls + 0x16690u, 0x00040000u); /* RSX IO base */
+    put_be32(ls + gcm_ctx + 0u, 0x28000u);
+    put_be32(ls + gcm_ctx + 4u, 0x2FFE0u);
+    put_be32(ls + gcm_ctx + 8u, 0x28020u);
+
+    put_be32(ls + seg_ls + 0x00u, 0x00040000u);
+    put_be32(ls + seg_ls + 0x10u, 0x00040000u);
+    put_be32(ls + seg_ls + 0x70u, 100u);
+    put_be32(ls + seg_ls + 0x80u, 100u);
+    put_be32(ls + seg_ls + 0x90u, 8u);
+    put_be32(ls + seg_ls + 0xA0u, 0u);
+    put_be32(ls + seg_ls + 0xB0u, 0x28020u);
+    put_be32(ls + seg_ls + 0xC0u, 0u);
+
+    put_be32(ls + wrap + 0x00u, cmd_ls);
+    put_be32(ls + wrap + 0x20u, sub_buf);
+    put_be32(ls + wrap + 0x30u, seg_ls);
+    put_be32(ls + wrap + 0x40u, st_base);
+    put_be32(ls + wrap + 0x50u, dt_base);
+    put_be32(ls + wrap + 0x60u, r81);
+
+    /* Match VP ucode shadow so 0x9D50 takes fast path (base EA = 0x00080000 > SPU_LS_SIZE!) */
+    put_be32(ls + st_base + 0x47Cu, 0x00080000u);
+    put_be32(ls + st_base + 0x480u, 0x00030000u);
+    put_be32(ls + dt_base + 2912u,  0x00030000u);
+
+    /* Port2 header in guest RAM (idle, room available) */
+    put_be32(s_fake_vm + port_ea + 0x00u, 8u);
+    put_be32(s_fake_vm + port_ea + 0x10u, 8u);
+    put_be32(s_fake_vm + port_ea + 0x18u, 0x00030000u);
+    put_be32(s_fake_vm + port_ea + 0x1Cu, 0x00000100u);
+
+    put_be32(ls + r81 + 0x00u, 0u);
+    put_be32(ls + r81 + 0x04u, 0x01A25580u);
+    put_be16(ls + r81 + 0x08u, 0xAC20u >> 4);
+    put_be32(ls + r81 + 0x190u, port_ea);
+    put_be32(ls + r81 + 0x1B0u, 0x24800u);
+    put_be32(ls + r81 + 0x1C0u, 0x24840u);
+    put_be32(ls + r81 + 0x1D0u, 48u);
+    put_be32(ls + r81 + 0x1E0u, 0x24880u);
+    put_be32(ls + r81 + 0x1F0u, 0xFFu);
+
+    /* 1-submesh draw packet at EA 0x00080000 (> SPU_LS_SIZE to catch any SPU_LS_MASK truncation!) */
+    const uint32_t pkt_ea = 0x00080000u;
+    s_fake_vm[pkt_ea + 1u] = 1u;  /* sub_cnt = 1 */
+    s_fake_vm[pkt_ea + 3u] = 8u;  /* jts_slots = 8 (128B) */
+    s_fake_vm[pkt_ea + 5u] = 32u; /* mat_bytes = 32 */
+    s_fake_vm[pkt_ea + 6u] = 0x5Au;
+    s_fake_vm[pkt_ea + 16u + 0x3Fu] = 8u;
+    put_be32(ls + cmd_ls + 8u,  0u);
+    put_be32(ls + cmd_ls + 12u, 80u);
+
+    ctx->gpr[1] = spu_make_preferred_u32(0x3F000u);
+    ctx->gpr[0] = spu_make_preferred_u32(0x5580u);
+    ctx->gpr[3] = spu_make_preferred_u32(gcm_ctx);
+    ctx->gpr[4] = spu_make_preferred_u32(wrap);
+
+    s_ext_push_calls = 0;
+    assert(acv_hook_spu1_draw_edge(ctx) == 1);
+    assert(s_ext_push_calls == 1u);
+    assert(get_be32(ls + r81 + 0x78u) == 0x5Au);
+    /* Verify 128B-aligned alloc_ea = 0x00040080 -> hole_ea = 0x40080 + 256 = 0x40180,
+     * and JTS self-jump (0x20000180) stamped at both alloc_ea and hole_ea! */
+    assert(get_be32(ls + r81 + 0x74u) == 0x00040180u);
+    assert(get_be32(s_fake_vm + 0x00040180u) == 0x20000180u);
+    assert(get_be32(s_fake_vm + 0x00040080u) == 0x20000180u);
+
+    s_coh_reserved = 1;
+    free(ctx);
+    printf("  [PASS] test_spu1_ade8_and_alloc_fifo\n");
+}
+
 int main(void)
 {
     printf("Running ACV SPU & EdgeGeometry hook unit tests...\n");
@@ -1549,6 +1680,7 @@ int main(void)
     test_spu_ring_post_and_loop();
     test_spu1_flush_hooks();
     test_edge_ring_wait_issue21();
+    test_spu1_ade8_and_alloc_fifo();
     test_fmod_spu_hooks();
     printf("ALL ACV HOOK TESTS PASSED!\n");
     return 0;

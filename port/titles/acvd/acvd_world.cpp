@@ -7,6 +7,10 @@
  *       +0x20 u16 port, +0x24..+0x30 std::vector<uint8_t> PublicKey.pem).
  *   - 0x019C2B40 (Frpg2Login::Tick, virtual, direct_callers=0):
  *       Optional ACV_WORLD_TRACE=1 state-machine logger (states 0..14).
+ *   - 0x01847FF0 (Frpg2MatchService::PollMatchingResult, virtual, direct_callers=0):
+ *       Normalizes legacy OveredLink PushMatchingResult (0x0320 subtype 2) fields
+ *       to retail BLUS31194 MatchType/AttackSide/MissionID/HasHumanOpponent layout
+ *       so solo/PvE Verdict War sorties never stall 30s waiting for an opponent room join.
  *   - 0x00E94318 (Battlefield selector getter, virtual, direct_callers=0):
  *       Defaults unassigned 0xFFFFFFFF -> 1 so Normal Sortie never crashes MatchBriefing.
  *   - 0x01A8E2B0 (72B ASCII .rodata slot): Regulation CDN manifest URL.
@@ -239,6 +243,111 @@ void hook_acvd_world_rpc_on_response(ppu_context* ctx)
     }
 }
 
+/* Virtual Frpg2MatchService::PollMatchingResult (0x01847FF0, direct_callers=0).
+ * Retail BLUS31194 unpacks PushMatchingResult (0x018C6DF0) into a 41-byte struct at r5:
+ *   +0x00 u64 match_id            (pb:1)
+ *   +0x08 u64 opponent_prepare_id (pb:2, 0 for Solo/PvE/Boss)
+ *   +0x10 u8  is_host             (pb:3)
+ *   +0x14 u32 match_type          (pb:4, indexes 0x01DF538C: 1..3 = Human PvP [30s room wait],
+ *                                        4 = Special/Boss PvE, 5 = UNAC PvE, 6 = Normal Sub-Mission PvE)
+ *   +0x18 u32 attack_side         (pb:5, 1 = Attacker, 2 = Defender)
+ *   +0x1C u32 mission_id          (pb:6, worldareabattlemapparam.bin ID 3100..3792)
+ *   +0x20 u32 opponent_team_id    (pb:7, 0 for Solo/PvE/Boss)
+ *   +0x24 u32 opponent_faction    (pb:8, 1..3 for PvP; 5 = AI Force 0xFAB, 6 = Boss Force 0xFAC)
+ *   +0x28 u8  has_human_opponent  (pb:9, 1 = PvP, 0 = Solo/PvE/Boss NPC briefing path)
+ *
+ * Pre-fix OveredLink servers placed AreaID (1..7) in pb:4, MissionID in pb:5, OpponentTeamID
+ * in pb:6, and inverted pb:9 (IsPvEOrBoss=1), causing table[1].second == 1 to force solo/PvE
+ * sorties into the 30.0s human-opponent room-join wait (func_00F37200 -> 0x7A15 CancelPrepare). */
+void hook_acvd_poll_matching_result(ppu_context* ctx)
+{
+    const uint32_t out_ea = static_cast<uint32_t>(ctx->gpr[5]);
+    ACVD_LIFTED_FN(01847FF0)(ctx);
+    drain_trampoline(ctx);
+
+    if ((ctx->gpr[3] & 0xFFu) == 0u || !guest_range(out_ea, 0x29u)) {
+        return;
+    }
+
+    const uint64_t match_id = vm_read64(out_ea + 0x00u);
+    const uint64_t opp_prep = vm_read64(out_ea + 0x08u);
+    const uint8_t  is_host  = vm_read8(out_ea + 0x10u);
+    const uint32_t f4       = vm_read32(out_ea + 0x14u);
+    const uint32_t f5       = vm_read32(out_ea + 0x18u);
+    const uint32_t f6       = vm_read32(out_ea + 0x1Cu);
+    const uint32_t f7       = vm_read32(out_ea + 0x20u);
+    const uint32_t f8       = vm_read32(out_ea + 0x24u);
+    const uint8_t  f9       = vm_read8(out_ea + 0x28u);
+
+    if (opp_prep == 0ull) {
+        const bool canonical_pve =
+            (f4 >= 4u && f4 <= 6u) &&
+            (f5 == 1u || f5 == 2u) &&
+            (f4 == 6u || (f6 >= 3000u && f6 < 4000u)) &&
+            (f9 == 0u);
+        if (!canonical_pve) {
+            static constexpr uint32_t kAreaPreMission[7] = {
+                3791u, 3691u, 3291u, 3591u, 3491u, 3391u, 3191u
+            };
+            uint32_t mission_id = (f5 >= 3000u && f5 < 4000u) ? f5
+                                : ((f6 >= 3000u && f6 < 4000u) ? f6 : 0u);
+            const bool is_boss = (mission_id != 0u && (mission_id % 100u) == 90u);
+            const uint32_t match_type = is_boss ? 4u : 6u;
+            if (mission_id == 0u) {
+                const uint32_t area_idx = (f4 >= 1u && f4 <= 7u) ? (f4 - 1u) : 0u;
+                mission_id = kAreaPreMission[area_idx];
+            }
+            const uint32_t npc_kind = is_boss ? 6u : 5u;
+
+            vm_write8(out_ea + 0x10u, 1u);
+            vm_write32(out_ea + 0x14u, match_type);
+            vm_write32(out_ea + 0x18u, 1u);
+            vm_write32(out_ea + 0x1Cu, mission_id);
+            vm_write32(out_ea + 0x20u, 0u);
+            vm_write32(out_ea + 0x24u, npc_kind);
+            vm_write8(out_ea + 0x28u, 0u);
+
+            std::fprintf(stderr,
+                         "[acvd-world] normalized legacy solo/PvE PushMatchingResult (match=%llu): "
+                         "f4=%u->type=%u f5=%u f6=%u->mission=%u f9=%u->0\n",
+                         static_cast<unsigned long long>(match_id),
+                         f4, match_type, f5, f6, mission_id, static_cast<unsigned>(f9));
+            return;
+        }
+    } else if (f5 >= 3000u && f5 < 4000u && f9 == 0u) {
+        /* Legacy OveredLink 2-team PvP payload: shift MissionID/OpponentTeamID/OpponentFaction. */
+        const uint32_t pvp_mission = f5;
+        const uint32_t opp_team    = f6;
+        const uint32_t opp_faction = (f7 >= 1u && f7 <= 3u) ? f7 : 1u;
+        const uint32_t attack_side = (is_host != 0u) ? 1u : 2u;
+
+        vm_write32(out_ea + 0x14u, 1u);
+        vm_write32(out_ea + 0x18u, attack_side);
+        vm_write32(out_ea + 0x1Cu, pvp_mission);
+        vm_write32(out_ea + 0x20u, opp_team);
+        vm_write32(out_ea + 0x24u, opp_faction);
+        vm_write8(out_ea + 0x28u, 1u);
+
+        std::fprintf(stderr,
+                     "[acvd-world] normalized legacy PvP PushMatchingResult (match=%llu vs %llu): "
+                     "mission=%u side=%u opp_team=%u opp_faction=%u\n",
+                     static_cast<unsigned long long>(match_id),
+                     static_cast<unsigned long long>(opp_prep),
+                     pvp_mission, attack_side, opp_team, opp_faction);
+        return;
+    }
+
+    if (g_acvd_world_cfg.trace) {
+        std::fprintf(stderr,
+                     "[acvd-world] PollMatchingResult match=%llu opp=%llu host=%u type=%u side=%u "
+                     "mission=%u opp_team=%u opp_fac=%u human_opp=%u\n",
+                     static_cast<unsigned long long>(match_id),
+                     static_cast<unsigned long long>(opp_prep),
+                     static_cast<unsigned>(is_host), f4, f5, f6, f7, f8,
+                     static_cast<unsigned>(f9));
+    }
+}
+
 /* Virtual battlefield selector getter (0x00E94318, direct_callers=0).
  * When a newly enrolled pilot enters Normal Sortie with an unassigned battlefield (-1),
  * substitute Area 1 (Far East) so MatchBriefing never dereferences an out-of-range index. */
@@ -326,6 +435,20 @@ void world_install_hooks()
     }
 
     if (!g_acvd_world_cfg.enabled) {
+        /* ACVD's title-screen online login always downloads /regulation/contents_101.bin
+         * via cellHttp even when Verdict War World Mode is disabled. Patch ONLY the
+         * Regulation CDN URL + RSA PEM .rodata slots (never Gate host, Frpg2ServerClient,
+         * or non-World save markers/backups) so standard Online Mode stays online. */
+        std::string reg_url, reg_pem;
+        if (acv::load_regulation_cdn_config_from_env(reg_url, reg_pem)) {
+            acv::WorldModeConfig reg_only_cfg;
+            reg_only_cfg.regulation_url = std::move(reg_url);
+            reg_only_cfg.pubkey_pem     = std::move(reg_pem);
+            if (!patch_blus31194_rodata_slots(reg_only_cfg)) {
+                std::fprintf(stderr,
+                             "[acvd-world] WARNING: Regulation CDN .rodata patch failed in Online Mode\n");
+            }
+        }
         return;
     }
 
@@ -345,6 +468,9 @@ void world_install_hooks()
     }
     if (wt.login_tick_ea) {
         ppu_register_function(wt.login_tick_ea, hook_acvd_world_login_tick);
+    }
+    if (wt.match_poll_result_ea) {
+        ppu_register_function(wt.match_poll_result_ea, hook_acvd_poll_matching_result);
     }
     if (g_acvd_world_cfg.trace && wt.rpc_on_response_ea) {
         ppu_register_function(wt.rpc_on_response_ea, hook_acvd_world_rpc_on_response);

@@ -60,8 +60,9 @@ relift_cmd = (
      'rets=sorted({int(m.group(1),16)+0x2F04 for l in out.splitlines() for m in [re.match(r"^([0-9A-F]{8}):\\s+[0-9A-F]{8}\\s+(bisl|brsl|brasl|bisled)\\b",l,re.I)] if m});'
      'addrs=",".join("0x%05X"%a for a in rets);'
      'subprocess.run([sys.executable,"-B","ps3recomp/tools/build_spu_workloads.py","--images","work/spu","--lifted","work/spu-lifted","--out","work/spu-lifted/spu_workloads.c","--register-fn","acv_spu_register_all","--constructor","--title","acv","--extra-funcs","spu_0003_at_01AA1200="+addrs,"--relift"],check=True);'
+     'subprocess.run([sys.executable,"-B","ps3recomp/tools/spu_lifter.py","--auto-functions","work/spu/spu_0003_at_01AA1200.elf","--regions","--symbol-prefix","spu_0003_at_01AA1200_","--extra-funcs",addrs,"--native-block","0x5160-0x51E8=acv_hook_fmod_mix8","--native-block","0xF97C-0xF994=acv_hook_fmod_throttle","-o","work/spu-lifted/spu_0003_at_01AA1200"],check=True);'
      'subprocess.run([sys.executable,"-B","ps3recomp/tools/spu_lifter.py","--auto-functions","work/spu/spu_0000_at_01A06C00.elf","--symbol-prefix","spu_0000_at_01A06C00_","--native-hook","0x8768=spu_hook_inflate_ls","-o","work/spu-lifted/spu_0000_at_01A06C00"],check=True);'
-     'subprocess.run([sys.executable,"-B","ps3recomp/tools/spu_lifter.py","--auto-functions","work/spu/spu_0001_at_01A20380.elf","--regions","--symbol-prefix","spu_0001_at_01A20380_","--bi-switch","0x5548=0x554C:43","--bi-switch","0x9230=0x9234:16","--bi-switch","0x11958=0x1195C:4","--bi-switch","0x12500=0x12504:4","--native-hook","0x6178=acv_hook_spu1_flush_rs0","--native-hook","0x6680=acv_hook_spu1_flush_rs","--native-hook","0x6E58=acv_hook_spu1_flush_fp","--native-hook","0x7638=acv_hook_spu1_flush_rs3","--native-hook","0x7928=acv_hook_spu1_flush_rs2","--native-hook","0x8128=acv_hook_spu1_flush_tex","--native-hook","0x8DA8=acv_hook_spu1_flush_vp_rt","--native-hook","0x9D50=acv_hook_spu1_flush_vp","--native-hook","0xA580=spu_hook_put_wait","--native-hook","0xA6F0=acv_hook_get_wait","--native-hook","0x12F90=acv_hook_jq_push","--native-hook","0x131E0=acv_hook_jq_trysync","--native-block","0x5420-0x5524=acv_hook_ring_fetch","--native-block","0x56E8-0x56F8=acv_hook_ring_post","-o","work/spu-lifted/spu_0001_at_01A20380"],check=True)']
+     'subprocess.run([sys.executable,"-B","ps3recomp/tools/spu_lifter.py","--auto-functions","work/spu/spu_0001_at_01A20380.elf","--regions","--symbol-prefix","spu_0001_at_01A20380_","--bi-switch","0x5548=0x554C:43","--bi-switch","0x9230=0x9234:16","--bi-switch","0x11958=0x1195C:4","--bi-switch","0x12500=0x12504:4","--native-hook","0x3D80=acv_hook_spu1_alloc_fifo","--native-hook","0x60C0=acv_hook_spu1_flush_all","--native-hook","0x6178=acv_hook_spu1_flush_rs0","--native-hook","0x6680=acv_hook_spu1_flush_rs","--native-hook","0x6E58=acv_hook_spu1_flush_fp","--native-hook","0x7638=acv_hook_spu1_flush_rs3","--native-hook","0x7928=acv_hook_spu1_flush_rs2","--native-hook","0x8128=acv_hook_spu1_flush_tex","--native-hook","0x8DA8=acv_hook_spu1_flush_vp_rt","--native-hook","0x9D50=acv_hook_spu1_flush_vp","--native-hook","0xA580=spu_hook_put_wait","--native-hook","0xA6F0=acv_hook_get_wait","--native-hook","0xADE8=acv_hook_spu1_draw_edge","--native-hook","0x12F90=acv_hook_jq_push","--native-hook","0x131E0=acv_hook_jq_trysync","--native-block","0x5420-0x5524=acv_hook_ring_fetch","--native-block","0x56E8-0x56F8=acv_hook_ring_post","-o","work/spu-lifted/spu_0001_at_01A20380"],check=True)']
     if IS_WIN else ['bash', 'scripts/relift_fmod_master.sh']
 )
 
@@ -70,7 +71,16 @@ step('loader', [elf, *tools], ['work/loader/*.json'], [py('ppu_loader', elf, '-o
 step('ppu', [elf, *tools, 'work/loader/EBOOT.functions.json', 'work/loader/EBOOT.imports.json'],
      ['work/recomp/*'], [py('ppu_lifter', elf, '--functions', 'work/loader/EBOOT.functions.json',
      '--hle-stubs', 'work/loader/EBOOT.imports.json', '--shadow-stack',
-     '--native-hook', '0x0016BE94=acv_hook_ppu_memcpy', '--chunk-lines', '150000',
+     '--native-hook', '0x0016BE94=acv_hook_ppu_memcpy',
+     '--native-hook', '0x0020FEF8=acv_hook_aabb_empty_0020fef8',
+     '--native-hook', '0x006CED08=acv_hook_hg_matrix5_006ced08',
+     '--native-hook', '0x010CCC60=acv_hook_bucket_empty',
+     '--native-hook', '0x010CD218=acv_hook_bucket_empty',
+     '--native-hook', '0x010CD7E8=acv_hook_bucket_empty',
+     '--native-hook', '0x010CE0F8=acv_hook_bucket_empty',
+     '--native-hook', '0x0105B188=acv_hook_null_r4_0105b188',
+     '--native-hook', '0x01057A10=acv_hook_zero_r6_01057a10',
+     '--chunk-lines', '150000',
      '--output', 'work/recomp', '-j', str(a.jobs))], ['loader'])
 step('spu-extract', [elf, *tools], ['work/spu/*.elf'], [py('extract_spu_images', elf, '-o', 'work/spu')])
 step('spu-lift', [elf, *tools, 'scripts/relift_fmod_master.sh', *Path('work/spu').glob('*.elf')],

@@ -34,6 +34,11 @@ bool validate_world_pubkey_pem(const std::string& pem);
  * ACV_WORLD_PUBKEY are set and valid. */
 WorldModeConfig load_world_config_from_env();
 
+/* Load standalone Regulation CDN manifest URL + RSA PEM public key for ACVD non-World
+ * Online Mode (where ACV_WORLD_SERVER stays empty so Verdict War Gate & save isolation
+ * stay OFF, while title-boot /regulation/contents_101.bin still resolves cleanly). */
+bool load_regulation_cdn_config_from_env(std::string& url_out, std::string& pem_out);
+
 /* Pinned PKCS#1 RSA-2048 public key for the official v.overed.link:50017 World Gate. */
 const char* official_overed_world_pubkey_pem();
 

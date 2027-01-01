@@ -58,6 +58,8 @@
     "0x12680=0x12684:4"
    ],
    "native_hooks": [
+    "0x3D80=acv_hook_spu1_alloc_fifo",
+    "0x6178=acv_hook_spu1_flush_all",
     "0x6230=acv_hook_spu1_flush_rs0",
     "0x67E0=acv_hook_spu1_flush_rs",
     "0x6FB8=acv_hook_spu1_flush_fp",
@@ -68,6 +70,7 @@
     "0x9EA8=acv_hook_spu1_flush_vp",
     "0xA6D8=spu_hook_put_wait",
     "0xA848=acv_hook_get_wait",
+    "0xAF68=acv_hook_spu1_draw_edge",
     "0x13110=acv_hook_jq_push",
     "0x13360=acv_hook_jq_trysync"
    ],

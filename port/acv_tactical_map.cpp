@@ -341,7 +341,7 @@ class Json {
         do {
             std::string key;
             if (!string(key) || !take(':')) return false;
-            if (key == "existed") {
+            if (key == "existed" || key == "reset") {
                 if (!parse_bool(out.existed)) return false;
             } else if (key == "prev_money") {
                 if (!count(out.prev_money)) return false;
@@ -366,15 +366,37 @@ public:
     explicit Json(std::string_view text) : text_(text) {}
     bool parse_pilot_probe(WorldPilotProbe& out) {
         out = {};
+        if (skip_literal("null")) {
+            whitespace();
+            if (pos_ != text_.size()) return false;
+            out.checked = true;
+            out.ok = true;
+            out.found = false;
+            return true;
+        }
         if (!take('{')) return false;
-        if (take('}')) { whitespace(); return pos_ == text_.size(); }
+        if (take('}')) {
+            whitespace();
+            if (pos_ != text_.size()) return false;
+            out.checked = true;
+            out.ok = true;
+            return true;
+        }
+        bool saw_found = false;
         do {
             std::string key;
             if (!string(key) || !take(':')) return false;
             if (key == "found") {
+                saw_found = true;
                 if (!parse_bool(out.found)) return false;
-            } else if (key == "pilot" || key == "name") {
-                if (!string(out.name)) return false;
+            } else if (key == "pilot" || key == "name" || key == "pilot_name") {
+                std::string s;
+                if (!string(s)) return false;
+                if (!s.empty()) out.name = std::move(s);
+            } else if (key == "online_id") {
+                std::string s;
+                if (!string(s)) return false;
+                if (out.name.empty()) out.name = std::move(s);
             } else if (key == "team_name") {
                 if (!string(out.team_name)) return false;
             } else if (key == "rank") {
@@ -393,6 +415,7 @@ public:
                 if (pos_ != text_.size()) return false;
                 if (has_control_char(out.name) || out.name.size() > 64) out.name.clear();
                 if (has_control_char(out.team_name) || out.team_name.size() > 64) out.team_name.clear();
+                if (!saw_found && !out.name.empty()) out.found = true;
                 out.checked = true;
                 out.ok = true;
                 return true;

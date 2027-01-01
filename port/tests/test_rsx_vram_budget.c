@@ -54,17 +54,38 @@ static void test_tier_classification_and_upload_reduction(void)
     assert(d8_720.offrt_pool_max_bytes == 128ull * mib);
     assert(d8_1440.offrt_pool_max_bytes == 256ull * mib);
     assert(d8_4k.offrt_pool_max_bytes == 256ull * mib);
-    assert(d8_4k.offrt_live_soft_budget_bytes == 1536ull * mib);
+    assert(d8_720.offrt_live_soft_budget_bytes == 512ull * mib);
+    assert(d8_1440.offrt_live_soft_budget_bytes == 896ull * mib);
+    assert(d8_4k.offrt_live_soft_budget_bytes == 1280ull * mib);
     const uint64_t d8_init_x3 = rsx_vram_initial_upload_bytes(&d8_4k, 3u, 36u, 256u, 8448u, 2560u);
-    assert(d8_init_x3 < 180ull * mib);
+    assert(d8_4k.vp_vb_init_verts == 262144u);
+    assert(d8_4k.vp_cb_init_draws == 4096u);
+    assert(d8_4k.vp_fpcb_init_draws == 4096u);
+    assert(d8_4k.vp_ib_init_indices == 1048576u);
+    assert(d8_4k.vf_init_mb == 32u);
+    assert(d8_4k.tex_stage_init_mb == 128u);
+    assert(d8_4k.tex_stage_steady_mb == 128u);
+    assert(d8_init_x3 < 600ull * mib);
+    assert(d8_init_x3 < static_worst_x3);
+
+    /* Unknown dedicated VRAM (0 bytes, non-UMA) uses moderate 8GB-class budget rather than HIGH. */
+    rsx_vram_budget unk0;
+    rsx_vram_compute_budget(0ull, 0, 100, &unk0);
+    assert(unk0.tier == RSX_VRAM_TIER_8GB);
+    assert(unk0.vp_vb_init_verts == 131072u);
+    assert(unk0.tex_stage_init_mb == 32u);
+    assert(unk0.offrt_live_soft_budget_bytes == 512ull * mib);
 
     /* 3. 16 GB discrete GPU. */
     rsx_vram_budget d16_4k;
     rsx_vram_compute_budget(16ull * gib, 0, 300, &d16_4k);
     assert(d16_4k.tier == RSX_VRAM_TIER_HIGH);
-    assert(d16_4k.vp_vb_init_verts == 131072u);
-    assert(d16_4k.vp_cb_init_draws == 4096u);
-    assert(d16_4k.vf_init_mb == 32u);
+    assert(d16_4k.vp_vb_init_verts == 524288u);
+    assert(d16_4k.vp_cb_init_draws == 8192u);
+    assert(d16_4k.vp_ib_init_indices == 2097152u);
+    assert(d16_4k.vf_init_mb == 64u);
+    assert(d16_4k.tex_stage_init_mb == 128u);
+    assert(d16_4k.tex_stage_steady_mb == 128u);
     assert(d16_4k.offrt_pool_max_bytes == 768ull * mib);
 }
 
@@ -117,6 +138,10 @@ static void test_tex_stage_burst_and_post_load_decay(void)
     cap = rsx_vram_tex_stage_next_cap(cap, 4ull * mib, init_b, steady_b, max_b, 4u, &quiet);
     assert(cap == 24ull * mib);
     assert(quiet == 0u);
+
+    /* Overflow / >= max_bytes guard never loops or wraps uint64_t. */
+    assert(rsx_vram_tex_stage_next_cap(cap, max_b, init_b, steady_b, max_b, 4u, &quiet) == max_b);
+    assert(rsx_vram_tex_stage_next_cap(cap, ~0ull - 16ull, init_b, steady_b, ~0ull >> 1, 4u, &quiet) == (~0ull >> 1));
 }
 
 int main(void)

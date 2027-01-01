@@ -385,6 +385,18 @@ void world_probe_and_reset_tests() {
     assert(p2.ok && !p2.found && p2.name == "Ghost");
     assert(!world_pilot_probe_parse_json("{broken", p2));
 
+    /* ACVD OveredLink /api/pilot responses: "null" when unregistered, or LookupPilotCard object */
+    WorldPilotProbe p_vd_nil;
+    assert(world_pilot_probe_parse_json("null\n", p_vd_nil));
+    assert(p_vd_nil.checked && p_vd_nil.ok && !p_vd_nil.found);
+
+    WorldPilotProbe p_vd_found;
+    assert(world_pilot_probe_parse_json(
+        R"({"title":"acvd","online_id":"Gilgamesh","pilot_name":"ReaperJ","faction_id":1,"faction_name":"Venide","team_name":"REAPERS","wins":7,"losses":2,"boss_defeats":1})",
+        p_vd_found));
+    assert(p_vd_found.checked && p_vd_found.ok && p_vd_found.found);
+    assert(p_vd_found.name == "ReaperJ" && p_vd_found.team_name == "REAPERS");
+
     WorldResetSaveResult r;
     assert(world_reset_save_parse_json(
         R"({"ok":true,"result":{"existed":true,"prev_money":50000,"prev_parts_count":8,"prev_grown_parts":2,"prev_team_name":"SOLO","team_dissolved":true},"message":"Reset complete"})",
@@ -392,6 +404,13 @@ void world_probe_and_reset_tests() {
     assert(r.ok && r.existed && r.prev_money == 50000u && r.prev_parts_count == 8 &&
            r.prev_grown_parts == 2 && r.prev_team_name == "SOLO" && r.team_dissolved &&
            r.message == "Reset complete");
+
+    /* ACVD OveredLink /api/rpcn/world/reset-save result payload ("reset": true) */
+    WorldResetSaveResult r_vd;
+    assert(world_reset_save_parse_json(
+        R"({"ok":true,"result":{"reset":true,"online_id":"Gilgamesh"},"message":"ACVD reset complete"})",
+        r_vd));
+    assert(r_vd.ok && r_vd.existed && r_vd.message == "ACVD reset complete");
 
     WorldResetSaveResult r_err;
     assert(world_reset_save_parse_json(R"({"ok":false,"error":"invalid credentials"})", r_err));

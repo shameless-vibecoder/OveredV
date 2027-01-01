@@ -609,6 +609,47 @@ void test_mission_map_cursor_and_snap()
     assert(fb == 1);
     assert(std::fabs(tx - 740.0f) < 0.01f && std::fabs(ty - 390.0f) < 0.01f);
 
+    /* Dormant Mission Select map re-grab policy (1-region no_scene_widgets vs 7-region list). */
+    const uint64_t t0 = 1000000ull;
+    /* 1-region Story Mission (no_scene_widgets = true):
+     * - Left-click anywhere inside map re-grabs immediately even right after RMB;
+     * - Out-of-area click rejected;
+     * - Cooldown (< 220 ms) prevents duplicate Cross pulse spam;
+     * - Mouse move during 250 ms post-RMB grace or < 18 px tremor does NOT block double-RMB exit;
+     * - Mouse move >= 18 px after >= 250 ms re-grabs automatically. */
+    assert(acv::should_regrab_dormant_mission_map(
+        true, true, 680.0f, 390.0f, false, -1.0f, -1.0f,
+        t0 + 50000ull, 0u, t0, 610.0f, 340.0f, 80.0f, 60.0f, 1200.0f, 660.0f));
+    assert(!acv::should_regrab_dormant_mission_map(
+        true, true, 20.0f, 390.0f, false, -1.0f, -1.0f,
+        t0 + 300000ull, 0u, t0, 610.0f, 340.0f, 80.0f, 60.0f, 1200.0f, 660.0f));
+    assert(!acv::should_regrab_dormant_mission_map(
+        true, true, 680.0f, 390.0f, false, -1.0f, -1.0f,
+        t0 + 100000ull, t0, 0u, -1.0f, -1.0f, 80.0f, 60.0f, 1200.0f, 660.0f));
+    assert(!acv::should_regrab_dormant_mission_map(
+        true, false, -1.0f, -1.0f, true, 700.0f, 400.0f,
+        t0 + 150000ull, 0u, t0, 610.0f, 340.0f, 80.0f, 60.0f, 1200.0f, 660.0f));
+    assert(!acv::should_regrab_dormant_mission_map(
+        true, false, -1.0f, -1.0f, true, 620.0f, 345.0f,
+        t0 + 400000ull, 0u, t0, 610.0f, 340.0f, 80.0f, 60.0f, 1200.0f, 660.0f));
+    assert(acv::should_regrab_dormant_mission_map(
+        true, false, -1.0f, -1.0f, true, 680.0f, 390.0f,
+        t0 + 300000ull, 0u, t0, 610.0f, 340.0f, 80.0f, 60.0f, 1200.0f, 660.0f));
+
+    /* 7-region list visible (no_scene_widgets = false):
+     * - Mouse move never steals focus from the left-hand Region List;
+     * - Left-click inside left panel (x <= 315) leaves click for the Region List;
+     * - Left-click on tactical map (x > 315) immediately re-grabs crosshair. */
+    assert(!acv::should_regrab_dormant_mission_map(
+        false, false, -1.0f, -1.0f, true, 740.0f, 420.0f,
+        t0 + 500000ull, 0u, t0, 610.0f, 340.0f, 0.0f, 0.0f, 1280.0f, 720.0f));
+    assert(!acv::should_regrab_dormant_mission_map(
+        false, true, 180.0f, 200.0f, false, -1.0f, -1.0f,
+        t0 + 500000ull, 0u, t0, 610.0f, 340.0f, 0.0f, 0.0f, 1280.0f, 720.0f));
+    assert(acv::should_regrab_dormant_mission_map(
+        false, true, 680.0f, 390.0f, false, -1.0f, -1.0f,
+        t0 + 500000ull, 0u, t0, 610.0f, 340.0f, 0.0f, 0.0f, 1280.0f, 720.0f));
+
     std::printf("  [PASS] test_mission_map_cursor_and_snap\n");
 }
 

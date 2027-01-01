@@ -1,3 +1,4 @@
+#define OVERED_SKU_NOCACHE 1
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -62,12 +63,15 @@ static void test_multi_sku_catalog_and_dispatch()
             assert(sku.spu.jq_edgegeom_ea != 0u && sku.spu.jq_edgegeom_size != 0u);
             assert(sku.heap.static_reg_hook_fn_ea != 0u && sku.heap.dl_temp_sys_alloc_ea != 0u);
             assert(sku.mo_sync.mgr_ptr_ea != 0u);
+            assert(sku.material_fallback.submat_unload_fn_ea != 0u &&
+                   sku.material_fallback.dummy_tex_getter_ea != 0u);
             assert(sku.fps.default_flip_ea != 0u && sku.camera.cam_desc_get_view_ea != 0u);
             assert(sku.ui_mouse.mgr_tick_fn_ea != 0u && sku.welcome.boot_msg_start_ea != 0u);
         } else {
             assert(sku.roadmap_issue[0] == '#');
             assert(sku.toc_elf.primary_toc == 0u);
             assert(sku.spu.jq_edgegeom_ea == 0u);
+            assert(sku.material_fallback.submat_unload_fn_ea == 0u);
             assert(sku.fps.default_flip_ea == 0u);
             assert(acv::dl_static_heap_layout_for_sku(sku).reg_hook_fn_ea == 0u);
         }

@@ -30,6 +30,7 @@
 #  include "vm.h"
 #  include "acv_devtools.h"
 #  include "acv_game_calls.h"
+#  include "acv_perf_hooks.h"
 extern "C" {
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 void ps3_indirect_call(ppu_context* ctx);
@@ -37,7 +38,8 @@ void ps3_setenv(const char* name, const char* value);
 void rsx_d3d12_set_ui_letterbox(int full_frame_16x9);
 int  rsx_d3d12_ui_letterbox_active(void);
 void rsx_d3d12_set_skip_zpass_fix(int on);
-extern unsigned g_vm_inl_rd_lim, g_vm_inl_rd_hole;
+int  spu_coh_is_reserved(uint32_t addr);
+extern unsigned g_vm_inl_rd_lim, g_vm_inl_wr_lim, g_vm_inl_rd_hole;
 }
 #ifndef g_trampoline_fn
 extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
@@ -762,28 +764,44 @@ uint32_t resolve_occ_mgr_entry(uint64_t r2, int32_t explicit_idx, uint32_t* out_
  * builds its occlusion/frustum projection matrix at the exact effective target aspect instead
  * of hardcoded 16:9 (320/180 or 1280/720), then restore the original guest width on exit. */
 struct ScopedGuestCullWidth {
-    uint32_t ea     = 0u;
-    uint32_t orig_w = 0u;
-    bool     active = false;
+    inline static std::mutex s_mtx{};
+    inline static uint32_t   s_depth  = 0u;
+    inline static uint32_t   s_ea     = 0u;
+    inline static uint32_t   s_orig_w = 0u;
+    bool                     active   = false;
 
     ScopedGuestCullWidth(uint32_t w_ea, uint32_t h_ea, float target_ar)
     {
         if (!valid_guest_ptr(w_ea) || !valid_guest_ptr(h_ea)) return;
+        std::lock_guard<std::mutex> lk(s_mtx);
+        if (s_depth > 0u) {
+            if (s_ea == w_ea) {
+                ++s_depth;
+                active = true;
+            }
+            return;
+        }
         const uint32_t ow = vm_read32(w_ea);
         const uint32_t oh = vm_read32(h_ea);
         const uint32_t nw = camera_compute_cull_width(ow, oh, target_ar);
         if (nw != ow) {
-            ea     = w_ea;
-            orig_w = ow;
-            active = true;
-            vm_write32(ea, nw);
+            s_ea     = w_ea;
+            s_orig_w = ow;
+            s_depth  = 1u;
+            active   = true;
+            vm_write32(w_ea, nw);
         }
     }
 
     ~ScopedGuestCullWidth()
     {
         if (active) {
-            vm_write32(ea, orig_w);
+            std::lock_guard<std::mutex> lk(s_mtx);
+            if (s_depth > 0u && --s_depth == 0u) {
+                vm_write32(s_ea, s_orig_w);
+                s_ea     = 0u;
+                s_orig_w = 0u;
+            }
         }
     }
 };
@@ -971,11 +989,55 @@ void native_exec_render_queue_1c9a38(ppu_context* ctx, uint32_t rq, uint32_t dra
         radix_sort_render_keys(tl_keys.data(), ucnt, tl_idx.data(), tl_tmp.data());
 
         /* Mirror sorted big-endian index table into guest [toc_r30 - 0x7FD0] */
-        for (uint32_t i = 0; i < ucnt; ++i) {
-            vm_write32(idx_out_ea + i * 4u, tl_idx[i]);
+        bool can_bulk_idx = (idx_out_ea - 0x10000u < g_vm_inl_wr_lim &&
+                             (idx_out_ea + ucnt * 4u) - 0x10000u < g_vm_inl_wr_lim);
+        if (can_bulk_idx) {
+            const uint32_t l_end = (idx_out_ea + ucnt * 4u - 1u) & ~127u;
+            for (uint32_t l = idx_out_ea & ~127u; l <= l_end; l += 128u) {
+                if (spu_coh_is_reserved(l)) { can_bulk_idx = false; break; }
+            }
+        }
+#if defined(_MSC_VER) && !defined(__clang__)
+        if (can_bulk_idx) {
+#else
+        if (__builtin_expect(can_bulk_idx, 1)) {
+#endif
+            uint8_t* ip = vm_base + idx_out_ea;
+            for (uint32_t i = 0; i < ucnt; ++i) {
+#if defined(_MSC_VER) && !defined(__clang__)
+                const uint32_t be = _byteswap_ulong(tl_idx[i]);
+#else
+                const uint32_t be = __builtin_bswap32(tl_idx[i]);
+#endif
+                std::memcpy(ip + i * 4u, &be, 4u);
+            }
+        } else {
+            for (uint32_t i = 0; i < ucnt; ++i) {
+                vm_write32(idx_out_ea + i * 4u, tl_idx[i]);
+            }
         }
 
         vm_write32(rq + 0x10u, 0xFFFFFFFFu);
+
+        auto fast_wr64 = [](uint32_t ea, uint64_t val) {
+#if defined(_MSC_VER) && !defined(__clang__)
+            if (ea - 0x10000u < g_vm_inl_wr_lim &&
+                (ea + 7u) - 0x10000u < g_vm_inl_wr_lim &&
+                !spu_coh_is_reserved(ea) &&
+                !spu_coh_is_reserved(ea + 7u)) {
+                const uint64_t be = _byteswap_uint64(val);
+#else
+            if (__builtin_expect(ea - 0x10000u < g_vm_inl_wr_lim &&
+                                 (ea + 7u) - 0x10000u < g_vm_inl_wr_lim &&
+                                 !spu_coh_is_reserved(ea) &&
+                                 !spu_coh_is_reserved(ea + 7u), 1)) {
+                const uint64_t be = __builtin_bswap64(val);
+#endif
+                std::memcpy(vm_base + ea, &be, 8u);
+                return;
+            }
+            vm_write64(ea, val);
+        };
 
         int32_t cur_phase = -1;
         for (uint32_t step = 0; step < ucnt; ++step) {
@@ -990,8 +1052,8 @@ void native_exec_render_queue_1c9a38(ppu_context* ctx, uint32_t rq, uint32_t dra
                 const uint32_t phase_val = valid_guest_ptr(phase_tbl)
                     ? fast_vm_read32(phase_tbl + static_cast<uint32_t>(cur_phase) * 12u + 4u)
                     : 0u;
-                vm_write32(draw_ctx + 0x920u, static_cast<uint32_t>(cur_phase));
-                vm_write32(draw_ctx + 0x91Cu, phase_val);
+                fast_wr64(draw_ctx + 0x91Cu,
+                          (static_cast<uint64_t>(phase_val) << 32) | static_cast<uint32_t>(cur_phase));
                 ctx->gpr[3] = draw_ctx;
                 ctx->lr = 0x001C9B6Cu;
                 func_00199738(ctx);
@@ -1003,8 +1065,7 @@ void native_exec_render_queue_1c9a38(ppu_context* ctx, uint32_t rq, uint32_t dra
             const uint32_t obj_ea  = fast_vm_read32(task_ea + 0u);
             const uint32_t arg1    = fast_vm_read32(task_ea + 4u);
             const uint32_t arg2    = fast_vm_read32(task_ea + 8u);
-            vm_write32(draw_ctx + 0x968u, arg1);
-            vm_write32(draw_ctx + 0x96Cu, arg2);
+            fast_wr64(draw_ctx + 0x968u, (static_cast<uint64_t>(arg1) << 32) | arg2);
             if (!valid_guest_ptr(obj_ea)) continue;
             const uint32_t vtbl_ea = fast_vm_read32(obj_ea);
             if (!valid_guest_ptr(vtbl_ea)) continue;
@@ -1014,7 +1075,7 @@ void native_exec_render_queue_1c9a38(ppu_context* ctx, uint32_t rq, uint32_t dra
             const uint32_t fn_toc  = fast_vm_read32(opd_ea + 4u);
 
             const uint64_t caller_toc = ctx->gpr[2];
-            vm_write64(static_cast<uint32_t>(sp1 + 0x28ULL), caller_toc);
+            fast_wr64(static_cast<uint32_t>(sp1 + 0x28ULL), caller_toc);
             ctx->gpr[3] = obj_ea;
             ctx->gpr[4] = arg1;
             ctx->gpr[5] = draw_ctx;
@@ -1022,9 +1083,8 @@ void native_exec_render_queue_1c9a38(ppu_context* ctx, uint32_t rq, uint32_t dra
             ctx->ctr    = fn_ea;
             ctx->gpr[2] = fn_toc;
             ctx->lr     = 0x001C9BC4u;
-            ps3_indirect_call(ctx);
-            drain_trampoline_camera(ctx);
-            ctx->gpr[2] = vm_read64(static_cast<uint32_t>(sp1 + 0x28ULL));
+            perf_hooks::dispatch_render_task_fast(ctx, fn_ea);
+            ctx->gpr[2] = caller_toc;
         }
     } else {
         vm_write32(rq + 0x10u, 0xFFFFFFFFu);
@@ -1214,7 +1274,14 @@ void hook_draw_exec_1ca8f8(ppu_context* ctx)
                                     }
                                 }
                                 if (skip_mask != 0ULL && dst != i) {
-                                    vm_write32(keys_ea + dst * 4u, key);
+                                    const uint32_t kea = keys_ea + dst * 4u;
+                                    if (__builtin_expect(kea - 0x10000u < g_vm_inl_wr_lim &&
+                                                         !spu_coh_is_reserved(kea), 1)) {
+                                        const uint32_t be = __builtin_bswap32(key);
+                                        std::memcpy(vm_base + kea, &be, 4u);
+                                    } else {
+                                        vm_write32(kea, key);
+                                    }
                                     std::memcpy(vm_base + tasks_ea + dst * 12u,
                                                 vm_base + tasks_ea + i * 12u, 12u);
                                 }

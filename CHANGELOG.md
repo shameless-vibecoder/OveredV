@@ -3,6 +3,25 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.16-beta] - 2027-01-01
+
+### Native SPURS `jq_pm` 90 FPS CPU Push (`#76`), Workshop `KT-3N4` Texture Flicker Fix (`#75`) & ACVD Verdict War / Regulation / Cursor Fixes
+- **Native C SPURS `jq_pm` JobQueue Host, Hot PPU/SPU Detours & D3D12 Submit Optimizations (`#76`, `patches/0178`, `ps3recomp/runtime/spu/spurs_jq_host.*`, `port/acv_perf_hooks.h`, `port/acv_ppu_hooks.c`, `port/titles/acvd/acvd_ppu_hooks.c`, `port/acv_spu_hooks.c`, `port/titles/acvd/acvd_spu_hooks.c`):**
+  - Implemented a native C host scheduler (`spurs_jq_host.c`, `PS3_JQ_HOST=1` by default) for Sony's `libspurs_jq` `jq_pm` policy module workloads (`w1` / `w3` / `w6`), parsing `CellSpursJobQueue` ring headers, `CellSpursJob256` DMA lists, `JDL` commands, and `SyncLabel` / `Semaphore` completions directly on host worker threads without spinning 4 lifted SPU scheduler threads at ~500k skips/s.
+  - Added host-side x64 hot detours (`port/acv_perf_hooks.h`, active immediately on existing game modules) plus optional re-lift/recompile enhancements (`-O3`, `PPU_FAST_FP`, basic-block XMM VMX register caching in `ppu_lifter.py`, SPU1 `alloc_fifo` / `flush_all` / `draw_edge` native RSX FIFO builders, and FMOD 8-channel SIMD mixer / throttle blocks) unlocked when rebuilding game modules via **`Options -> System & Setup -> Health & Maintenance -> Rebuild Game Module`** (or `--setup`).
+  - Reduced D3D12 command-recording and state-tracking overhead (`rsx_d3d12_backend.c`: cached descriptor-heap / pipeline-state binds, fast `UPLOAD` ring path, and `RSX_NULL=1` headless profiling mode).
+- **Workshop FLVER Dummy-Fallback Texture Preservation Fix (`#75`, `port/acv_material_fallback_fix.h`, `port/overed_sku.h`):**
+  - Fixed a Dantelion2 Workshop `_h.tpf` unload/reload defect (`submat->vtable[+0x48]`: `func_00D1E8F0` in *Armored Core V* `BLUS30516` v01.03, `func_010B27E8` in *Armored Core: Verdict Day* `BLUS31194` v01.02) where unloading High-Detail Workshop textures before AC Test or a sortie passed `&NULL` instead of the engine's `1x1` black dummy fallback `TextureResource` (`func_0105A10C(1)` / `func_01182100(1)`), erasing missing-texture fallback slots (such as `KT-3N4`'s missing `"lg0610_s"` `g_Specular` `s1` entry) and leaving RSX `t1` latched on the preceding AC part's specular map after returning to Workshop.
+  - Applied automatically at module load time via host-side runtime detours (no game-module rebuild required), and clears ACV's `func_00DA2824` per-slot shadow cache on explicit `NULL` unbinds.
+- **ACVD Verdict War `"Preparing for sortie..."` Stall Fix, Regulation Routing, Cursor Recovery & Frame Cap UI (`port/titles/acvd/acvd_world.cpp`, `port/acv_launch_plan.h`, `port/titles/acvd/acvd_ui_mouse.cpp`, `port/acv_menu.cpp`):**
+  - Fixed *Verdict Day* Verdict War stalling for 30s on `"Preparing for sortie..."` before mission selection by handling 1-party solo / mercenary MatchingResult transitions (`hook_acvd_poll_matching_result` @ `0x01847FF0`, paired with canonical 14-field `RequestRegisterPrepare` & `PushMatchingResult` on `vd.overed.link`).
+  - Fixed `LaunchPlan` (`port/acv_launch_plan.h`) inheriting ACV's `v.overed.link` host onto ACVD `OVERED` launches so ACVD always fetches its signed regulation file from `vd.overed.link`.
+  - Fixed right-clicking to back out of a mission on ACVD's mission-select map unhooking mouse movement from the crosshair cursor (`port/titles/acvd/acvd_ui_mouse.cpp`).
+  - Clarified Graphics **Frame Cap** labels across EN / `zh-CN` (`30 (Vanilla)`, `60`, `90 (Unstable)`, `120 (Unstable, Offline Only)`), and hardened `SOCK_CLOEXEC` / `FD_CLOEXEC` across `ps3recomp/libs/network/`.
+- **No game module rebuild required** when updating from `v0.9.7-beta` .. `v0.9.15-beta` (`spu_schema=6`, `abi=4` unchanged; running an optional **Rebuild Game Module** in `Health & Maintenance` compiles in the extra `-O3` / `PPU_FAST_FP` / XMM VMX lifter and SPU1 native hook gains).
+
+---
+
 ## [v0.9.15-beta] - 2026-12-30
 
 ### Hotfix — Game Module Build / Rebuild `NameError` Fix & Portable `.appimage.home` Hardening

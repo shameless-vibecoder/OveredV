@@ -104,6 +104,10 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel);
 void spu_wrch_word(spu_context* ctx, uint32_t channel, uint32_t value);
 void spu_wrch_xfer_wait(spu_context* ctx, uint32_t cmd, uint32_t mode);
 int  spu_llar_noop_commit(spu_context* ctx, uint32_t lsa, uint32_t ea);
+void spu_0001_at_01A20380_spu_func_00003100(spu_context* ctx);
+void spu_0001_at_01A20380_spu_func_000035A8(spu_context* ctx);
+void spu_0001_at_01A20380_spu_func_00003D80(spu_context* ctx);
+void spu_0001_at_01A20380_spu_func_000060C0(spu_context* ctx);
 void spu_0001_at_01A20380_spu_func_00006178(spu_context* ctx);
 void spu_0001_at_01A20380_spu_func_00006680(spu_context* ctx);
 void spu_0001_at_01A20380_spu_func_00006E58(spu_context* ctx);
@@ -112,6 +116,9 @@ void spu_0001_at_01A20380_spu_func_00007928(spu_context* ctx);
 void spu_0001_at_01A20380_spu_func_00008128(spu_context* ctx);
 void spu_0001_at_01A20380_spu_func_00008DA8(spu_context* ctx);
 void spu_0001_at_01A20380_spu_func_00009D50(spu_context* ctx);
+void spu_0001_at_01A20380_spu_func_0000ADE8(spu_context* ctx);
+void spu_0001_at_01A20380_spu_func_00012F90(spu_context* ctx);
+void spu_0001_at_01A20380_spu_func_000131E0(spu_context* ctx);
 
 static int acv_loop_fast_get_on(void)
 {
@@ -290,8 +297,25 @@ static inline int acv_jq_trysync_would_eagain(const uint8_t* p)
     return sem < (int32_t)w4;
 }
 
+static inline int acv_jq_port_spurs_idle(const uint8_t* p);
+
 int acv_hook_jq_trysync(spu_context* ctx)
 {
+    const uint32_t eah = ctx->gpr[3]._u32[0], eal = ctx->gpr[3]._u32[1];
+    /* Sliding-window repush watermark: at 0xADE8's CopyPush-retry site (LR == 0xB6D0),
+     * 0x3100 has just flushed RSX put for the preceding 32-job burst. Acknowledge the
+     * RSX flush and keep workers continuously saturated (s_outstanding < s_depth - 15)
+     * without draining all workers to 0 on every burst. */
+    if (acv_jq_native_on() && (ctx->gpr[0]._u32[0] & 0x3FFFFu) == 0xB6D0u &&
+        vm_base && eah == 0u && eal >= 0x10000u && eal <= 0xDFFFFF80u && (eal & 127u) == 0u &&
+        !g_spu_ch_diag && !g_yz_lockstep_on && acv_jq_port_spurs_idle(vm_base + eal)) {
+        if (acv_jqn_wait_drained(4000u | 0x80000000u)) {
+            ctx->gpr[3] = spu_splat_u32(0u);
+            return 1;
+        }
+        ctx->gpr[3] = spu_splat_u32(0x80410A01u);
+        return 1;
+    }
     /* Native jobs are part of what the caller is waiting for, and Sony's TrySync below cannot
      * see them, so this comes before every other way out of the hook. */
     if (acv_jq_native_on() && acv_jqn_outstanding() > 0) {
@@ -303,7 +327,6 @@ int acv_hook_jq_trysync(spu_context* ctx)
     }
     if (!acv_jq_backoff_on() || !vm_base) return 0;
     if (g_spu_ch_diag_gen != ps3_env_gen || g_spu_ch_diag || g_yz_lockstep_on) return 0;
-    const uint32_t eah = ctx->gpr[3]._u32[0], eal = ctx->gpr[3]._u32[1];
     if (eah != 0u || eal < 0x10000u || (eal & 127u) != 0u) return 0;
     if (!spu_coh_is_reserved(eal)) return 0; /* guarantees line is committed & live */
 
@@ -385,6 +408,24 @@ static inline int acv_is_edgegeom_desc(const uint8_t* d)
     return hi == 0u && lo == OVERED_SKU_EDGEGEOM_EA && sz == OVERED_SKU_EDGEGEOM_SIZE;
 }
 
+typedef struct acv_ade8_bufs {
+    spu_context saved_ctx;
+    uint8_t got_ls[SPU_LS_SIZE];
+    uint8_t orig_seg[32768];
+    uint8_t got_seg[32768];
+    uint8_t got_descs[64][256];
+    uint8_t ref_descs[64][256];
+} acv_ade8_bufs;
+
+typedef struct acv_ade8_check {
+    int mode;
+    int ref_eagain;
+    unsigned got_n, ref_n;
+    unsigned long long n, miss, prints;
+    acv_ade8_bufs* b;
+} acv_ade8_check;
+ACV_DEF_TLS(acv_ade8_check, t_acv_ade8, acv_ade8_tls)
+
 int acv_hook_jq_push(spu_context* ctx)
 {
     if (!vm_base) return 0;
@@ -430,14 +471,18 @@ int acv_hook_jq_push(spu_context* ctx)
                     return 1;
                 }
             }
-            /* 1 = taken, 2 = the native queue is at its depth: wait a little, as below, then EAGAIN. */
+            /* 1 = taken, 2 = flush cadence or queue depth reached: check wait_space immediately. */
             int rc = acv_jqn_submit(ctx->ls + job_ls, size);
-            if (rc == 2) {
-                for (int k = 0; k < 64; k++) ACV_PAUSE();
+            if (rc == 2 && acv_jqn_wait_space(500u))
                 rc = acv_jqn_submit(ctx->ls + job_ls, size);
-                if (rc == 2 && acv_jqn_wait_space(500u)) rc = acv_jqn_submit(ctx->ls + job_ls, size);
-            }
             if (rc) {
+                acv_ade8_check* ac = acv_ade8_tls_peek();
+                if (__builtin_expect(ac && ac->mode == 2 && ac->b, 0)) {
+                    if (rc == 1 && ac->ref_n < 64u)
+                        memcpy(ac->b->ref_descs[ac->ref_n++], ctx->ls + job_ls, 256u);
+                    else if (rc != 1)
+                        ac->ref_eagain = 1;
+                }
                 ctx->gpr[3] = spu_splat_u32(rc == 1 ? 0u : 0x80410A01u);
                 return 1;
             }
@@ -631,7 +676,7 @@ static unsigned acv_native_loop_every(void)
 static int acv_ring_put_every(void)
 {
     static int n = -1;
-    PS3_KNOB(n, ps3_env_int("ACV_RING_PUT_EVERY", 16));
+    PS3_KNOB(n, ps3_env_int("ACV_RING_PUT_EVERY", 4));
     return n;
 }
 
@@ -784,7 +829,8 @@ ACV_INLINE int acv_loop_yield(const spu_context* ctx, unsigned gen)
            (ctx->int_enable && (__atomic_load_n(&ctx->event_status, __ATOMIC_RELAXED) & ctx->event_mask));
 }
 
-/* Short poll on empty ring before handing off to lifted GETLLAR/event wait. */
+/* Keep spu_0001 hot across ~130 us intra-frame DrawThread culling/SPURS gaps
+ * (~0.13 us poll granularity) before handing off to lifted GETLLAR/event wait. */
 ACV_NOINLINE int acv_ring_wait_put(spu_context* ctx, acv_state_pend* pend, uint32_t line_ea, uint32_t get)
 {
     const int most = acv_ring_wait_spin();
@@ -793,7 +839,7 @@ ACV_NOINLINE int acv_ring_wait_put(spu_context* ctx, acv_state_pend* pend, uint3
     if (pend) acv_state_put_flush(ctx, pend);
     const uint32_t* put_ptr = (const uint32_t*)(vm_base + line_ea);
     unsigned spin = 1;
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < 1024; i++) {
         for (unsigned k = 0; k < spin; k++) ACV_PAUSE();
         if (__builtin_bswap32(__atomic_load_n(put_ptr, __ATOMIC_ACQUIRE)) != get) return 1;
         if (acv_loop_yield(ctx, gen)) return 0;
@@ -2833,6 +2879,841 @@ int acv_hook_spu1_flush_vp_rt(spu_context* ctx)
     if (__builtin_expect(mode == 2, 0))
         return acv_misc_verify(ctx, "vprt", 0xB0u, spu_0001_at_01A20380_spu_func_00008DA8, dp0, 16u, 1);
     acv_clear_dirty0_bit(dp0, 16u);
+    return 1;
+}
+
+/* ============================================================================
+ * 10. acv_hook_spu1_flush_all (0x000060C0), acv_hook_spu1_alloc_fifo (0x00003D80),
+ *     and acv_hook_spu1_draw_edge (0x0000ADE8)
+ *
+ * Eliminates:
+ *   - 8x spu_call_invoke transitions + 64B stack frames per mesh in 0x60C0
+ *   - 33x 128-bit register spills/restores + 640B stack frames in 0x3D80
+ *   - 48x 128-bit register spills/restores + 960B stack frames + unaligned
+ *     vertex-attribute shuffles + small-DMA spu_wrch overhead in 0xADE8
+ * ============================================================================ */
+
+static inline void acv_put32(uint8_t* p, uint32_t v)
+{
+    v = SPU_BSWAP32(v);
+    memcpy(p, &v, 4);
+}
+
+ACV_INLINE u128 acv_ram_get128(const uint8_t* ram, uint32_t ea)
+{
+    const uint8_t* p = ram + (ea & ~0xFu);
+    uint32_t w0, w1, w2, w3;
+    memcpy(&w0, p, 4); memcpy(&w1, p + 4, 4);
+    memcpy(&w2, p + 8, 4); memcpy(&w3, p + 12, 4);
+    u128 v;
+    v._u32[0] = SPU_BSWAP32(w0); v._u32[1] = SPU_BSWAP32(w1);
+    v._u32[2] = SPU_BSWAP32(w2); v._u32[3] = SPU_BSWAP32(w3);
+    return v;
+}
+
+void spu_0001_at_01A20380_spu_func_0000ADE8(spu_context* ctx);
+
+static int acv_spu1_flush_all_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("ACV_SPU_FLUSH_ALL", 1));
+    return on;
+}
+
+static int acv_spu1_alloc_fifo_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("ACV_SPU_ALLOC_FIFO", 1));
+    return on;
+}
+
+static int acv_spu1_draw_ade8_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("ACV_SPU_DRAW_ADE8", 1));
+    return on;
+}
+
+static void acv_spu1_call_lifted_64(spu_context* ctx, void (*fn)(spu_context*), uint32_t ret_pc)
+{
+    const u128 sp0 = ctx->gpr[1];
+    const u128 lr0 = ctx->gpr[0];
+    const uint32_t sp1 = (sp0._u32[0] - 64u) & SPU_LS_MASK;
+    spu_ls_write128(ctx, sp1, sp0);
+    ctx->gpr[1] = spu_ai(sp0, -64);
+    ctx->gpr[0] = spu_link(ret_pc);
+    {
+        const int32_t si = (int32_t)ctx->image_id;
+        ctx->host_depth++;
+        spu_call_invoke(ctx, fn, ret_pc);
+        spu_call_done(ctx, ret_pc, si);
+    }
+    ctx->gpr[1] = sp0;
+    ctx->gpr[0] = lr0;
+}
+
+static inline void acv_spu1_run_flusher_step(spu_context* ctx, u128 r80, u128 r81,
+                                             int (*hook_fn)(spu_context*),
+                                             void (*lifted_fn)(spu_context*),
+                                             uint32_t ret_pc)
+{
+    ctx->gpr[3] = r80;
+    ctx->gpr[4] = r81;
+    if (!hook_fn(ctx)) {
+        ctx->gpr[3] = r80;
+        ctx->gpr[4] = r81;
+        acv_spu1_call_lifted_64(ctx, lifted_fn, ret_pc);
+    }
+}
+
+int acv_hook_spu1_flush_all(spu_context* ctx)
+{
+    if (!acv_spu1_flush_all_on() || g_spu_goto_slow || g_yz_lockstep_on || g_pm_flow_ctx)
+        return 0;
+    if ((ctx->gpr[1]._u32[0] & 15u) != 0u || ctx->gpr[1]._u32[0] < 0x400u ||
+        ctx->gpr[1]._u32[0] > SPU_LS_SIZE - 0x40u)
+        return 0;
+
+    const u128 r80 = spu_ori(ctx->gpr[3], 0);
+    const u128 r81 = spu_shlqbyi(spu_ori(ctx->gpr[4], 0), 0);
+
+    acv_spu1_run_flusher_step(ctx, r80, r81, acv_hook_spu1_flush_rs0,   spu_0001_at_01A20380_spu_func_00006178, 0x60F0u);
+    acv_spu1_run_flusher_step(ctx, r80, r81, acv_hook_spu1_flush_rs,    spu_0001_at_01A20380_spu_func_00006680, 0x6100u);
+    acv_spu1_run_flusher_step(ctx, r80, r81, acv_hook_spu1_flush_rs2,   spu_0001_at_01A20380_spu_func_00007928, 0x6110u);
+    acv_spu1_run_flusher_step(ctx, r80, r81, acv_hook_spu1_flush_rs3,   spu_0001_at_01A20380_spu_func_00007638, 0x6120u);
+    acv_spu1_run_flusher_step(ctx, r80, r81, acv_hook_spu1_flush_tex,   spu_0001_at_01A20380_spu_func_00008128, 0x6130u);
+    acv_spu1_run_flusher_step(ctx, r80, r81, acv_hook_spu1_flush_vp_rt, spu_0001_at_01A20380_spu_func_00008DA8, 0x6140u);
+    acv_spu1_run_flusher_step(ctx, r80, r81, acv_hook_spu1_flush_vp,    spu_0001_at_01A20380_spu_func_00009D50, 0x614Cu);
+    acv_spu1_run_flusher_step(ctx, r80, r81, acv_hook_spu1_flush_fp,    spu_0001_at_01A20380_spu_func_00006E58, 0x6168u);
+    return 1;
+}
+
+int acv_hook_spu1_alloc_fifo(spu_context* ctx)
+{
+    if (!acv_spu1_alloc_fifo_on() || g_spu_goto_slow || g_yz_lockstep_on || g_pm_flow_ctx || g_spu_ch_diag)
+        return 0;
+
+    const u128 r81_q = spu_ori(ctx->gpr[3], 0);
+    const u128 r80_q = spu_ori(ctx->gpr[4], 0);
+    const u128 r97_q = spu_andi(spu_ai(ctx->gpr[5], 127), -128);
+    const uint32_t seg_ls     = r81_q._u32[0];
+    const uint32_t gcm_ctx    = r80_q._u32[0];
+    const uint32_t aligned_sz = r97_q._u32[0];
+    if ((seg_ls & 15u) != 0u || seg_ls > SPU_LS_SIZE - 0xF0u)
+        return 0;
+    if ((gcm_ctx & 3u) != 0u || gcm_ctx > SPU_LS_SIZE - 16u)
+        return 0;
+    if (aligned_sz > 0x10000000u)
+        return 0;
+
+    uint8_t* const ls = ctx->ls;
+    const u128 q_seg00 = acv_ls_get128(ls, seg_ls + 0x00u);
+    const u128 q_seg10 = acv_ls_get128(ls, seg_ls + 0x10u);
+    const u128 q_seg50 = acv_ls_get128(ls, seg_ls + 0x50u);
+    const u128 q_seg70 = acv_ls_get128(ls, seg_ls + 0x70u);
+    const u128 q_seg80 = acv_ls_get128(ls, seg_ls + 0x80u);
+    const u128 q_seg90 = acv_ls_get128(ls, seg_ls + 0x90u);
+    const u128 q_segA0 = acv_ls_get128(ls, seg_ls + 0xA0u);
+    const u128 q_segE0 = acv_ls_get128(ls, seg_ls + 0xE0u);
+
+    const uint32_t seg_00 = q_seg00._u32[0];
+    const uint32_t seg_10 = q_seg10._u32[0];
+    const uint32_t seg_50 = q_seg50._u32[0];
+    const uint32_t seg_70 = q_seg70._u32[0];
+    const uint32_t seg_90 = q_seg90._u32[0];
+    const uint32_t seg_A0 = q_segA0._u32[0];
+
+    const uint32_t ring_bytes = seg_90 << 15;
+    const uint32_t half_ring  = (ring_bytes >> 1) & 0x7FFF8000u;
+    if (!(half_ring > aligned_sz))
+        return 0;
+
+    const u128 r88_ctx8 = spu_ai(r80_q, 8);
+    const u128 r17_ctx4 = spu_ai(r80_q, 4);
+    const u128 r92_q = spu_rotqby(spu_ls_read128(ctx, gcm_ctx + 0u), r80_q);
+    const u128 r8_q  = spu_rotqby(spu_ls_read128(ctx, gcm_ctx + 4u), r17_ctx4);
+    const u128 r13_q = spu_rotqby(spu_ls_read128(ctx, gcm_ctx + 8u), r88_ctx8);
+    const uint32_t ctx_begin = r92_q._u32[0];
+    const uint32_t ctx_end   = r8_q._u32[0];
+    const uint32_t ctx_cur   = r13_q._u32[0];
+
+    if (!(ctx_end > ctx_cur) || ctx_cur < ctx_begin)
+        return 0;
+    if ((ctx_begin & 15u) != 0u || (ctx_cur & 3u) != 0u || ctx_cur >= SPU_LS_SIZE)
+        return 0;
+
+    /* loc_00003EF8 (initial entry has r91 == 0 -> r48 == all-ones). */
+    const u128 r64_q  = spu_sf(r92_q, r13_q);
+    const u128 r57_q  = spu_a(q_seg10, r64_q);
+    const u128 r55_q  = spu_andi(spu_ai(r57_q, 127), -128);
+    const u128 r99_q  = spu_sf(r57_q, r55_q); /* pad bytes to 128B alignment */
+    const uint32_t alloc_ea  = r55_q._u32[0];
+    const uint32_t pad_bytes = r99_q._u32[0];
+    const uint32_t ring_end  = seg_00 + ring_bytes;
+    if (ring_end < seg_00 || alloc_ea < seg_00)
+        return 0;
+    const uint64_t need_end64 = (uint64_t)alloc_ea + (uint64_t)aligned_sz + 20ULL;
+    if (need_end64 >= (uint64_t)ring_end)
+        return 0;
+
+    /* Pre-validate loc_00003F78 & loc_00003FB8 BEFORE mutating LS or issuing DMA. */
+    const uint32_t lbl_word = spu_shlqby(q_seg80, q_segE0)._u32[0];
+    const uint32_t r5_want  = seg_70 - seg_90 + 1u;
+    const int same_sign     = (((int32_t)r5_want >> 31) == ((int32_t)seg_70 >> 31));
+    if (alloc_ea != 0u && same_sign && (int32_t)r5_want > (int32_t)lbl_word)
+        return 0;
+
+    const uint32_t new_chunk = ((alloc_ea + aligned_sz) - seg_00) >> 15;
+    if (new_chunk != seg_A0)
+        return 0;
+
+    const uint32_t next16 = (ctx_cur + 16u) & ~15u;
+    if (ctx_cur > ctx_begin) {
+        if (next16 > SPU_LS_SIZE - 112u)
+            return 0;
+        const uint32_t new_cur_128 = ctx_cur + pad_bytes;
+        if (new_cur_128 < ctx_begin || new_cur_128 > SPU_LS_SIZE)
+            return 0;
+        const uint32_t total_staged = new_cur_128 - ctx_begin;
+        if (total_staged > seg_50) {
+            const uint32_t put_len = total_staged - seg_50;
+            if (put_len > 32768u || ctx_begin + seg_50 > SPU_LS_SIZE - put_len)
+                return 0;
+            if (!vm_base || seg_10 + seg_50 < 0x10000u || seg_10 + seg_50 > 0xE0000000u - put_len)
+                return 0;
+        }
+
+        /* loc_00004430: pad staged RSX commands to 128B with NOPs (0) and PUT on tag 11. */
+        const u128 r49_q = spu_a(r13_q, spu_shlqbyi(r99_q, 0));
+        const u128 r48_cur = spu_ls_read128(ctx, gcm_ctx + 8u);
+        spu_ls_write128(ctx, gcm_ctx + 8u, spu_shufb(r49_q, r48_cur, spu_cwd(r80_q, 8)));
+        memset(ls + ctx_cur, 0, (next16 - ctx_cur) + 112u);
+
+        if (total_staged > seg_50) {
+            uint32_t rem_put = total_staged - seg_50;
+            uint32_t lsa_put = ctx_begin + seg_50;
+            uint32_t ea_put  = seg_10 + seg_50;
+            while (rem_put > 0u) {
+                const uint32_t csz = (rem_put > 16384u) ? 16384u : rem_put;
+                ctx->mfc_lsa  = lsa_put;
+                ctx->mfc_eah  = 0u;
+                ctx->mfc_eal  = ea_put;
+                ctx->mfc_size = csz;
+                ctx->mfc_tag  = 11u;
+                spu_wrch_word(ctx, MFC_Cmd, 32u);
+                lsa_put += csz;
+                ea_put  += csz;
+                rem_put -= csz;
+            }
+        }
+    }
+
+    /* loc_00004090: update gcm_ctx+8 and seg_ls+{0x50, 0xB0, 0xC0}. */
+    {
+        const u128 r59_q = spu_ls_read128(ctx, gcm_ctx + 0u);
+        const u128 r57_c = spu_ls_read128(ctx, gcm_ctx + 8u);
+        const u128 r52_q = spu_rotqby(r59_q, r80_q);
+        const u128 r56_q = spu_rotqby(r57_c, r88_ctx8);
+        const u128 r49_m = spu_and(spu_a(r97_q, spu_sf(r52_q, r56_q)), spu_il(32767));
+        const u128 r97_n = spu_a(r52_q, r49_m);
+        const u128 r21_n = spu_sf(r52_q, r97_n);
+        spu_ls_write128(ctx, gcm_ctx + 8u, spu_shufb(r97_n, r57_c, spu_cwd(r80_q, 8)));
+        spu_ls_write128(ctx, seg_ls + 0x50u, r21_n);
+        spu_ls_write128(ctx, seg_ls + 0xB0u, r97_n);
+        spu_ls_write128(ctx, seg_ls + 0xC0u, spu_shlqbyi(q_segA0, 0));
+    }
+
+    ctx->gpr[3] = spu_ori(r55_q, 0);
+    return 1;
+}
+
+static void acv_spu1_exec_35a8(spu_context* ctx, uint32_t seg_ls, uint32_t gcm_ctx)
+{
+    uint8_t* const ls = ctx->ls;
+    ctx->mfc_tag_mask = 2048u;
+    spu_wrch_word(ctx, MFC_WrTagUpdate, 2u);
+
+    const uint32_t cur = acv_be32(ls + gcm_ctx + 8u);
+    const uint32_t end = acv_be32(ls + gcm_ctx + 4u);
+    if ((int32_t)(cur + 16u) > (int32_t)end) {
+        spu_ls_write128(ctx, seg_ls + 0xD0u, spu_il(1));
+        const uint32_t s70 = acv_be32(ls + seg_ls + 0x70u);
+        const uint32_t lbl_be = (s70 & 0xFF00FF00u) | ((s70 & 0xFFu) << 16) | ((s70 >> 16) & 0xFFu);
+        if (cur <= SPU_LS_SIZE - 16u) {
+            acv_put32(ls + cur + 0u,  0x00041D6Cu);
+            acv_put32(ls + cur + 4u,  2064u);
+            acv_put32(ls + cur + 8u,  0x00041D70u);
+            acv_put32(ls + cur + 12u, lbl_be);
+            acv_put32(ls + gcm_ctx + 8u, cur + 16u);
+        }
+        return;
+    }
+
+    const uint32_t sC0 = acv_be32(ls + seg_ls + 0xC0u);
+    const uint32_t sA0 = acv_be32(ls + seg_ls + 0xA0u);
+    if (sC0 == sA0) {
+        spu_ls_write128(ctx, seg_ls + 0xD0u, spu_il(2));
+        return;
+    }
+
+    spu_ls_write128(ctx, seg_ls + 0xD0u, spu_il(0));
+    {
+        const uint32_t s70m1 = acv_be32(ls + seg_ls + 0x70u) - 1u;
+        const uint32_t lbl_be = (s70m1 & 0xFF00FF00u) | ((s70m1 & 0xFFu) << 16) | ((s70m1 >> 16) & 0xFFu);
+        if (cur <= SPU_LS_SIZE - 16u) {
+            acv_put32(ls + cur + 0u,  0x00041D6Cu);
+            acv_put32(ls + cur + 4u,  2064u);
+            acv_put32(ls + cur + 8u,  0x00041D70u);
+            acv_put32(ls + cur + 12u, lbl_be);
+            acv_put32(ls + gcm_ctx + 8u, cur + 16u);
+        }
+    }
+}
+
+static inline void acv_spu1_emit_vtx_attr(uint8_t* ls, uint32_t gcm_ctx, uint32_t state_base,
+                                          uint32_t dirty_attr_ls, uint32_t attr_idx, int active_bit,
+                                          u128 r9_desc, u128 r17_base, u128 k_161A0,
+                                          u128 k_162F0, u128 k_16160, u128 k_162E0)
+{
+    const u128 d_old = acv_ls_get128(ls, dirty_attr_ls);
+    const uint32_t stream_off = (uint32_t)((int32_t)(r9_desc._u32[0] & k_161A0._u32[0]) >> 4);
+    const u128 v_stream = acv_ls_get128(ls, (state_base + stream_off + 0x370u) & SPU_LS_MASK);
+    const u128 v_shuf   = spu_shufb(v_stream, v_stream, k_162F0);
+    const u128 v_scaled = spu_a(spu_a(spu_mpyh(r17_base, v_shuf), spu_mpyu(r17_base, v_shuf)), v_stream);
+    const int32_t fmt_s = (int32_t)r9_desc._u32[0] >> 24;
+
+    if (active_bit && fmt_s != 0) {
+        const u128 d_new = spu_a(spu_shufb(v_scaled, r9_desc, k_162E0), spu_and(r9_desc, k_16160));
+        uint32_t cur = acv_be32(ls + gcm_ctx + 8u);
+        if (d_old._u32[0] != d_new._u32[0]) {
+            const uint32_t w1 = (((d_new._u32[0] >> 8) & 0xFFu) << 4) |
+                                ((d_new._u32[0] & 0xFFu) << 8) |
+                                ((uint32_t)fmt_s & 0xFFu);
+            acv_put32(ls + cur + 0u, 0x00041740u + (attr_idx << 2));
+            acv_put32(ls + cur + 4u, w1);
+            cur += 8u;
+        }
+        if (d_old._u32[1] != d_new._u32[1]) {
+            const uint32_t w1 = d_new._u32[1] | ((v_scaled._u32[0] & 0xFFu) << 31);
+            acv_put32(ls + cur + 0u, 0x00041680u + (attr_idx << 2));
+            acv_put32(ls + cur + 4u, w1);
+            cur += 8u;
+        }
+        if (cur != acv_be32(ls + gcm_ctx + 8u))
+            acv_put32(ls + gcm_ctx + 8u, cur);
+        acv_ls_put128(ls, dirty_attr_ls, d_new);
+    } else {
+        if (d_old._u32[0] != 0u) {
+            const uint32_t cur = acv_be32(ls + gcm_ctx + 8u);
+            acv_put32(ls + cur + 0u,  0x00041740u + (attr_idx << 2));
+            acv_put32(ls + cur + 4u,  2u);
+            acv_put32(ls + cur + 8u,  0x00041680u + (attr_idx << 2));
+            acv_put32(ls + cur + 12u, 0u);
+            acv_put32(ls + gcm_ctx + 8u, cur + 16u);
+        }
+        acv_ls_put128(ls, dirty_attr_ls, spu_zero());
+    }
+}
+
+static void acv_spu1_push_edge_job(spu_context* ctx, uint32_t r81, uint32_t gcm_ctx, uint32_t wrap)
+{
+    uint8_t* const ls = ctx->ls;
+    {
+        acv_ade8_check* ac = acv_ade8_tls_peek();
+        if (__builtin_expect(ac && ac->mode == 1 && ac->b, 0)) {
+            if (ac->got_n < 64u)
+                memcpy(ac->b->got_descs[ac->got_n++], ls + r81, 256u);
+            return;
+        }
+    }
+    const uint32_t port_ea = acv_be32(ls + r81 + 0x190u);
+
+    ctx->gpr[3]  = spu_rotqmbyi(spu_splat_u32(port_ea), -4);
+    ctx->gpr[4]  = spu_splat_u32(r81);
+    ctx->gpr[5]  = spu_il(256);
+    ctx->gpr[6]  = spu_il(0);
+    ctx->gpr[7]  = spu_fsmbi(0);
+    ctx->gpr[8]  = spu_il(1);
+    ctx->gpr[9]  = spu_fsmbi(0);
+    ctx->gpr[10] = spu_fsmbi(0);
+    if (!acv_hook_jq_push(ctx))
+        acv_spu1_call_lifted_64(ctx, spu_0001_at_01A20380_spu_func_00012F90, 0xB6A0u);
+
+    if (ctx->gpr[3]._u32[0] != 0x80410A01u)
+        return;
+
+    /* EAGAIN (32-job RSX flush cadence or full queue): run 0x3100, sync at 0xB6D0, and retry. */
+    ctx->gpr[3] = spu_ls_read128(ctx, wrap + 0x30u);
+    ctx->gpr[4] = spu_splat_u32(gcm_ctx);
+    ctx->gpr[5] = spu_il(0);
+    acv_spu1_call_lifted_64(ctx, spu_0001_at_01A20380_spu_func_00003100, 0xB6C0u);
+
+    for (;;) {
+        const uint32_t p_ea = acv_be32(ls + r81 + 0x190u);
+        ctx->gpr[3] = spu_rotqmbyi(spu_splat_u32(p_ea), -4);
+        ctx->gpr[0] = spu_link(0xB6D0u);
+        if (!acv_hook_jq_trysync(ctx))
+            acv_spu1_call_lifted_64(ctx, spu_0001_at_01A20380_spu_func_000131E0, 0xB6D0u);
+        if (ctx->gpr[3]._u32[0] != 0x80410A01u)
+            break;
+    }
+
+    for (;;) {
+        const uint32_t p_ea = acv_be32(ls + r81 + 0x190u);
+        ctx->gpr[3]  = spu_rotqmbyi(spu_splat_u32(p_ea), -4);
+        ctx->gpr[4]  = spu_splat_u32(r81);
+        ctx->gpr[5]  = spu_il(256);
+        ctx->gpr[6]  = spu_fsmbi(0);
+        ctx->gpr[7]  = spu_il(0);
+        ctx->gpr[8]  = spu_il(1);
+        ctx->gpr[9]  = spu_fsmbi(0);
+        ctx->gpr[10] = spu_fsmbi(0);
+        if (!acv_hook_jq_push(ctx))
+            acv_spu1_call_lifted_64(ctx, spu_0001_at_01A20380_spu_func_00012F90, 0xB714u);
+        if (ctx->gpr[3]._u32[0] != 0x80410A01u)
+            break;
+    }
+}
+
+int acv_hook_spu1_draw_edge(spu_context* ctx)
+{
+    const int ade8_mode = acv_spu1_draw_ade8_on();
+    if (!ade8_mode || !vm_base ||
+        g_spu_goto_slow || g_yz_lockstep_on || g_pm_flow_ctx || g_spu_ch_diag)
+        return 0;
+    acv_ade8_check* ac = (ade8_mode == 2) ? acv_ade8_tls() : acv_ade8_tls_peek();
+    if (__builtin_expect(ac && ac->mode == 2, 0))
+        return 0;
+
+    const u128 sp_entry = ctx->gpr[1];
+    const u128 lr_entry = ctx->gpr[0];
+    if ((sp_entry._u32[0] & 15u) != 0u || sp_entry._u32[0] < 0x500u ||
+        sp_entry._u32[0] > SPU_LS_SIZE - 0x40u)
+        return 0;
+
+    const u128 r82_q = spu_ori(ctx->gpr[3], 0);
+    const u128 r95_q = spu_ori(ctx->gpr[4], 0);
+    const uint32_t gcm_ctx = r82_q._u32[0];
+    const uint32_t wrap    = r95_q._u32[0];
+    if ((wrap & 15u) != 0u || wrap > SPU_LS_SIZE - 0x70u)
+        return 0;
+    if ((gcm_ctx & 3u) != 0u || gcm_ctx > SPU_LS_SIZE - 16u)
+        return 0;
+
+    uint8_t* const ls = ctx->ls;
+    const uint32_t cmd_ptr    = acv_be32(ls + wrap + 0x00u);
+    const uint32_t state_base = acv_be32(ls + wrap + 0x40u);
+    const uint32_t dirty_base = acv_be32(ls + wrap + 0x50u);
+    const uint32_t r81_pre    = acv_be32(ls + wrap + 0x60u);
+    if ((cmd_ptr & 15u) != 0u || cmd_ptr > SPU_LS_SIZE - 16u)
+        return 0;
+    if ((state_base & 15u) != 0u || state_base > SPU_LS_SIZE - 10400u)
+        return 0;
+    if ((dirty_base & 15u) != 0u || dirty_base > SPU_LS_SIZE - 7360u)
+        return 0;
+    if ((r81_pre & 15u) != 0u || r81_pre > SPU_LS_SIZE - 0x200u)
+        return 0;
+
+    const u128 r18_st  = acv_ls_get128(ls, state_base + 0x470u);
+    const u128 r15_cmd = acv_ls_get128(ls, cmd_ptr);
+    const u128 r16_am  = acv_ls_get128(ls, state_base + 0x480u);
+    const u128 r96_q   = spu_shufb(r16_am, r16_am, acv_ls_get128(ls, 0x162D0u));
+    const u128 sp_90   = spu_rotqmbyi(spu_shlqbyi(r15_cmd, 4), -5);
+    uint32_t draw_ea   = r18_st._u32[3] + r15_cmd._u32[2];
+    uint32_t rem_bytes = r15_cmd._u32[3];
+    const uint32_t attr_mask = r96_q._u32[0];
+
+    if ((draw_ea & 15u) != 0u || draw_ea < 0x10000u || draw_ea > 0xCFFFFFF0u)
+        return 0;
+
+    /* Pre-validate packet chain EAs & LS staging room before mutating state. */
+    {
+        const uint32_t cur_now = acv_be32(ls + gcm_ctx + 8u);
+        if ((cur_now & 3u) != 0u || cur_now > SPU_LS_SIZE - 512u)
+            return 0;
+        const uint32_t sub_ls0 = (acv_be32(ls + wrap + 0x20u) + 127u) & ~127u;
+        const u128 h0 = acv_ram_get128(vm_base, draw_ea);
+        const uint32_t cnt0 = spu_rotqbyi(h0, 14)._u32[0] & 0xFFFFu;
+        const uint32_t sbytes0 = cnt0 << 6;
+        const uint32_t mbytes0 = spu_rotqbyi(h0, 2)._u32[0] & 0xFFFFu;
+        if (sbytes0 > 0x4000u || mbytes0 > 0x4000u)
+            return 0;
+        if (draw_ea + 16u > 0xD0000000u - sbytes0)
+            return 0;
+        const uint32_t jts_ls0 = (sub_ls0 + sbytes0 + 127u) & ~127u;
+        if (sub_ls0 >= SPU_LS_SIZE || jts_ls0 < sub_ls0 || jts_ls0 > SPU_LS_SIZE - 4096u)
+            return 0;
+    }
+
+    if (__builtin_expect(ade8_mode == 2 && ac && ac->mode == 0, 0)) {
+        if (!ac->b)
+            ac->b = (acv_ade8_bufs*)ACV_HOOK_MALLOC(sizeof(acv_ade8_bufs));
+        const uint32_t seg_ls0 = acv_be32(ls + wrap + 0x30u);
+        const uint32_t seg_10  = ((seg_ls0 & 15u) == 0u && seg_ls0 <= SPU_LS_SIZE - 0xF0u)
+                                 ? acv_be32(ls + seg_ls0 + 0x10u) : 0u;
+        const uint32_t ctx_b   = acv_be32(ls + gcm_ctx + 0u);
+        const uint32_t ctx_c   = acv_be32(ls + gcm_ctx + 8u);
+        const int32_t  fp_nb   = (int32_t)acv_be32(ls + state_base + 1184u + 0x24u);
+        const int      uc_same = (memcmp(ls + state_base + 1152u, ls + dirty_base + 2912u, 16u) == 0);
+        if (ac->b && uc_same && seg_10 >= 0x10000u && seg_10 <= 0xCFFF0000u &&
+            ctx_c >= ctx_b && (ctx_c - ctx_b) < 20480u && fp_nb <= 0) {
+            acv_ade8_bufs* const b = ac->b;
+            memcpy(&b->saved_ctx, ctx, sizeof(spu_context));
+            if (ctx->ls != ctx->ls_store)
+                memcpy(b->saved_ctx.ls_store, ctx->ls, SPU_LS_SIZE);
+            memcpy(b->orig_seg, vm_base + seg_10, 32768u);
+
+            ac->mode = 1;
+            ac->got_n = 0u;
+            (void)acv_hook_spu1_draw_edge(ctx);
+            memcpy(b->got_ls, ctx->ls, SPU_LS_SIZE);
+            memcpy(b->got_seg, vm_base + seg_10, 32768u);
+
+            uint8_t* orig_ls_ptr = ctx->ls;
+            memcpy(ctx, &b->saved_ctx, sizeof(spu_context));
+            ctx->ls = orig_ls_ptr;
+            if (ctx->ls != ctx->ls_store)
+                memcpy(ctx->ls, b->saved_ctx.ls_store, SPU_LS_SIZE);
+            memcpy(vm_base + seg_10, b->orig_seg, 32768u);
+
+            ac->mode = 2;
+            ac->ref_n = 0u;
+            ac->ref_eagain = 0;
+            spu_0001_at_01A20380_spu_func_0000ADE8(ctx);
+            ac->mode = 0;
+
+            ac->n++;
+            int bad = 0;
+            if (!ac->ref_eagain && ac->got_n != ac->ref_n) {
+                bad = 1;
+                if (ac->prints < 16u) {
+                    ac->prints++;
+                    fprintf(stderr, "[acv-ade8-chk] DESC_CNT MISMATCH #%llu draw_ea=0x%08X got_n=%u ref_n=%u rem=%u hdr=%08X_%08X_%08X_%08X\n",
+                            ++ac->miss, draw_ea, ac->got_n, ac->ref_n, rem_bytes,
+                            acv_be32(vm_base + draw_ea), acv_be32(vm_base + draw_ea + 4),
+                            acv_be32(vm_base + draw_ea + 8), acv_be32(vm_base + draw_ea + 12));
+                }
+            }
+            const unsigned cmp_n = (ac->got_n < ac->ref_n) ? ac->got_n : ac->ref_n;
+            for (unsigned d = 0u; !bad && !ac->ref_eagain && d < cmp_n; ++d) {
+                if (memcmp(b->got_descs[d], b->ref_descs[d], 256u) != 0) {
+                    bad = 1;
+                    if (ac->prints < 16u) {
+                        ac->prints++;
+                        for (unsigned off = 0u; off < 256u; off += 16u) {
+                            if (memcmp(b->got_descs[d] + off, b->ref_descs[d] + off, 16u) != 0) {
+                                fprintf(stderr, "[acv-ade8-chk] DESC[%u]+0x%02X MISMATCH #%llu draw_ea=0x%08X\n"
+                                                "  got: %08X %08X %08X %08X\n"
+                                                "  ref: %08X %08X %08X %08X\n",
+                                        d, off, ++ac->miss, draw_ea,
+                                        acv_be32(b->got_descs[d] + off), acv_be32(b->got_descs[d] + off + 4),
+                                        acv_be32(b->got_descs[d] + off + 8), acv_be32(b->got_descs[d] + off + 12),
+                                        acv_be32(b->ref_descs[d] + off), acv_be32(b->ref_descs[d] + off + 4),
+                                        acv_be32(b->ref_descs[d] + off + 8), acv_be32(b->ref_descs[d] + off + 12));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!bad && !ac->ref_eagain && acv_be32(ctx->ls + seg_ls0 + 0x10u) == seg_10) {
+                const uint32_t sp_lo = (sp_entry._u32[0] >= 0x480u) ? (sp_entry._u32[0] - 0x480u) : 0u;
+                const uint32_t sp_hi = sp_entry._u32[0] + 0x20u;
+                for (uint32_t a = 0u; a < SPU_LS_SIZE; a += 16u) {
+                    if (a + 16u > sp_lo && a < sp_hi) continue;
+                    if (memcmp(b->got_ls + a, ctx->ls + a, 16u) != 0) {
+                        bad = 1;
+                        if (ac->prints < 16u) {
+                            ac->prints++;
+                            fprintf(stderr, "[acv-ade8-chk] LS 0x%05X MISMATCH #%llu draw_ea=0x%08X (r81=0x%X st=0x%X dt=0x%X cur=0x%X)\n"
+                                            "  got: %08X %08X %08X %08X\n"
+                                            "  ref: %08X %08X %08X %08X\n",
+                                    a, ++ac->miss, draw_ea, r81_pre, state_base, dirty_base, acv_be32(ls + gcm_ctx + 8u),
+                                    acv_be32(b->got_ls + a), acv_be32(b->got_ls + a + 4),
+                                    acv_be32(b->got_ls + a + 8), acv_be32(b->got_ls + a + 12),
+                                    acv_be32(ctx->ls + a), acv_be32(ctx->ls + a + 4),
+                                    acv_be32(ctx->ls + a + 8), acv_be32(ctx->ls + a + 12));
+                        }
+                        break;
+                    }
+                }
+                for (uint32_t o = 0u; !bad && o < 32768u; o += 16u) {
+                    if (memcmp(b->got_seg + o, vm_base + seg_10 + o, 16u) != 0) {
+                        bad = 1;
+                        if (ac->prints < 16u) {
+                            ac->prints++;
+                            fprintf(stderr, "[acv-ade8-chk] SEG+0x%04X (EA 0x%08X) MISMATCH #%llu draw_ea=0x%08X\n"
+                                            "  got: %08X %08X %08X %08X\n"
+                                            "  ref: %08X %08X %08X %08X\n",
+                                    o, seg_10 + o, ++ac->miss, draw_ea,
+                                    acv_be32(b->got_seg + o), acv_be32(b->got_seg + o + 4),
+                                    acv_be32(b->got_seg + o + 8), acv_be32(b->got_seg + o + 12),
+                                    acv_be32(vm_base + seg_10 + o), acv_be32(vm_base + seg_10 + o + 4),
+                                    acv_be32(vm_base + seg_10 + o + 8), acv_be32(vm_base + seg_10 + o + 12));
+                        }
+                        break;
+                    }
+                }
+            }
+            if ((ac->n & (ac->n - 1ULL)) == 0ULL && ac->n >= 64ULL) {
+                fprintf(stderr, "[acv-ade8-chk] compared=%llu mismatches=%llu\n", ac->n, ac->miss);
+                fflush(stderr);
+            }
+            return 1;
+        }
+    }
+
+    u128 hdr_q = acv_ram_get128(vm_base, draw_ea);
+
+    /* Flush dirty render/shader/texture state (0x60C0). */
+    ctx->gpr[3] = r82_q;
+    ctx->gpr[4] = r95_q;
+    if (!acv_hook_spu1_flush_all(ctx)) {
+        ctx->gpr[3] = r82_q;
+        ctx->gpr[4] = r95_q;
+        acv_spu1_call_lifted_64(ctx, spu_0001_at_01A20380_spu_func_000060C0, 0xAF78u);
+    }
+
+    const uint32_t r81 = acv_be32(ls + wrap + 0x60u);
+    if ((r81 & 15u) != 0u || r81 > SPU_LS_SIZE - 0x200u) {
+        ctx->gpr[1] = sp_entry;
+        ctx->gpr[0] = lr_entry;
+        return 1;
+    }
+
+    const u128 k_161A0 = acv_ls_get128(ls, 0x161A0u);
+    const u128 k_162F0 = acv_ls_get128(ls, 0x162F0u);
+    const u128 k_16160 = acv_ls_get128(ls, 0x16160u);
+    const u128 k_163D0 = acv_ls_get128(ls, 0x163D0u);
+    const u128 k_163E0 = acv_ls_get128(ls, 0x163E0u);
+    const u128 k_163F0 = acv_ls_get128(ls, 0x163F0u);
+    const u128 k_16400 = acv_ls_get128(ls, 0x16400u);
+    const u128 k_162A0 = acv_ls_get128(ls, 0x162A0u);
+    const u128 k_16180 = acv_ls_get128(ls, 0x16180u);
+    const u128 k_162E0 = acv_ls_get128(ls, 0x162E0u);
+
+    const uint32_t r117_ls  = r81 + 256u;
+    const uint32_t r108_ls  = r81 + 288u;
+    const uint32_t mat2_dst = r81 + 128u;
+    const uint32_t sp_70    = acv_be32(ls + r81 + 0x1A0u);
+    const uint32_t r109_ls  = acv_be32(ls + r81 + 0x1B0u);
+    const uint32_t r126_ls  = acv_be32(ls + r81 + 0x1C0u);
+    const uint32_t sp_60    = acv_be32(ls + r81 + 0x1D0u);
+    const uint32_t sp_50_ls = acv_be32(ls + r81 + 0x1E0u);
+    const uint32_t r127_msk = acv_be32(ls + r81 + 0x1F0u);
+
+    for (;;) {
+        const uint32_t st_base = acv_be32(ls + wrap + 0x40u);
+        const uint32_t dt_base = acv_be32(ls + wrap + 0x50u);
+        const uint32_t seg_ls  = acv_be32(ls + wrap + 0x30u);
+        const uint32_t r104_ea = draw_ea + 16u;
+        uint32_t       r89_ea  = r104_ea + 48u;
+        uint32_t       r83_ls  = (acv_be32(ls + wrap + 0x20u) + 127u) & ~127u;
+
+        const u128 r124_q         = spu_rotqbyi(hdr_q, 14);
+        const uint32_t sub_cnt    = r124_q._u32[0] & 0xFFFFu;
+        const uint32_t sub_bytes  = sub_cnt << 6;
+        if (sub_bytes > 0u && r104_ea >= 0x10000u && r104_ea <= 0xD0000000u - sub_bytes &&
+            r83_ls <= SPU_LS_SIZE - sub_bytes) {
+            memcpy(ls + r83_ls, vm_base + r104_ea, sub_bytes);
+        } else if (sub_bytes > 0u) {
+            ctx->mfc_lsa      = r83_ls;
+            ctx->mfc_eah      = 0u;
+            ctx->mfc_eal      = r104_ea;
+            ctx->mfc_size     = sub_bytes;
+            ctx->mfc_tag      = 1u;
+            ctx->mfc_tag_mask = 2u;
+            spu_wrch_xfer_wait(ctx, 64u, 2u);
+        }
+
+        const u128 r17_base = spu_and(k_16160, spu_a(sp_90, spu_rotqmbyi(spu_rotqbyi(hdr_q, 8), -4)));
+
+        /* 16 vertex attributes (8 quadwords at st_base + 10192, dirty shadow at dt_base + 7072). */
+        {
+            uint32_t r19_ls = st_base + 10192u;
+            uint32_t r18_ls = dt_base + 7072u;
+            for (uint32_t attr = 0u; attr < 16u; attr += 2u, r19_ls += 16u, r18_ls += 32u) {
+                const u128 r9_pair = acv_ls_get128(ls, r19_ls);
+                acv_spu1_emit_vtx_attr(ls, gcm_ctx, st_base, r18_ls + 0u, attr,
+                                       (attr_mask & (1u << attr)) != 0u,
+                                       r9_pair, r17_base, k_161A0, k_162F0, k_16160, k_162E0);
+                acv_spu1_emit_vtx_attr(ls, gcm_ctx, st_base, r18_ls + 16u, attr + 1u,
+                                       (attr_mask & (2u << attr)) != 0u,
+                                       spu_shlqbyi(r9_pair, 8), r17_base, k_161A0, k_162F0, k_16160, k_162E0);
+            }
+        }
+
+        const u128 r125_ffff = spu_ila(0xFFFFu);
+        const u128 r80_jts_q = spu_shli(spu_and(r125_ffff, hdr_q), 4);
+        const u128 r84_mat_q = spu_and(r125_ffff, spu_rotqbyi(hdr_q, 2));
+        const u128 r5_req_q  = spu_a(spu_ai(r84_mat_q, 144), r80_jts_q);
+        const uint32_t jts_bytes = r80_jts_q._u32[0];
+        const uint32_t mat_bytes = r84_mat_q._u32[0];
+
+        ctx->gpr[3] = spu_ls_read128(ctx, wrap + 0x30u);
+        ctx->gpr[4] = r82_q;
+        ctx->gpr[5] = r5_req_q;
+        if (!acv_hook_spu1_alloc_fifo(ctx)) {
+            ctx->gpr[3] = spu_ls_read128(ctx, wrap + 0x30u);
+            ctx->gpr[4] = r82_q;
+            ctx->gpr[5] = r5_req_q;
+            acv_spu1_call_lifted_64(ctx, spu_0001_at_01A20380_spu_func_00003D80, 0xB288u);
+        }
+        const uint32_t alloc_ea = ctx->gpr[3]._u32[0];
+        const uint32_t io_base  = acv_be32(ls + 0x16690u);
+        uint32_t       hole_ea  = alloc_ea + ((mat_bytes + 271u) & ~127u);
+
+        acv_put32(ls + r117_ls, 0x20000000u | (hole_ea - io_base));
+
+        /* Transpose 4x4 matrix from LS[r109] into LS[r108] (r81 + 0x120..0x15F). */
+        if ((r109_ls & 15u) == 0u && r109_ls <= SPU_LS_SIZE - 0x40u) {
+            const u128 m0 = acv_ls_get128(ls, r109_ls + 0x00u);
+            const u128 m1 = acv_ls_get128(ls, r109_ls + 0x10u);
+            const u128 m2 = acv_ls_get128(ls, r109_ls + 0x20u);
+            const u128 m3 = acv_ls_get128(ls, r109_ls + 0x30u);
+            const u128 t45 = spu_shufb(m0, m1, k_163E0);
+            const u128 t47 = spu_shufb(m0, m1, k_163D0);
+            const u128 t46 = spu_shufb(m2, m3, k_163E0);
+            const u128 t48 = spu_shufb(m2, m3, k_163D0);
+            acv_ls_put128(ls, r108_ls + 0x00u, spu_shufb(t47, t48, k_163F0));
+            acv_ls_put128(ls, r108_ls + 0x10u, spu_shufb(t45, t46, k_163F0));
+            acv_ls_put128(ls, r108_ls + 0x20u, spu_shufb(t47, t48, k_16400));
+            acv_ls_put128(ls, r108_ls + 0x30u, spu_shufb(t45, t46, k_16400));
+        }
+
+        /* PUT 144B shared packet + mat_bytes on tag 2. */
+        ctx->mfc_lsa  = r117_ls;
+        ctx->mfc_eah  = 0u;
+        ctx->mfc_eal  = alloc_ea;
+        ctx->mfc_size = 144u;
+        ctx->mfc_tag  = 2u;
+        spu_wrch_word(ctx, MFC_Cmd, 32u);
+
+        if (mat_bytes > 0u) {
+            ctx->mfc_lsa  = sp_50_ls;
+            ctx->mfc_eah  = 0u;
+            ctx->mfc_eal  = alloc_ea + 144u;
+            ctx->mfc_size = mat_bytes;
+            ctx->mfc_tag  = 2u;
+            spu_wrch_word(ctx, MFC_Cmd, 32u);
+        }
+
+        /* Stamp 128-byte-spaced JTS self-jumps (0x20000000 | io) and PUT on tag 3. */
+        {
+            const uint32_t jts_ls = (r83_ls + sub_bytes + 127u) & ~127u;
+            uint32_t rem_jts = jts_bytes;
+            uint32_t ea_jts  = hole_ea;
+            uint32_t io_jts  = hole_ea - io_base;
+            for (;;) {
+                const uint32_t csz = (rem_jts > 4095u) ? 4096u : rem_jts;
+                if (csz > 0u && jts_ls <= SPU_LS_SIZE - csz) {
+                    for (uint32_t off = 0u; off < csz; off += 128u) {
+                        acv_put32(ls + jts_ls + off, 0x20000000u | io_jts);
+                        io_jts += 128u;
+                    }
+                    ctx->mfc_lsa  = jts_ls;
+                    ctx->mfc_eah  = 0u;
+                    ctx->mfc_eal  = ea_jts;
+                    ctx->mfc_size = csz;
+                    ctx->mfc_tag  = 3u;
+                    spu_wrch_word(ctx, MFC_Cmd, 32u);
+                }
+                rem_jts -= csz;
+                if (rem_jts == 0u)
+                    break;
+                ea_jts += csz;
+                ctx->mfc_tag_mask = 8u;
+                spu_wrch_word(ctx, MFC_WrTagUpdate, 2u);
+            }
+        }
+
+        acv_spu1_exec_35a8(ctx, seg_ls, gcm_ctx);
+
+        acv_put32(ls + r81 + 0x60u, 128u);
+        acv_put32(ls + r81 + 0x40u, mat_bytes);
+        acv_put32(ls + r81 + 0x64u, alloc_ea + 16u);
+        acv_put32(ls + r81 + 0x44u, alloc_ea + 144u);
+        acv_put32(ls + r81 + 0x68u, 16u);
+        acv_put32(ls + r81 + 0x78u, (spu_rotqbyi(hdr_q, 3)._u32[0] & 0xFFu) & r127_msk);
+
+        if (sp_60 == 64u && (r126_ls & 15u) == 0u && r126_ls <= SPU_LS_SIZE - 0x40u) {
+            const u128 n0 = acv_ls_get128(ls, r126_ls + 0x00u);
+            const u128 n1 = acv_ls_get128(ls, r126_ls + 0x10u);
+            const u128 n2 = acv_ls_get128(ls, r126_ls + 0x20u);
+            const u128 n3 = acv_ls_get128(ls, r126_ls + 0x30u);
+            const u128 u40 = spu_shufb(n0, n1, k_163D0);
+            const u128 u42 = spu_shufb(n0, n1, k_163E0);
+            const u128 u41 = spu_shufb(n2, n3, k_163D0);
+            const u128 u43 = spu_shufb(n2, n3, k_163E0);
+            acv_ls_put128(ls, mat2_dst + 0x00u, spu_shufb(u40, u41, k_163F0));
+            acv_ls_put128(ls, mat2_dst + 0x10u, spu_shufb(u42, u43, k_163F0));
+            acv_ls_put128(ls, mat2_dst + 0x20u, spu_shufb(u40, u41, k_16400));
+        } else if (sp_60 == 48u && (r126_ls & 15u) == 0u && r126_ls <= SPU_LS_SIZE - 0x30u) {
+            memcpy(ls + mat2_dst, ls + r126_ls, 48u);
+        } else {
+            memcpy(ls + mat2_dst, ls + 0x163A0u, 48u);
+        }
+
+        ctx->mfc_tag_mask = 2u; spu_wrch_word(ctx, MFC_WrTagUpdate, 2u);
+        ctx->mfc_tag_mask = 4u; spu_wrch_word(ctx, MFC_WrTagUpdate, 2u);
+        ctx->mfc_tag_mask = 8u; spu_wrch_word(ctx, MFC_WrTagUpdate, 2u);
+
+        {
+            const u128 r56_q = acv_ls_get128(ls, (st_base + sp_70 + 0x370u) & SPU_LS_MASK);
+            const u128 r88_q = spu_shufb(r56_q, r56_q, k_162A0);
+            const u128 r91_q = spu_andc(r88_q, k_16160);
+
+            uint32_t next_ea = 0u;
+            u128 next_hdr = spu_zero();
+            const u128 r20_xsbh = spu_xsbh(spu_ceqbi(spu_rotqbyi(hdr_q, 4), 0));
+            if (r20_xsbh._u16[0] == 0u) {
+                const uint32_t extra = spu_rotqbyi(hdr_q, 12)._u32[0];
+                const uint32_t step_b = sub_bytes + extra + 16u;
+                if (rem_bytes > step_b) {
+                    next_ea   = r104_ea + (sub_bytes + extra);
+                    rem_bytes = rem_bytes - step_b;
+                    if ((next_ea & 15u) == 0u && next_ea >= 0x10000u && next_ea <= 0xCFFFFFF0u) {
+                        next_hdr = acv_ram_get128(vm_base, next_ea);
+                    } else {
+                        next_ea = 0u;
+                    }
+                }
+            }
+
+            if (r124_q._u16[0] != 0u) {
+                for (uint32_t i = 0u; i < sub_cnt; ++i, r83_ls += 64u) {
+                    const u128 q00 = acv_ls_get128(ls, r83_ls + 0x00u);
+                    const u128 q10 = acv_ls_get128(ls, r83_ls + 0x10u);
+                    const u128 q20 = acv_ls_get128(ls, r83_ls + 0x20u);
+                    const u128 q30 = acv_ls_get128(ls, r83_ls + 0x30u);
+                    const uint32_t cur_sub_ea = r89_ea;
+                    r89_ea += 64u;
+
+                    acv_put32(ls + r81 + 0x14u, spu_rotqbyi(q10, 14)._u32[0] & 0xFFFFu);
+                    ls[r81 + 0x1Eu] = (uint8_t)(q10._u32[0] >> 8);
+                    ls[r81 + 0x1Fu] = (uint8_t)(q10._u32[0]);
+                    acv_ls_put128(ls, r81 + 0x30u, q00);
+                    acv_ls_put128(ls, r81 + 0x50u, spu_a(q20, r88_q));
+                    acv_ls_put128(ls, r81 + 0x40u,
+                                  spu_a(spu_selb(q10, acv_ls_get128(ls, r81 + 0x40u), k_16180), r91_q));
+                    acv_put32(ls + r81 + 0x74u, hole_ea);
+                    acv_put32(ls + r81 + 0x6Cu, cur_sub_ea);
+                    acv_put32(ls + r81 + 0x7Cu, spu_rotqbyi(q10, 2)._u32[0] & 0xFFFFu);
+
+                    hole_ea += ((spu_rotqbyi(q30, 14)._u32[0] & 0xFFu) << 4);
+                    acv_spu1_push_edge_job(ctx, r81, gcm_ctx, wrap);
+                }
+            }
+
+            if (next_ea == 0u)
+                break;
+            draw_ea = next_ea;
+            hdr_q   = next_hdr;
+        }
+    }
+
+    ctx->gpr[1] = sp_entry;
+    ctx->gpr[0] = lr_entry;
     return 1;
 }
 

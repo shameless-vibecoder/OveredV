@@ -888,10 +888,17 @@ inline bool fps_is_compensating_30fps();
 void sync_gameplay_vblank_impl(bool gameplay_active)
 {
     const int target = fps_gameplay_target_vblank_mhz();
+    const bool online_locked = g_fps_online_locked.load(std::memory_order_acquire);
     static std::mutex s_vblank_mtx;
     static int s_applied_mhz = 0;
     std::lock_guard<std::mutex> lk(s_vblank_mtx);
-    const int want = (gameplay_active && target > 0) ? target : 0;
+    int want = (gameplay_active && target > 0) ? target : 0;
+    if (online_locked) {
+        /* Never leave s_vblank_live_mhz == 0 during an online session so an external
+         * VBLANK_MHZ env var cannot bypass the 60/90 Hz online cap. */
+        if (want <= 0) want = 59940;
+        else if (want > 90000) want = 90000;
+    }
     if (s_applied_mhz != want) {
         s_applied_mhz = want;
         ps3_vblank_set_mhz(want);

@@ -3560,8 +3560,16 @@ static int edge_ring_wait_impl(spu_context* ctx)
 int  acv_jqn_alloc_gate(spu_context* ctx);   /* host, acv_jq_native.c */
 void acv_jqn_alloc_done(spu_context* ctx);
 void acv_jqn_ext_job_end(spu_context* ctx, uint32_t hole_ea);
-int acv_hook_edge_alloc_gate_a(spu_context* ctx) { acv_jqn_alloc_gate(ctx); return 0; }
-int acv_hook_edge_alloc_gate_b(spu_context* ctx) { acv_jqn_alloc_gate(ctx); return 0; }
+static inline int edge_alloc_gate_fast(spu_context* ctx)
+{
+    const uint32_t saved_r2_w3 = ctx->gpr[2]._u32[3];
+    ctx->gpr[2]._u32[3] = 0x4A514641u;
+    const int rc = acv_jqn_alloc_gate(ctx);
+    ctx->gpr[2]._u32[3] = saved_r2_w3;
+    return rc == 2;
+}
+int acv_hook_edge_alloc_gate_a(spu_context* ctx) { return edge_alloc_gate_fast(ctx); }
+int acv_hook_edge_alloc_gate_b(spu_context* ctx) { return edge_alloc_gate_fast(ctx); }
 int acv_hook_edge_alloc_done_a(spu_context* ctx) { acv_jqn_alloc_done(ctx); return 0; }
 int acv_hook_edge_alloc_done_b(spu_context* ctx) { acv_jqn_alloc_done(ctx); return 0; }
 

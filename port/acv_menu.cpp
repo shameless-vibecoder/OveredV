@@ -701,8 +701,9 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
                 k == "PS3_NP_ONLINE_ID" || k == "ACV_NET_MODE" || k == "ACV_SERVER_PROTO" ||
                 k == "ACV_SERVER_HOST" || k == "ACV_SERVER_PORT" || k == "RSX_SCALE" || k == "RSX_AA" ||
                 k == "RSX_OUTFILTER" || k == "RSX_ANISO" || k == "ACV_60FPS" || k == "ACV_90FPS" ||
-                k == "ACV_120FPS" || k == "ACV_SP_60FPS" ||
+                k == "ACV_120FPS" || k == "ACV_SP_60FPS" || k == "VBLANK_MHZ" || k == "ACV_GAMEPLAY_VBLANK_MHZ" ||
                 k == "VKD3D_VULKAN_DEVICE" || k == "RSX_GPU_ADAPTER" ||
+                k == "ACV_REGULATION_URL" || k == "ACV_REGULATION_PUBKEY" ||
                 k == "OVEREDV_PORTABLE_MODE" || k == "OVEREDV_SAFE_MODE")
                 return true;
             if (drop_data_dir_env && k == "OVEREDV_DATA_DIR") return true;
@@ -717,8 +718,10 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
                  k == "PS3_LIBSPURS_JQ_IMAGE" || k == "PS3_RIF_KEY" || k == "PS3_TITLE"))
                 return true;
             if (!skip_menu && k == "PS3_SAVEDATA_IMPORT_ROOT") return true;
-            if (!drop_title_launch_env && !default_savedata_dir.empty() &&
-                (k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT")) return true;
+            if (!drop_title_launch_env && !default_savedata_dir.empty()) {
+                if (g_menu.selected_title == overed::TitleId::Acvd && k == "PS3_SAVEDATA_ROOT") return true;
+                if (k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT") return true;
+            }
             if (clear_launcher_pad_keys && (k == "PAD_KEYS" || k == "ACV_LAUNCHER_PAD_KEYS")) return true;
             if (k == "ACV_LAUNCHER_PAD_MAP" ||
                 (std::getenv("ACV_LAUNCHER_PAD_MAP") && std::strcmp(std::getenv("ACV_LAUNCHER_PAD_MAP"), "1") == 0 && k == "PAD_MAP"))
@@ -739,9 +742,10 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
             env_store.push_back(std::string("OVERED_TITLE=") +
                                 (g_menu.selected_title == overed::TitleId::Acvd ? "acvd" : "acv"));
         }
-        if (!drop_title_launch_env && !default_savedata_dir.empty() &&
-            !(hub_mode_argv && g_menu.selected_title == overed::TitleId::Acvd)) {
-            env_store.push_back("PS3_SAVEDATA_ROOT=" + default_savedata_dir);
+        if (!drop_title_launch_env && !default_savedata_dir.empty()) {
+            if (g_menu.selected_title != overed::TitleId::Acvd) {
+                env_store.push_back("PS3_SAVEDATA_ROOT=" + default_savedata_dir);
+            }
             env_store.push_back("ACV_DEFAULT_SAVEDATA_ROOT=" + default_savedata_dir);
         }
         env_store.push_back("ACV_INTERNAL_REEXEC=1");
@@ -1639,10 +1643,32 @@ std::string map_host_for_cfg(const acv::LauncherConfig& cfg)
     if (ep.mode == acv::NetMode::Offline) {
         return {};
     }
+    const char* def_host = overed::title_descriptor(
+        cfg.save_title_is_acvd ? overed::TitleId::Acvd : overed::TitleId::Acv).default_server_host;
     if (ep.mode == acv::NetMode::Custom) {
-        return ep.host.empty() ? std::string("v.overed.link") : ep.host;
+        if (cfg.world_mode && !cfg.world_server_host.empty()) return cfg.world_server_host;
+        return ep.host.empty() ? std::string(def_host) : ep.host;
     }
-    return "v.overed.link";
+    return def_host;
+}
+
+std::string world_target_host_for_cfg(const acv::LauncherConfig& cfg)
+{
+    const auto tid = cfg.save_title_is_acvd ? overed::TitleId::Acvd : overed::TitleId::Acv;
+    const char* def_host = overed::title_descriptor(tid).default_server_host;
+    const auto ep = acv::active_server_endpoint(cfg);
+    if (ep.mode == acv::NetMode::Custom) {
+        if (!cfg.world_server_host.empty()) return cfg.world_server_host;
+        return ep.host.empty() ? std::string(def_host) : ep.host;
+    }
+    if (ep.mode == acv::NetMode::Offline && !cfg.rpcn_verified) {
+        return {};
+    }
+    if (cfg.rpcn_verified && !cfg.rpcn_cred_host.empty() &&
+        !overed::is_official_overed_host(cfg.rpcn_cred_host)) {
+        return cfg.rpcn_cred_host;
+    }
+    return std::string(def_host);
 }
 
 uint64_t now_steady_ms()
@@ -1693,15 +1719,23 @@ void close_modal_locked();
 void open_rpcn_auth_modal_locked(int panel = 0);
 void start_world_pilot_probe_locked(bool force = false);
 
-bool wprobe_matches_account(const acv::WorldPilotProbe& p, const std::string& acct)
+bool ascii_iequals(const std::string& lhs, const std::string& rhs)
 {
-    if (acct.empty() || p.callsign.size() != acct.size()) return false;
-    for (size_t i = 0; i < acct.size(); ++i) {
-        char a = p.callsign[i], b = acct[i];
+    if (lhs.size() != rhs.size()) return false;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        char a = lhs[i], b = rhs[i];
         if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
         if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
         if (a != b) return false;
     }
+    return true;
+}
+
+bool wprobe_matches_account(const acv::WorldPilotProbe& p, const std::string& acct,
+                            const std::string& expected_host = {})
+{
+    if (acct.empty() || !ascii_iequals(p.callsign, acct)) return false;
+    if (!expected_host.empty() && !ascii_iequals(p.host, expected_host)) return false;
     return true;
 }
 
@@ -2134,16 +2168,12 @@ void close_modal_locked()
 void start_world_pilot_probe_locked(bool force)
 {
     if (ps3_no_user_input()) return;
-    std::string host = map_host_for_cfg(g_menu.cfg);
-    if (host.empty() && g_menu.cfg.rpcn_verified) {
-        host = g_menu.cfg.rpcn_cred_host.empty() ? std::string("v.overed.link") : g_menu.cfg.rpcn_cred_host;
-    }
+    const std::string host = world_target_host_for_cfg(g_menu.cfg);
     const std::string acct = acv::active_world_account(g_menu.cfg).empty()
         ? (g_menu.cfg.rpcn_verified ? g_menu.cfg.rpcn_username : std::string())
         : acv::active_world_account(g_menu.cfg);
     if (host.empty() || acct.empty()) return;
-    const bool is_ip_or_local = (host == "localhost") ||
-                                std::isdigit(static_cast<unsigned char>(host[0])) != 0;
+    const bool is_ip_or_local = acv::is_local_or_rfc1918_host(host);
     const bool use_https = !is_ip_or_local;
     const int web_port = use_https ? 443 : 36101;
     acv::world_pilot_probe_start(host, web_port, use_https, acct, force);
@@ -2247,7 +2277,7 @@ void start_world_force_upload_locked()
         g_menu.world_reset_msg = "Enter your account password in Sign In first to authorize server reset.";
         return;
     }
-    const std::string host = map_host_for_cfg(g_menu.cfg);
+    const std::string host = world_target_host_for_cfg(g_menu.cfg);
     if (host.empty()) {
         g_menu.world_reset_err = true;
         g_menu.world_reset_msg = "No OveredLink host configured (switch out of Offline mode).";
@@ -2262,7 +2292,9 @@ void start_world_force_upload_locked()
     };
     const std::string cred_scope =
         g_menu.cfg.rpcn_cred_host.empty() ? std::string("v.overed.link") : g_menu.cfg.rpcn_cred_host;
-    if (lower_str(cred_scope) != lower_str(host)) {
+    const bool same_official_scope =
+        overed::is_official_overed_host(cred_scope) && overed::is_official_overed_host(host);
+    if (!same_official_scope && lower_str(cred_scope) != lower_str(host)) {
         g_menu.world_reset_err = true;
         g_menu.world_reset_msg = "Saved account credentials belong to " + cred_scope +
                                  ", not " + host + ". Sign in on " + host + " first.";
@@ -3473,8 +3505,14 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             g_menu.hover_tip_armed = false;
             g_menu.hits.clear();
             g_menu.focus_items.clear();
-            g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_FREE_BATTLE : ACT_PLAY_INDEP_SAVE,
-                                    0, acv::kNavZoneContent);
+            const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
+            const int first_indep = indep_idxs.empty() ? 0 : indep_idxs.front();
+            g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_OVERED : ACT_PLAY_INDEP_SAVE,
+                                    g_menu.cfg.rpcn_verified ? 0 : first_indep,
+                                    acv::kNavZoneContent);
+            if (g_menu.cfg.rpcn_verified) {
+                start_world_pilot_probe_locked(false);
+            }
             start_tactical_map_fetch_for_host(map_host_for_cfg(g_menu.cfg));
         }
         break;
@@ -3523,7 +3561,8 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                     if (g_menu.acv_carryover_idx >= static_cast<int>(g_menu.acv_carryover_cache.size())) {
                         g_menu.acv_carryover_idx = 0;
                     }
-                } else if (g_menu.cfg.rpcn_verified) {
+                }
+                if (target == PrebootScreen::PlaySelect && g_menu.cfg.rpcn_verified) {
                     start_world_pilot_probe_locked(false);
                 }
             } else if (target == PrebootScreen::News) {
@@ -3537,16 +3576,11 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                                         g_menu.selected_title == overed::TitleId::Acvd ? 1 : 0,
                                         acv::kNavZoneContent);
             } else if (target == PrebootScreen::PlaySelect) {
-                if (g_menu.selected_title == overed::TitleId::Acvd) {
-                    g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_FREE_BATTLE : ACT_PLAY_INDEP_SAVE,
-                                            0, acv::kNavZoneContent);
-                } else {
-                    const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
-                    const int first_indep = indep_idxs.empty() ? 0 : indep_idxs.front();
-                    g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_OVERED : ACT_PLAY_INDEP_SAVE,
-                                            g_menu.cfg.rpcn_verified ? 0 : first_indep,
-                                            acv::kNavZoneContent);
-                }
+                const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
+                const int first_indep = indep_idxs.empty() ? 0 : indep_idxs.front();
+                g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_OVERED : ACT_PLAY_INDEP_SAVE,
+                                        g_menu.cfg.rpcn_verified ? 0 : first_indep,
+                                        acv::kNavZoneContent);
             } else if (target == PrebootScreen::InlineSetup) {
                 g_menu.nav.focus_target(ACT_SETUP_BROWSE_DISC, 0, acv::kNavZoneContent);
             } else if (target == PrebootScreen::Options) {
@@ -3568,11 +3602,13 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             set_status_locked("World Mode is currently unavailable for this title; use Free Battle or Independent.", true);
             break;
         }
-        if (g_menu.selected_title == overed::TitleId::Acvd && !g_menu.cfg.save_title_is_acvd) {
-            acv::config_set_save_title(g_menu.cfg, true);
+        const bool is_vd = (g_menu.selected_title == overed::TitleId::Acvd);
+        if (g_menu.cfg.save_title_is_acvd != is_vd) {
+            acv::config_set_save_title(g_menu.cfg, is_vd);
         }
         const auto wprobe = acv::world_pilot_probe_snapshot();
-        const bool pm = wprobe_matches_account(wprobe, g_menu.cfg.rpcn_username);
+        const std::string exp_host = overed::title_descriptor(g_menu.selected_title).default_server_host;
+        const bool pm = wprobe_matches_account(wprobe, g_menu.cfg.rpcn_username, exp_host);
         const auto plan = acv::resolve_launch_plan(
             acv::LaunchIntent::WorldMode, g_menu.cfg, g_menu.indep_net_choice,
             g_menu.cfg.active_profile, pm && wprobe.checked, pm && wprobe.ok, pm && wprobe.found);
@@ -3583,25 +3619,13 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         }
         g_menu.cfg.world_mode = true;
         apply_play_mode_locked(acv::NetMode::Overed);
-        if (g_menu.selected_title == overed::TitleId::Acvd) {
-            execute_action_locked(ACT_PLAY_ACVD_SINGLEPLAYER, 0, osk_finish_req, osk_finish_gen, resume_req);
-        } else {
-            execute_action_locked(ACT_LAUNCH, 0, osk_finish_req, osk_finish_gen, resume_req);
-        }
+        execute_action_locked(ACT_LAUNCH, 0, osk_finish_req, osk_finish_gen, resume_req);
         break;
     }
     case ACT_PLAY_FREE_BATTLE: {
-        if (g_menu.selected_title == overed::TitleId::Acvd) {
-            if (!g_menu.cfg.rpcn_verified || g_menu.cfg.rpcn_username.empty()) {
-                open_rpcn_auth_modal_locked(0);
-                set_status_locked("Sign in with your Overed account for ACVD Free Battle & Crossplay", true);
-                break;
-            }
-            if (!g_menu.cfg.save_title_is_acvd) acv::config_set_save_title(g_menu.cfg, true);
-            g_menu.cfg.world_mode = false;
-            apply_play_mode_locked(acv::NetMode::Overed);
-            execute_action_locked(ACT_PLAY_ACVD_SINGLEPLAYER, 0, osk_finish_req, osk_finish_gen, resume_req);
-            break;
+        const bool is_vd = (g_menu.selected_title == overed::TitleId::Acvd);
+        if (g_menu.cfg.save_title_is_acvd != is_vd) {
+            acv::config_set_save_title(g_menu.cfg, is_vd);
         }
         const auto plan = acv::resolve_launch_plan(
             acv::LaunchIntent::FreeBattleOvered, g_menu.cfg, g_menu.indep_net_choice,
@@ -3611,7 +3635,13 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             set_status_locked(plan.block_reason, true);
             break;
         }
+        if (plan.will_create_slot && plan.profile_id != "default") {
+            std::string perr;
+            (void)acv::profile_create(g_menu.cfg, plan.profile_id, &perr);
+        }
         g_menu.cfg.active_profile = plan.profile_id;
+        if (is_vd) g_menu.cfg.acvd_active_profile = plan.profile_id;
+        else g_menu.cfg.acv_active_profile = plan.profile_id;
         g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
         g_menu.cfg.world_mode = false;
         apply_play_mode_locked(acv::NetMode::Overed);
@@ -3619,21 +3649,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         break;
     }
     case ACT_PLAY_INDEP_SAVE: {
-        if (g_menu.selected_title == overed::TitleId::Acvd) {
-            if (!g_menu.cfg.save_title_is_acvd) acv::config_set_save_title(g_menu.cfg, true);
-            if (param >= 0 && param < static_cast<int>(g_menu.cfg.profiles.size())) {
-                g_menu.cfg.active_profile = g_menu.cfg.profiles[static_cast<size_t>(param)].id;
-                g_menu.cfg.acvd_active_profile = g_menu.cfg.active_profile;
-                g_menu.selected_profile_row = param;
-            }
-            g_menu.cfg.world_mode = false;
-            const acv::NetMode vd_indep_mode =
-                (g_menu.indep_net_choice == 1) ? acv::NetMode::Offline
-                : (g_menu.indep_net_choice == 2) ? acv::NetMode::Custom
-                                                 : acv::NetMode::Independent;
-            apply_play_mode_locked(vd_indep_mode);
-            execute_action_locked(ACT_PLAY_ACVD_SINGLEPLAYER, 0, osk_finish_req, osk_finish_gen, resume_req);
-            break;
+        const bool is_vd = (g_menu.selected_title == overed::TitleId::Acvd);
+        if (g_menu.cfg.save_title_is_acvd != is_vd) {
+            acv::config_set_save_title(g_menu.cfg, is_vd);
         }
         std::string req_id = g_menu.cfg.active_profile;
         if (param >= 0 && param < static_cast<int>(g_menu.cfg.profiles.size())) {
@@ -3642,7 +3660,13 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         const auto plan = acv::resolve_launch_plan(
             acv::LaunchIntent::Independent, g_menu.cfg, g_menu.indep_net_choice,
             req_id, false, false, false);
+        if (plan.will_create_slot && plan.profile_id != "default") {
+            std::string perr;
+            (void)acv::profile_create(g_menu.cfg, plan.profile_id, &perr);
+        }
         g_menu.cfg.active_profile = plan.profile_id;
+        if (is_vd) g_menu.cfg.acvd_active_profile = plan.profile_id;
+        else g_menu.cfg.acv_active_profile = plan.profile_id;
         g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
         g_menu.cfg.world_mode = false;
         apply_play_mode_locked(plan.net_mode);
@@ -3652,116 +3676,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_PLAY_ACVD_SINGLEPLAYER: {
         g_menu.selected_title = overed::TitleId::Acvd;
         if (!g_menu.cfg.save_title_is_acvd) acv::config_set_save_title(g_menu.cfg, true);
-        const auto gf = probe_game_files_locked(overed::TitleId::Acvd);
-        if (!gf.ready) {
-            open_inline_setup_locked();
-            break;
-        }
-        save_config_locked();
-        if (g_menu.hub_deferred_mode || overed::active_title_from_env() == overed::TitleId::Acvd) {
-            g_menu.launch_requested = true;
-            g_menu.cv.notify_all();
-            break;
-        }
-        /* Direct-CLI launch already dlopen'd ACV's game module in-process: re-exec the
-         * actual host binary (never the OveredV.exe / AppImage wrapper) with ACVD's env
-         * + EBOOT.elf and ACV_SKIP_MENU=1 so the wrapper cannot overwrite PS3_GAME_MODULE. */
-        apply_resolved_game_env(gf, overed::TitleId::Acvd);
-        apply_runtime_env_and_creds_locked(g_menu.cfg);
-        ps3_setenv("ACV_SKIP_MENU", "1");
-        acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
-        g_instance_guard.release();
-        std::fflush(stdout);
-        std::fflush(stderr);
-        const char* acvd_env_keys[] = {
-            "OVERED_TITLE", "PS3_GAME_MODULE", "ACV_EBOOT", "PS3_VFS_ROOT",
-            "PS3_LIBSRE_IMAGE", "PS3_LIBSPURS_JQ_IMAGE", "PS3_DEV_FLASH",
-            "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_SAVEDATA_ROOT",
-            "PS3_SAVEDATA_IMPORT_ROOT", "PS3_SHADER_CACHE", "PS3_RIF_KEY",
-            "PS3_NP_COMM_ID", "PS3_NP_SERVICE_ID", "PS3_NP_PRESENCE_TITLE",
-            "PS3_TITLE", "SPURS_ROUND_NOTIFY_SKIP", "ACV_60FPS", "ACV_90FPS", "ACV_120FPS", "ACV_NET_MODE",
-            "PS3_NET_ONLINE", "PSNR_SERVER", "RPCN_SERVER", "RPCN_USERNAME",
-            "RPCN_PASSWORD", "RPCN_TOKEN", "RPCN_INSECURE_TLS",
-            "ACV_WORLD_SERVER", "ACV_WORLD_PUBKEY", "ACV_WORLD_ACCOUNT",
-            "ACV_WORLD_REGULATION_URL", "ACV_WORLD_TRACE", "ACV_SKIP_MENU", "OVEREDV_SETUP_ONLY",
-        };
-#ifdef _WIN32
-        if (const char* app_dir = std::getenv("OVEREDV_APP_DIR"); app_dir && app_dir[0]) {
-            /* Keep OveredV.exe as supervisor by exiting 47 (ACVD relaunch) so updates,
-             * Return to Launcher, and overedv.log capture remain intact. */
-            const std::string acv_root = !g_menu.cfg.acv_default_savedata_dir.empty()
-                                             ? g_menu.cfg.acv_default_savedata_dir
-                                             : g_menu.cfg.default_savedata_dir;
-            trigger_restart(acv_root, true, !g_menu.cfg.user_pad_keys_override);
-        }
-        wchar_t self_buf[32768]{};
-        const DWORD self_n = GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf) - 1));
-        const std::wstring self_exe = (self_n > 0) ? std::wstring(self_buf, self_n)
-                                                   : acv::setup::u8_path(current_app_binary_path_u8()).wstring();
-        auto set_win_ev = [](const char* k, const char* v) {
-            const std::wstring wk = acv::setup::u8_path(k).wstring();
-            if (!v || !*v) SetEnvironmentVariableW(wk.c_str(), nullptr);
-            else SetEnvironmentVariableW(wk.c_str(), acv::setup::u8_path(v).wstring().c_str());
-        };
-        for (const char* k : acvd_env_keys) {
-            set_win_ev(k, std::getenv(k));
-        }
-        set_win_ev("ACV_EBOOT", gf.eboot.c_str());
-        set_win_ev("ACV_SKIP_MENU", "1");
-        set_win_ev("OVEREDV_SETUP_ONLY", "");
-        std::wstring cmd = L"\"" + self_exe + L"\" \"" +
-                           acv::setup::u8_path(gf.eboot).wstring() + L"\"";
-        std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
-        cmd_mut.push_back(L'\0');
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (CreateProcessW(self_exe.c_str(), cmd_mut.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            std::_Exit(0);
-        }
-        set_status_locked("Failed to spawn OveredV for Verdict Day; re-run without an ACV EBOOT argument.", true);
-#else
-        std::error_code ec;
-        const auto self_p = std::filesystem::read_symlink("/proc/self/exe", ec);
-        const std::string bin_p = (!ec && !self_p.empty()) ? acv::setup::path_u8(self_p) : current_app_binary_path_u8();
-        std::vector<std::string> env_store;
-        auto is_override_key = [&](const std::string& k) {
-            for (const char* ok : acvd_env_keys) {
-                if (k == ok) return true;
-            }
-            return k == "ACV_INTERNAL_REEXEC";
-        };
-        if (environ) {
-            for (char** ep = environ; *ep; ++ep) {
-                std::string kv(*ep);
-                const size_t eq = kv.find('=');
-                const std::string k = (eq == std::string::npos) ? kv : kv.substr(0, eq);
-                if (!is_override_key(k)) env_store.push_back(std::move(kv));
-            }
-        }
-        for (const char* k : acvd_env_keys) {
-            if (std::strcmp(k, "OVEREDV_SETUP_ONLY") == 0) continue;
-            const char* v = (std::strcmp(k, "ACV_EBOOT") == 0) ? gf.eboot.c_str()
-                          : (std::strcmp(k, "ACV_SKIP_MENU") == 0) ? "1"
-                          : std::getenv(k);
-            if (v && *v) env_store.push_back(std::string(k) + "=" + v);
-        }
-        env_store.push_back("ACV_INTERNAL_REEXEC=1");
-        std::vector<char*> envp_ptrs;
-        envp_ptrs.reserve(env_store.size() + 1);
-        for (auto& s : env_store) envp_ptrs.push_back(s.data());
-        envp_ptrs.push_back(nullptr);
-        std::vector<char*> argv_exec;
-        std::string bin_mut = bin_p;
-        std::string eboot_mut = gf.eboot;
-        argv_exec.push_back(bin_mut.data());
-        argv_exec.push_back(eboot_mut.data());
-        argv_exec.push_back(nullptr);
-        execve(bin_p.c_str(), argv_exec.data(), envp_ptrs.data());
-        set_status_locked("Failed to exec OveredV for Verdict Day; re-run without an ACV EBOOT argument.", true);
-#endif
+        execute_action_locked(ACT_LAUNCH, 0, osk_finish_req, osk_finish_gen, resume_req);
         break;
     }
     case ACT_OPEN_BACKUPS_MODAL: {
@@ -4675,43 +4590,16 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         break;
     }
     case ACT_LAUNCH: {
+        const bool want_vd = (g_menu.selected_title == overed::TitleId::Acvd);
+        if (g_menu.cfg.save_title_is_acvd != want_vd) {
+            acv::config_set_save_title(g_menu.cfg, want_vd);
+        }
         if (!overed::title_descriptor(g_menu.selected_title).world_enabled) {
             g_menu.cfg.world_mode = false;
         }
-        if (!g_menu.hub_deferred_mode && g_menu.selected_title != g_menu.loaded_title) {
-            /* Direct-CLI session switched titles inside the Hub: re-exec with the
-             * matching game module and EBOOT so saves and runtime hooks stay isolated. */
-            const auto gf_sw = probe_game_files_locked(g_menu.selected_title);
-            if (!gf_sw.ready || gf_sw.eboot.empty()) {
-                set_status_locked("Selected title files are not built yet; open Setup first.", true);
-                break;
-            }
-            save_config_locked();
-#ifdef _WIN32
-            const std::string acv_root = !g_menu.cfg.acv_default_savedata_dir.empty()
-                                             ? g_menu.cfg.acv_default_savedata_dir
-                                             : g_menu.cfg.default_savedata_dir;
-            trigger_restart(acv_root, true, !g_menu.cfg.user_pad_keys_override);
-#else
-            apply_resolved_game_env(gf_sw, g_menu.selected_title);
-            apply_runtime_env_and_creds_locked(g_menu.cfg);
-            acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
-            g_instance_guard.release();
-            std::error_code sw_ec;
-            const auto self_p = std::filesystem::read_symlink("/proc/self/exe", sw_ec);
-            const std::string bin_p = (!sw_ec && !self_p.empty()) ? acv::setup::path_u8(self_p) : current_app_binary_path_u8();
-            ps3_setenv("ACV_EBOOT", gf_sw.eboot.c_str());
-            ps3_setenv("ACV_SKIP_MENU", "1");
-            ps3_setenv("ACV_INTERNAL_REEXEC", "1");
-            ps3_setenv("OVEREDV_SETUP_ONLY", "");
-            std::string arg0 = bin_p;
-            std::string arg1 = gf_sw.eboot;
-            char* argv_sw[] = { arg0.data(), arg1.data(), nullptr };
-            std::fflush(stdout);
-            std::fflush(stderr);
-            execve("/proc/self/exe", argv_sw, environ);
-            set_status_locked("Failed to re-exec OveredV for selected title.", true);
-#endif
+        const auto gf_launch = probe_game_files_locked(g_menu.selected_title);
+        if (!gf_launch.ready || gf_launch.eboot.empty()) {
+            open_inline_setup_locked();
             break;
         }
         const auto ep_launch = acv::active_server_endpoint(g_menu.cfg);
@@ -4723,7 +4611,8 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         }
         const auto wprobe = acv::world_pilot_probe_snapshot();
         const bool probe_ok = wprobe.checked && wprobe.ok &&
-                              wprobe_matches_account(wprobe, acv::active_world_account(g_menu.cfg));
+                              wprobe_matches_account(wprobe, acv::active_world_account(g_menu.cfg),
+                                                     world_target_host_for_cfg(g_menu.cfg));
         const bool server_found = (probe_ok && wprobe.found);
         g_menu.world_guard = acv::evaluate_world_save_launch_guard(g_menu.cfg, server_found);
         if (g_menu.world_guard.kind != acv::WorldSaveGuardKind::Allow)
@@ -5107,14 +4996,12 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                           ? 90 : acv::effective_target_fps(g_menu.cfg);
         set_status_locked(
             eff_new >= 120
-                ? "Frame Rate: 120 FPS (Unstable - Offline Singleplayer only; CPU-bound in dense missions)"
+                ? "Frame Cap: 120 (Unstable, Offline Only)"
                 : (eff_new >= 90
-                    ? (online_session
-                        ? "Frame Rate: 90 FPS (Online Max - 3x physics tick + paced P2P netcode, applied live)"
-                        : "Frame Rate: 90 FPS (High Refresh - smooth 3x physics tick, applied live)")
+                    ? "Frame Cap: 90 (Unstable)"
                     : (eff_new >= 60
-                        ? "Frame Rate: 60 FPS (Recommended - dynamic physics parity, applied live)"
-                        : "Frame Rate: 30 FPS (PS3 Native - authentic 30 Hz cadence, applied live)")));
+                        ? "Frame Cap: 60"
+                        : "Frame Cap: 30 (Vanilla)")));
         break;
     }
     case ACT_TOGGLE_BORDERLESS:
@@ -6307,6 +6194,8 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     }
     case ACT_MODAL_WORLD_SWITCH_SAVE:
         g_menu.cfg.active_profile = g_menu.world_guard.existing_world_profile_id;
+        (g_menu.cfg.save_title_is_acvd ? g_menu.cfg.acvd_active_profile
+                                       : g_menu.cfg.acv_active_profile) = g_menu.cfg.active_profile;
         g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
         close_modal_locked();
         save_config_locked();
@@ -7963,10 +7852,10 @@ const char* fps_mode_label(const acv::LauncherConfig& cfg)
     const bool online = acv::is_online_session(cfg) || acv::fps_is_online_locked();
     const int eff = (online && acv::effective_target_fps(cfg) > 90)
                   ? 90 : acv::effective_target_fps(cfg);
-    if (eff >= 120) return "120 FPS (Unstable)";
-    if (eff >= 90)  return online ? "90 FPS (Online Max)" : "90 FPS (High Refresh)";
-    if (eff >= 60)  return "60 FPS (Recommended)";
-    return "30 FPS (PS3 Native)";
+    if (eff >= 120) return "120 (Unstable, Offline Only)";
+    if (eff >= 90)  return "90 (Unstable)";
+    if (eff >= 60)  return "60";
+    return "30 (Vanilla)";
 }
 
 const char* shadow_lod_quality_label(const acv::LauncherConfig& cfg, bool is_acvd)
@@ -9575,7 +9464,7 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         const float r_rh = 27.0f;
 
         d.acv_bracket_group(lx, top_y, col_w, grp_h);
-        d.acv_section_header(lx + 10, top_y + 6, col_w - 20, 22, "DISPLAY, HARDWARE & FRAME RATE", kColTitleOrange, 0.82f);
+        d.acv_section_header(lx + 10, top_y + 6, col_w - 20, 22, "DISPLAY, HARDWARE & FRAME CAP", kColTitleOrange, 0.82f);
 
         std::string disp_lbl = "Auto";
         if (c.display_index >= 0) {
@@ -9612,7 +9501,7 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
                           ACT_CYCLE_ASPECT_MODE);
         d.acv_setting_row(lx + 12, r0 + l_rs * 6, col_w - 24, l_rh, "Field of View (FOV)",
                           fov_lbl.c_str(), ACT_CYCLE_FOV_OFFSET, fov_frac);
-        d.acv_setting_row(lx + 12, r0 + l_rs * 7, col_w - 24, l_rh, "Frame Rate", fps_mode_label(c), ACT_TOGGLE_60FPS);
+        d.acv_setting_row(lx + 12, r0 + l_rs * 7, col_w - 24, l_rh, "Frame Cap", fps_mode_label(c), ACT_TOGGLE_60FPS);
         d.acv_setting_row(lx + 12, r0 + l_rs * 8, col_w - 24, l_rh, "VSync", vsync_lbl.c_str(), ACT_TOGGLE_VSYNC);
         d.acv_setting_row(lx + 12, r0 + l_rs * 9, col_w - 24, l_rh, "Perf Monitor",
                           acv::perf_overlay_label(c.perf_overlay), ACT_CYCLE_PERF_OVERLAY);
@@ -10611,7 +10500,11 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             sd.border(bx, by, bw, bh, 1.1f, g_menu.cfg.rpcn_verified ? vd_ember : 0x3D586EFFu);
 
             if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
-                const int widx = acv::find_world_profile_for_account(g_menu.cfg, g_menu.cfg.rpcn_username);
+                const std::string vd_acct = !acv::active_world_account(g_menu.cfg).empty()
+                    ? acv::active_world_account(g_menu.cfg) : g_menu.cfg.rpcn_username;
+                const std::string vd_host = !acv::active_world_host(g_menu.cfg).empty()
+                    ? acv::active_world_host(g_menu.cfg) : std::string("vd.overed.link");
+                const int widx = acv::find_world_profile_for_account(g_menu.cfg, vd_acct, vd_host);
                 const int emb_idx = (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) ? widx : vd_pidx;
                 const float ex = bx + 12.0f, ey = by + 12.0f, es = 72.0f;
                 sd.rect(ex, ey, es, es, 0x05080CFFu);
@@ -10638,8 +10531,20 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                     save_line = "[NO WORLD SLOT YET] Setup opens on launch";
                 }
                 sd.text(tx, by + 43.0f, 0.78f, vd_ice, save_line.c_str(), tw);
-                sd.text(tx, by + 65.0f, 0.72f, kOlMuted,
-                        "Verdict War World Mode, Free Battle, UNACs & RPCS3 Crossplay", tw);
+                const auto vd_probe = acv::world_pilot_probe_snapshot();
+                const bool vd_probe_match = wprobe_matches_account(vd_probe, vd_acct, vd_host);
+                std::string vd_sub;
+                if (vd_probe_match && vd_probe.checked && vd_probe.ok && vd_probe.found) {
+                    vd_sub = "Server: Verdict War pilot active";
+                    if (!vd_probe.team_name.empty()) vd_sub += "  |  Team " + vd_probe.team_name;
+                } else if (vd_probe_match && vd_probe.checked && vd_probe.ok && !vd_probe.found) {
+                    vd_sub = "Server: No Verdict War record yet (ready to enroll)";
+                } else if (vd_probe_match && vd_probe.loading) {
+                    vd_sub = "Checking OveredLink Verdict War server record...";
+                } else {
+                    vd_sub = "Verdict War World Mode, Free Battle, UNACs & RPCS3 Crossplay";
+                }
+                sd.text(tx, by + 65.0f, 0.72f, kOlMuted, vd_sub.c_str(), tw);
 
                 sd.acv_button(bx + 12.0f, by + 98.0f, 228.0f, 46.0f, "PLAY VERDICT WAR",
                               ACT_PLAY_OVERED, 0, 1, 0.94f, 12);
@@ -10980,7 +10885,7 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             sd.text(tx, by + 43.0f, 0.80f, kColTitleOrange, save_line.c_str(), tw);
 
             std::string sub_line;
-            const bool probe_match = wprobe_matches_account(wprobe, ov_acct);
+            const bool probe_match = wprobe_matches_account(wprobe, ov_acct, ov_host);
             if (probe_match && wprobe.checked && wprobe.ok && wprobe.found) {
                 sub_line = "Server: ";
                 if (!wprobe.team_name.empty()) sub_line += "Team " + wprobe.team_name + " | ";
@@ -11187,7 +11092,8 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
         } else if (fa == ACT_PLAY_OVERED) {
             pill_intent = acv::LaunchIntent::WorldMode;
         }
-        const bool pm = wprobe_matches_account(wprobe, g_menu.cfg.rpcn_username);
+        const std::string pill_host = overed::title_descriptor(overed::TitleId::Acv).default_server_host;
+        const bool pm = wprobe_matches_account(wprobe, g_menu.cfg.rpcn_username, pill_host);
         const auto plan = acv::resolve_launch_plan(
             pill_intent, g_menu.cfg, g_menu.indep_net_choice, pill_indep_id,
             pm && wprobe.checked, pm && wprobe.ok, pm && wprobe.found);
@@ -11506,7 +11412,8 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         const auto &g = g_menu.world_guard;
         using K = acv::WorldSaveGuardKind;
         const auto wprobe = acv::world_pilot_probe_snapshot();
-        const bool probe_match = wprobe_matches_account(wprobe, g.active_account);
+        const bool probe_match = wprobe_matches_account(wprobe, g.active_account,
+                                                        world_target_host_for_cfg(g_menu.cfg));
         const bool server_found = (probe_match && wprobe.checked && wprobe.ok && wprobe.found);
         const bool server_new   = (probe_match && wprobe.checked && wprobe.ok && !wprobe.found);
         const std::string best_local_id = find_best_local_upload_source_locked();
@@ -11604,7 +11511,10 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         d.rect(lx, exp_y, mw - 40.0f, exp_h, 0x0B131CE8u);
         d.border(lx, exp_y, mw - 40.0f, exp_h, 1.0f, 0x2F485EFFu);
         d.text(lx + 14.0f, exp_y + 10.0f, 0.82f, kColCyanSoft,
-               "HOW ACV WORLD MODE SAVES WORK (READ BEFORE CHOOSING):", mw - 68.0f);
+               g_menu.cfg.save_title_is_acvd
+                   ? "HOW ACVD VERDICT WAR SAVES WORK (READ BEFORE CHOOSING):"
+                   : "HOW ACV WORLD MODE SAVES WORK (READ BEFORE CHOOSING):",
+               mw - 68.0f);
         d.text(lx + 14.0f, exp_y + 33.0f, 0.80f, kColText,
                "- LOCAL GPROG.DAT ONLY: Story progress, AC designs & emblems (NEVER stored on server).",
                mw - 68.0f);
@@ -11696,8 +11606,9 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
                                          format_au_short(sp.money_au) + " | " + format_playtime_short(sp.playtime_sec);
             d.text(lx + 14.0f, my + 72.0f, 0.88f, 0xFFFFFFFFu, src_line.c_str(), cw - 28.0f);
         }
-        std::string srv_line = "TARGET SERVER ACCOUNT:  " + acct + " @ " + map_host_for_cfg(g_menu.cfg);
-        if (wprobe_matches_account(wprobe, acct) && wprobe.checked && wprobe.ok && wprobe.found) {
+        const std::string target_host = world_target_host_for_cfg(g_menu.cfg);
+        std::string srv_line = "TARGET SERVER ACCOUNT:  " + acct + " @ " + target_host;
+        if (wprobe_matches_account(wprobe, acct, target_host) && wprobe.checked && wprobe.ok && wprobe.found) {
             srv_line += "  (" + std::to_string(wprobe.parts_count) + " parts";
             if (wprobe.grown_parts > 0) srv_line += ", " + std::to_string(wprobe.grown_parts) + " grown";
             if (!wprobe.team_name.empty()) srv_line += ", Team " + wprobe.team_name;
@@ -13379,7 +13290,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         const float r_rh = 27.5f;
 
         pd.acv_bracket_group(lx, top_y, col_w, grp_h);
-        pd.acv_section_header(lx + 10, top_y + 6, col_w - 20, 22, "DISPLAY, HARDWARE & FRAME RATE (LIVE)", kColTitleOrange, 0.82f);
+        pd.acv_section_header(lx + 10, top_y + 6, col_w - 20, 22, "DISPLAY, HARDWARE & FRAME CAP (LIVE)", kColTitleOrange, 0.82f);
 
         std::string ov_disp = "Auto";
         if (g_menu.cfg.display_index >= 0) {
@@ -13423,7 +13334,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
                            acv::aspect_mode_label(ov_aspect), ACT_CYCLE_ASPECT_MODE);
         pd.acv_setting_row(lx + 12, r0 + l_rs * 6, col_w - 24, l_rh, "Field of View (FOV)",
                            ov_fov.c_str(), ACT_CYCLE_FOV_OFFSET, ov_fov_frac);
-        pd.acv_setting_row(lx + 12, r0 + l_rs * 7, col_w - 24, l_rh, "Frame Rate",
+        pd.acv_setting_row(lx + 12, r0 + l_rs * 7, col_w - 24, l_rh, "Frame Cap",
                            fps_mode_label(g_menu.cfg), ACT_TOGGLE_60FPS);
         pd.acv_setting_row(lx + 12, r0 + l_rs * 8, col_w - 24, l_rh, "VSync",
                            ov_vsync.c_str(), ACT_TOGGLE_VSYNC);
@@ -14718,12 +14629,15 @@ extern "C" void acv_launcher_options_init(void)
     const auto boot_title_dir = (env_tid == overed::TitleId::Acvd)
                                     ? (acv::setup::u8_path(boot_paths.data_dir) / "acvd")
                                     : acv::setup::u8_path(boot_paths.data_dir);
-    g_menu.cli_savedata_override = !is_wrapper_default_path(pre_savedata, boot_title_dir / "gamedata" / "savedata");
-    g_menu.cli_hdd0_override     = !is_wrapper_default_path(pre_hdd0,     boot_title_dir / "gamedata" / "dev_hdd0");
-    g_menu.cli_hdd1_override     = !is_wrapper_default_path(pre_hdd1,     boot_title_dir / "gamedata" / "dev_hdd1");
-    g_menu.cli_shader_cache_override = !is_wrapper_default_path(pre_scache, boot_title_dir / "shader_cache") &&
+    const char* reexec_env = std::getenv("ACV_INTERNAL_REEXEC");
+    const bool is_internal_reexec = (reexec_env && std::strcmp(reexec_env, "1") == 0);
+    g_menu.cli_savedata_override = !is_internal_reexec && !is_wrapper_default_path(pre_savedata, boot_title_dir / "gamedata" / "savedata");
+    g_menu.cli_hdd0_override     = !is_internal_reexec && !is_wrapper_default_path(pre_hdd0,     boot_title_dir / "gamedata" / "dev_hdd0");
+    g_menu.cli_hdd1_override     = !is_internal_reexec && !is_wrapper_default_path(pre_hdd1,     boot_title_dir / "gamedata" / "dev_hdd1");
+    g_menu.cli_shader_cache_override = !is_internal_reexec &&
+                                       !is_wrapper_default_path(pre_scache, boot_title_dir / "shader_cache") &&
                                        !is_wrapper_default_path(pre_scache, acv::setup::u8_path(boot_paths.data_dir) / "shader_cache");
-    g_menu.cli_rif_key_override  = !pre_rif.empty();
+    g_menu.cli_rif_key_override  = !is_internal_reexec && !pre_rif.empty();
     {
         std::string gamedata_dir;
         const size_t sep = g_menu.cfg.ini_path.find_last_of("/\\");
@@ -14921,85 +14835,79 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
         probe_game_files_locked(overed::TitleId::Acvd);
         if (!acv::should_skip_boot_menu(g_menu.cfg)) return false;
         const bool is_acvd = (g_menu.selected_title == overed::TitleId::Acvd);
-        if (is_acvd) {
-            skip_gf = probe_game_files_locked(overed::TitleId::Acvd);
-            if (!skip_gf.ready) return false;
-            const auto ep = acv::active_server_endpoint(g_menu.cfg);
-            if (ep.mode == acv::NetMode::Overed &&
-                (!g_menu.cfg.rpcn_verified || g_menu.cfg.rpcn_username.empty())) {
+        if (g_menu.cfg.save_title_is_acvd != is_acvd) {
+            acv::config_set_save_title(g_menu.cfg, is_acvd);
+        }
+        skip_gf = probe_game_files_locked(is_acvd ? overed::TitleId::Acvd : overed::TitleId::Acv);
+        if (!skip_gf.ready) return false;
+        bool one_shot_world_ok = false;
+        if (!g_menu.cfg.gamedata_root.empty()) {
+            const std::filesystem::path tok_path =
+                std::filesystem::path(reinterpret_cast<const char8_t*>(g_menu.cfg.gamedata_root.c_str())) /
+                ".world_launch_once";
+            std::error_code ec;
+            if (std::filesystem::exists(tok_path, ec)) {
+                std::string tok_prof;
+                long long tok_sec = 0;
+                {
+                    std::ifstream in(tok_path);
+                    if (std::getline(in, tok_prof)) in >> tok_sec;
+                }
+                std::filesystem::remove(tok_path, ec);
+                const long long now_sec = static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count());
+                if (!tok_prof.empty() && tok_prof == g_menu.cfg.active_profile &&
+                    tok_sec > 0 && std::llabs(now_sec - tok_sec) <= 45) {
+                    one_shot_world_ok = true;
+                }
+            }
+        }
+        const auto ep = acv::active_server_endpoint(g_menu.cfg);
+        acv::LaunchIntent skip_intent = acv::LaunchIntent::Independent;
+        int skip_indep_choice = 0;
+        if (ep.mode == acv::NetMode::Overed) {
+            skip_intent = g_menu.cfg.world_mode ? acv::LaunchIntent::WorldMode
+                                                : acv::LaunchIntent::FreeBattleOvered;
+        } else if (ep.mode == acv::NetMode::Offline) {
+            skip_indep_choice = 1;
+        } else if (ep.mode == acv::NetMode::Custom) {
+            skip_indep_choice = 2;
+        }
+        const auto plan = acv::resolve_launch_plan(
+            skip_intent, g_menu.cfg, skip_indep_choice, g_menu.cfg.active_profile,
+            false, false, false);
+        if (!plan.ready || plan.needs_auth) return false;
+        if (plan.needs_world_guard) {
+            if (!(one_shot_world_ok && plan.world_guard.kind == acv::WorldSaveGuardKind::NewMachineServerOverwrite)) {
                 return false;
             }
-            g_menu.cfg.world_mode = false;
-        } else {
-            skip_gf = probe_game_files_locked(overed::TitleId::Acv);
-            if (!skip_gf.ready) return false;
-            bool one_shot_world_ok = false;
-            if (!g_menu.cfg.gamedata_root.empty()) {
-                const std::filesystem::path tok_path =
-                    std::filesystem::path(reinterpret_cast<const char8_t*>(g_menu.cfg.gamedata_root.c_str())) /
-                    ".world_launch_once";
-                std::error_code ec;
-                if (std::filesystem::exists(tok_path, ec)) {
-                    std::string tok_prof;
-                    long long tok_sec = 0;
-                    {
-                        std::ifstream in(tok_path);
-                        if (std::getline(in, tok_prof)) in >> tok_sec;
-                    }
-                    std::filesystem::remove(tok_path, ec);
-                    const long long now_sec = static_cast<long long>(
-                        std::chrono::duration_cast<std::chrono::seconds>(
-                            std::chrono::system_clock::now().time_since_epoch()).count());
-                    if (!tok_prof.empty() && tok_prof == g_menu.cfg.active_profile &&
-                        tok_sec > 0 && std::llabs(now_sec - tok_sec) <= 45) {
-                        one_shot_world_ok = true;
-                    }
-                }
-            }
-            const auto ep = acv::active_server_endpoint(g_menu.cfg);
-            acv::LaunchIntent skip_intent = acv::LaunchIntent::Independent;
-            int skip_indep_choice = 0;
-            if (ep.mode == acv::NetMode::Overed) {
-                skip_intent = g_menu.cfg.world_mode ? acv::LaunchIntent::WorldMode
-                                                    : acv::LaunchIntent::FreeBattleOvered;
-            } else if (ep.mode == acv::NetMode::Offline) {
-                skip_indep_choice = 1;
-            } else if (ep.mode == acv::NetMode::Custom) {
-                skip_indep_choice = 2;
-            }
-            const auto plan = acv::resolve_launch_plan(
-                skip_intent, g_menu.cfg, skip_indep_choice, g_menu.cfg.active_profile,
-                false, false, false);
-            if (!plan.ready || plan.needs_auth) return false;
-            if (plan.needs_world_guard) {
-                if (!(one_shot_world_ok && plan.world_guard.kind == acv::WorldSaveGuardKind::NewMachineServerOverwrite)) {
-                    return false;
-                }
-            }
-            if (plan.world_mode) {
-                const std::string acct = acv::active_world_account(g_menu.cfg);
-                const std::string host = acv::active_world_host(g_menu.cfg);
-                if (!acct.empty() && !host.empty()) {
-                    const int pidx = acv::active_profile_index(g_menu.cfg);
-                    const int bound_idx = acv::find_world_profile_for_account(g_menu.cfg, acct, host);
-                    const bool already_isolated =
-                        pidx >= 0 && pidx < static_cast<int>(g_menu.cfg.profiles.size()) &&
-                        !g_menu.cfg.profiles[static_cast<size_t>(pidx)].is_default &&
-                        bound_idx == pidx;
-                    if (!already_isolated) {
-                        std::string iso_id, err;
-                        if (!acv::ensure_isolated_world_profile(g_menu.cfg, "", &iso_id, &err)) return false;
-                        acv::config_save(g_menu.cfg);
-                    }
-                }
-            } else {
-                if (plan.will_create_slot || plan.profile_id.empty()) return false;
-                const auto* target_prof = acv::find_profile_by_id(g_menu.cfg, plan.profile_id);
-                if (!target_prof || target_prof->world_synced) return false;
-                if (g_menu.cfg.active_profile != plan.profile_id) {
-                    g_menu.cfg.active_profile = plan.profile_id;
+        }
+        if (plan.world_mode) {
+            const std::string acct = acv::active_world_account(g_menu.cfg);
+            const std::string host = acv::active_world_host(g_menu.cfg);
+            if (!acct.empty() && !host.empty()) {
+                const int pidx = acv::active_profile_index(g_menu.cfg);
+                const int bound_idx = acv::find_world_profile_for_account(g_menu.cfg, acct, host);
+                const bool already_isolated =
+                    pidx >= 0 && pidx < static_cast<int>(g_menu.cfg.profiles.size()) &&
+                    !g_menu.cfg.profiles[static_cast<size_t>(pidx)].is_default &&
+                    bound_idx == pidx;
+                if (!already_isolated) {
+                    std::string iso_id, err;
+                    if (!acv::ensure_isolated_world_profile(g_menu.cfg, "", &iso_id, &err)) return false;
                     acv::config_save(g_menu.cfg);
                 }
+            }
+        } else {
+            if (plan.will_create_slot || plan.profile_id.empty()) return false;
+            const auto* target_prof = acv::find_profile_by_id(g_menu.cfg, plan.profile_id);
+            if (!target_prof || target_prof->world_synced) return false;
+            if (g_menu.cfg.active_profile != plan.profile_id) {
+                g_menu.cfg.active_profile = plan.profile_id;
+                if (is_acvd) g_menu.cfg.acvd_active_profile = plan.profile_id;
+                else g_menu.cfg.acv_active_profile = plan.profile_id;
+                acv::config_save(g_menu.cfg);
             }
         }
         const char* skip_env_cli = std::getenv("ACV_SKIP_MENU");
@@ -15083,16 +14991,11 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
             g_menu.nav.focus_target(ACT_SETUP_BROWSE_DISC, 0, acv::kNavZoneContent);
         } else if (g_menu.preboot_screen == PrebootScreen::PlaySelect &&
                    probe_game_files_locked(g_menu.selected_title).ready) {
-            if (g_menu.selected_title == overed::TitleId::Acvd) {
-                g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_FREE_BATTLE : ACT_PLAY_INDEP_SAVE,
-                                        0, acv::kNavZoneContent);
-            } else {
-                const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
-                const int first_indep = indep_idxs.empty() ? 0 : indep_idxs.front();
-                g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_OVERED : ACT_PLAY_INDEP_SAVE,
-                                        g_menu.cfg.rpcn_verified ? 0 : first_indep,
-                                        acv::kNavZoneContent);
-            }
+            const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
+            const int first_indep = indep_idxs.empty() ? 0 : indep_idxs.front();
+            g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_OVERED : ACT_PLAY_INDEP_SAVE,
+                                    g_menu.cfg.rpcn_verified ? 0 : first_indep,
+                                    acv::kNavZoneContent);
         } else if (const char* itab = std::getenv("ACV_MENU_INITIAL_TAB"); !(itab && itab[0])) {
             g_menu.preboot_screen = PrebootScreen::GameHub;
             g_menu.nav.focus_target(ACT_HUB_SELECT_GAME, 0, acv::kNavZoneContent);
@@ -15250,7 +15153,9 @@ extern "C" void acv_launcher_prework(void)
 
     /* Wait for vblank_ticker to finish rsx_backend_init() (window + D3D12 device + swapchain).
      * Requiring back_buffer_count() > 0 prevents entering PrebootMenu on a half-initialized device. */
-    for (int i = 0; i < 600; i++) {
+    const char* rsx_null_early = std::getenv("RSX_NULL");
+    const bool want_rsx_null = (rsx_null_early && rsx_null_early[0] == '1');
+    for (int i = 0; !want_rsx_null && i < 600; i++) {
         if (rsx_d3d12_device() && rsx_d3d12_queue() && rsx_d3d12_hwnd() &&
             rsx_d3d12_back_buffer_count() > 0) {
             break;
@@ -15296,6 +15201,11 @@ extern "C" void acv_launcher_prework(void)
 
     const bool skip = [&]() {
         std::lock_guard<std::mutex> lk(g_menu.mtx);
+        if (!acv::should_skip_boot_menu(g_menu.cfg)) return false;
+        const bool skip_is_vd = (g_menu.selected_title == overed::TitleId::Acvd);
+        if (g_menu.cfg.save_title_is_acvd != skip_is_vd) {
+            acv::config_set_save_title(g_menu.cfg, skip_is_vd);
+        }
         // Consume any one-shot World guard approval token written immediately before
         // a net-mode change restart (S7: prevents START BLANK restart bounce on both Linux & Win32).
         bool one_shot_world_ok = false;
@@ -15323,19 +15233,9 @@ extern "C" void acv_launcher_prework(void)
                 }
             }
         }
-        if (!acv::should_skip_boot_menu(g_menu.cfg)) return false;
-        if (g_menu.selected_title == overed::TitleId::Acvd) {
-            const auto ep = acv::active_server_endpoint(g_menu.cfg);
-            if (ep.mode == acv::NetMode::Overed &&
-                (!g_menu.cfg.rpcn_verified || g_menu.cfg.rpcn_username.empty())) {
-                return false;
-            }
-            g_menu.cfg.world_mode = false;
-            return true;
-        }
         // Route Skip-Launcher through the authoritative resolve_launch_plan() state machine
-        // so Independent / Free Battle can never silently launch onto a [WORLD] save slot
-        // and World Mode never bypasses 1-save-per-account guards.
+        // for BOTH ACV and ACVD so Independent / Free Battle never launch onto a [WORLD] slot
+        // and World / Verdict War never wipe world_mode or bypass 1-save-per-account guards.
         const auto ep = acv::active_server_endpoint(g_menu.cfg);
         acv::LaunchIntent skip_intent = acv::LaunchIntent::Independent;
         int skip_indep_choice = 0;
@@ -15389,6 +15289,8 @@ extern "C" void acv_launcher_prework(void)
             }
             if (g_menu.cfg.active_profile != plan.profile_id) {
                 g_menu.cfg.active_profile = plan.profile_id;
+                if (skip_is_vd) g_menu.cfg.acvd_active_profile = plan.profile_id;
+                else g_menu.cfg.acv_active_profile = plan.profile_id;
                 acv::config_save(g_menu.cfg);
             }
         }
@@ -15495,6 +15397,9 @@ extern "C" void acv_launcher_prework(void)
     /* Block until user clicks Launch Game or Quit (or closes window). */
     bool quit = false;
     bool net_mode_changed = false;
+    bool title_switched = false;
+    overed::TitleId launch_target_tid = g_menu.loaded_title;
+    ResolvedGameFiles launch_target_gf;
     bool restart_clear_pad_keys = false;
     bool restart_write_world_token = false;
     std::string restart_savedata_dir;
@@ -15507,6 +15412,12 @@ extern "C" void acv_launcher_prework(void)
         });
         quit = g_menu.quit_requested && !g_menu.launch_requested;
         if (!quit) {
+            launch_target_tid = g_menu.selected_title;
+            title_switched = (launch_target_tid != g_menu.loaded_title);
+            if (title_switched) {
+                launch_target_gf = probe_game_files_locked(launch_target_tid);
+                apply_resolved_game_env(launch_target_gf, launch_target_tid);
+            }
             const auto ep_now = acv::active_server_endpoint(g_menu.cfg);
             const bool world_changed = !g_menu.cfg.user_world_override &&
                 ((g_menu.cfg.world_mode != g_menu.boot_world_mode) ||
@@ -15599,7 +15510,7 @@ extern "C" void acv_launcher_prework(void)
         acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
         std::_Exit(0);
     }
-    if (net_mode_changed) {
+    auto write_world_once_tok = [&]() {
         if (restart_write_world_token && !restart_gamedata_root.empty() && !restart_active_profile.empty()) {
             const std::filesystem::path tok_path =
                 std::filesystem::path(reinterpret_cast<const char8_t*>(restart_gamedata_root.c_str())) /
@@ -15612,6 +15523,116 @@ extern "C" void acv_launcher_prework(void)
                 out << restart_active_profile << "\n" << now_sec << "\n";
             }
         }
+    };
+    if (title_switched) {
+        write_world_once_tok();
+        ps3_setenv("ACV_SKIP_MENU", "1");
+        acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
+        g_instance_guard.release();
+        std::fflush(stdout);
+        std::fflush(stderr);
+        const char* title_env_keys[] = {
+            "OVERED_TITLE", "PS3_GAME_MODULE", "ACV_EBOOT", "PS3_VFS_ROOT",
+            "PS3_LIBSRE_IMAGE", "PS3_LIBSPURS_JQ_IMAGE", "PS3_DEV_FLASH",
+            "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_SAVEDATA_ROOT",
+            "PS3_SAVEDATA_IMPORT_ROOT", "PS3_SHADER_CACHE", "PS3_RIF_KEY",
+            "PS3_NP_COMM_ID", "PS3_NP_SERVICE_ID", "PS3_NP_PRESENCE_TITLE",
+            "PS3_TITLE", "SPURS_ROUND_NOTIFY_SKIP", "ACV_NET_MODE",
+            "PS3_NET_ONLINE", "PSNR_SERVER", "RPCN_SERVER", "RPCN_USERNAME",
+            "RPCN_PASSWORD", "RPCN_TOKEN", "RPCN_INSECURE_TLS",
+            "ACV_WORLD_SERVER", "ACV_WORLD_PUBKEY", "ACV_WORLD_ACCOUNT", "ACV_LAUNCHER_WORLD",
+            "ACV_WORLD_REGULATION_URL", "ACV_REGULATION_URL", "ACV_REGULATION_PUBKEY",
+            "ACV_WORLD_TRACE", "ACV_SKIP_MENU", "OVEREDV_SETUP_ONLY",
+        };
+        const char* drop_on_title_switch[] = {
+            "ACV_60FPS", "ACV_90FPS", "ACV_120FPS", "ACV_SP_60FPS",
+            "VBLANK_MHZ", "ACV_GAMEPLAY_VBLANK_MHZ",
+            "RSX_SCALE", "RSX_AA", "RSX_OUTFILTER", "RSX_ANISO",
+        };
+#ifdef _WIN32
+        if (const char* app_dir = std::getenv("OVEREDV_APP_DIR"); app_dir && app_dir[0]) {
+            trigger_restart(restart_savedata_dir, true, restart_clear_pad_keys);
+        }
+        wchar_t self_buf[32768]{};
+        const DWORD self_n = GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf) - 1));
+        const std::wstring self_exe = (self_n > 0) ? std::wstring(self_buf, self_n)
+                                                   : acv::setup::u8_path(current_app_binary_path_u8()).wstring();
+        auto set_win_ev = [](const char* k, const char* v) {
+            const std::wstring wk = acv::setup::u8_path(k).wstring();
+            if (!v || !*v) SetEnvironmentVariableW(wk.c_str(), nullptr);
+            else SetEnvironmentVariableW(wk.c_str(), acv::setup::u8_path(v).wstring().c_str());
+        };
+        for (const char* k : drop_on_title_switch) {
+            set_win_ev(k, "");
+        }
+        for (const char* k : title_env_keys) {
+            set_win_ev(k, std::getenv(k));
+        }
+        set_win_ev("ACV_EBOOT", launch_target_gf.eboot.c_str());
+        set_win_ev("ACV_SKIP_MENU", "1");
+        set_win_ev("ACV_INTERNAL_REEXEC", "1");
+        set_win_ev("OVEREDV_SETUP_ONLY", "");
+        std::wstring cmd = L"\"" + self_exe + L"\" \"" +
+                           acv::setup::u8_path(launch_target_gf.eboot).wstring() + L"\"";
+        std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
+        cmd_mut.push_back(L'\0');
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(self_exe.c_str(), cmd_mut.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            std::_Exit(0);
+        }
+        std::fprintf(stderr, "[ACV-Menu] ERROR: CreateProcessW failed during title switch (err=%lu)\n",
+                     static_cast<unsigned long>(GetLastError()));
+        std::_Exit(1);
+#else
+        std::error_code ec;
+        const auto self_p = std::filesystem::read_symlink("/proc/self/exe", ec);
+        const std::string bin_p = (!ec && !self_p.empty()) ? acv::setup::path_u8(self_p) : current_app_binary_path_u8();
+        std::vector<std::string> env_store;
+        auto is_override_key = [&](const std::string& k) {
+            for (const char* ok : title_env_keys) {
+                if (k == ok) return true;
+            }
+            for (const char* dk : drop_on_title_switch) {
+                if (k == dk) return true;
+            }
+            return k == "ACV_INTERNAL_REEXEC";
+        };
+        if (environ) {
+            for (char** ep = environ; *ep; ++ep) {
+                std::string kv(*ep);
+                const size_t eq = kv.find('=');
+                const std::string k = (eq == std::string::npos) ? kv : kv.substr(0, eq);
+                if (!is_override_key(k)) env_store.push_back(std::move(kv));
+            }
+        }
+        for (const char* k : title_env_keys) {
+            if (std::strcmp(k, "OVEREDV_SETUP_ONLY") == 0) continue;
+            const char* v = (std::strcmp(k, "ACV_EBOOT") == 0) ? launch_target_gf.eboot.c_str()
+                          : (std::strcmp(k, "ACV_SKIP_MENU") == 0) ? "1"
+                          : std::getenv(k);
+            if (v && *v) env_store.push_back(std::string(k) + "=" + v);
+        }
+        env_store.push_back("ACV_INTERNAL_REEXEC=1");
+        std::vector<char*> envp_ptrs;
+        envp_ptrs.reserve(env_store.size() + 1);
+        for (auto& s : env_store) envp_ptrs.push_back(s.data());
+        envp_ptrs.push_back(nullptr);
+        std::vector<char*> argv_exec;
+        std::string bin_mut = bin_p;
+        std::string eboot_mut = launch_target_gf.eboot;
+        argv_exec.push_back(bin_mut.data());
+        argv_exec.push_back(eboot_mut.data());
+        argv_exec.push_back(nullptr);
+        execve(bin_p.c_str(), argv_exec.data(), envp_ptrs.data());
+        std::_Exit(1);
+#endif
+    }
+    if (net_mode_changed) {
+        write_world_once_tok();
         /* Network mode (Offline <-> Custom Server) changed after ppu_sysprx_register()
          * already bound socket handlers; re-exec straight into gameplay so sysNet/sceNp
          * bind the newly selected mode cleanly. */

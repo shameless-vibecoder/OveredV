@@ -514,6 +514,66 @@ int compute_mission_map_cursor(float mouse_vx, float mouse_vy,
     return best_idx;
 }
 
+bool should_regrab_dormant_mission_map(bool no_scene_widgets,
+                                       bool did_lclick, float lc_x, float lc_y,
+                                       bool move_armed, float mv_x, float mv_y,
+                                       uint64_t now_us, uint64_t last_regrab_us,
+                                       uint64_t last_rclick_us,
+                                       float rclick_anchor_x, float rclick_anchor_y,
+                                       float area_l, float area_t, float area_r, float area_b,
+                                       float left_panel_right_x)
+{
+    constexpr uint64_t kRegrabCooldownUs  = 220000ull;
+    constexpr uint64_t kPostRclickGraceUs = 250000ull;
+    constexpr float    kPostRclickMinMove = 18.0f;
+
+    if (last_regrab_us != 0u && now_us >= last_regrab_us &&
+        (now_us - last_regrab_us) < kRegrabCooldownUs) {
+        return false;
+    }
+
+    const bool valid_rect = std::isfinite(area_l) && std::isfinite(area_t) &&
+                            std::isfinite(area_r) && std::isfinite(area_b) &&
+                            area_r > area_l + 16.0f && area_b > area_t + 16.0f;
+    const float eff_l = valid_rect ? area_l : 0.0f;
+    const float eff_t = valid_rect ? area_t : 0.0f;
+    const float eff_r = valid_rect ? area_r : 1280.0f;
+    const float eff_b = valid_rect ? area_b : 720.0f;
+
+    auto in_map = [&](float x, float y) -> bool {
+        return std::isfinite(x) && std::isfinite(y) &&
+               x >= eff_l && x <= eff_r && y >= eff_t && y <= eff_b;
+    };
+
+    if (did_lclick) {
+        if (!in_map(lc_x, lc_y)) return false;
+        if (!no_scene_widgets && std::isfinite(left_panel_right_x) && lc_x <= left_panel_right_x) {
+            return false;
+        }
+        return true;
+    }
+
+    if (move_armed && no_scene_widgets) {
+        if (!in_map(mv_x, mv_y)) return false;
+        if (last_rclick_us != 0u) {
+            if (now_us >= last_rclick_us && (now_us - last_rclick_us) < kPostRclickGraceUs) {
+                return false;
+            }
+            if (std::isfinite(rclick_anchor_x) && std::isfinite(rclick_anchor_y) &&
+                rclick_anchor_x >= 0.0f && rclick_anchor_y >= 0.0f) {
+                const float dx = mv_x - rclick_anchor_x;
+                const float dy = mv_y - rclick_anchor_y;
+                if ((dx * dx + dy * dy) < (kPostRclickMinMove * kPostRclickMinMove)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    return false;
+}
+
 unsigned choose_list_step_pad_bit(int cur_col, int cur_row,
                                   int target_col, int target_row,
                                   int total_cols, bool circular_x,
@@ -2061,9 +2121,22 @@ struct UiMouseState {
 
     /* Active Mission Select tactical map (WorldMissionMapDialog, vt=0x01B1ED98). */
     std::atomic<uint64_t> last_mission_map_us{0};
+    std::atomic<uint64_t> last_dormant_map_us{0};
+    std::atomic<uint64_t> last_focused_scene_us{0};
     std::atomic<uint64_t> last_combat_us{0};     /* last CLockSightManager::Update (live 3D combat) */
     std::atomic<uint64_t> menu_since_us{0};      /* start of the current menu_active session, 0 = none */
     uint32_t              mission_map_dlg = 0;
+    float                 dormant_map_lclick_vx      = -1.0f;
+    float                 dormant_map_lclick_vy      = -1.0f;
+    uint64_t              dormant_map_lclick_seq     = 0;
+    uint64_t              last_dormant_map_lclick_seq = 0;
+    bool                  dormant_map_move_armed     = false;
+    uint64_t              last_map_regrab_us         = 0;
+    uint64_t              last_map_rclick_us         = 0;
+    float                 map_rclick_anchor_vx       = -1.0f;
+    float                 map_rclick_anchor_vy       = -1.0f;
+    float                 last_map_mv_vx             = -1.0f;
+    float                 last_map_mv_vy             = -1.0f;
 
     /* Active Decoration Canvas Mode (EmblemEditScene / DecalPasteScene). */
     std::atomic<uint8_t>  decor_mode{0};
@@ -2104,6 +2177,9 @@ struct UiMouseState {
 
 struct ThreadSweepState {
     uint32_t active_dlg_va            = 0;
+    uint32_t active_stack_va          = 0;
+    uint32_t active_stack_focus_dlg   = 0;
+    bool     suppress_scene_seen      = false;
     uint64_t sweep_start_us           = 0;
     uint32_t prev_top_dlg             = 0;
     uint32_t cur_top_dlg              = 0;
@@ -3435,6 +3511,10 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
         if (did_rclick) {
             /* Cancel any queued wheel/nav/confirm pulses so Back fires immediately. */
             const uint32_t active_vt = valid_guest_ptr(active_dlg) ? vm_read32(active_dlg) : 0u;
+            g_ui_mouse.last_map_rclick_us   = t_now;
+            g_ui_mouse.map_rclick_anchor_vx = mv_valid ? mv_x : -1.0f;
+            g_ui_mouse.map_rclick_anchor_vy = mv_valid ? mv_y : -1.0f;
+            g_ui_mouse.dormant_map_move_armed = false;
             clear_pulses_locked();
             g_ui_mouse.pulses.enqueue(dialog_cancel_pad_bit(active_vt), 2, 2);
         } else if (did_lclick && hit_idx >= 0) {
@@ -3620,20 +3700,29 @@ bool stack_dialog_is_open(uint32_t stack_va, uint32_t dlg_va)
     return false;
 }
 
+bool ui_mouse_needs_widget_scan()
+{
+    if (g_ui_mouse.enabled.load(std::memory_order_acquire) || trace_enabled()) {
+        return true;
+    }
+    return std::fabs(acv::camera_get_target_aspect() - (16.0f / 9.0f)) > 0.02f;
+}
+
 bool try_claim_stack(ppu_context* ctx, uint32_t stack_va)
 {
+    if (!ui_mouse_needs_widget_scan()) return false;
     if (!valid_guest_ptr(stack_va)) return false;
     int32_t cnt = static_cast<int32_t>(vm_read32(stack_va + 0x84u));
     if (cnt <= 0) return false;
     if (cnt > 32) cnt = 32;
 
-    std::vector<UiWidgetHit> widgets;
+    thread_local std::vector<UiWidgetHit> tl_widgets;
     for (int32_t i = cnt - 1; i >= 0; --i) {
         const uint32_t dlg_va = vm_read32(stack_va + 0x04u + static_cast<uint32_t>(i) * 4u);
         if (!valid_guest_ptr(dlg_va)) continue;
         if (!stack_dialog_is_open(stack_va, dlg_va)) continue;
-        if (collect_dialog_widgets(ctx, dlg_va, widgets)) {
-            process_active_dialog(ctx, stack_va, dlg_va, widgets, true);
+        if (collect_dialog_widgets(ctx, dlg_va, tl_widgets)) {
+            process_active_dialog(ctx, stack_va, dlg_va, tl_widgets, true);
             return true;
         }
     }
@@ -3642,6 +3731,7 @@ bool try_claim_stack(ppu_context* ctx, uint32_t stack_va)
 
 void on_scene_dialog_seen(ppu_context* ctx, uint32_t dlg_va)
 {
+    if (!ui_mouse_needs_widget_scan()) return;
     if (!valid_guest_ptr(dlg_va)) return;
 
     /* Global modal popups (Yes/No, Save, Errors) handled by CMenuManager always have
@@ -3707,9 +3797,15 @@ void on_scene_dialog_seen(ppu_context* ctx, uint32_t dlg_va)
         }
     }
 
-    /* WorldMissionMapDialog is owned exclusively by process_mission_map_pre_update() while its
-     * tactical cursor is active, so scene-dialog sweep must not overwrite its node cache or pulses. */
+    /* WorldMissionMapDialog is owned exclusively by process_mission_map_pre_update(), so
+     * scene-dialog sweep must never treat it as a regular widget dialog or overwrite its cache. */
     if (vm_read32(dlg_va) == kVtWorldMissionMapDialog) {
+        return;
+    }
+    if (t_sweep.suppress_scene_seen) {
+        return;
+    }
+    {
         const uint64_t map_us = g_ui_mouse.last_mission_map_us.load(std::memory_order_acquire);
         if (map_us != 0u && t_now >= map_us && (t_now - map_us) < 120000ull) {
             return;
@@ -3814,29 +3910,46 @@ void on_scene_dialog_seen(ppu_context* ctx, uint32_t dlg_va)
         return;
     }
 
-    std::vector<UiWidgetHit> widgets;
-    if (!collect_dialog_widgets(ctx, dlg_va, widgets)) {
+    thread_local std::vector<UiWidgetHit> tl_scene_widgets;
+    if (!collect_dialog_widgets(ctx, dlg_va, tl_scene_widgets)) {
         return;
     }
 
     t_sweep.cur_top_dlg = dlg_va;
-    const bool dlg_has_focus = (vm_read32(dlg_va + 0x74u) != 0u) ||
-                               std::any_of(widgets.begin(), widgets.end(),
-                                           [](const UiWidgetHit& w) { return w.focused; });
+    const bool dlg_has_focus = (t_sweep.active_stack_focus_dlg != 0u)
+        ? (dlg_va == t_sweep.active_stack_focus_dlg)
+        : ((vm_read32(dlg_va + 0x74u) != 0u) ||
+           std::any_of(tl_scene_widgets.begin(), tl_scene_widgets.end(),
+                       [](const UiWidgetHit& w) { return w.focused; }));
     if (dlg_has_focus) {
         t_sweep.cur_top_focused_dlg = dlg_va;
+        g_ui_mouse.last_focused_scene_us.store(t_now, std::memory_order_release);
+        if (t_sweep.active_stack_focus_dlg == dlg_va &&
+            t_sweep.prev_top_dlg != 0u &&
+            t_sweep.prev_top_dlg != dlg_va &&
+            t_sweep.active_stack_va != 0u &&
+            stack_dialog_is_open(t_sweep.active_stack_va, t_sweep.prev_top_dlg)) {
+            t_sweep.prev_top_dlg = dlg_va;
+        }
     }
     g_ui_mouse.last_widget_us.store(t_now, std::memory_order_release);
     g_ui_mouse.last_tick_us.store(t_now, std::memory_order_release);
     g_ui_mouse.menu_active.store(true, std::memory_order_release);
 
     if (t_sweep.prev_top_dlg == 0u || dlg_va == t_sweep.prev_top_dlg) {
-        process_active_dialog(ctx, 0x5CE1E000u, dlg_va, widgets);
+        process_active_dialog(ctx, 0x5CE1E000u, dlg_va, tl_scene_widgets);
     }
 }
 
 void on_menu_mgr_tick(ppu_context* ctx, uint32_t mgr_va)
 {
+    if (!ui_mouse_needs_widget_scan()) {
+        if (g_ui_mouse.menu_active.load(std::memory_order_relaxed)) {
+            g_ui_mouse.menu_active.store(false, std::memory_order_release);
+            acv::camera_set_menu_letterbox(false);
+        }
+        return;
+    }
     const uint64_t t_now = now_us();
 
     update_menu_letterbox(t_now);
@@ -3865,10 +3978,10 @@ void on_menu_mgr_tick(ppu_context* ctx, uint32_t mgr_va)
     const int32_t modal_prio = static_cast<int32_t>(vm_read32(mgr_va + 0x216Cu));
     if (modal_prio > 0) {
         const uint32_t modal_dlg = vm_read32(mgr_va + 0x22Cu);
-        std::vector<UiWidgetHit> widgets;
-        if (collect_dialog_widgets(ctx, modal_dlg, widgets)) {
+        thread_local std::vector<UiWidgetHit> tl_modal_widgets;
+        if (collect_dialog_widgets(ctx, modal_dlg, tl_modal_widgets)) {
             g_ui_mouse.last_modal_us.store(t_now, std::memory_order_release);
-            process_active_dialog(ctx, mgr_va + 0x22Cu, modal_dlg, widgets, true);
+            process_active_dialog(ctx, mgr_va + 0x22Cu, modal_dlg, tl_modal_widgets, true);
             return;
         }
     }
@@ -3948,7 +4061,11 @@ void on_menu_mgr_tick(ppu_context* ctx, uint32_t mgr_va)
             g_ui_mouse.lbutton_held    = false;
             g_ui_mouse.lbutton_up_seq++;
             g_ui_mouse.last_mission_map_us.store(0u, std::memory_order_release);
+            g_ui_mouse.last_dormant_map_us.store(0u, std::memory_order_release);
+            g_ui_mouse.last_focused_scene_us.store(0u, std::memory_order_release);
             g_ui_mouse.mission_map_dlg = 0u;
+            g_ui_mouse.last_dormant_map_lclick_seq = g_ui_mouse.dormant_map_lclick_seq;
+            g_ui_mouse.dormant_map_move_armed      = false;
             g_ui_mouse.decor_mode.store(0u, std::memory_order_release);
             g_ui_mouse.last_decor_us.store(0u, std::memory_order_release);
             g_ui_mouse.emblem_submode.store(-1, std::memory_order_release);
@@ -3995,7 +4112,7 @@ void acv_menu_mgr_tick_hook(ppu_context* ctx)
     on_menu_mgr_tick(ctx, mgr);
 }
 
-void process_mission_map_pre_update(uint32_t dlg_va)
+void process_mission_map_pre_update(uint32_t dlg_va, uint32_t open_above_this_dlg = 0u)
 {
     if (!vm_base || !valid_guest_ptr(dlg_va)) return;
     if (vm_read32(dlg_va) != kVtWorldMissionMapDialog) return;
@@ -4007,17 +4124,6 @@ void process_mission_map_pre_update(uint32_t dlg_va)
     const bool cur_enabled  = (vm_read32(dlg_va + 0x188u) != 0u);
     const bool cur_visible  = (vm_read32(dlg_va + 0x18Cu) != 0u);
 
-    if (!visible || !cur_enabled || !cur_visible || modal_active) {
-        if (g_ui_mouse.last_mission_map_us.load(std::memory_order_acquire) != 0u) {
-            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
-            if (g_ui_mouse.mission_map_dlg == dlg_va) {
-                g_ui_mouse.mission_map_dlg = 0u;
-                g_ui_mouse.last_mission_map_us.store(0u, std::memory_order_release);
-            }
-        }
-        return;
-    }
-
     const float area_l = vm_read_f32(dlg_va + 0x178u);
     const float area_t = vm_read_f32(dlg_va + 0x17Cu);
     const float area_r = vm_read_f32(dlg_va + 0x180u);
@@ -4027,7 +4133,7 @@ void process_mission_map_pre_update(uint32_t dlg_va)
     int valid_nodes = 0;
     const int32_t raw_cnt       = static_cast<int32_t>(vm_read32(dlg_va + 0xE5Cu));
     const int32_t nodes_enabled = static_cast<int32_t>(vm_read32(dlg_va + 0xE60u));
-    if (nodes_enabled != 0 && raw_cnt > 0 && raw_cnt <= 160) {
+    if (visible && !modal_active && nodes_enabled != 0 && raw_cnt > 0 && raw_cnt <= 160) {
         for (int i = 0; i < raw_cnt; i++) {
             const uint32_t base = dlg_va + 0x45Cu + static_cast<uint32_t>(i) * 0x10u;
             const int32_t  mid  = static_cast<int32_t>(vm_read32(base + 0x00u));
@@ -4039,9 +4145,117 @@ void process_mission_map_pre_update(uint32_t dlg_va)
         }
     }
 
+    constexpr float kMapSnapRadiusPx = 24.0f;
+
+    if (!visible || !cur_enabled || !cur_visible || modal_active) {
+        if (g_ui_mouse.last_mission_map_us.load(std::memory_order_acquire) != 0u) {
+            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+            if (g_ui_mouse.mission_map_dlg == dlg_va) {
+                g_ui_mouse.mission_map_dlg = 0u;
+                g_ui_mouse.last_mission_map_us.store(0u, std::memory_order_release);
+            }
+        }
+        /* Dormant Layer 1 (!cur_enabled && !cur_visible while tactical map + nodes stay visible):
+         * allow re-hooking the crosshair via map left-click (or mouse motion on 1-region saves).
+         * Gated on open_above_this_dlg <= 1u (at most RegionList above WorldMissionMapDialog;
+         * Pre-Sortie keeps cur_visible==1, and deeper sub-dialogs like @MissionInfo sit at >=2). */
+        if (visible && !modal_active && !cur_enabled && !cur_visible &&
+            valid_nodes > 0 && open_above_this_dlg <= 1u) {
+            g_ui_mouse.last_dormant_map_us.store(t_now, std::memory_order_release);
+            if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return;
+            const uint64_t last_fsw = g_ui_mouse.last_focused_scene_us.load(std::memory_order_acquire);
+            const bool no_scene_widgets = (last_fsw == 0u || t_now < last_fsw || (t_now - last_fsw) >= 80000ull);
+            if (no_scene_widgets) {
+                g_ui_mouse.last_widget_us.store(t_now, std::memory_order_release);
+                g_ui_mouse.last_tick_us.store(t_now, std::memory_order_release);
+                g_ui_mouse.menu_active.store(true, std::memory_order_release);
+            }
+            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+            if (no_scene_widgets) {
+                const float mv_x = g_ui_mouse.mouse_vx;
+                const float mv_y = g_ui_mouse.mouse_vy;
+                const bool  mv_valid = g_ui_mouse.mouse_valid;
+                if (g_ui_mouse.move_seq != g_ui_mouse.last_move_seq) {
+                    g_ui_mouse.last_move_seq = g_ui_mouse.move_seq;
+                    if (mv_valid) g_ui_mouse.dormant_map_move_armed = true;
+                }
+                bool  did_lclick = false;
+                float lc_x = -1.0f, lc_y = -1.0f;
+                if (g_ui_mouse.lclick_seq != g_ui_mouse.last_lclick_seq) {
+                    g_ui_mouse.last_lclick_seq = g_ui_mouse.lclick_seq;
+                    did_lclick = true;
+                    lc_x = g_ui_mouse.lclick_vx;
+                    lc_y = g_ui_mouse.lclick_vy;
+                }
+                if (g_ui_mouse.dormant_map_lclick_seq != g_ui_mouse.last_dormant_map_lclick_seq) {
+                    g_ui_mouse.last_dormant_map_lclick_seq = g_ui_mouse.dormant_map_lclick_seq;
+                    did_lclick = true;
+                    lc_x = g_ui_mouse.dormant_map_lclick_vx;
+                    lc_y = g_ui_mouse.dormant_map_lclick_vy;
+                }
+                if (g_ui_mouse.rclick_seq != g_ui_mouse.last_rclick_seq) {
+                    g_ui_mouse.last_rclick_seq       = g_ui_mouse.rclick_seq;
+                    g_ui_mouse.last_map_rclick_us    = t_now;
+                    g_ui_mouse.map_rclick_anchor_vx  = mv_valid ? mv_x : -1.0f;
+                    g_ui_mouse.map_rclick_anchor_vy  = mv_valid ? mv_y : -1.0f;
+                    g_ui_mouse.dormant_map_move_armed = false;
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(kPadCircle, 2, 2);
+                    return;
+                }
+                if (should_regrab_dormant_mission_map(
+                        true, did_lclick, lc_x, lc_y,
+                        g_ui_mouse.dormant_map_move_armed && mv_valid, mv_x, mv_y,
+                        t_now, g_ui_mouse.last_map_regrab_us, g_ui_mouse.last_map_rclick_us,
+                        g_ui_mouse.map_rclick_anchor_vx, g_ui_mouse.map_rclick_anchor_vy,
+                        area_l, area_t, area_r, area_b)) {
+                    const float qx = did_lclick ? lc_x : mv_x;
+                    const float qy = did_lclick ? lc_y : mv_y;
+                    float tx = 0.0f, ty = 0.0f;
+                    compute_mission_map_cursor(qx, qy, area_l, area_t, area_r, area_b,
+                                               nodes, valid_nodes, kMapSnapRadiusPx, &tx, &ty);
+                    vm_write_f32(dlg_va + 0x170u, tx);
+                    vm_write_f32(dlg_va + 0x174u, ty);
+                    g_ui_mouse.last_map_mv_vx         = qx;
+                    g_ui_mouse.last_map_mv_vy         = qy;
+                    g_ui_mouse.last_map_regrab_us     = t_now;
+                    g_ui_mouse.dormant_map_move_armed = false;
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(kPadCross, 2, 2);
+                }
+            } else if (g_ui_mouse.dormant_map_lclick_seq != g_ui_mouse.last_dormant_map_lclick_seq) {
+                g_ui_mouse.last_dormant_map_lclick_seq = g_ui_mouse.dormant_map_lclick_seq;
+                const float lc_x = g_ui_mouse.dormant_map_lclick_vx;
+                const float lc_y = g_ui_mouse.dormant_map_lclick_vy;
+                if (should_regrab_dormant_mission_map(
+                        false, true, lc_x, lc_y, false, -1.0f, -1.0f,
+                        t_now, g_ui_mouse.last_map_regrab_us, g_ui_mouse.last_map_rclick_us,
+                        g_ui_mouse.map_rclick_anchor_vx, g_ui_mouse.map_rclick_anchor_vy,
+                        area_l, area_t, area_r, area_b)) {
+                    float tx = 0.0f, ty = 0.0f;
+                    compute_mission_map_cursor(lc_x, lc_y, area_l, area_t, area_r, area_b,
+                                               nodes, valid_nodes, kMapSnapRadiusPx, &tx, &ty);
+                    vm_write_f32(dlg_va + 0x170u, tx);
+                    vm_write_f32(dlg_va + 0x174u, ty);
+                    g_ui_mouse.last_map_mv_vx         = lc_x;
+                    g_ui_mouse.last_map_mv_vy         = lc_y;
+                    g_ui_mouse.last_map_regrab_us     = t_now;
+                    g_ui_mouse.dormant_map_move_armed = false;
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(kPadCross, 2, 2);
+                }
+            }
+            return;
+        }
+        g_ui_mouse.last_dormant_map_us.store(0u, std::memory_order_release);
+        return;
+    }
+
+    g_ui_mouse.last_dormant_map_us.store(0u, std::memory_order_release);
     g_ui_mouse.last_widget_us.store(t_now, std::memory_order_release);
     g_ui_mouse.last_tick_us.store(t_now, std::memory_order_release);
-    g_ui_mouse.last_mission_map_us.store(t_now, std::memory_order_release);
+    const uint64_t prev_map_us = g_ui_mouse.last_mission_map_us.exchange(t_now, std::memory_order_acq_rel);
+    const bool map_just_activated = (prev_map_us == 0u || t_now < prev_map_us || (t_now - prev_map_us) >= 80000ull);
     g_ui_mouse.menu_active.store(true, std::memory_order_release);
 
     if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) {
@@ -4050,11 +4264,12 @@ void process_mission_map_pre_update(uint32_t dlg_va)
         g_ui_mouse.last_move_seq   = g_ui_mouse.move_seq;
         g_ui_mouse.last_lclick_seq = g_ui_mouse.lclick_seq;
         g_ui_mouse.last_rclick_seq = g_ui_mouse.rclick_seq;
+        g_ui_mouse.last_dormant_map_lclick_seq = g_ui_mouse.dormant_map_lclick_seq;
+        g_ui_mouse.dormant_map_move_armed      = false;
         clear_pulses_locked();
         return;
     }
 
-    constexpr float kMapSnapRadiusPx = 24.0f;
     float    mv_x = -1.0f, mv_y = -1.0f;
     bool     mv_valid   = false;
     bool     did_move   = false;
@@ -4070,6 +4285,8 @@ void process_mission_map_pre_update(uint32_t dlg_va)
         g_ui_mouse.owner_last_us   = t_now;
         g_ui_mouse.owner_is_modal  = false;
         g_ui_mouse.mission_map_dlg = dlg_va;
+        g_ui_mouse.last_dormant_map_lclick_seq = g_ui_mouse.dormant_map_lclick_seq;
+        g_ui_mouse.dormant_map_move_armed      = false;
         if (dialog_changed) {
             clear_pulses_locked();
             clear_all_view_locks_locked();
@@ -4080,6 +4297,9 @@ void process_mission_map_pre_update(uint32_t dlg_va)
         if (g_ui_mouse.move_seq != g_ui_mouse.last_move_seq) {
             g_ui_mouse.last_move_seq = g_ui_mouse.move_seq;
             did_move = mv_valid;
+        } else if (map_just_activated && mv_valid &&
+                   (mv_x != g_ui_mouse.last_map_mv_vx || mv_y != g_ui_mouse.last_map_mv_vy)) {
+            did_move = true;
         }
         if (g_ui_mouse.lclick_seq != g_ui_mouse.last_lclick_seq) {
             g_ui_mouse.last_lclick_seq = g_ui_mouse.lclick_seq;
@@ -4128,6 +4348,10 @@ void process_mission_map_pre_update(uint32_t dlg_va)
 
     if (did_rclick) {
         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        g_ui_mouse.last_map_rclick_us   = t_now;
+        g_ui_mouse.map_rclick_anchor_vx = mv_valid ? mv_x : -1.0f;
+        g_ui_mouse.map_rclick_anchor_vy = mv_valid ? mv_y : -1.0f;
+        g_ui_mouse.dormant_map_move_armed = false;
         clear_pulses_locked();
         g_ui_mouse.pulses.enqueue(kPadCircle, 2, 2);
         return;
@@ -4152,10 +4376,14 @@ void process_mission_map_pre_update(uint32_t dlg_va)
             nodes, valid_nodes, kMapSnapRadiusPx, &tx, &ty);
         vm_write_f32(dlg_va + 0x170u, tx);
         vm_write_f32(dlg_va + 0x174u, ty);
-        if (hit_node >= 0) {
+        {
             std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
-            clear_pulses_locked();
-            g_ui_mouse.pulses.enqueue(kPadCross, 2, 2);
+            g_ui_mouse.last_map_mv_vx = lc_x;
+            g_ui_mouse.last_map_mv_vy = lc_y;
+            if (hit_node >= 0) {
+                clear_pulses_locked();
+                g_ui_mouse.pulses.enqueue(kPadCross, 2, 2);
+            }
         }
         return;
     }
@@ -4168,6 +4396,9 @@ void process_mission_map_pre_update(uint32_t dlg_va)
                                    nodes, valid_nodes, kMapSnapRadiusPx, &tx, &ty);
         vm_write_f32(dlg_va + 0x170u, tx);
         vm_write_f32(dlg_va + 0x174u, ty);
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        g_ui_mouse.last_map_mv_vx = mv_x;
+        g_ui_mouse.last_map_mv_vy = mv_y;
     }
 }
 
@@ -5021,13 +5252,75 @@ void acv_dlg_update_hook(ppu_context* ctx)
     const bool is_same_super = (prev_active != 0u && prev_active == dlg_va);
     t_sweep.active_dlg_va = dlg_va;
 
+    /* Detect direct dispatch from CMenuDialogTable::Update (table_va = stack_va + 0x10C):
+     *   r28 = table_va, r31 = entry_va + 8, entry_va[+0x00] = state (1=open), entry_va[+0x04] = dlg_va.
+     * Suppress closing/opening animations (state != 1) and background sibling dialogs in open_table
+     * that do not hold top-of-stack focus so stale remembered m_pFocusObj (+0x74) pointers (e.g.
+     * Pre-Sortie after backing out to Region List) never steal sweep ownership. */
+    uint32_t caller_stack_va           = 0u;
+    uint32_t caller_stack_focus_dlg    = 0u;
+    uint32_t caller_open_above_dlg     = 0u;
+    bool     seen_self_on_stack        = false;
+    bool     suppress_this_dlg         = false;
+    if (!is_same_super && vm_base && valid_guest_ptr(dlg_va)) {
+        const uint32_t table_va = static_cast<uint32_t>(ctx->gpr[28]);
+        const uint32_t next_va  = static_cast<uint32_t>(ctx->gpr[31]);
+        const bool valid_table_range =
+            ((table_va & 3u) == 0u) &&
+            table_va >= 0x0001010Cu && table_va <= (0xD0000000u - 0x104u);
+        if (valid_table_range && next_va >= table_va + 8u &&
+            next_va <= table_va + 32u * 8u && ((next_va - table_va) & 7u) == 0u) {
+            const uint32_t stack_va = table_va - 0x10Cu;
+            const uint32_t entry_va = next_va - 8u;
+            if (valid_guest_ptr(stack_va) && valid_guest_ptr(entry_va) &&
+                vm_read32(entry_va + 4u) == dlg_va) {
+                const uint32_t tbl_cnt   = vm_read32(table_va + 0x100u);
+                const uint32_t focus_cnt = vm_read32(stack_va + 0x84u);
+                const uint32_t idx       = (entry_va - table_va) >> 3;
+                if (tbl_cnt >= 1u && tbl_cnt <= 32u && idx < tbl_cnt && focus_cnt <= 32u) {
+                    const uint32_t entry_state = vm_read32(entry_va + 0u);
+                    caller_stack_va = stack_va;
+                    for (int32_t k = static_cast<int32_t>(focus_cnt) - 1; k >= 0; --k) {
+                        const uint32_t cand_dlg =
+                            vm_read32(stack_va + 0x04u + static_cast<uint32_t>(k) * 4u);
+                        if (valid_guest_ptr(cand_dlg) && stack_dialog_is_open(stack_va, cand_dlg)) {
+                            if (cand_dlg == dlg_va) {
+                                seen_self_on_stack = true;
+                            } else if (!seen_self_on_stack) {
+                                ++caller_open_above_dlg;
+                            }
+                            if (caller_stack_focus_dlg == 0u) {
+                                caller_stack_focus_dlg = cand_dlg;
+                            }
+                        }
+                    }
+                    if (entry_state != 1u ||
+                        (caller_stack_focus_dlg != 0u && dlg_va != caller_stack_focus_dlg)) {
+                        suppress_this_dlg = true;
+                    }
+                }
+            }
+        }
+    }
+
     /* Mission Select tactical map (WorldMissionMapDialog): write mouse reticle coords BEFORE
      * func_0056F9E8 so node hover-scale, selected reticle, and mission tooltip update same-frame. */
     if (!is_same_super && vm_base && valid_guest_ptr(dlg_va) &&
         vm_read32(dlg_va) == kVtWorldMissionMapDialog) {
         ReentryGuard pre_guard;
         if (pre_guard.entered) {
-            process_mission_map_pre_update(dlg_va);
+            process_mission_map_pre_update(dlg_va, caller_open_above_dlg);
+        }
+    }
+
+    const uint32_t prev_stack_va    = t_sweep.active_stack_va;
+    const uint32_t prev_stack_focus = t_sweep.active_stack_focus_dlg;
+    const bool     prev_suppress    = t_sweep.suppress_scene_seen;
+    if (!is_same_super) {
+        t_sweep.active_stack_va        = caller_stack_va;
+        t_sweep.active_stack_focus_dlg = caller_stack_focus_dlg;
+        if (suppress_this_dlg) {
+            t_sweep.suppress_scene_seen = true;
         }
     }
 
@@ -5035,14 +5328,18 @@ void acv_dlg_update_hook(ppu_context* ctx)
     acv_drain_trampoline(ctx);
 
     t_sweep.active_dlg_va = prev_active;
-
-    if (is_same_super || !vm_base || !valid_guest_ptr(dlg_va)) return;
-    ReentryGuard guard;
-    if (!guard.entered) return;
-    if (vm_read32(dlg_va) == kVtShortKeyGuide) {
-        return;
+    if (!is_same_super) {
+        if (!suppress_this_dlg && vm_base && valid_guest_ptr(dlg_va) &&
+            vm_read32(dlg_va) != kVtShortKeyGuide) {
+            ReentryGuard guard;
+            if (guard.entered) {
+                on_scene_dialog_seen(ctx, dlg_va);
+            }
+        }
+        t_sweep.active_stack_va        = prev_stack_va;
+        t_sweep.active_stack_focus_dlg = prev_stack_focus;
+        t_sweep.suppress_scene_seen    = prev_suppress;
     }
-    on_scene_dialog_seen(ctx, dlg_va);
 }
 
 template <void (*OrigFn)(ppu_context*)>
@@ -5200,7 +5497,17 @@ void ui_mouse_set_enabled(bool enabled)
         g_ui_mouse.lbutton_held = false;
         g_ui_mouse.lbutton_up_seq++;
         g_ui_mouse.last_mission_map_us.store(0u, std::memory_order_release);
+        g_ui_mouse.last_dormant_map_us.store(0u, std::memory_order_release);
+        g_ui_mouse.last_focused_scene_us.store(0u, std::memory_order_release);
         g_ui_mouse.mission_map_dlg = 0u;
+        g_ui_mouse.last_dormant_map_lclick_seq = g_ui_mouse.dormant_map_lclick_seq;
+        g_ui_mouse.dormant_map_move_armed      = false;
+        g_ui_mouse.last_map_regrab_us          = 0u;
+        g_ui_mouse.last_map_rclick_us          = 0u;
+        g_ui_mouse.map_rclick_anchor_vx        = -1.0f;
+        g_ui_mouse.map_rclick_anchor_vy        = -1.0f;
+        g_ui_mouse.last_map_mv_vx              = -1.0f;
+        g_ui_mouse.last_map_mv_vy              = -1.0f;
         g_ui_mouse.decor_mode.store(0u, std::memory_order_release);
         g_ui_mouse.last_decor_us.store(0u, std::memory_order_release);
         g_ui_mouse.decor_scene_va = 0u;
@@ -5228,6 +5535,8 @@ bool ui_mouse_is_active()
     const uint64_t decor_us = g_ui_mouse.last_decor_us.load(std::memory_order_acquire);
     if (g_ui_mouse.decor_mode.load(std::memory_order_acquire) != 0u &&
         decor_us != 0u && now >= decor_us && (now - decor_us) <= kActiveTimeoutUs) return true;
+    const uint64_t dmap_us = g_ui_mouse.last_dormant_map_us.load(std::memory_order_acquire);
+    if (dmap_us != 0u && now >= dmap_us && (now - dmap_us) <= kActiveTimeoutUs) return true;
     if (!g_ui_mouse.menu_active.load(std::memory_order_acquire)) return false;
     const uint64_t last = g_ui_mouse.last_widget_us.load(std::memory_order_acquire);
     return (last != 0 && now >= last && (now - last) <= kActiveTimeoutUs);
@@ -5381,6 +5690,21 @@ bool ui_mouse_on_lclick(float wx, float wy)
             if (!map_active &&
                 hit_test_ui_widgets(g_ui_mouse.cached_widgets.data(),
                                     static_cast<int>(g_ui_mouse.cached_widgets.size()), vx, vy) < 0) {
+                const uint64_t dmap_us = g_ui_mouse.last_dormant_map_us.load(std::memory_order_acquire);
+                const bool dormant_map_active = (dmap_us != 0u && now_clk >= dmap_us &&
+                                                 (now_clk - dmap_us) <= kActiveTimeoutUs);
+                if (dormant_map_active) {
+                    const uint64_t last_fsw = g_ui_mouse.last_focused_scene_us.load(std::memory_order_acquire);
+                    const bool no_scene_w = (last_fsw == 0u || now_clk < last_fsw ||
+                                             (now_clk - last_fsw) >= 80000ull);
+                    if (no_scene_w || vx > 315.0f) {
+                        g_ui_mouse.lbutton_held          = true;
+                        g_ui_mouse.dormant_map_lclick_vx = vx;
+                        g_ui_mouse.dormant_map_lclick_vy = vy;
+                        g_ui_mouse.dormant_map_lclick_seq++;
+                        return true;
+                    }
+                }
                 return false;
             }
             g_ui_mouse.lbutton_held = true;
@@ -5544,6 +5868,13 @@ void ui_mouse_reset_pulses()
     }
     std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
     clear_pulses_locked();
+    g_ui_mouse.lbutton_held               = false;
+    g_ui_mouse.dormant_map_move_armed     = false;
+    g_ui_mouse.last_dormant_map_us.store(0u, std::memory_order_release);
+    g_ui_mouse.last_move_seq              = g_ui_mouse.move_seq;
+    g_ui_mouse.last_lclick_seq            = g_ui_mouse.lclick_seq;
+    g_ui_mouse.last_rclick_seq            = g_ui_mouse.rclick_seq;
+    g_ui_mouse.last_dormant_map_lclick_seq = g_ui_mouse.dormant_map_lclick_seq;
 }
 
 bool ui_mouse_get_virtual_pos(float* out_vx, float* out_vy)

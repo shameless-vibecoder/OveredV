@@ -2,7 +2,9 @@
 #ifdef PS3_GAME_SPLIT
 #include "ps3emu/ppu_lift.h"
 #include "acv_game_calls.h"
+#include "acv_material_fallback_fix.h"
 #include "acv_particle_sort_fix.h"
+#include "acv_perf_hooks.h"
 #include "overed_title.h"
 #include "titles/acvd/acvd_game_host.h"
 
@@ -69,6 +71,8 @@ int resolve_acv_lifted(const void* func_table, uint64_t count)
             sku.region_label, sku.display_name, sku.serial, sku.required_update_version);
     } else {
         acv::particle_sort_fix::install_acv(func_table, count);
+        acv::material_fallback_fix::install_acv(func_table, count);
+        acv::perf_hooks::install_acv(func_table, count);
     }
     return missing;
 }

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.9.15
+    VERSION 0.9.16
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BETA) & Armored Core: Verdict Day (BETA) static recompilation"
 )
@@ -499,7 +499,12 @@ if(MSVC)
         /W3 /wd4100 /wd4244 /wd4267
         /Zc:__cplusplus         # report correct __cplusplus value
     )
-    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Reserve 64 MiB stack on Windows main guest PPU thread (matches Linux RLIMIT_STACK
+    # and covers deep lifted PPU + caller-thread SPU work-helping call chains).
+    target_link_options(${PROJECT_NAME} PRIVATE "/STACK:67108864")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+        target_compile_options(${PROJECT_NAME} PRIVATE /clang:-msse4.1)
+    elseif(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         # Plain MSVC cl.exe requires /experimental:c11atomics for <stdatomic.h>
         target_compile_options(${PROJECT_NAME} PRIVATE /experimental:c11atomics)
     endif()
@@ -511,6 +516,9 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         -Wall -Wextra -Wno-unused-parameter
         -fno-strict-aliasing
     )
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+        target_compile_options(${PROJECT_NAME} PRIVATE -msse4.1)
+    endif()
 endif()
 
 # The lifted translation units are machine-generated and can run to hundreds of

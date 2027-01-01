@@ -752,6 +752,8 @@ bool auto_select_world_profile_for_account(LauncherConfig& cfg)
     int idx = find_world_profile_for_account(cfg, active_world_account(cfg), active_world_host(cfg));
     if (idx < 0 || cfg.active_profile == cfg.profiles[static_cast<size_t>(idx)].id) return false;
     cfg.active_profile = cfg.profiles[static_cast<size_t>(idx)].id;
+    if (cfg.save_title_is_acvd) cfg.acvd_active_profile = cfg.active_profile;
+    else cfg.acv_active_profile = cfg.active_profile;
     return true;
 }
 
@@ -797,6 +799,8 @@ bool ensure_isolated_world_profile(LauncherConfig& cfg, const std::string& seed_
     const int existing = find_world_profile_for_account(cfg, acct, host);
     if (existing >= 0) {
         cfg.active_profile = cfg.profiles[static_cast<size_t>(existing)].id;
+        if (cfg.save_title_is_acvd) cfg.acvd_active_profile = cfg.active_profile;
+        else cfg.acv_active_profile = cfg.active_profile;
         if (out_id) *out_id = cfg.active_profile;
         return true;
     }
@@ -833,6 +837,8 @@ bool ensure_isolated_world_profile(LauncherConfig& cfg, const std::string& seed_
     profiles_refresh(cfg);
     bind_world_profile_for_account(cfg, acct, host, target);
     cfg.active_profile = target;
+    if (cfg.save_title_is_acvd) cfg.acvd_active_profile = target;
+    else cfg.acv_active_profile = target;
     if (out_id) *out_id = target;
     return true;
 }
@@ -890,7 +896,8 @@ bool prepare_gprog_for_offline_to_online_upload(const fs::path& gprog_path, std:
         return false;
     }
     const auto sz = fs::file_size(gprog_path, ec);
-    if (ec || sz < 0x38510u || sz > 16u * 1024u * 1024u) {
+    const bool is_acvd_gp = (!ec && sz == 0x16B38u);
+    if (ec || (!is_acvd_gp && (sz < 0x38510u || sz > 16u * 1024u * 1024u))) {
         if (err) *err = "GPROG.DAT size out of expected bounds";
         return false;
     }
@@ -902,19 +909,36 @@ bool prepare_gprog_for_offline_to_online_upload(const fs::path& gprog_path, std:
             return false;
         }
     }
-    // 1. Clear the 8-byte World sync timestamp @ 0x1D028..0x1D02F so ACV treats this copy
-    //    as an unsynced local save ready for offline->online upload (1073 -> 1145 -> 1144).
-    std::memset(data.data() + 0x1D028u, 0, 8u);
+    if (is_acvd_gp) {
+        auto any_nz = [&](size_t off, size_t n) {
+            for (size_t i = 0; i < n; ++i) if (data[off + i] != 0u) return true;
+            return false;
+        };
+        // Preserve pilot registration if source was online-only (+0x04..+0x0B -> +0x0C..+0x13),
+        // mirror online Au (+0x14) into offline Au (+0x18) when offline Au is 0, and clear
+        // online sync timestamp (+0x04..+0x0B) so ACVD runs SyncOfflineData / SyncMoney on login.
+        if (!any_nz(0x0Cu, 8u) && any_nz(0x04u, 8u)) {
+            std::memcpy(data.data() + 0x0Cu, data.data() + 0x04u, 8u);
+        }
+        if (!any_nz(0x18u, 4u) && any_nz(0x14u, 4u)) {
+            std::memcpy(data.data() + 0x18u, data.data() + 0x14u, 4u);
+        }
+        std::memset(data.data() + 0x04u, 0, 8u);
+    } else {
+        // 1. Clear the 8-byte World sync timestamp @ 0x1D028..0x1D02F so ACV treats this copy
+        //    as an unsynced local save ready for offline->online upload (1073 -> 1145 -> 1144).
+        std::memset(data.data() + 0x1D028u, 0, 8u);
 
-    // 2. If the offline pilot block (0x27728) has an empty name while the online block
-    //    (0x074B0) holds pilot data, mirror name (64 B), Au (4 B), and playtime (4 B) into
-    //    the offline block so ACV uploads the real pilot name & Au instead of blanks.
-    const bool off_name_empty = (data[0x27728u] == 0u && data[0x27729u] == 0u);
-    const bool on_name_present = (data[0x074B0u] != 0u || data[0x074B1u] != 0u);
-    if (off_name_empty && on_name_present) {
-        std::memcpy(data.data() + 0x27728u, data.data() + 0x074B0u, 64u);
-        std::memcpy(data.data() + 0x27768u, data.data() + 0x074F0u, 4u);
-        std::memcpy(data.data() + 0x27770u, data.data() + 0x074F8u, 4u);
+        // 2. If the offline pilot block (0x27728) has an empty name while the online block
+        //    (0x074B0) holds pilot data, mirror name (64 B), Au (4 B), and playtime (4 B) into
+        //    the offline block so ACV uploads the real pilot name & Au instead of blanks.
+        const bool off_name_empty = (data[0x27728u] == 0u && data[0x27729u] == 0u);
+        const bool on_name_present = (data[0x074B0u] != 0u || data[0x074B1u] != 0u);
+        if (off_name_empty && on_name_present) {
+            std::memcpy(data.data() + 0x27728u, data.data() + 0x074B0u, 64u);
+            std::memcpy(data.data() + 0x27768u, data.data() + 0x074F0u, 4u);
+            std::memcpy(data.data() + 0x27770u, data.data() + 0x074F8u, 4u);
+        }
     }
 
     static std::atomic<uint64_t> s_gprog_tmp_seq{0};
@@ -1087,6 +1111,40 @@ bool validate_profile_gprog_for_force_upload(const LauncherConfig& cfg,
         return false;
     }
     const auto sz = fs::file_size(src_gprog, ec);
+    if (cfg.save_title_is_acvd) {
+        if (ec || sz != 0x16B38u) {
+            if (err) *err = "Source Verdict Day GPROG.DAT size is invalid (" + std::to_string(sz) + " bytes)";
+            return false;
+        }
+        std::ifstream in(src_gprog, std::ios::in | std::ios::binary);
+        if (!in.is_open()) {
+            if (err) *err = "Cannot open source Verdict Day GPROG.DAT for reading";
+            return false;
+        }
+        std::vector<unsigned char> b(0x16B38u);
+        if (!in.read(reinterpret_cast<char*>(b.data()), static_cast<std::streamsize>(b.size()))) {
+            if (err) *err = "Failed reading source Verdict Day GPROG.DAT";
+            return false;
+        }
+        bool any_nonzero = false;
+        for (unsigned char c : b) {
+            if (c != 0u) { any_nonzero = true; break; }
+        }
+        auto rd_be32 = [&](size_t off) -> uint32_t {
+            return (static_cast<uint32_t>(b[off]) << 24) |
+                   (static_cast<uint32_t>(b[off + 1]) << 16) |
+                   (static_cast<uint32_t>(b[off + 2]) << 8) |
+                    static_cast<uint32_t>(b[off + 3]);
+        };
+        if (!any_nonzero || b[0x0003u] > 2u ||
+            rd_be32(0x0014u) > 999999999u || rd_be32(0x0018u) > 999999999u ||
+            rd_be32(0x0950u) > 3000u || rd_be32(0xC4ECu) > 3000u ||
+            rd_be32(0x122B0u) > 2048u || rd_be32(0x142B4u) > 32u || rd_be32(0x142B8u) > 2048u) {
+            if (err) *err = "Source Verdict Day GPROG.DAT failed structural check";
+            return false;
+        }
+        return true;
+    }
     if (ec || sz < 0x38510u || sz > 16u * 1024u * 1024u) {
         if (err) *err = "Source GPROG.DAT size is invalid (" + std::to_string(sz) + " bytes)";
         return false;
@@ -1244,6 +1302,8 @@ bool prepare_world_slot_for_force_upload(LauncherConfig& cfg, const std::string&
     profiles_refresh(cfg);
     bind_world_profile_for_account(cfg, acct, host, target_id);
     cfg.active_profile = target_id;
+    if (cfg.save_title_is_acvd) cfg.acvd_active_profile = target_id;
+    else cfg.acv_active_profile = target_id;
     if (out_id) *out_id = target_id;
     return true;
 }
@@ -2110,7 +2170,7 @@ void apply_safe_mode_overrides(LauncherConfig& cfg)
 int resolve_auto_geometry_threads(unsigned hw_threads)
 {
     const unsigned hw = hw_threads ? hw_threads : std::thread::hardware_concurrency();
-    return hw >= 16 ? 6 : hw >= 12 ? 5 : hw >= 8 ? 3 : hw >= 6 ? 2 : 0;
+    return hw >= 24 ? 8 : hw >= 16 ? 6 : hw >= 12 ? 5 : hw >= 8 ? 3 : hw >= 6 ? 2 : 0;
 }
 
 std::string geometry_threads_label(int threads, unsigned hw_threads)
@@ -6425,6 +6485,10 @@ void config_apply_env(const LauncherConfig& cfg)
     ps3_setenv("ACV_SP_60FPS", fps_val);
     ps3_setenv("ACV_90FPS", effective_90fps(cfg) ? "1" : "0");
     ps3_setenv("ACV_120FPS", effective_120fps(cfg) ? "1" : "0");
+    if (is_online_session(cfg)) {
+        ps3_setenv("VBLANK_MHZ", "");
+        ps3_setenv("ACV_GAMEPLAY_VBLANK_MHZ", "");
+    }
 
     std::snprintf(num, sizeof(num), "%d", std::clamp(cfg.master_volume, 0, 100));
     ps3_setenv("AUDIO_MASTER_VOLUME", num);
@@ -6462,6 +6526,10 @@ void config_apply_env(const LauncherConfig& cfg)
         ps3_setenv("ACV_JQ_NATIVE", num);
         ps3_setenv("ACV_LAUNCHER_JQ_NATIVE", "1");
         std::fprintf(stderr, "[config] geometry job threads: %d%s\n", g, cfg.geometry_threads < 0 ? " (auto)" : "");
+    }
+
+    if (std::getenv("PS3_VERBOSE") == nullptr) {
+        ps3_setenv("PS3_VERBOSE", "0");
     }
 
     // Ensure SPU-owned completion flags are never synthetically poked by SPURS round-notify
@@ -6530,6 +6598,39 @@ void config_apply_env(const LauncherConfig& cfg)
             ps3_setenv("ACV_WORLD_PUBKEY", "");
             ps3_setenv("ACV_LAUNCHER_WORLD", "");
         }
+    }
+
+    /* ACVD online login ALWAYS fetches /regulation/contents_101.bin via cellHttp on title boot,
+     * even when Verdict War World Mode is OFF (e.g. Free Battle / Mercenary / Player Match).
+     * Export dedicated Regulation CDN env vars for ACVD online sessions without arming World Gate
+     * or touching non-World save profiles. */
+    if (tdesc.id == overed::TitleId::Acvd && ep.mode != NetMode::Offline) {
+        if (ep.mode == NetMode::Overed || ep.mode == NetMode::Independent) {
+            const std::string reg_url =
+                "http://" + std::string(tdesc.default_server_host) + "/regulation/contents_101.bin";
+            ps3_setenv("ACV_REGULATION_URL", reg_url.c_str());
+            ps3_setenv("ACV_REGULATION_PUBKEY", "builtin:overed");
+        } else if (ep.mode == NetMode::Custom) {
+            const std::string whost = (eff_world_mode && validate_server_host(cfg.world_server_host))
+                                          ? cfg.world_server_host
+                                          : ep.host;
+            const std::string reg_url = "http://" + whost + "/regulation/contents_101.bin";
+            if (validate_server_host(whost) && reg_url.size() <= 71u &&
+                !cfg.world_pubkey_path.empty() &&
+                validate_world_pubkey_path(cfg.world_pubkey_path)) {
+                ps3_setenv("ACV_REGULATION_URL", reg_url.c_str());
+                ps3_setenv("ACV_REGULATION_PUBKEY", cfg.world_pubkey_path.c_str());
+            } else {
+                ps3_setenv("ACV_REGULATION_URL", "");
+                ps3_setenv("ACV_REGULATION_PUBKEY", "");
+            }
+        } else {
+            ps3_setenv("ACV_REGULATION_URL", "");
+            ps3_setenv("ACV_REGULATION_PUBKEY", "");
+        }
+    } else {
+        ps3_setenv("ACV_REGULATION_URL", "");
+        ps3_setenv("ACV_REGULATION_PUBKEY", "");
     }
 
     if (!cfg.user_pad_keys_override) {

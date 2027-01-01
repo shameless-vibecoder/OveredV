@@ -22,6 +22,16 @@
 #  include <string.h>
 #endif
 
+#if !defined(OVERED_SKU_NOCACHE) && defined(__has_include)
+#  if __has_include("ps3emu/ps3_knob.h")
+#    include "ps3emu/ps3_knob.h"
+#  else
+#    define OVERED_SKU_NOCACHE 1
+#  endif
+#elif !defined(OVERED_SKU_NOCACHE)
+#  define OVERED_SKU_NOCACHE 1
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -131,6 +141,19 @@ typedef struct OveredSkuParticleSortTable {
     uint32_t depth_key_thunk_ea;
     uint32_t depth_key_fn_ea;
 } OveredSkuParticleSortTable;
+
+typedef struct OveredSkuMaterialFallbackTable {
+    uint32_t submat_unload_thunk_ea;
+    uint32_t submat_unload_fn_ea;
+    uint32_t dummy_tex_getter_ea;
+    uint32_t ref_retain_ea;
+    uint32_t ref_release_ea;
+    uint32_t mat_vtable_set_off;
+    uint32_t color_param_str_ea;
+    uint32_t emblem_prefix_str_ea;
+    uint32_t pass_bind_tex_fn_ea;
+    uint32_t pass_bind_inner_fn_ea;
+} OveredSkuMaterialFallbackTable;
 
 typedef struct OveredSkuVisualClarityTable {
     uint64_t fp_scan_grade;
@@ -269,6 +292,7 @@ typedef struct OveredSkuWorldTable {
     uint32_t regulation_pem_slot_ea;
     uint32_t default_battlefield_ea;
     uint32_t rpc_on_response_ea;
+    uint32_t match_poll_result_ea;
 } OveredSkuWorldTable;
 
 typedef struct OveredSkuUiMouseTable {
@@ -360,9 +384,10 @@ typedef struct OveredSkuDescriptorC {
     OveredSkuSpuTable           spu;
     OveredSkuHeapTable          heap;
     OveredSkuMoSyncTable        mo_sync;
-    OveredSkuEntitySafetyTable  entity_safety;
-    OveredSkuParticleSortTable  particle_sort;
-    OveredSkuVisualClarityTable visual_clarity;
+    OveredSkuEntitySafetyTable     entity_safety;
+    OveredSkuParticleSortTable     particle_sort;
+    OveredSkuMaterialFallbackTable material_fallback;
+    OveredSkuVisualClarityTable    visual_clarity;
     OveredSkuFpsTable           fps;
     OveredSkuCameraTable        camera;
     OveredSkuWorldTable         world;
@@ -431,6 +456,7 @@ static inline int overed_extract_ps3_serial_c(const char* raw, char out_serial[1
     /* mo_sync (2) */         { 0u, 0u }, \
     /* entity_safety (21) */  { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }, \
     /* particle_sort (3) */   { 0u, 0u, 0u }, \
+    /* material_fallback(10)*/{ 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }, \
     /* visual_clarity (4) */  { 0ULL, 0ULL, 0ULL, 0ULL }, \
     /* fps (64) */            { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, \
                                 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, \
@@ -438,8 +464,8 @@ static inline int overed_extract_ps3_serial_c(const char* raw, char out_serial[1
                                 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }, \
     /* camera (31) */         { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, \
                                 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }, \
-    /* world (26) */          { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, \
-                                0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }, \
+    /* world (27) */          { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, \
+                                0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }, \
     /* ui_mouse (32) */       { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, \
                                 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }, \
     /* welcome (7) */         { 0u, 0u, 0u, 0u, 0u, 0u, 0u }, \
@@ -493,6 +519,13 @@ static inline const OveredSkuDescriptorC* overed_sku_catalog_c(void)
             },
             /* particle_sort */
             { 0x0166C274u, 0u, 0x0167D560u },
+            /* material_fallback */
+            {
+                0x00D1E8ECu, 0x00D1E8F0u, 0x0105A10Cu,
+                0x011C3268u, 0x011C3290u, 0x1Cu,
+                0x0196CAA8u, 0u,
+                0x00DA2824u, 0x00199BB8u,
+            },
             /* visual_clarity */
             {
                 0x732df126817cf0f3ULL,
@@ -537,7 +570,7 @@ static inline const OveredSkuDescriptorC* overed_sku_catalog_c(void)
                 0x0087B3A8u, 0x0088E368u, 0x009890A8u, 0x00FCF1E8u,
                 0x01000440u, 0x016F3730u, 0x016F4F2Cu, 0x016F6FC8u,
                 0x016F7020u, 0x016F704Cu, 0x016F7078u, 0x018B3730u,
-                0u, 0u, 0u, 0u, 0u,
+                0u, 0u, 0u, 0u, 0u, 0u,
             },
             /* ui_mouse */
             {
@@ -670,6 +703,13 @@ static inline const OveredSkuDescriptorC* overed_sku_catalog_c(void)
             },
             /* particle_sort */
             { 0x0178D0ECu, 0x0179BB3Cu, 0x0179BB40u },
+            /* material_fallback */
+            {
+                0x010B27E4u, 0x010B27E8u, 0x01182100u,
+                0x012C3B70u, 0x012C3A28u, 0x20u,
+                0x01AF0F08u, 0x01AF0EB8u,
+                0u, 0u,
+            },
             /* visual_clarity */
             {
                 0xc939086d8cffb56eULL,
@@ -718,7 +758,7 @@ static inline const OveredSkuDescriptorC* overed_sku_catalog_c(void)
                 0u, 0u, 0u, 0u,
                 0u, 0u, 0x019B7EA8u, 0u,
                 0u, 0u, 0u, 0x019C2B40u,
-                0x01A8DE58u, 0x01A8E2B0u, 0x01B6B130u, 0x00E94318u, 0x01846CF8u,
+                0x01A8DE58u, 0x01A8E2B0u, 0x01B6B130u, 0x00E94318u, 0x01846CF8u, 0x01847FF0u,
             },
             /* ui_mouse */
             {
@@ -885,7 +925,7 @@ static inline int overed_str_has_ci_c_(const char* hay, const char* needle)
     return 0;
 }
 
-static inline const OveredSkuDescriptorC* overed_active_sku_from_env_c(void)
+static inline const OveredSkuDescriptorC* overed_active_sku_from_env_uncached_c_(void)
 {
     const char* env_keys[4];
     env_keys[0] = getenv("OVERED_SKU");
@@ -912,6 +952,48 @@ static inline const OveredSkuDescriptorC* overed_active_sku_from_env_c(void)
         break;
     }
     return overed_sku_descriptor_c(OVERED_SKU_ACV_BLUS30516);
+}
+
+static inline const OveredSkuDescriptorC* overed_active_sku_from_env_c(void)
+{
+#ifdef OVERED_SKU_NOCACHE
+    return overed_active_sku_from_env_uncached_c_();
+#else
+    /* Pack (gen << 8) | (sku_id + 1) into a single atomic 64-bit word so
+     * concurrent env generation updates can never tear (gen, sku_ptr). */
+    static volatile long long s_sku_packed = 0;
+    const unsigned now_gen = ps3_env_gen_load();
+    /* Standalone unit tests that call raw POSIX setenv() without ps3_setenv()
+     * leave weak ps3_env_gen at 1; OveredV bumps ps3_env_gen > 1 in config_apply_env()
+     * before guest boot, enabling lock-free generation caching across all PPU threads. */
+    if (now_gen <= 1u)
+        return overed_active_sku_from_env_uncached_c_();
+#  if defined(_MSC_VER) && !defined(__clang__)
+    const unsigned long long packed =
+        (unsigned long long)_InterlockedCompareExchange64(&s_sku_packed, 0, 0);
+    if ((packed & 0xFFull) != 0ull && (unsigned)(packed >> 8) == now_gen) {
+        return overed_sku_descriptor_c((int)((packed & 0xFFull) - 1ull));
+    }
+    const OveredSkuDescriptorC* resolved = overed_active_sku_from_env_uncached_c_();
+    const long long next_packed =
+        (long long)(((unsigned long long)now_gen << 8) |
+                    ((unsigned long long)((unsigned)resolved->sku_id + 1u) & 0xFFull));
+    _InterlockedExchange64(&s_sku_packed, next_packed);
+    return resolved;
+#  else
+    const unsigned long long packed =
+        (unsigned long long)__atomic_load_n(&s_sku_packed, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((packed & 0xFFull) != 0ull && (unsigned)(packed >> 8) == now_gen, 1)) {
+        return overed_sku_descriptor_c((int)((packed & 0xFFull) - 1ull));
+    }
+    const OveredSkuDescriptorC* resolved = overed_active_sku_from_env_uncached_c_();
+    const long long next_packed =
+        (long long)(((unsigned long long)now_gen << 8) |
+                    ((unsigned long long)((unsigned)resolved->sku_id + 1u) & 0xFFull));
+    __atomic_store_n(&s_sku_packed, next_packed, __ATOMIC_RELEASE);
+    return resolved;
+#  endif
+#endif
 }
 
 #ifdef __cplusplus
@@ -942,9 +1024,10 @@ using SkuTocElfTable         = OveredSkuTocElfTable;
 using SkuSpuTable            = OveredSkuSpuTable;
 using SkuHeapTable           = OveredSkuHeapTable;
 using SkuMoSyncTable         = OveredSkuMoSyncTable;
-using SkuEntitySafetyTable   = OveredSkuEntitySafetyTable;
-using SkuParticleSortTable   = OveredSkuParticleSortTable;
-using SkuVisualClarityTable  = OveredSkuVisualClarityTable;
+using SkuEntitySafetyTable      = OveredSkuEntitySafetyTable;
+using SkuParticleSortTable      = OveredSkuParticleSortTable;
+using SkuMaterialFallbackTable  = OveredSkuMaterialFallbackTable;
+using SkuVisualClarityTable     = OveredSkuVisualClarityTable;
 using SkuFpsTable            = OveredSkuFpsTable;
 using SkuCameraTable         = OveredSkuCameraTable;
 using SkuWorldTable          = OveredSkuWorldTable;

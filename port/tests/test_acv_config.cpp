@@ -2021,11 +2021,13 @@ static void test_display_and_graphics_settings(const fs::path& tmp)
     {
         assert(acv::valid_geometry_threads(-1) && acv::valid_geometry_threads(0) && acv::valid_geometry_threads(8));
         assert(!acv::valid_geometry_threads(-2) && !acv::valid_geometry_threads(9));
+        assert(acv::resolve_auto_geometry_threads(24) == 8);
         assert(acv::resolve_auto_geometry_threads(16) == 6);
         assert(acv::resolve_auto_geometry_threads(12) == 5);
         assert(acv::resolve_auto_geometry_threads(8) == 3);
         assert(acv::resolve_auto_geometry_threads(6) == 2);
         assert(acv::resolve_auto_geometry_threads(4) == 0);
+        assert(acv::geometry_threads_label(-1, 24) == "Auto (8)");
         assert(acv::geometry_threads_label(-1, 16) == "Auto (6)");
         assert(acv::geometry_threads_label(-1, 4) == "Auto (Off)");
         assert(acv::geometry_threads_label(0, 16) == "Off");
@@ -2045,7 +2047,7 @@ static void test_display_and_graphics_settings(const fs::path& tmp)
         assert(g_set_env.find("ACV_JQ_NATIVE") != g_set_env.end());
         assert(g_set_env["ACV_LAUNCHER_JQ_NATIVE"] == "1");
         const int auto_g = std::atoi(g_set_env["ACV_JQ_NATIVE"].c_str());
-        assert(auto_g >= 0 && auto_g <= 6);
+        assert(auto_g >= 0 && auto_g <= 8);
 
         /* Launcher-owned env updates cleanly when user changes geometry_threads before launch */
         cfg.geometry_threads = 4;
@@ -2699,6 +2701,16 @@ static void test_wave3_multi_title_world_seams(const fs::path& tmp)
     assert(g_set_env["ACV_WORLD_PUBKEY"].empty());
     assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
     assert(g_set_env["ACV_LAUNCHER_WORLD"].empty());
+    /* Non-World ACVD Online Mode still exports dedicated Regulation CDN env vars */
+    assert(g_set_env["ACV_REGULATION_URL"] == "http://vd.overed.link/regulation/contents_101.bin");
+    assert(g_set_env["ACV_REGULATION_PUBKEY"] == "builtin:overed");
+
+    /* ACVD Offline Mode clears Regulation CDN env vars */
+    g_set_env.clear();
+    reloaded.active_server_idx = static_cast<int>(acv::NetMode::Offline);
+    acv::config_apply_env(reloaded);
+    assert(g_set_env["ACV_REGULATION_URL"].empty());
+    assert(g_set_env["ACV_REGULATION_PUBKEY"].empty());
 
     g_set_env.clear();
     reloaded.world_mode = true;
@@ -2707,6 +2719,8 @@ static void test_wave3_multi_title_world_seams(const fs::path& tmp)
     assert(g_set_env["ACV_WORLD_SERVER"] == "vd.overed.link:50011");
     assert(g_set_env["ACV_WORLD_PUBKEY"] == "builtin:overed");
     assert(g_set_env["ACV_LAUNCHER_WORLD"] == "1");
+    assert(g_set_env["ACV_REGULATION_URL"] == "http://vd.overed.link/regulation/contents_101.bin");
+    assert(g_set_env["ACV_REGULATION_PUBKEY"] == "builtin:overed");
 
     acv::config_set_save_title(reloaded, false);
     reloaded.world_mode = false;
@@ -2717,6 +2731,8 @@ static void test_wave3_multi_title_world_seams(const fs::path& tmp)
     assert(g_set_env["ACV_WORLD_PUBKEY"].empty());
     assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
     assert(g_set_env["ACV_LAUNCHER_WORLD"].empty());
+    assert(g_set_env["ACV_REGULATION_URL"].empty());
+    assert(g_set_env["ACV_REGULATION_PUBKEY"].empty());
 
     /* restore_backup_as_new_profile restores ACVD World auto-backup into BLUS31194* folders */
     acv::config_set_save_title(reloaded, true);
@@ -2860,6 +2876,76 @@ static void test_acvd_savedata_root_no_double_nesting(const fs::path& tmp)
     std::printf("  [PASS] test_acvd_savedata_root_no_double_nesting\n");
 }
 
+static void test_acvd_verdict_war_isolation_and_force_upload_prep(const fs::path& tmp)
+{
+    clear_net_env();
+    const fs::path hub = tmp / "acvd_vw_upload_hub";
+    const fs::path acv_gd = hub / "gamedata";
+    const fs::path acvd_gd = hub / "acvd" / "gamedata";
+    fs::create_directories(acv_gd / "savedata");
+    const fs::path local_slot = acvd_gd / "profiles" / "Test1" / "BLUS31194GAME20C8";
+    fs::create_directories(local_slot);
+    fs::create_directories(acvd_gd / "savedata");
+
+    /* Write a structurally valid ACVD GPROG.DAT (0x16B38 bytes) with online timestamp & Au */
+    std::vector<uint8_t> vd_gp(0x16B38u, 0u);
+    vd_gp[0x0003u] = 1u;
+    vd_gp[0x0004u] = 0x01u; vd_gp[0x0007u] = 0x23u; /* ts_online != 0, ts_offline == 0 */
+    vd_gp[0x0014u] = 0x00u; vd_gp[0x0015u] = 0x0Fu; vd_gp[0x0016u] = 0x42u; vd_gp[0x0017u] = 0x40u; /* 1,000,000 Au */
+    {
+        std::ofstream out(local_slot / "GPROG.DAT", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(vd_gp.data()), static_cast<std::streamsize>(vd_gp.size()));
+    }
+
+    acv::LauncherConfig cfg{};
+    acv::config_init(cfg, (acv_gd / "savedata").string().c_str());
+    cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
+    cfg.rpcn_username = "Gilgamesh";
+    cfg.rpcn_cred_host = "v.overed.link";
+    cfg.rpcn_verified = true;
+    cfg.world_mode = true;
+    acv::config_set_save_title(cfg, true);
+
+    std::string val_err;
+    assert(acv::validate_profile_gprog_for_force_upload(cfg, "Test1", &val_err));
+
+    std::string world_id, prep_err;
+    assert(acv::prepare_world_slot_for_force_upload(cfg, "Test1", &world_id, &prep_err));
+    assert(world_id == "world_Gilgamesh");
+    assert(cfg.active_profile == "world_Gilgamesh");
+    assert(cfg.acvd_active_profile == "world_Gilgamesh");
+    assert(cfg.world_profile_bindings["acvd:gilgamesh@vd.overed.link"] == "world_Gilgamesh");
+
+    /* Original Test1 local save remains untouched while world_Gilgamesh has ts_online cleared
+     * and ts_offline + offline Au mirrored for Verdict War SyncOfflineData upload. */
+    const fs::path world_gp_path = acvd_gd / "profiles" / world_id / "BLUS31194GAME20C8" / "GPROG.DAT";
+    assert(fs::is_regular_file(world_gp_path));
+    std::vector<uint8_t> prepped(0x16B38u, 0u);
+    {
+        std::ifstream in(world_gp_path, std::ios::binary);
+        assert(in.read(reinterpret_cast<char*>(prepped.data()), static_cast<std::streamsize>(prepped.size())));
+    }
+    for (size_t i = 0x04u; i < 0x0Cu; ++i) assert(prepped[i] == 0u); /* ts_online cleared */
+    assert(prepped[0x0Cu] == 0x01u && prepped[0x0Fu] == 0x23u);      /* ts_offline preserved */
+    assert(prepped[0x19u] == 0x0Fu && prepped[0x1Au] == 0x42u && prepped[0x1Bu] == 0x40u); /* offline Au mirrored */
+
+    /* Persist & reload: ACVD Verdict War world_mode=1 and acvd_active_profile=world_Gilgamesh survive */
+    assert(acv::config_save(cfg));
+    acv::LauncherConfig reloaded{};
+    acv::config_init(reloaded, (acv_gd / "savedata").string().c_str());
+    acv::config_set_save_title(reloaded, true);
+    assert(reloaded.world_mode);
+    assert(reloaded.active_profile == "world_Gilgamesh");
+    g_set_env.clear();
+    acv::config_apply_env(reloaded);
+    assert(g_set_env["ACV_WORLD_SERVER"] == "vd.overed.link:50011");
+    assert(g_set_env["ACV_WORLD_PUBKEY"] == "builtin:overed");
+    assert(g_set_env["ACV_WORLD_ACCOUNT"] == "Gilgamesh");
+
+    clear_net_env();
+    std::printf("  [PASS] test_acvd_verdict_war_isolation_and_force_upload_prep\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(test_pid()));
@@ -2888,6 +2974,7 @@ int main()
     test_wave3_multi_title_world_seams(tmp);
     test_fps_90_120_and_perf_mode_labels(tmp);
     test_acvd_savedata_root_no_double_nesting(tmp);
+    test_acvd_verdict_war_isolation_and_force_upload_prep(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

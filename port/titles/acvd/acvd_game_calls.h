@@ -131,6 +131,7 @@
     X(014940A0) /* DLFrameSkipFlipController_Ps3Gcm::Flip */ \
     X(0149493C) /* DLFrameSkipFlipController_Ps3Gcm::SetFlipMode */ \
     X(01846CF8) /* Frpg2RpcReply::OnResponse (Verdict War ACV_WORLD_TRACE=1 RPC response logger) */ \
+    X(01847FF0) /* Frpg2MatchService::PollMatchingResult (Verdict War PushMatchingResult normalizer) */ \
     X(019B7EA8) /* Frpg2ServerClient::Initialize (Verdict War Gate host/port/PEM override) */ \
     X(019C2B40) /* Frpg2Login::Tick (Verdict War login state trace) */ \
     X(01A6B7D4) /* UnacCustomAi virtual caller #1 TOC thunk (-> 002F4AD0) */ \

@@ -36,7 +36,29 @@
 
 #include "overed_sku.h"
 #include "spu_context.h"
+#include "spurs_jq_host.h"
 #include "ps3emu/ps3_pcore.h"
+
+static int acv_jq_host_allow_bin(uint32_t bin_ea, uint32_t jq_ea)
+{
+    (void)jq_ea;
+    /* Keep EdgeGeometry exclusively on acv_jq_native.c's FIFO ring gate. */
+    const uint32_t acv_edge  = overed_sku_descriptor_c(OVERED_SKU_ACV_BLUS30516)->spu.jq_edgegeom_ea;
+    const uint32_t acvd_edge = overed_sku_descriptor_c(OVERED_SKU_ACVD_BLUS31194)->spu.jq_edgegeom_ea;
+    if ((acv_edge && bin_ea == acv_edge) || (acvd_edge && bin_ea == acvd_edge))
+        return 0;
+    return 1;
+}
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma section(".CRT$XCU", read)
+static void __cdecl acv_jq_host_install_pred(void) { g_spurs_jq_host_allow_bin = acv_jq_host_allow_bin; }
+__declspec(allocate(".CRT$XCU")) static void (__cdecl* const s_acv_jq_host_pred_ctor)(void) = acv_jq_host_install_pred;
+#else
+__attribute__((constructor)) static void acv_jq_host_install_pred(void)
+{
+    g_spurs_jq_host_allow_bin = acv_jq_host_allow_bin;
+}
+#endif
 
 #ifndef VM_HLE_INJECT_BASE
 #define VM_HLE_INJECT_BASE 0x20000000u
@@ -60,7 +82,7 @@ extern jqn_fn spu_lookup(uint32_t addr, int image_id);
 #define JQN_LIMIT_LS    0x3EF00u      /* stack top may not pass this */
 #define JQN_DESC_SIZE   256u
 #define JQN_RING        4096u         /* descriptors queued at once (power of two) */
-#define JQN_MAX_THREADS 12
+#define JQN_MAX_THREADS 16            /* up to 15 workers + 1 caller work-helping slot */
 
 /* Active SKU EdgeGeom SPU binary constants resolved dynamically via OveredSkuDescriptorC. */
 static uint32_t s_bin_ea           = 0x01A25580u;
@@ -238,7 +260,8 @@ static inline spu_context* jqn_alloc_ctx(void)
 static int             s_mode = -1;             /* -1 unread, 0 off, n threads */
 static int             s_image = 103;
 static int             s_sync;                  /* ACV_JQ_NATIVE_SYNC=1: push waits for its job */
-static int             s_depth = 40;            /* ACV_JQ_NATIVE_DEPTH: jobs in flight before a push is "full" */
+static int             s_depth = 512;           /* ACV_JQ_NATIVE_DEPTH: max jobs in flight across sliding window */
+static int             s_flush_every = 16;      /* ACV_JQ_NATIVE_FLUSH_EVERY: EAGAIN -> 0x3100 RSX put flush cadence */
 static jqn_fn          s_entry;
 static JQN_ALIGN64 jqn_mutex_t s_mu = JQN_MUTEX_INIT;
 static jqn_cond_t      s_cv = JQN_COND_INIT;
@@ -251,6 +274,8 @@ static int             s_window;                /* ACV_JQ_NATIVE_WINDOW: see jqn
 static int             s_sleepers;              /* under s_mu */
 static JQN_ALIGN64 volatile int       s_outstanding;
 static JQN_ALIGN64 volatile int       s_flush_armed = 1;
+static JQN_ALIGN64 volatile int       s_need_flush = 0;
+static JQN_ALIGN64 volatile unsigned  s_unflushed = 0;
 static JQN_ALIGN64 unsigned long long s_done;
 static unsigned long long s_declined, s_failed;
 static unsigned        s_since_drain, s_max_since_drain;   /* pushes between drained sync points */
@@ -262,6 +287,9 @@ typedef struct JQN_ALIGN64 {
     uint8_t      holding;
 } JqnWorkerSlot;
 static JqnWorkerSlot   s_w[JQN_MAX_THREADS];
+static int             s_helper_idx = -1;       /* dedicated caller work-helping slot (idx == n) */
+static int             s_helper_on  = 1;        /* ACV_JQ_NATIVE_HELP=0|1 (default 1) */
+static JQN_ALIGN64 int s_helper_busy;
 static JQN_TLS spu_context* t_jqn_ctx = NULL;
 static JQN_TLS int          t_jqn_idx = -1;
 static JQN_TLS int          t_ext_holding = 0;
@@ -287,16 +315,17 @@ static JQN_ALIGN64 int      s_alloc_lock;
  * jobs waiting for their ring turn (bucketed to avoid thundering-herd wakeups). The
  * counts are read without the mutex; SEQ_CST Dekker ordering guarantees no lost wakeups,
  * and every wait has a bounded timeout as a safety net. */
-#define JQN_ALLOC_BUCKETS 8u
+#define JQN_ALLOC_BUCKETS 32u
+#define JQN_COND_INIT4   JQN_COND_INIT, JQN_COND_INIT, JQN_COND_INIT, JQN_COND_INIT
+#define JQN_COND_INIT32  JQN_COND_INIT4, JQN_COND_INIT4, JQN_COND_INIT4, JQN_COND_INIT4, \
+                         JQN_COND_INIT4, JQN_COND_INIT4, JQN_COND_INIT4, JQN_COND_INIT4
+#define JQN_MUTEX_INIT4  JQN_MUTEX_INIT, JQN_MUTEX_INIT, JQN_MUTEX_INIT, JQN_MUTEX_INIT
+#define JQN_MUTEX_INIT32 JQN_MUTEX_INIT4, JQN_MUTEX_INIT4, JQN_MUTEX_INIT4, JQN_MUTEX_INIT4, \
+                         JQN_MUTEX_INIT4, JQN_MUTEX_INIT4, JQN_MUTEX_INIT4, JQN_MUTEX_INIT4
 static jqn_mutex_t     s_wmu = JQN_MUTEX_INIT;
 #ifdef _WIN32
 static jqn_cond_t      s_wcv = JQN_COND_INIT;
-static jqn_cond_t      s_acv[JQN_ALLOC_BUCKETS] = {
-    JQN_COND_INIT, JQN_COND_INIT,
-    JQN_COND_INIT, JQN_COND_INIT,
-    JQN_COND_INIT, JQN_COND_INIT,
-    JQN_COND_INIT, JQN_COND_INIT,
-};
+static jqn_cond_t      s_acv[JQN_ALLOC_BUCKETS] = { JQN_COND_INIT32 };
 #else
 /* Initialized exactly once in jqn_init_conds() before worker start (avoids POSIX
  * double-init UB from calling pthread_cond_init on PTHREAD_COND_INITIALIZER). */
@@ -305,13 +334,9 @@ static jqn_cond_t      s_acv[JQN_ALLOC_BUCKETS];
 static int             s_cond_mono;
 static int             s_conds_inited;
 #endif
-static jqn_mutex_t     s_amu[JQN_ALLOC_BUCKETS] = {
-    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
-    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
-    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
-    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
-};
+static jqn_mutex_t     s_amu[JQN_ALLOC_BUCKETS] = { JQN_MUTEX_INIT32 };
 static int             s_wwaiters;
+static int             s_wlimit = 1;
 static int             s_awaiters[JQN_ALLOC_BUCKETS];
 static void jqn_init_conds(void)
 {
@@ -541,10 +566,12 @@ static void jqn_worker_main(unsigned idx)
         const unsigned seq = s_tail++;
         const unsigned slot = seq & (JQN_RING - 1u);
         const uint32_t top = s_ring_top[slot];
-        memcpy(ctx->ls + JQN_DESC_LS, s_ring[slot], JQN_DESC_SIZE);
-        s_w[idx].cur_seq  = seq;
-        s_w[idx].cur_hole = jqn_be32(ctx->ls + JQN_DESC_LS + 0x74);
+        s_w[idx].cur_seq = seq;
         jqn_mutex_unlock(&s_mu);
+        /* Safe outside s_mu: s_head - s_base <= s_depth <= JQN_RING / 2, so
+         * s_ring[slot] is immutable until this job marks s_fin and decrements s_outstanding. */
+        memcpy(ctx->ls + JQN_DESC_LS, s_ring[slot], JQN_DESC_SIZE);
+        s_w[idx].cur_hole = jqn_be32(ctx->ls + JQN_DESC_LS + 0x74);
         jqn_run(ctx, top);
         jqn_alloc_release(idx, seq);   /* a job that made no transaction gives up its turn here */
         __atomic_fetch_add(&s_done, 1, __ATOMIC_RELAXED);
@@ -553,8 +580,9 @@ static void jqn_worker_main(unsigned idx)
         const unsigned base0 = s_base;
         while (s_base != s_tail && s_fin[s_base & (JQN_RING - 1u)]) s_fin[s_base++ & (JQN_RING - 1u)] = 0;
         if (s_base != base0 && s_sleepers) jqn_cond_broadcast(&s_cv);
-        __atomic_fetch_sub(&s_outstanding, 1, __ATOMIC_SEQ_CST);
-        if (__builtin_expect(__atomic_load_n(&s_wwaiters, __ATOMIC_SEQ_CST) != 0, 0)) {
+        const int rem = __atomic_sub_fetch(&s_outstanding, 1, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&s_wwaiters, __ATOMIC_SEQ_CST) != 0 &&
+                             rem < __atomic_load_n(&s_wlimit, __ATOMIC_SEQ_CST), 0)) {
             jqn_mutex_unlock(&s_mu);
             jqn_wake(&s_wmu, &s_wcv, &s_wwaiters);
             jqn_mutex_lock(&s_mu);
@@ -606,12 +634,15 @@ static int jqn_start(void)
     const char* e = getenv("ACV_JQ_NATIVE");
     int n = e ? atoi(e) : 0;
     if (n <= 0 || !vm_base) return 0;
-    if (n > JQN_MAX_THREADS) n = JQN_MAX_THREADS;
+    if (n > JQN_MAX_THREADS - 1) n = JQN_MAX_THREADS - 1;
     int img_override = 0;
     if ((e = getenv("ACV_JQ_NATIVE_IMG")) != 0) { s_image = atoi(e); img_override = 1; }
     s_sync = getenv("ACV_JQ_NATIVE_SYNC") ? 1 : 0;
+    if ((e = getenv("ACV_JQ_NATIVE_HELP")) != 0) s_helper_on = (atoi(e) != 0);
     if ((e = getenv("ACV_JQ_NATIVE_DEPTH")) != 0 && atoi(e) > 0) s_depth = atoi(e);
     if (s_depth > (int)JQN_RING / 2) s_depth = (int)JQN_RING / 2;
+    if ((e = getenv("ACV_JQ_NATIVE_FLUSH_EVERY")) != 0 && atoi(e) > 0) s_flush_every = atoi(e);
+    if (s_flush_every > s_depth) s_flush_every = s_depth;
     s_entry = spu_lookup(JQN_BIN_LS, s_image);
     if (!s_entry && !img_override) {
         /* jq_edgegeom_a is image 103 when optional fmod_msmp3 occupies 102,
@@ -627,7 +658,11 @@ static int jqn_start(void)
         fprintf(stderr, "[acv-jqn] no lifted entry at 0x%05X in image %d: staying off\n", JQN_BIN_LS, s_image);
         return 0;
     }
-    s_window = 2 * n;
+    {
+        const int base_win = 2 * (n + (s_helper_on ? 1 : 0));
+        s_window = (base_win > 64) ? base_win : 64;
+        if (s_window > s_depth) s_window = s_depth;
+    }
     if ((e = getenv("ACV_JQ_NATIVE_WINDOW")) != 0 && atoi(e) > 0) s_window = atoi(e);
     if (s_window > (int)JQN_RING) s_window = (int)JQN_RING;
     s_ring = malloc((size_t)JQN_RING * JQN_DESC_SIZE);
@@ -637,10 +672,15 @@ static int jqn_start(void)
     if (!s_ring || !s_ring_top || !s_fin || !s_adone) return 0;
     /* Pre-allocate worker contexts before spawning threads so an OOM can never
      * publish a positive worker count whose thread immediately exits and hangs
-     * queued jobs. */
-    for (int i = 0; i < n; i++) {
+     * queued jobs. Slot `n` is pre-allocated for feeder work-helping in wait_drained. */
+    const int alloc_slots = n + (s_helper_on ? 1 : 0);
+    for (int i = 0; i < alloc_slots; i++) {
         spu_context* ctx = jqn_alloc_ctx();
-        if (!ctx) { n = i; break; }
+        if (!ctx) {
+            if (i < n) n = i;
+            s_helper_on = 0;
+            break;
+        }
         memset(ctx, 0, sizeof *ctx);
         spu_context_init(ctx, 0);
         ctx->image_id = s_image;
@@ -650,6 +690,11 @@ static int jqn_start(void)
         ctx->resident_code[0].lsa = JQN_BIN_LS;
         ctx->resident_code[0].size = s_bin_size;
         __atomic_store_n(&s_w[i].ctx, ctx, __ATOMIC_RELEASE);
+    }
+    if (n > 0 && s_helper_on && __atomic_load_n(&s_w[n].ctx, __ATOMIC_ACQUIRE) != NULL) {
+        s_helper_idx = n;
+    } else {
+        s_helper_idx = -1;
     }
     if (n <= 0) {
         fprintf(stderr, "[acv-jqn] failed to allocate worker contexts: staying off\n");
@@ -670,11 +715,15 @@ static int jqn_start(void)
         if (h) CloseHandle(h);
     }
 #else
+    pthread_attr_t attr;
+    int have_attr = (pthread_attr_init(&attr) == 0);
+    if (have_attr) (void)pthread_attr_setstacksize(&attr, (size_t)16u * 1024u * 1024u);
     for (int i = 0; i < n; i++) {
         pthread_t t;
-        if (pthread_create(&t, 0, jqn_worker_entry, (void*)(uintptr_t)i) != 0) { n = i; break; }
+        if (pthread_create(&t, have_attr ? &attr : 0, jqn_worker_entry, (void*)(uintptr_t)i) != 0) { n = i; break; }
         pthread_detach(t);
     }
+    if (have_attr) pthread_attr_destroy(&attr);
     if (n > 0 && getenv("ACV_JQ_NATIVE_STATS")) {
         pthread_t t;
         if (pthread_create(&t, 0, jqn_watchdog_entry, 0) == 0) pthread_detach(t);
@@ -728,12 +777,14 @@ int acv_jqn_submit(const uint8_t* desc, uint32_t size)
         }
         return 0;
     }
-    if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) >= s_depth) {
+    if (__atomic_load_n(&s_need_flush, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) >= s_depth) {
         __atomic_fetch_add(&s_full, 1, __ATOMIC_RELAXED);
         return 2;
     }
     jqn_mutex_lock(&s_mu);
-    if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) >= s_depth) {
+    if (__atomic_load_n(&s_need_flush, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) >= s_depth) {
         jqn_mutex_unlock(&s_mu);
         __atomic_fetch_add(&s_full, 1, __ATOMIC_RELAXED);
         return 2;
@@ -745,8 +796,13 @@ int acv_jqn_submit(const uint8_t* desc, uint32_t size)
     const unsigned head_now = ++s_head;
     __atomic_fetch_add(&s_outstanding, 1, __ATOMIC_RELEASE);
     __atomic_fetch_add(&s_since_drain, 1, __ATOMIC_RELAXED);
-    if (s_sleepers) jqn_cond_signal(&s_cv);
+    if (s_flush_every > 0 &&
+        (int)__atomic_add_fetch(&s_unflushed, 1u, __ATOMIC_RELAXED) >= s_flush_every) {
+        __atomic_store_n(&s_need_flush, 1, __ATOMIC_RELEASE);
+    }
+    const int wake = (s_sleepers > 0);
     jqn_mutex_unlock(&s_mu);
+    if (wake) jqn_cond_signal(&s_cv);
     if (s_sync)
         while (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) != 0) jqn_yield();
 
@@ -789,38 +845,137 @@ static int jqn_wait_until(int limit, unsigned usec)
         }
         return __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit;
     }
-    /* Hybrid spin-then-sleep: catch fast completions lock-free before sleeping. */
-    const unsigned spin_max = (wm >= 2) ? 192u : 128u;
+    /* Hybrid spin-then-sleep: catch fast completions lock-free before sleeping
+     * without starving sibling SMT threads on 8C/16T hosts. */
+    const unsigned spin_max = (wm >= 2) ? 192u : 96u;
     for (unsigned k = 0; k < spin_max; k++) {
         JQN_PAUSE();
         if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit) return 1;
     }
     jqn_deadline_t dl; jqn_deadline(&dl, usec);
     jqn_mutex_lock(&s_wmu);
+    if (limit > __atomic_load_n(&s_wlimit, __ATOMIC_RELAXED))
+        __atomic_store_n(&s_wlimit, limit, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&s_wwaiters, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&s_outstanding, __ATOMIC_SEQ_CST) >= limit)
         if (jqn_cond_timedwait(&s_wcv, &s_wmu, &dl) != 0) break;
-    __atomic_sub_fetch(&s_wwaiters, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_sub_fetch(&s_wwaiters, 1, __ATOMIC_SEQ_CST) == 0)
+        __atomic_store_n(&s_wlimit, 1, __ATOMIC_SEQ_CST);
     jqn_mutex_unlock(&s_wmu);
     return __atomic_load_n(&s_outstanding, __ATOMIC_SEQ_CST) < limit;
 }
+
+/* Try to pop and run queued EdgeGeom jobs on the waiting feeder thread (SPU_0001)
+ * using the dedicated pre-allocated helper slot s_w[s_helper_idx], eliminating idle
+ * SPU_0001 stall time while preserving t_jqn_ctx/t_jqn_idx and s_window bounds. */
+static void jqn_help_queued(uint64_t dl_us, int target_lim)
+{
+    const int hidx = s_helper_idx;
+    if (hidx < 0 || !s_helper_on || t_jqn_idx >= 0) return;
+    spu_context* hctx = __atomic_load_n(&s_w[hidx].ctx, __ATOMIC_ACQUIRE);
+    if (!hctx) return;
+    if (__atomic_exchange_n(&s_helper_busy, 1, __ATOMIC_ACQUIRE) != 0) return;
+
+    spu_context* const saved_ctx = t_jqn_ctx;
+    const int saved_idx = t_jqn_idx;
+    t_jqn_ctx = hctx;
+    t_jqn_idx = hidx;
+
+    while (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) >= target_lim) {
+        if (dl_us && jqn_mono_us() >= dl_us) break;
+        jqn_mutex_lock(&s_mu);
+        if (s_head == s_tail || s_tail - s_base >= (unsigned)s_window) {
+            jqn_mutex_unlock(&s_mu);
+            break;
+        }
+        const unsigned seq = s_tail++;
+        const unsigned slot = seq & (JQN_RING - 1u);
+        const uint32_t top = s_ring_top[slot];
+        s_w[hidx].cur_seq = seq;
+        jqn_mutex_unlock(&s_mu);
+
+        memcpy(hctx->ls + JQN_DESC_LS, s_ring[slot], JQN_DESC_SIZE);
+        s_w[hidx].cur_hole = jqn_be32(hctx->ls + JQN_DESC_LS + 0x74);
+        jqn_run(hctx, top);
+        jqn_alloc_release((unsigned)hidx, seq);
+        __atomic_fetch_add(&s_done, 1, __ATOMIC_RELAXED);
+
+        jqn_mutex_lock(&s_mu);
+        s_fin[slot] = 1;
+        const unsigned base0 = s_base;
+        while (s_base != s_tail && s_fin[s_base & (JQN_RING - 1u)]) s_fin[s_base++ & (JQN_RING - 1u)] = 0;
+        if (s_base != base0 && s_sleepers) jqn_cond_broadcast(&s_cv);
+        const int rem = __atomic_sub_fetch(&s_outstanding, 1, __ATOMIC_SEQ_CST);
+        const int wake_w = (__atomic_load_n(&s_wwaiters, __ATOMIC_SEQ_CST) != 0 &&
+                            rem < __atomic_load_n(&s_wlimit, __ATOMIC_SEQ_CST));
+        jqn_mutex_unlock(&s_mu);
+        if (wake_w) jqn_wake(&s_wmu, &s_wcv, &s_wwaiters);
+    }
+
+    t_jqn_ctx = saved_ctx;
+    t_jqn_idx = saved_idx;
+    __atomic_store_n(&s_helper_busy, 0, __ATOMIC_RELEASE);
+}
+
 /* The feeder's waits (acv_spu_hooks.c): room for a push, or every job finished.
- * When SPU_0001 pushes EdgeGeom jobs in a burst at 0xB6A0, hitting s_depth (40) is
- * supposed to return EAGAIN immediately so SPU_0001 runs 0x3100 (flushing RSX put
- * for parallel FIFO/GPU execution) and then drains the batch once in Port2TrySync.
- * Blocking SPU_0001 inside wait_space on that first full push withheld the RSX flush
- * and caused ~35,000 single-slot futex ping-pongs/sec. Return 0 immediately once per
- * full batch so 0xB6A0 flushes RSX; if a caller retries Push directly without TrySync
- * (s_flush_armed == 0), wait normally so it never busy-spins. */
+ * When SPU_0001 pushes EdgeGeom jobs in a burst at 0xB6A0, hitting s_flush_every (16)
+ * or s_depth (64) returns EAGAIN once so SPU_0001 runs 0x3100 (flushing RSX put for
+ * parallel FIFO/GPU execution) and enters Port2TrySync at LR=0xB6D0 (ACV) / 0xB850 (ACVD).
+ * Passing bit 31 (0x80000000u) to acv_jqn_wait_drained acknowledges the 0x3100 RSX flush
+ * and waits only until s_outstanding drops below the repush watermark (s_depth - 15),
+ * keeping all worker threads continuously saturated across the frame without draining to 0. */
 int acv_jqn_wait_space(unsigned usec)
 {
-    if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < s_depth) return 1;
-    if (__atomic_exchange_n(&s_flush_armed, 0, __ATOMIC_ACQ_REL) != 0) return 0;
+    if (__atomic_load_n(&s_need_flush, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < s_depth)
+        return 1;
+    if (__atomic_exchange_n(&s_flush_armed, 0, __ATOMIC_ACQ_REL) != 0)
+        return 0;
+    /* Direct retry loop without Port2TrySync: clear flush gate and wait for space. */
+    __atomic_store_n(&s_unflushed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_need_flush, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_flush_armed, 1, __ATOMIC_RELEASE);
     return jqn_wait_until(s_depth, usec);
 }
 int acv_jqn_wait_drained(unsigned usec)
 {
-    const int ok = jqn_wait_until(1, usec);
+    const int repush_only = (usec & 0x80000000u) != 0u;
+    usec &= 0x7FFFFFFFu;
+    __atomic_store_n(&s_unflushed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_need_flush, 0, __ATOMIC_RELEASE);
+    int target_lim = 1;
+    if (repush_only) {
+        const int d = s_depth;
+        target_lim = (d > 96) ? (d - 64) : ((d > 24) ? (d - 15) : (d > 1 ? d : 1));
+        if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < target_lim) {
+            __atomic_store_n(&s_flush_armed, 1, __ATOMIC_RELEASE);
+            return 1;
+        }
+    }
+    const int cur_mode = __atomic_load_n(&s_mode, __ATOMIC_ACQUIRE);
+    static int s_repush_help = -1;
+    int rhelp = __atomic_load_n(&s_repush_help, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(rhelp < 0, 0)) {
+        const char* e = getenv("ACV_JQ_NATIVE_REPUSH_HELP");
+        rhelp = (e && atoi(e) != 0) ? 1 : 0;
+        __atomic_store_n(&s_repush_help, rhelp, __ATOMIC_RELEASE);
+    }
+    if (cur_mode > 0 &&
+        (!repush_only || cur_mode <= 1 || rhelp) &&
+        __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) >= target_lim &&
+        s_helper_idx >= 0 && s_helper_on && t_jqn_idx < 0) {
+        const uint64_t t0 = jqn_mono_us();
+        const uint64_t dl_us = t0 + (uint64_t)usec;
+        jqn_help_queued(dl_us, target_lim);
+        if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < target_lim) {
+            __atomic_store_n(&s_flush_armed, 1, __ATOMIC_RELEASE);
+            return 1;
+        }
+        const uint64_t now = jqn_mono_us();
+        usec = (now < dl_us) ? (unsigned)(dl_us - now) : 0u;
+        if (usec == 0u) return 0;
+    }
+    const int ok = jqn_wait_until(target_lim, usec);
     if (ok) __atomic_store_n(&s_flush_armed, 1, __ATOMIC_RELEASE);
     return ok;
 }
@@ -959,10 +1114,101 @@ void acv_jqn_ext_job_end(spu_context* ctx, uint32_t hole_ea)
     if (advanced) jqn_ext_wake_next(next);
 }
 
+#define JQN_FAST_ALLOC_MAGIC 0x4A514641u
+
+/* Direct native C fast path for Sony EdgeGeom 0x09B28 (edgeGeomAllocateOutputSpace)
+ * while holding s_alloc_lock on our push-order turn. Satisfies 99%+ of linear
+ * interior 512 KB ring allocations in ~20 ns without entering lifted GETLLAR/PUTLLC
+ * (which otherwise took spu_lockline_lock_ea 3 times per job under s_alloc_lock).
+ * Falls back cleanly (returns 0) on ring wrap, full ring, or external SPURS traffic. */
+static int jqn_try_fast_ring_alloc(spu_context* ctx)
+{
+    static int s_fast_on = -1;
+    int fon = __atomic_load_n(&s_fast_on, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fon < 0, 0)) {
+        const char* e = getenv("ACV_JQ_NATIVE_FAST_ALLOC");
+        fon = (e && atoi(e) == 0) ? 0 : 1;
+        __atomic_store_n(&s_fast_on, fon, __ATOMIC_RELEASE);
+    }
+    if (__builtin_expect(!fon || !vm_base || !ctx, 0)) return 0;
+    if (__builtin_expect(__atomic_load_n(&s_ext_head, __ATOMIC_ACQUIRE) !=
+                         __atomic_load_n(&s_ext_alloc_next, __ATOMIC_ACQUIRE), 0))
+        return 0;
+
+    const uint32_t buf_info_ea = ctx->gpr[4]._u32[0];
+    const uint32_t alloc_sz    = ctx->gpr[5]._u32[0];
+    const uint32_t out_ls      = ctx->gpr[6]._u32[0];
+    const uint32_t ring_idx    = ctx->gpr[7]._u32[0];
+    if (__builtin_expect((buf_info_ea & 2u) != 0u, 0)) return 0;
+    if (__builtin_expect((out_ls & 15u) != 0u || out_ls > SPU_LS_SIZE - 32u, 0)) return 0;
+    if (__builtin_expect(ring_idx >= 16u || alloc_sz > 0x04000000u, 0)) return 0;
+
+    const uint32_t rec_ea = buf_info_ea + 128u + (ring_idx << 7);
+    if (__builtin_expect((rec_ea & 127u) != 0u || rec_ea < 0x10000u || rec_ea > 0x2FFFFF80u, 0))
+        return 0;
+
+    uint8_t* const rec = vm_base + rec_ea;
+    const uint32_t start_ea = jqn_be32(rec + 0x00u);
+    const uint32_t start_io = jqn_be32(rec + 0x04u);
+    const uint32_t end_ea   = jqn_be32(rec + 0x08u);
+    const uint32_t cur_ea   = jqn_be32(rec + 0x0Cu);
+    const uint32_t loc_id   = jqn_be32(rec + 0x10u);
+    const uint32_t lbl_ea   = jqn_be32(rec + 0x14u);
+    uint32_t cached_free    = jqn_be32(rec + 0x18u);
+
+    const uint32_t aligned_sz = (alloc_sz + 127u) & ~127u;
+    if (__builtin_expect(start_ea >= end_ea || cur_ea < start_ea || cur_ea >= end_ea, 0))
+        return 0;
+    if (__builtin_expect(lbl_ea != 0u &&
+                         (lbl_ea < 0x10000u || lbl_ea > 0xDFFFFFFCu || (lbl_ea & 3u) != 0u), 0))
+        return 0;
+    if (__builtin_expect(2u * aligned_sz > (end_ea - start_ea), 0))
+        return 0;
+    if (__builtin_expect(aligned_sz >= (end_ea - cur_ea), 0))
+        return 0;
+
+    const uint32_t new_cur = cur_ea + aligned_sz;
+    if (cached_free < start_ea || cached_free > end_ea ||
+        (cached_free > cur_ea && cached_free <= new_cur)) {
+        if (lbl_ea == 0u)
+            return 0;
+        const uint32_t raw_be = __atomic_load_n((const uint32_t*)(vm_base + lbl_ea), __ATOMIC_ACQUIRE);
+        const uint32_t live_lbl = jqn_be32((const uint8_t*)&raw_be);
+        if (live_lbl < start_ea || live_lbl > end_ea ||
+            (live_lbl > cur_ea && live_lbl <= new_cur))
+            return 0;
+        cached_free = live_lbl;
+        jqn_put32(rec + 0x18u, cached_free);
+    }
+
+    uint32_t new_cur_be;
+    jqn_put32((uint8_t*)&new_cur_be, new_cur);
+    __atomic_store_n((uint32_t*)(rec + 0x0Cu), new_cur_be, __ATOMIC_RELEASE);
+
+    uint8_t* const out = ctx->ls + out_ls;
+    jqn_put32(out + 0x00u, cur_ea);
+    jqn_put32(out + 0x04u, start_io + (cur_ea - start_ea));
+    jqn_put32(out + 0x08u, loc_id);
+    jqn_put32(out + 0x0Cu, new_cur);
+    /* Must store lbl_ea (EdgeGeomAllocationInfo::rsxLabelEa), matching lifted 0x09FA0:
+     * edgeGeomEndCommandBufferHole (0x095A8) reads out + 0x10 and emits the 16-byte RSX
+     * semaphore/texture-label release into the JTS hole when non-zero! */
+    jqn_put32(out + 0x10u, lbl_ea);
+    out[0x14u] = 0u;
+    out[0x15u] = 0u;
+
+    ctx->gpr[3]._u32[0] = 1u;
+    ctx->gpr[3]._u32[1] = 1u;
+    ctx->gpr[3]._u32[2] = 1u;
+    ctx->gpr[3]._u32[3] = 1u;
+    return 1;
+}
+
 /* A job enters its ring transaction (acv_edge_hooks.c says why): wait for its turn in push
  * order, then for the transaction lock. A second transaction by the same job only takes the
  * lock. ACV_JQ_NATIVE_ALLOC_ORDER=0 turns it off (stray polygons and freezes: comparison
- * only). Returns 1 for a runner job. */
+ * only). Returns 2 when the allocation was completed in native C (lock already released),
+ * 1 for a runner job entering lifted 0x09B28, 0 otherwise. */
 int acv_jqn_alloc_gate(spu_context* ctx)
 {
     static int on = -1;
@@ -1018,7 +1264,8 @@ int acv_jqn_alloc_gate(spu_context* ctx)
                     if (++spins < 2000u) { JQN_PAUSE(); continue; }
                     jqn_yield();
                 } else {
-                    const unsigned spin_lim = (gap == 1) ? ((wm >= 2) ? 256u : 128u) : 64u;
+                    const unsigned spin_lim = (gap == 1) ? ((wm >= 2) ? 1024u : 192u)
+                                            : (gap == 2 && wm >= 2) ? 192u : 48u;
                     if (++spins < spin_lim) { JQN_PAUSE(); continue; }
                     jqn_deadline_t dl; jqn_deadline(&dl, 1000u);
                     jqn_mutex_lock(&s_amu[b]);
@@ -1097,11 +1344,17 @@ int acv_jqn_alloc_gate(spu_context* ctx)
             if (++spins < 2000u) JQN_PAUSE(); else jqn_yield();
             continue;
         }
-        /* Only spin the full budget when literally next in line (gap == 1).
-         * Workers 2+ slots behind sleep quickly on their own seq bucket so they
-         * do not burn cores or wake spuriously when earlier turns complete. */
-        const unsigned spin_lim = (gap == 1) ? ((wm >= 2) ? 256u : 128u) : 64u;
-        if (++spins < spin_lim) { JQN_PAUSE(); continue; }
+        /* Only spin briefly when literally next in line (gap == 1).
+         * Batch 4x JQN_PAUSE() per atomic load to reduce cross-core cache-line traffic
+         * on s_alloc_next across 6 concurrent worker threads.
+         * Workers 2+ slots behind sleep immediately on their own seq bucket
+         * (pre-woken by jqn_alloc_release) so they do not burn physical cores. */
+        const unsigned spin_lim = (gap == 1) ? ((wm >= 2) ? 48u : 24u)
+                                : (gap == 2 && wm >= 2) ? 8u : 4u;
+        if (++spins < spin_lim) {
+            JQN_PAUSE(); JQN_PAUSE(); JQN_PAUSE(); JQN_PAUSE();
+            continue;
+        }
         jqn_deadline_t dl; jqn_deadline(&dl, 1000u);
         jqn_mutex_lock(&s_amu[b]);
         __atomic_add_fetch(&s_awaiters[b], 1, __ATOMIC_SEQ_CST);
@@ -1113,6 +1366,10 @@ int acv_jqn_alloc_gate(spu_context* ctx)
     }
     jqn_alloc_lock();
     s_w[t].holding = 1;
+    if (ctx && ctx->gpr[2]._u32[3] == JQN_FAST_ALLOC_MAGIC && jqn_try_fast_ring_alloc(ctx)) {
+        jqn_alloc_release((unsigned)t, seq);
+        return 2;
+    }
     return 1;
 }
 
@@ -1144,6 +1401,7 @@ int acv_jqn_rsx_parked(spu_context* ctx)
     extern uint32_t g_gcm_park_ea;       /* cellGcmSys.c: where the FIFO walker waits for a patch */
     extern uint32_t g_gcm_park_sync_req; /* cellGcmSys.c: demand-sync request from full-ring worker */
     extern uint32_t g_gcm_park_synced;   /* cellGcmSys.c: park EA after FIFO ran GCM_RSX_SYNC() */
+    extern void (*g_gcm_park_wake_fn)(void);
     const int t = t_jqn_idx;
     uint32_t hole = 0u;
     if (__builtin_expect(t < 0 || t_jqn_ctx != ctx, 0)) {
@@ -1180,6 +1438,7 @@ int acv_jqn_rsx_parked(spu_context* ctx)
         return 1;
     /* Ask the parked FIFO thread to drain vpj/VF_ONCE before we overwrite the Edge ring. */
     __atomic_add_fetch(&g_gcm_park_sync_req, 1u, __ATOMIC_ACQ_REL);
+    if (g_gcm_park_wake_fn) g_gcm_park_wake_fn();
     while (__atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE) == hole &&
            __atomic_load_n(&g_gcm_park_synced, __ATOMIC_ACQUIRE) != hole) {
         jqn_yield();
@@ -1196,6 +1455,8 @@ int acv_jqn_outstanding(void)
     if (__atomic_load_n(&s_mode, __ATOMIC_ACQUIRE) <= 0) return 0;
     const int n = __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE);
     if (n == 0) {
+        __atomic_store_n(&s_unflushed, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_need_flush, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&s_flush_armed, 1, __ATOMIC_RELEASE);
         const unsigned run = __atomic_exchange_n(&s_since_drain, 0, __ATOMIC_RELAXED);
         unsigned prev = __atomic_load_n(&s_max_since_drain, __ATOMIC_RELAXED);

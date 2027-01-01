@@ -10,8 +10,10 @@
 #include "acvd_welcome.h"
 #include "acv_entity_safety.h"
 #include "acv_glyphs.h"
+#include "acv_material_fallback_fix.h"
 #include "acv_mo_sync.h"
 #include "acv_particle_sort_fix.h"
+#include "acv_perf_hooks.h"
 #include "acv_visual_clarity.h"
 #include "overed_title.h"
 #include "ps3emu/ppu_lift.h"
@@ -78,6 +80,8 @@ int resolve_acvd_lifted(const void* func_table, uint64_t count)
             sku.region_label, sku.display_name, sku.serial, sku.required_update_version);
     } else {
         acv::particle_sort_fix::install_acvd(func_table, count);
+        acv::material_fallback_fix::install_acvd(func_table, count);
+        acv::perf_hooks::install_acvd(func_table, count);
     }
     return missing;
 }
