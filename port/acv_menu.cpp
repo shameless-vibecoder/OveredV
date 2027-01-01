@@ -116,42 +116,45 @@ enum : unsigned {
     kVkF12    = 0x7B,
 };
 
-/* Authentic Armored Core V industrial HUD palette (0xRRGGBBAA), matched to
- * ACV's in-game Workshop / Options / Assembly monitor bezel & cyan-gloss UI. */
-constexpr uint32_t kColBezelTop      = 0x101318FFu;
-constexpr uint32_t kColBezelBot      = 0x07090CFFu;
-constexpr uint32_t kColScreenTop     = 0x18212AFFu;
-constexpr uint32_t kColScreenBot     = 0x0C1117FFu;
-constexpr uint32_t kColBackdrop      = 0x040609D0u;
-constexpr uint32_t kColInsetBg       = 0x070A0EFFu;
-constexpr uint32_t kColBracketCyan   = 0x3EC8B4D8u; /* ACV Options cyan section rule */
-constexpr uint32_t kColTitleOrange = 0xFF8A2AFFu;   /* ACV Workshop/Options header red-orange */
-constexpr uint32_t kColAccent = 0xFF8A2AFFu;        /* ACV fiery orange values & gauges */
-constexpr uint32_t kColCyan = 0x54D4F7FFu;          /* ACV glowing ice-cyan selection */
-constexpr uint32_t kColCyanSoft = 0x54D4F7FFu;
-constexpr uint32_t kColDangerHover = 0xFF5C57FFu;
-constexpr uint32_t kColText = 0xE6EFF4FFu;
-constexpr uint32_t kColTextDim = 0x8FA5B5FFu;
+/* Unified 5th-Gen V+VD "ACSIS Tactical MFD" hardware palette (0xRRGGBBAA):
+ * - ACV matte carbon-gunmetal bolted chassis + oxidized vermilion-amber accents
+ * - ACVD phosphor seafoam-teal selection bloom + petrol-slate dossiers + amber ticker */
+constexpr uint32_t kColBezelTop      = 0x18191BFFu;
+constexpr uint32_t kColBezelBot      = 0x0B0C0EFFu;
+constexpr uint32_t kColScreenTop     = 0x0E1720FFu;
+constexpr uint32_t kColScreenBot     = 0x060B10FFu;
+constexpr uint32_t kColBackdrop      = 0x040609DCu;
+constexpr uint32_t kColInsetBg       = 0x050709FFu;
+constexpr uint32_t kColBracketCyan   = 0x32DEC8C4u; /* V+VD phosphor seafoam-teal rule */
+constexpr uint32_t kColTitleOrange   = 0xE2582EFFu; /* ACV oxidized vermilion-amber */
+constexpr uint32_t kColAccent        = 0xE86A34FFu; /* ACV warm amber-orange values & gauges */
+constexpr uint32_t kColSeafoam       = 0x32DEC8FFu; /* ACV/VD phosphor seafoam-teal selection */
+constexpr uint32_t kColAmberTicker   = 0xD89A2BFFu; /* ACVD Workshop bottom help ticker */
+constexpr uint32_t kColCyan          = 0x52CBE8FFu; /* Technical ice-cyan */
+constexpr uint32_t kColCyanSoft      = 0x7ED8EEFFu;
+constexpr uint32_t kColDangerHover   = 0xFF5C57FFu;
+constexpr uint32_t kColText          = 0xE6EEF2FFu;
+constexpr uint32_t kColTextDim       = 0x93A8B6FFu;
 
-[[maybe_unused]] constexpr uint32_t kOlBg = 0x06090DFFu;
+[[maybe_unused]] constexpr uint32_t kOlBg = 0x060A0EFFu;
 [[maybe_unused]] constexpr uint32_t kOlBgDeep = 0x04070AFFu;
-[[maybe_unused]] constexpr uint32_t kOlPanel = 0x0A1016FFu;
-[[maybe_unused]] constexpr uint32_t kOlPanel2 = 0x0D151DFFu;
+[[maybe_unused]] constexpr uint32_t kOlPanel = 0x0A1219FFu;
+[[maybe_unused]] constexpr uint32_t kOlPanel2 = 0x0E1821FFu;
 [[maybe_unused]] constexpr uint32_t kOlTabOff = 0x070C11FFu;
-[[maybe_unused]] constexpr uint32_t kOlTabHov = 0x0C141CFFu;
-[[maybe_unused]] constexpr uint32_t kOlLine = 0x243542FFu;
-[[maybe_unused]] constexpr uint32_t kOlLineHi = 0x3A5468FFu;
-[[maybe_unused]] constexpr uint32_t kOlLineSub = 0x16232EFFu;
-[[maybe_unused]] constexpr uint32_t kOlFg = 0xE6EFF4FFu;
-[[maybe_unused]] constexpr uint32_t kOlMuted = 0x8FA5B5FFu;
-[[maybe_unused]] constexpr uint32_t kOlDim = 0x6D8494FFu;
-[[maybe_unused]] constexpr uint32_t kOlOr = 0xFF8A2AFFu;
-[[maybe_unused]] constexpr uint32_t kOlOrHi = 0xFFA454FFu;
-[[maybe_unused]] constexpr uint32_t kOlCy = 0x54D4F7FFu;
+[[maybe_unused]] constexpr uint32_t kOlTabHov = 0x0D1821FFu;
+[[maybe_unused]] constexpr uint32_t kOlLine = 0x263946FFu;
+[[maybe_unused]] constexpr uint32_t kOlLineHi = 0x3E5A6EFFu;
+[[maybe_unused]] constexpr uint32_t kOlLineSub = 0x172530FFu;
+[[maybe_unused]] constexpr uint32_t kOlFg = 0xE6EEF2FFu;
+[[maybe_unused]] constexpr uint32_t kOlMuted = 0x93A8B6FFu;
+[[maybe_unused]] constexpr uint32_t kOlDim = 0x768D9DFFu;
+[[maybe_unused]] constexpr uint32_t kOlOr = 0xE2582EFFu;
+[[maybe_unused]] constexpr uint32_t kOlOrHi = 0xF27342FFu;
+[[maybe_unused]] constexpr uint32_t kOlCy = 0x52CBE8FFu;
 [[maybe_unused]] constexpr uint32_t kOlOk = 0x4CD97BFFu;
 [[maybe_unused]] constexpr uint32_t kOlErr = 0xFF5C57FFu;
-[[maybe_unused]] constexpr uint32_t kOlOrBg = 0xFF8A2A1Fu;
-[[maybe_unused]] constexpr uint32_t kOlCyBg = 0x54D4F71Au;
+[[maybe_unused]] constexpr uint32_t kOlOrBg = 0xE2582E22u;
+[[maybe_unused]] constexpr uint32_t kOlCyBg = 0x32DEC81Cu;
 [[maybe_unused]] constexpr uint32_t kOlOkBg = 0x4CD97B1Fu;
 [[maybe_unused]] constexpr uint32_t kOlErrBg = 0xFF5C5724u;
 [[maybe_unused]] constexpr uint32_t kOlScrimHi = 0x04070A99u;
@@ -427,6 +430,10 @@ struct MenuState {
     std::string         acvd_preview_pending_key;
     std::unique_ptr<acv::AcRenderScene> acvd_preview_pending_scene;
     std::thread         acvd_preview_thread;
+
+    /* Dynamic per-save 3D Hangar preview override (populated on PlaySelect/SaveManager hover/focus) */
+    std::string         preview_target_profile_id;
+    bool                preview_target_empty_slot = false;
 
     /* ACVD Save Manager state (UNAC share slot 0..8, ACV->ACVD carryover picker) */
     int                 unac_share_slot = 0;
@@ -1150,40 +1157,9 @@ void ensure_setup_app_initialized_locked()
             if (const char* d = std::getenv("OVEREDV_DATA_DIR"); d && *d) app.data_dir = d;
             else app.data_dir = acv::setup::path_u8(fs::current_path(ec));
         }
-        auto find_src_root = [&]() -> std::string {
-            if (const char* sr = std::getenv("OVEREDV_SRC_ROOT"); sr && *sr &&
-                fs::is_regular_file(acv::setup::u8_path(sr) / "scripts" / "overedv_builder.py", ec)) {
-                return sr;
-            }
-            if (const char* ad = std::getenv("APPDIR"); ad && *ad) {
-                const fs::path p = acv::setup::u8_path(ad) / "usr" / "share" / "overedv";
-                if (fs::is_regular_file(p / "scripts" / "overedv_builder.py", ec)) return acv::setup::path_u8(p);
-            }
-#ifdef _WIN32
-            wchar_t exe_buf[4096] = {};
-            if (GetModuleFileNameW(nullptr, exe_buf, 4096) > 0) {
-                fs::path ed = fs::path(exe_buf).parent_path();
-                for (int up = 0; up < 3; ++up) {
-                    if (fs::is_regular_file(ed / "scripts" / "overedv_builder.py", ec)) return acv::setup::path_u8(ed);
-                    ed = ed.parent_path();
-                }
-            }
-#else
-            fs::path ed = fs::read_symlink("/proc/self/exe", ec).parent_path();
-            for (int up = 0; up < 4 && !ed.empty(); ++up) {
-                if (fs::is_regular_file(ed / "scripts" / "overedv_builder.py", ec)) return acv::setup::path_u8(ed);
-                if (fs::is_regular_file(ed / "share" / "overedv" / "scripts" / "overedv_builder.py", ec)) {
-                    return acv::setup::path_u8(ed / "share" / "overedv");
-                }
-                ed = ed.parent_path();
-            }
-#endif
-            if (fs::is_regular_file(fs::current_path(ec) / "scripts" / "overedv_builder.py", ec)) {
-                return acv::setup::path_u8(fs::current_path(ec));
-            }
-            return app.data_dir;
-        };
-        app.src_root = find_src_root();
+        app.src_root = acv::setup::find_overedv_src_root(
+            std::getenv("OVEREDV_SRC_ROOT") ? std::getenv("OVEREDV_SRC_ROOT") : "",
+            app.data_dir);
         app.builder_script = acv::setup::path_u8(acv::setup::u8_path(app.src_root) / "scripts" / "overedv_builder.py");
         if (const char* pr = std::getenv("OVEREDV_PS3RECOMP_DIR"); pr && *pr) {
             app.ps3recomp_dir = pr;
@@ -3463,15 +3439,39 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         break;
     }
     case ACT_HUB_SELECT_GAME:
+        if (param == 10 || param == 11) {
+            /* Inline active-title context switch in Options / SaveManager (keeps current screen). */
+            const bool want_vd = (param == 11);
+            g_menu.selected_title = want_vd ? overed::TitleId::Acvd : overed::TitleId::Acv;
+            acv::config_set_save_title(g_menu.cfg, want_vd);
+            g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
+            g_menu.profile_scroll = 0;
+            g_menu.vfs_mods_cache_valid = false;
+            g_menu.dual_audio_cache_valid = false;
+            if (want_vd) {
+                g_menu.acv_carryover_cache = acv::list_acv_carryover_profiles(g_menu.cfg);
+                if (g_menu.acv_carryover_idx >= static_cast<int>(g_menu.acv_carryover_cache.size())) {
+                    g_menu.acv_carryover_idx = 0;
+                }
+            }
+            set_status_locked(want_vd
+                ? "Active context switched to Armored Core: Verdict Day (saves, mods & voice/subs)"
+                : "Active context switched to Armored Core V (saves, mods & voice/subs)");
+            break;
+        }
         if (param == 0) {
             g_menu.selected_title = overed::TitleId::Acv;
+            acv::config_set_save_title(g_menu.cfg, false);
+            g_menu.vfs_mods_cache_valid = false;
+            g_menu.dual_audio_cache_valid = false;
             const auto gf = probe_game_files_locked(overed::TitleId::Acv);
             if (!gf.ready) {
                 open_inline_setup_locked();
                 break;
             }
-            acv::config_set_save_title(g_menu.cfg, false);
             g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
+            g_menu.preview_target_profile_id.clear();
+            g_menu.preview_target_empty_slot = false;
             g_menu.preboot_prev_screen = PrebootScreen::GameHub;
             g_menu.preboot_screen = PrebootScreen::PlaySelect;
             g_menu.screen_anim_dir = 1;
@@ -3487,13 +3487,17 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                                     acv::kNavZoneContent);
         } else if (param == 1) {
             g_menu.selected_title = overed::TitleId::Acvd;
+            acv::config_set_save_title(g_menu.cfg, true);
+            g_menu.vfs_mods_cache_valid = false;
+            g_menu.dual_audio_cache_valid = false;
             const auto gf = probe_game_files_locked(overed::TitleId::Acvd);
             if (!gf.ready) {
                 open_inline_setup_locked();
                 break;
             }
-            acv::config_set_save_title(g_menu.cfg, true);
             g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
+            g_menu.preview_target_profile_id.clear();
+            g_menu.preview_target_empty_slot = false;
             g_menu.acv_carryover_cache = acv::list_acv_carryover_profiles(g_menu.cfg);
             if (g_menu.acv_carryover_idx >= static_cast<int>(g_menu.acv_carryover_cache.size())) {
                 g_menu.acv_carryover_idx = 0;
@@ -3542,19 +3546,23 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             g_menu.screen_anim_dir = going_back ? -1 : 1;
             g_menu.screen_anim_t = 0.0f;
             g_menu.hover_tip_armed = false;
+            g_menu.preview_target_profile_id.clear();
+            g_menu.preview_target_empty_slot = false;
+            /* Always keep selected_title and save_title_is_acvd synchronized! */
+            const bool is_vd = (g_menu.selected_title == overed::TitleId::Acvd);
+            if (g_menu.cfg.save_title_is_acvd != is_vd) {
+                acv::config_set_save_title(g_menu.cfg, is_vd);
+                g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
+                g_menu.vfs_mods_cache_valid = false;
+                g_menu.dual_audio_cache_valid = false;
+            }
             if (target == PrebootScreen::InlineSetup) {
                 ensure_setup_app_initialized_locked();
             } else if (target == PrebootScreen::Friends) {
                 acv::social_request_presence_now();
                 start_tactical_map_fetch_for_host(map_host_for_cfg(g_menu.cfg));
-            } else if (target == PrebootScreen::GameHub) {
-                if (g_menu.cfg.save_title_is_acvd) {
-                    acv::config_set_save_title(g_menu.cfg, false);
-                    g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
-                }
-            } else if (target == PrebootScreen::SaveManager || target == PrebootScreen::PlaySelect) {
-                const bool is_vd = (g_menu.selected_title == overed::TitleId::Acvd);
-                acv::config_set_save_title(g_menu.cfg, is_vd);
+            } else if (target == PrebootScreen::SaveManager || target == PrebootScreen::PlaySelect ||
+                       target == PrebootScreen::Options) {
                 g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
                 if (is_vd) {
                     g_menu.acv_carryover_cache = acv::list_acv_carryover_profiles(g_menu.cfg);
@@ -3652,6 +3660,13 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         const bool is_vd = (g_menu.selected_title == overed::TitleId::Acvd);
         if (g_menu.cfg.save_title_is_acvd != is_vd) {
             acv::config_set_save_title(g_menu.cfg, is_vd);
+        }
+        /* If launched from SaveManager on a [WORLD] profile, route to World/Verdict War! */
+        if (param >= 0 && param < static_cast<int>(g_menu.cfg.profiles.size()) &&
+            (g_menu.cfg.profiles[static_cast<size_t>(param)].world_synced ||
+             g_menu.cfg.profiles[static_cast<size_t>(param)].gprog_world_bound)) {
+            execute_action_locked(ACT_PLAY_OVERED, 0, osk_finish_req, osk_finish_gen, resume_req);
+            break;
         }
         std::string req_id = g_menu.cfg.active_profile;
         if (param >= 0 && param < static_cast<int>(g_menu.cfg.profiles.size())) {
@@ -4680,12 +4695,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         break;
     case ACT_SELECT_PROFILE:
         if (param >= 0 && param < static_cast<int>(g_menu.cfg.profiles.size())) {
+            /* Inspecting a row in Save Manager selects it for inspection/actions without
+             * silently mutating active_profile on disk until SET ACTIVE or PLAY THIS SAVE! */
             g_menu.selected_profile_row = param;
-            g_menu.cfg.active_profile = g_menu.cfg.profiles[static_cast<size_t>(param)].id;
-            if (g_menu.cfg.save_title_is_acvd) g_menu.cfg.acvd_active_profile = g_menu.cfg.active_profile;
-            else g_menu.cfg.acv_active_profile = g_menu.cfg.active_profile;
-            save_config_locked();
-            set_status_locked("Active profile: " + g_menu.cfg.profiles[static_cast<size_t>(param)].display_name);
         }
         break;
     case ACT_USE_PROFILE:
@@ -7111,7 +7123,9 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                     g_menu.controls_scroll = std::clamp(g_menu.controls_scroll + (delta < 0 ? 1 : -1), 0,
                                                         std::max(0, total - 8));
                 } else if (g_menu.preboot_screen == PrebootScreen::Friends) {
-                    int max_scroll = std::max(0, static_cast<int>(g_menu.social_visible_list.size()) - 4);
+                    const int vis_rows = std::max(1, 5 - (!g_menu.social_invites_cache.empty() ? 1 : 0) -
+                                                         (!g_menu.social_friend_reqs_cache.empty() ? 1 : 0));
+                    int max_scroll = std::max(0, static_cast<int>(g_menu.social_visible_list.size()) - vis_rows);
                     if (delta < 0) g_menu.social_scroll = std::min(max_scroll, g_menu.social_scroll + 1);
                     else if (delta > 0) g_menu.social_scroll = std::max(0, g_menu.social_scroll - 1);
                 }
@@ -7119,7 +7133,9 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
             else if (g_menu.mode == Mode::InGameOverlay && g_menu.overlay_page == acv::kOverlayPageOnline &&
                      g_menu.modal == ModalKind::None)
             {
-                int max_scroll = std::max(0, static_cast<int>(g_menu.social_visible_list.size()) - 4);
+                const int vis_rows = std::max(1, 5 - (!g_menu.social_invites_cache.empty() ? 1 : 0) -
+                                                     (!g_menu.social_friend_reqs_cache.empty() ? 1 : 0));
+                int max_scroll = std::max(0, static_cast<int>(g_menu.social_visible_list.size()) - vis_rows);
                 if (delta < 0) g_menu.social_scroll = std::min(max_scroll, g_menu.social_scroll + 1);
                 else if (delta > 0) g_menu.social_scroll = std::max(0, g_menu.social_scroll - 1);
             }
@@ -7240,8 +7256,11 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
                 {
                     if (g_menu.nav.pad_focus_active()) {
                         apply_menu_nav_locked(acv::kMenuPadAccept, nullptr, nullptr, &resume_overlay_req);
+                    } else if (g_menu.hover_tip_action != ACT_NONE) {
+                        execute_action_locked(g_menu.hover_tip_action, g_menu.hover_tip_param);
                     } else if (g_menu.preboot_screen == PrebootScreen::GameHub) {
-                        execute_action_locked(ACT_HUB_SELECT_GAME, 0);
+                        execute_action_locked(ACT_HUB_SELECT_GAME,
+                                              g_menu.selected_title == overed::TitleId::Acvd ? 1 : 0);
                     }
                 }
                 else if (wp == kVkEscape)
@@ -7426,6 +7445,12 @@ struct DrawCtx {
     {
         acv_ui_border(ui, px(x), py(y), w * s, h * s, std::max(1.0f, th * s), color(col));
     }
+    float measure(const char* txt, float sc, bool raw = false) const
+    {
+        if (!txt || !txt[0]) return 0.0f;
+        const char* s_txt = raw ? txt : acv::i18n_ui(txt);
+        return acv_ui_text_width(s_txt ? s_txt : "", sc * text_scale);
+    }
     void raw_text(float x, float y, float sc, uint32_t col, const char* txt, float max_w = 0.0f) const
     {
         acv_ui_text_clipped(ui, px(x), py(y), sc * text_scale * s, max_w * s, color(col), txt);
@@ -7477,15 +7502,15 @@ struct DrawCtx {
     }
     void draw_focus_frame(float x, float y, float w, float h) const
     {
-        /* Crisp glowing ACV ice-cyan outer frame + left-edge orange chevron for controller focus. */
-        border(x - 2.0f, y - 2.0f, w + 4.0f, h + 4.0f, 1.8f, 0x9CF8FFFFu);
+        /* Crisp glowing V+VD phosphor seafoam-teal outer frame + ACVD square/chevron pip for controller focus. */
+        border(x - 2.0f, y - 2.0f, w + 4.0f, h + 4.0f, 1.8f, kColSeafoam);
         const float cy = y + h * 0.5f;
-        tri(x + 3.0f, cy - 5.0f, x + 3.0f, cy + 5.0f, x + 8.5f, cy, kColTitleOrange);
+        rect(x + 3.0f, cy - 2.5f, 5.0f, 5.0f, kColTitleOrange);
     }
 
     /* Crisp ACV outer L-corner bracket ticks (matching ACV Basic Guide / Garage header bars). */
     void acv_corner_ticks(float x, float y, float w, float h, float len = 6.0f,
-                          uint32_t col = 0x76D8F4AAu) const
+                          uint32_t col = 0x52DEC8AAu) const
     {
         const float t = 1.2f;
         rect(x, y, len, t, col);
@@ -7498,6 +7523,23 @@ struct DrawCtx {
         rect(x + w - t, y + h - len, t, len, col);
     }
 
+    /* ACVD Workshop / Dossier ┌ ┐ └ ┘ micro-reticle corner crosshairs + petrol-slate bands. */
+    void acvd_micro_reticle(float x, float y, float w, float h, uint32_t col = kColSeafoam) const
+    {
+        const float len = 7.0f;
+        const float out = 2.5f;
+        acv_corner_ticks(x, y, w, h, len, col);
+        const uint32_t hair = (col & 0xFFFFFF00u) | 0x78u;
+        rect(x - out, y, out, 1.0f, hair);
+        rect(x, y - out, 1.0f, out, hair);
+        rect(x + w, y, out, 1.0f, hair);
+        rect(x + w - 1.0f, y - out, 1.0f, out, hair);
+        rect(x - out, y + h - 1.0f, out, 1.0f, hair);
+        rect(x, y + h, 1.0f, out, hair);
+        rect(x + w, y + h - 1.0f, out, 1.0f, hair);
+        rect(x + w - 1.0f, y + h, 1.0f, out, hair);
+    }
+
     /* Faint ACV Assembly/Garage technical blueprint grid lines inside a viewport. */
     void acv_blueprint_grid(float x, float y, float w, float h, float step = 32.0f) const
     {
@@ -7505,30 +7547,36 @@ struct DrawCtx {
         const int max_rows = static_cast<int>(h / step);
         for (int c = 1; c < max_cols; ++c) {
             const float gx = x + static_cast<float>(c) * step;
-            rect(gx, y, 1.0f, h, (c % 4 == 0) ? 0x6AB8D41Au : 0x6AB8D40Au);
+            rect(gx, y, 1.0f, h, (c % 4 == 0) ? 0x52CBE818u : 0x52CBE809u);
         }
         for (int r = 1; r < max_rows; ++r) {
             const float gy = y + static_cast<float>(r) * step;
-            rect(x, gy, w, 1.0f, (r % 4 == 0) ? 0x6AB8D41Au : 0x6AB8D40Au);
+            rect(x, gy, w, 1.0f, (r % 4 == 0) ? 0x52CBE818u : 0x52CBE809u);
         }
     }
 
-    /* Authentic ACV glossy dark-metallic section title bar (Basic Guide / Workshop header style). */
+    /* Authentic ACV/VD double-framed section title bar with top-right 45-deg chamfer cut & square pip. */
     void acv_section_header(float x, float y, float w, float h, const char* title,
-                            uint32_t accent = kColCyan, float text_scale = 0.86f) const
+                            uint32_t accent = kColCyan, float font_sc = 0.84f) const
     {
-        title = acv::i18n_ui(title);
+        const char* tr = acv::i18n_ui(title);
         const float mid = std::floor(h * 0.48f);
-        grad(x, y, w, mid, 0x2F3946EEu, 0x182029EEu);
-        grad(x, y + mid, w, h - mid, 0x0B1016EEu, 0x151D26EEu);
-        rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, 0x8BA6BE44u);
-        border(x, y, w, h, 1.0f, 0x3D5266DDu);
+        const float ch = std::min(7.0f, h * 0.34f);
+        grad(x, y, w, mid, 0x29323AF2u, 0x161D24F2u);
+        grad(x, y + mid, w, h - mid, 0x0A0F14F2u, 0x131B23F2u);
+        rect(x + 1.0f, y + 1.0f, w - ch - 2.0f, 1.0f, 0x9BB6CC3Cu);
+        border(x, y, w, h, 1.0f, 0x364B5CDDu);
+        /* Top-right 45-deg industrial chamfer cut */
+        tri(x + w - ch - 1.0f, y, x + w + 0.5f, y, x + w + 0.5f, y + ch + 1.0f, kColScreenTop);
+        line(x + w - ch - 1.0f, y + 0.5f, x + w - 0.5f, y + ch + 1.0f, 1.4f, accent);
+        /* Left accent rail + square tactical pip */
         rect(x + 1.0f, y + 1.0f, 3.0f, h - 2.0f, accent);
-        const float th = static_cast<float>(ACV_UI_FONT_H) * text_scale;
-        text(x + 11.0f, y + (h - th) * 0.5f, text_scale, accent, title, w - 18.0f);
+        rect(x + 8.0f, y + h * 0.5f - 2.5f, 5.0f, 5.0f, accent);
+        const float th = static_cast<float>(ACV_UI_FONT_H) * font_sc * text_scale;
+        raw_text(x + 18.0f, y + (h - th) * 0.5f, font_sc, accent, tr, w - 28.0f);
     }
 
-    /* ACV Options-style cyan top & bottom bracket rules with short vertical end-ticks. */
+    /* ACV Options-style seafoam-cyan top & bottom bracket rules with short vertical end-ticks. */
     void acv_bracket_group(float x, float y, float w, float h, uint32_t col = kColBracketCyan) const
     {
         const float tk = 7.0f;
@@ -7557,56 +7605,59 @@ struct DrawCtx {
         line(x + w, y + h - c - 22.0f, x + w, y + h - c, th, col);
     }
 
-    /* Authentic ACV 2-band glossy metallic bar:
-     * - hovered/focused: luminous ACV sapphire-cyan gloss + top sheen + orange pip
-     * - active/selected: deep metallic navy-steel + fiery orange left bar
-     * - idle: brushed dark gunmetal split-horizon bevel matching ACV's in-game bars. */
+    /* Authentic V+VD double-framed 48%/52% split-horizon metallic plate:
+     * - hovered/focused: phosphor seafoam-teal inner bloom + specular horizon + vermilion/seafoam pip
+     * - active/selected: deep petrol-steel + oxidized vermilion left bar
+     * - idle: double-framed brushed carbon-gunmetal plate. */
     void acv_gloss_bar(float x, float y, float w, float h, bool active, bool hovered,
                        bool steel_blue_idle = false) const
     {
         const float mid = std::max(2.0f, std::floor(h * 0.48f));
+        rect(x - 1.0f, y - 1.0f, w + 2.0f, h + 2.0f, 0x030508C8u);
         if (hovered) {
-            grad(x, y, w, mid, 0x2B6F94FFu, 0x163E58FFu);
-            grad(x, y + mid, w, h - mid, 0x0C2336FFu, 0x1F577AFFu);
-            rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, 0xB8F8FF78u);
-            border(x, y, w, h, 1.0f, 0x5CE0FFFFu);
+            grad(x, y, w, mid, 0x205A64FFu, 0x113640FFu);
+            grad(x, y + mid, w, h - mid, 0x091F28FFu, 0x174854FFu);
+            rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, 0xB8FFF472u);
+            rect(x + 1.0f, y + mid, w - 2.0f, 1.0f, 0x051016AAu);
+            border(x, y, w, h, 1.0f, kColSeafoam);
             rect(x + 1.0f, y + 1.0f, 3.0f, h - 2.0f, kColTitleOrange);
         } else if (active) {
-            grad(x, y, w, mid, 0x233A4EFFu, 0x132230FFu);
-            grad(x, y + mid, w, h - mid, 0x0A141EFFu, 0x182B3EFFu);
-            rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, 0x86C6E450u);
-            border(x, y, w, h, 1.0f, 0x4E7D9EFFu);
+            grad(x, y, w, mid, 0x1F3442FFu, 0x111E28FFu);
+            grad(x, y + mid, w, h - mid, 0x091219FFu, 0x162734FFu);
+            rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, 0x7ED8EE48u);
+            border(x, y, w, h, 1.0f, 0x48768EFFu);
             rect(x + 1.0f, y + 1.0f, 3.0f, h - 2.0f, kColTitleOrange);
         } else if (steel_blue_idle) {
-            grad(x, y, w, mid, 0x26323EFFu, 0x151D26FFu);
-            grad(x, y + mid, w, h - mid, 0x0B1016FFu, 0x141C25FFu);
-            rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, 0x7A94AE40u);
-            border(x, y, w, h, 1.0f, 0x314558FFu);
+            grad(x, y, w, mid, 0x212932FFu, 0x131920FFu);
+            grad(x, y + mid, w, h - mid, 0x0A0E13FFu, 0x131921FFu);
+            rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, 0x7A92A638u);
+            border(x, y, w, h, 1.0f, 0x2E3F4DFFu);
         } else {
-            grad(x, y, w, mid, 0x242D36FFu, 0x141A22FFu);
-            grad(x, y + mid, w, h - mid, 0x0A0E14FFu, 0x121820FFu);
-            rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, 0x6E829638u);
-            border(x, y, w, h, 1.0f, 0x2D3E4EFFu);
+            grad(x, y, w, mid, 0x1F252CFFu, 0x12161CFFu);
+            grad(x, y + mid, w, h - mid, 0x090C10FFu, 0x11151BFFu);
+            rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, 0x6E809032u);
+            border(x, y, w, h, 1.0f, 0x293642FFu);
         }
     }
 
-    /* ACV Workshop-style left rail tab with clean top-right 45-deg bevel highlight. */
+    /* ACV/VD Workshop-style left rail command row with square pip & top-right 45-deg bevel. */
     void acv_sidebar_tab(float x, float y, float w, float h, const char* label,
                          bool active, int action, int param) const
     {
-        label = acv::i18n_ui(label);
+        const char* tr = acv::i18n_ui(label);
         bool pad_foc = false;
         const bool hov = add_focus_hit(x, y, w, h, action, param, 0, false, &pad_foc, active);
         acv_gloss_bar(x, y, w, h, active, hov, true);
         if (pad_foc) draw_focus_frame(x, y, w, h);
-        /* Crisp inner top-right diagonal HUD accent matching ACV's Workshop rail */
         const float ch = 7.0f;
         line(x + w - ch - 1.0f, y + 1.0f, x + w - 1.0f, y + ch + 1.0f, 1.3f,
-             active ? 0xB8F8FFFFu : (hov ? 0x7CE4FFFFu : 0x5688A8CCu));
-        const float th = static_cast<float>(ACV_UI_FONT_H);
-        const float tw = acv_ui_text_width(label, 1.0f);
-        const float tx = x + std::max(14.0f, w - tw - 18.0f);
-        text(tx, y + (h - th) * 0.5f, 1.0f, (active || hov) ? 0xF8FDFFFFu : 0xD2E2F0FFu, label, w - 28.0f);
+             active ? kColSeafoam : (hov ? 0x8EF8EAFFu : 0x4E788CCCu));
+        rect(x + 9.0f, y + h * 0.5f - 2.5f, 5.0f, 5.0f,
+             hov ? kColSeafoam : (active ? kColTitleOrange : 0x4E6A7CFFu));
+        const float th = static_cast<float>(ACV_UI_FONT_H) * text_scale;
+        const float tw = measure(tr, 1.0f, true);
+        const float tx = x + std::max(20.0f, w - tw - 18.0f);
+        raw_text(tx, y + (h - th) * 0.5f, 1.0f, (active || hov) ? 0xF8FDFFFFu : 0xD2E2ECFFu, tr, w - 32.0f);
     }
 
     /* ACV Options-style setting row: glossy metallic bar with directional < Value > or orange gauge bar. */
@@ -7614,50 +7665,52 @@ struct DrawCtx {
                          const char* value, int action, float gauge_frac = -1.0f,
                          uint32_t swatch_rgba = 0u) const
     {
-        label = acv::i18n_ui(label);
-        value = acv::i18n_ui(value);
+        const char* lbl_tr = acv::i18n_ui(label);
+        const char* val_tr = acv::i18n_ui(value);
         /* Full-row base hit advances (+1); left arrow / left half of value zone steps backward (-1)! */
         bool pad_foc = false;
         const bool hov = add_focus_hit(x, y, w, h, action, +1, 0, true, &pad_foc);
         acv_gloss_bar(x, y, w, h, false, hov, false);
         if (pad_foc) draw_focus_frame(x, y, w, h);
 
-        const float th = static_cast<float>(ACV_UI_FONT_H);
+        const float row_sc = 0.88f;
+        const float th = static_cast<float>(ACV_UI_FONT_H) * row_sc * text_scale;
         const float ty = y + (h - th) * 0.5f;
         const float cy = y + h * 0.5f;
         const uint32_t lbl_col = hov ? 0xF8FDFFFFu : kColText;
         const uint32_t v_col   = hov ? 0xFFF2E0FFu : kColAccent;
-        const uint32_t arr_col = hov ? 0x9CF4FFFFu : kColAccent;
+        const uint32_t arr_col = hov ? kColSeafoam : kColAccent;
 
         if (gauge_frac >= 0.0f && w >= 460.0f) {
             /* Wide Options-style gauge bar row (exact Music Volume aesthetic in ACV Options!) */
             const float label_max = w * 0.40f;
-            text(x + 14.0f, ty, 1.0f, lbl_col, label, label_max);
+            raw_text(x + 12.0f, ty, row_sc, lbl_col, lbl_tr, label_max);
 
             const float gx = x + w * 0.43f;
-            const float gw = w * 0.37f;
+            const float gw = w * 0.35f;
             const float gh = 6.0f;
             const float gy = cy - gh * 0.5f;
             /* Left arrow + left half of gauge steps backward (-1); right half advances (+1). */
             add_hit(gx - 22.0f, y, gw * 0.5f + 22.0f, h, action, -1);
-            const uint32_t tri_c = hov ? 0xA8F6FFFFu : 0x7BA4B8FFu;
+            const uint32_t tri_c = hov ? kColSeafoam : 0x7BA4B8FFu;
             tri(gx - 12.0f, cy, gx - 5.0f, cy - 4.5f, gx - 5.0f, cy + 4.5f, tri_c);
             tri(gx + gw + 12.0f, cy, gx + gw + 5.0f, cy - 4.5f, gx + gw + 5.0f, cy + 4.5f, tri_c);
-            rect(gx, gy, gw, gh, 0x070A0EFFu);
-            border(gx, gy, gw, gh, 1.0f, 0x4E5C6BFFu);
+            rect(gx, gy, gw, gh, 0x05080BFFu);
+            border(gx, gy, gw, gh, 1.0f, 0x4A5A68FFu);
             const float frac = std::clamp(gauge_frac, 0.0f, 1.0f);
             if (frac > 0.01f) {
                 grad_h(gx + 1.0f, gy + 1.0f, std::max(2.0f, (gw - 2.0f) * frac), gh - 2.0f,
-                       0xDC4C18FFu, 0xFF9844FFu);
+                       0xC8421CFFu, 0xF2843EFFu);
             }
-            const float vw = acv_ui_text_width(value, 1.0f);
-            const float vx = x + w - std::min(vw, w * 0.16f) - 14.0f;
-            text(vx, ty, 1.0f, v_col, value, w * 0.17f);
+            const float max_vw = w * 0.19f;
+            const float vw = measure(val_tr, row_sc, true);
+            const float vx = x + w - std::min(vw, max_vw) - 10.0f;
+            raw_text(vx, ty, row_sc, v_col, val_tr, max_vw);
         } else {
             /* Compact stepper row (Auto Purge / Screen Settings style: Label   <  Value  >) */
-            const float right_zone = std::min(w * 0.48f, 224.0f);
-            const float label_max  = std::max(40.0f, w - right_zone - 22.0f);
-            text(x + 12.0f, ty, 1.0f, lbl_col, label, label_max);
+            const float right_zone = std::min(w * 0.48f, 226.0f);
+            const float label_max  = std::max(40.0f, w - right_zone - 20.0f);
+            raw_text(x + 12.0f, ty, row_sc, lbl_col, lbl_tr, label_max);
 
             const float rx0 = x + w - right_zone;
             const float rx1 = x + w - 10.0f;
@@ -7668,31 +7721,31 @@ struct DrawCtx {
 
             const float inner_l = rx0 + 13.0f;
             const float inner_w = std::max(24.0f, (rx1 - 13.0f) - inner_l);
-            float use_sc = 1.0f;
-            float vw = acv_ui_text_width(value, use_sc);
+            float use_sc = row_sc;
+            float vw = measure(val_tr, use_sc, true);
             const float sw_pad = (swatch_rgba != 0u) ? 16.0f : 0.0f;
             if (vw + sw_pad > inner_w && vw > 0.0f) {
-                use_sc = std::max(0.76f, (inner_w - sw_pad) / vw);
-                vw = acv_ui_text_width(value, use_sc);
+                use_sc = std::max(0.68f, use_sc * ((inner_w - sw_pad) / vw));
+                vw = measure(val_tr, use_sc, true);
             }
-            const float total_w = vw + sw_pad;
+            const float total_w = std::min(inner_w, vw + sw_pad);
             const float start_x = inner_l + std::max(0.0f, (inner_w - total_w) * 0.5f);
             if (swatch_rgba != 0u) {
                 rect(start_x, cy - 5.0f, 10.0f, 10.0f, swatch_rgba);
                 border(start_x, cy - 5.0f, 10.0f, 10.0f, 1.0f, 0xFFFFFF99u);
             }
-            const float vth = static_cast<float>(ACV_UI_FONT_H) * use_sc;
-            text(start_x + sw_pad, y + (h - vth) * 0.5f, use_sc, v_col, value, inner_w - sw_pad);
+            const float vth = static_cast<float>(ACV_UI_FONT_H) * use_sc * text_scale;
+            raw_text(start_x + sw_pad, y + (h - vth) * 0.5f, use_sc, v_col, val_tr, inner_w - sw_pad);
         }
     }
 
-    /* ACV glossy 2-band metallic action button (Options / Workshop / Basic Guide style). */
+    /* V+VD double-framed 48%/52% split-horizon metallic action button. */
     void acv_button(float x, float y, float w, float h, const char* label,
-                    int action, int param, int style = 0, float text_scale = 1.0f,
+                    int action, int param, int style = 0, float font_sc = 1.0f,
                     int focus_group = 0) const
     {
-        label = acv::i18n_ui(label);
-        /* style: 0=ACV metallic steel, 1=Primary ACV amber-orange, 2=Danger crimson, 3=Disabled */
+        const char* tr = acv::i18n_ui(label);
+        /* style: 0=V+VD metallic steel, 1=Primary oxidized vermilion, 2=Danger crimson, 3=Disabled */
         bool pad_foc = false;
         const bool hov = (style != 3) &&
                          add_focus_hit(x, y, w, h, action, param, focus_group, false, &pad_foc);
@@ -7705,14 +7758,16 @@ struct DrawCtx {
             if (active_tip_stepper) *active_tip_stepper = false;
         }
         const float mid = std::max(2.0f, std::floor(h * 0.48f));
+        rect(x - 1.0f, y - 1.0f, w + 2.0f, h + 2.0f, 0x030508C8u);
         if (style == 3) {
-            rect(x, y, w, h, 0x0A0E14E8u);
-            border(x, y, w, h, 1.0f, 0x1E2A36FFu);
+            rect(x, y, w, h, 0x090D12E8u);
+            border(x, y, w, h, 1.0f, 0x1D2832FFu);
         } else if (style == 1) {
-            grad(x, y, w, mid, hov ? 0xA8521EFFu : 0x7A3A14FFu, hov ? 0x662F0EFFu : 0x451F09FFu);
-            grad(x, y + mid, w, h - mid, hov ? 0x421D08FFu : 0x2B1205FFu, hov ? 0x7C3A13FFu : 0x57280DFFu);
-            rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, hov ? 0xFFE0B499u : 0xFFC89060u);
-            border(x, y, w, h, 1.0f, hov ? 0xFFB064FFu : kColTitleOrange);
+            grad(x, y, w, mid, hov ? 0x9C3E20FFu : 0x6E2A14FFu, hov ? 0x5C220EFFu : 0x3F1709FFu);
+            grad(x, y + mid, w, h - mid, hov ? 0x3A1407FFu : 0x250C04FFu, hov ? 0x742D15FFu : 0x4F1E0DFFu);
+            rect(x + 1.0f, y + 1.0f, w - 2.0f, 1.0f, hov ? 0xFFD8BE99u : 0xFFB89058u);
+            border(x, y, w, h, 1.0f, hov ? 0xFF9868FFu : kColTitleOrange);
+            rect(x + 1.0f, y + 1.0f, 3.0f, h - 2.0f, hov ? kColSeafoam : 0xFFA26EFFu);
         } else if (style == 2) {
             grad(x, y, w, mid, hov ? 0x8A2A2EFFu : 0x581C1FFFu, hov ? 0x52171AFFu : 0x310E10FFu);
             grad(x, y + mid, w, h - mid, hov ? 0x360F12FFu : 0x20090BFFu, hov ? 0x621D21FFu : 0x401316FFu);
@@ -7721,10 +7776,17 @@ struct DrawCtx {
         } else {
             acv_gloss_bar(x, y, w, h, false, hov, true);
         }
-        const uint32_t fg = (style == 3) ? kOlDim : (hov || style == 1) ? 0xFFF8F0FFu : kOlFg;
-        const float tw = acv_ui_text_width(label, text_scale);
-        text(x + std::max(8.f, (w - tw) / 2), y + (h - 16 * text_scale) / 2, text_scale,
-             fg, label, w - 16);
+        const uint32_t fg = (style == 3) ? kOlDim : (hov || style == 1) ? 0xFFF8F2FFu : kOlFg;
+        float use_sc = font_sc;
+        float tw = measure(tr, use_sc, true);
+        const float max_tw = std::max(12.0f, w - 16.0f);
+        if (tw > max_tw && tw > 0.0f) {
+            use_sc = std::max(0.64f, use_sc * (max_tw / tw));
+            tw = measure(tr, use_sc, true);
+        }
+        const float th = static_cast<float>(ACV_UI_FONT_H) * use_sc * text_scale;
+        raw_text(x + std::max(8.0f, (w - std::min(tw, max_tw)) * 0.5f),
+                 y + (h - th) * 0.5f, use_sc, fg, tr, max_tw);
         if (pad_foc)
             draw_focus_frame(x, y, w, h);
     }
@@ -7732,78 +7794,90 @@ struct DrawCtx {
     /* Keycap badge like ACV's [P] Button Guide / [TAB] View Mode header prompts. */
     float acv_keycap(float x, float y, const char* key, const char* desc) const
     {
-        desc = acv::i18n_ui(desc);
-        const float kw = std::max(26.0f, acv_ui_text_width(key, 0.85f) + 12.0f);
+        const char* desc_tr = acv::i18n_ui(desc);
+        const float kw = std::max(26.0f, measure(key, 0.78f, true) + 12.0f);
         const float kh = 20.0f;
-        grad(x, y, kw, kh, 0x24303CFFu, 0x0D131AFFu);
-        border(x, y, kw, kh, 1.0f, 0x8CA6BFFF);
-        const float tw = acv_ui_text_width(key, 0.85f);
-        text(x + (kw - tw) * 0.5f, y + 3.0f, 0.85f, 0xF4FAFFFFu, key);
-        text(x + kw + 6.0f, y + 2.0f, 0.92f, 0xCBD8E6FFu, desc);
-        return kw + 6.0f + acv_ui_text_width(desc, 0.92f) + 16.0f;
+        grad(x, y, kw, kh, 0x26313BFFu, 0x0E1318FFu);
+        border(x, y, kw, kh, 1.0f, 0x7E98ADFFu);
+        const float tw = measure(key, 0.78f, true);
+        const float kth = static_cast<float>(ACV_UI_FONT_H) * 0.78f * text_scale;
+        const float dth = static_cast<float>(ACV_UI_FONT_H) * 0.82f * text_scale;
+        raw_text(x + (kw - tw) * 0.5f, y + (kh - kth) * 0.5f, 0.78f, 0xF4FAFFFFu, key);
+        raw_text(x + kw + 6.0f, y + (kh - dth) * 0.5f, 0.82f, 0xCBD8E2FFu, desc_tr);
+        return kw + 6.0f + measure(desc_tr, 0.82f, true) + 14.0f;
     }
 
-    /* ACV monitor bezel framing (bolted matte steel chassis + recessed header/footer). */
+    /* ACV/VD monitor bezel framing (bolted matte carbon-gunmetal chassis + recessed trenches). */
     void draw_acv_monitor_bezel(unsigned win_w, unsigned win_h, const char* title,
                                 const char* footer_msg, bool footer_err, bool footer_ok) const
     {
         acv_ui_rect_grad_v(ui, 0, 0, static_cast<float>(win_w), static_cast<float>(win_h),
                            kColBezelTop, kColBezelBot);
-        /* Side bezel industrial ticks & rivets */
+        /* Side bezel industrial hex fasteners & seam lines */
         for (float ry : { 120.0f, 360.0f, 580.0f }) {
-            rect(14, ry - 4, 8, 8, 0x1D232BFFu);
-            border(14, ry - 4, 8, 8, 1.0f, 0x36404CFFu);
-            rect(1258, ry - 4, 8, 8, 0x1D232BFFu);
-            border(1258, ry - 4, 8, 8, 1.0f, 0x36404CFFu);
+            rect(14, ry - 4, 8, 8, 0x22262BFFu);
+            border(14, ry - 4, 8, 8, 1.0f, 0x3D4650FFu);
+            rect(17, ry - 1, 2, 2, 0x0B0D10FFu);
+            rect(1258, ry - 4, 8, 8, 0x22262BFFu);
+            border(1258, ry - 4, 8, 8, 1.0f, 0x3D4650FFu);
+            rect(1261, ry - 1, 2, 2, 0x0B0D10FFu);
         }
         /* Top/bottom chassis fasteners */
         for (float rx : { 340.0f, 940.0f }) {
-            rect(rx - 7, 6, 14, 10, 0x20262EFFu);
-            border(rx - 7, 6, 14, 10, 1.0f, 0x3A4552FFu);
-            rect(rx - 7, 704, 14, 10, 0x20262EFFu);
-            border(rx - 7, 704, 14, 10, 1.0f, 0x3A4552FFu);
+            rect(rx - 7, 6, 14, 10, 0x22262BFFu);
+            border(rx - 7, 6, 14, 10, 1.0f, 0x3E4752FFu);
+            rect(rx - 7, 704, 14, 10, 0x22262BFFu);
+            border(rx - 7, 704, 14, 10, 1.0f, 0x3E4752FFu);
         }
-        text(1248, 376, 0.72f, 0x525E6CFFu, "3R");
-        text(1248, 520, 0.72f, 0x525E6CFFu, "5A");
+        raw_text(1246, 376, 0.68f, 0x5A6572FFu, "3R");
+        raw_text(1246, 520, 0.68f, 0x5A6572FFu, "5A");
 
-        /* Recessed Top Header Bar */
+        /* Recessed Top Header Trench */
         rect(44, 22, 1192, 42, kColInsetBg);
-        border(44, 22, 1192, 42, 1.0f, 0x323C48FFu);
+        border(44, 22, 1192, 42, 1.0f, 0x2E3842FFu);
         rect(45, 23, 1190, 1, 0x000000CCu);
-        text(62, 31, 1.35f, kColTitleOrange, title);
-        text(308, 36, 0.94f, 0x62B8CCFFu, "// OVEREDV " OVEREDV_VERSION_STR);
+        rect(54, 39, 6, 6, kColTitleOrange);
+        text(66, 31, 1.24f, kColTitleOrange, title, 280.0f);
+        raw_text(348, 36, 0.86f, kColSeafoam, "// OVEREDV " OVEREDV_VERSION_STR);
+        const bool kbm_glyphs = (g_menu.cfg.button_glyphs == acv::ButtonGlyphMode::Kbm) ||
+                                (g_menu.cfg.button_glyphs == acv::ButtonGlyphMode::Auto &&
+                                 !(nav && nav->pad_focus_active()));
         const bool ps_glyphs = (g_menu.cfg.button_glyphs == acv::ButtonGlyphMode::PlayStation);
-        const char* k_sel   = ps_glyphs ? "X" : "A";
-        const char* k_tabs  = ps_glyphs ? "L1/R1" : "LB/RB";
-        float kx = 838.0f;
-        kx += acv_keycap(kx, 33, "D-PAD", "Move");
-        kx += acv_keycap(kx, 33, k_sel, "Select");
-        kx += acv_keycap(kx, 33, k_tabs, "Tab");
-        acv_keycap(kx, 33, "START", "Play");
+        float kx = 812.0f;
+        if (kbm_glyphs) {
+            kx += acv_keycap(kx, 33, "ARROWS", "Move");
+            kx += acv_keycap(kx, 33, "ENTER", "Select");
+            kx += acv_keycap(kx, 33, "TAB", "Page");
+            acv_keycap(kx, 33, "ESC", "Resume");
+        } else {
+            const char* k_sel  = ps_glyphs ? "X" : "A";
+            const char* k_tabs = ps_glyphs ? "L1/R1" : "LB/RB";
+            kx += acv_keycap(kx, 33, "D-PAD", "Move");
+            kx += acv_keycap(kx, 33, k_sel, "Select");
+            kx += acv_keycap(kx, 33, k_tabs, "Tab");
+            acv_keycap(kx, 33, "START", "Resume");
+        }
 
-        /* Main Inner Screen Display Viewport */
+        /* Main Inner CRT Glass Cavity */
         grad(44, 74, 1192, 570, kColScreenTop, kColScreenBot);
-        /* Fine ACV Assembly-style technical blueprint grid */
-        for (float gx = 76.0f; gx < 1234.0f; gx += 32.0f) {
-            const bool major = (static_cast<int>(gx - 44.0f) % 128 == 0);
-            rect(gx, 75, 1.0f, 568, major ? 0x70B8CC18u : 0x70B8CC0Au);
+        acv_blueprint_grid(45.0f, 75.0f, 1190.0f, 568.0f, 32.0f);
+        for (float sy_ln = 76.0f; sy_ln < 642.0f; sy_ln += 4.0f) {
+            rect(45.0f, sy_ln, 1190.0f, 1.0f, 0x00000018u);
         }
-        for (float gy = 106.0f; gy < 642.0f; gy += 32.0f) {
-            const bool major = (static_cast<int>(gy - 74.0f) % 128 == 0);
-            rect(45, gy, 1190, 1.0f, major ? 0x70B8CC18u : 0x70B8CC0Au);
-        }
-        /* Subtle inset metallic viewport rim */
-        border(44, 74, 1192, 570, 2.0f, 0x26303BFFu);
-        border(46, 76, 1188, 566, 1.0f, 0x586A7C55u);
+        /* 3-step metal-to-glass gasket */
+        border(44, 74, 1192, 570, 2.0f, 0x050709FFu);
+        border(46, 76, 1188, 566, 1.0f, 0x2C3B48FFu);
+        border(47, 77, 1186, 564, 1.0f, 0x52CBE826u);
 
-        /* Recessed Bottom Help / Status Strip (leaves right side clear for Bug Info / GitHub / Update pills) */
+        /* Recessed Bottom Help / Status Trench (ACVD warm amber-gold ticker) */
         rect(44, 654, 1192, 40, kColInsetBg);
-        border(44, 654, 1192, 40, 1.0f, 0x323C48FFu);
-        const uint32_t fcol = footer_err ? kColDangerHover : (footer_ok ? kColCyan : kColTitleOrange);
+        border(44, 654, 1192, 40, 1.0f, 0x2E3842FFu);
+        const uint32_t fcol = footer_err ? kColDangerHover : (footer_ok ? kColSeafoam : kColAmberTicker);
         const auto upd_hdr = acv::updater_get_status();
         const bool has_upd_pill = (upd_hdr.state == acv::UpdateStatus::UpdateAvailable &&
                                    !upd_hdr.latest_version.empty());
-        text(62, 666, 1.0f, fcol, footer_msg, has_upd_pill ? 600.0f : 792.0f);
+        rect(54, 671, 5, 5, fcol);
+        text(66, 666, 0.90f, fcol, footer_msg, has_upd_pill ? 590.0f : 782.0f);
     }
 };
 
@@ -7945,7 +8019,8 @@ void draw_aim_reticle_preview(const DrawCtx& d, float x, float y, float w, float
     const float vx = x + 12.0f;
     const float vy = y + 34.0f;
     const float vw = w - 24.0f;
-    const float vh = std::min(216.0f, h - 190.0f);
+    const float min_readout_h = 132.0f * std::max(1.0f, d.text_scale) + 46.0f;
+    const float vh = std::max(118.0f, std::min(212.0f, h - min_readout_h));
     d.grad(vx, vy, vw, vh, 0x091118FFu, 0x05080CFFu);
     d.border(vx, vy, vw, vh, 1.0f, 0x3A586EFFu);
 
@@ -8050,15 +8125,16 @@ void draw_aim_reticle_preview(const DrawCtx& d, float x, float y, float w, float
                   acv::reticle_color_label(cfg.reticle_color), eff_op,
                   std::clamp(cfg.zoom_sensitivity, 25, 200));
 
-    const float ls = 22.0f;
-    d.text(vx + 10.0f, ty0 + 30.0f + ls * 0, 0.86f, kColText,     b1, vw - 20.0f);
-    d.text(vx + 10.0f, ty0 + 30.0f + ls * 1, 0.86f, kColText,     b2, vw - 20.0f);
-    d.text(vx + 10.0f, ty0 + 30.0f + ls * 2, 0.86f, kColText,     b3, vw - 20.0f);
-    d.text(vx + 10.0f, ty0 + 30.0f + ls * 3, 0.86f, kColCyanSoft, b4, vw - 20.0f);
-    if (th_box >= 142.0f) {
-        d.text(vx + 10.0f, ty0 + 122.0f, 0.80f, kColTextDim,
+    const float ls = std::min(23.0f, std::max(18.0f, (th_box - 34.0f) / 4.2f));
+    const float r_sc = (d.text_scale > 1.12f) ? 0.76f : 0.84f;
+    d.text(vx + 10.0f, ty0 + 28.0f + ls * 0, r_sc, kColText,     b1, vw - 20.0f);
+    d.text(vx + 10.0f, ty0 + 28.0f + ls * 1, r_sc, kColText,     b2, vw - 20.0f);
+    d.text(vx + 10.0f, ty0 + 28.0f + ls * 2, r_sc, kColText,     b3, vw - 20.0f);
+    d.text(vx + 10.0f, ty0 + 28.0f + ls * 3, r_sc, kColCyanSoft, b4, vw - 20.0f);
+    if (th_box >= 28.0f + ls * 4 + 30.0f * d.text_scale) {
+        d.text(vx + 10.0f, ty0 + 30.0f + ls * 4, 0.76f, kColTextDim,
                "Lower Elasticity = tighter snap. Raise Deadzone", vw - 20.0f);
-        d.text(vx + 10.0f, ty0 + 138.0f, 0.80f, kColTextDim,
+        d.text(vx + 10.0f, ty0 + 30.0f + ls * 4 + 16.0f * d.text_scale, 0.76f, kColTextDim,
                "if micro-aim feels sluggish; lower if it jitters.", vw - 20.0f);
     }
 }
@@ -8141,35 +8217,45 @@ void draw_folder_tab(const DrawCtx &d, float x, float yb, float w, const char *l
         d.grad(x, y, w, mid, 0x1C2530FFu, 0x10161EFFu);
         d.grad(x, y + mid, w, h - mid, 0x080C12FFu, 0x0D131BFFu);
     }
-    const uint32_t line = active ? 0x5A88A8FFu : hover ? kColCyan : 0x2B3D4EFFu;
+    const uint32_t line = active ? 0x56869EFFu : hover ? kColSeafoam : 0x2B3D4EFFu;
     d.rect(x, y, w, 1, line);
     d.rect(x, y, 1, h, line);
     d.rect(x + w - 1, y, 1, h, line);
     /* Crisp ACV Workshop top-right 45-deg HUD accent tick */
     const float ch = 6.0f;
     d.line(x + w - ch - 1.0f, y + 1.0f, x + w - 1.0f, y + ch + 1.0f, 1.2f,
-           active ? accent : hover ? 0x9CEEFFCCu : 0x4A6A8288u);
+           active ? accent : hover ? kColSeafoam : 0x4A6A8288u);
     if (active) {
         d.rect(x + 1, y + 1, w - 2, 2.5f, accent);
         d.rect(x + 1, yb, w - 2, 2.0f, 0x0E151EFFu);
     } else {
         d.rect(x, yb, w, 1, line);
     }
-    label = acv::i18n_ui(label);
-    const float tw = acv_ui_text_width(label, .85f);
-    const float tx = x + std::max(8.f, (w - tw) / 2), ty = yb - (active ? 25 : 23);
-    const std::string caption = label;
+    const char* tr = acv::i18n_ui(label);
+    float sc_tab = 0.84f;
+    float tw = d.measure(tr, sc_tab, true);
+    const float max_tw = std::max(16.0f, w - 16.0f);
+    if (tw > max_tw && tw > 0.0f) {
+        sc_tab = std::max(0.66f, sc_tab * (max_tw / tw));
+        tw = d.measure(tr, sc_tab, true);
+    }
+    const float th = static_cast<float>(ACV_UI_FONT_H) * sc_tab * d.text_scale;
+    const float tx = x + std::max(8.f, (w - std::min(tw, max_tw)) * 0.5f);
+    const float ty = y + (h - th) * 0.5f;
+    const std::string caption = tr;
     const auto badge = caption.find(" (");
     if (badge != std::string::npos)
     {
         const std::string name = caption.substr(0, badge);
-        d.text(tx, ty, .85f, active || hover ? 0xF8FDFFFFu : kOlMuted, name.c_str(), w - 16);
-        const float prefix = acv_ui_text_width(name.c_str(), .85f);
-        d.text(tx + prefix, ty, .85f, active ? accent : kOlOr, caption.substr(badge).c_str(),
-               w - 16 - prefix);
+        d.raw_text(tx, ty, sc_tab, active || hover ? 0xF8FDFFFFu : kOlMuted, name.c_str(), max_tw);
+        const float prefix = d.measure(name.c_str(), sc_tab, true);
+        if (prefix < max_tw) {
+            d.raw_text(tx + prefix, ty, sc_tab, active ? accent : kOlOr, caption.substr(badge).c_str(),
+                       max_tw - prefix);
+        }
     }
     else
-        d.text(tx, ty, .85f, active || hover ? 0xF8FDFFFFu : kOlMuted, label, w - 16);
+        d.raw_text(tx, ty, sc_tab, active || hover ? 0xF8FDFFFFu : kOlMuted, tr, max_tw);
     if (pad)
         d.draw_focus_frame(x, y, w, h);
 }
@@ -8201,90 +8287,139 @@ void draw_v_chevron(const DrawCtx &d, float cx, float y, float s, bool word = tr
     }
 }
 
-[[maybe_unused]] void draw_blade_map(const DrawCtx &d, float x, float y, float w, float h, bool enabled,
-                                     bool top_hero = false)
+/* Halo 3 Matchmaking-style night-lit Live Global Population Radar Map:
+ * - Exact 2.389:1 fitted CRT projection (0.0 px dot-to-continent drift!)
+ * - Night-lit phosphor continents + cyan coastline rim + sweeping radar line
+ * - Glowing city-light population flare beacons (strictly sans location names/IPs). */
+void draw_blade_map(const DrawCtx &d, float x, float y, float w, float h, bool enabled)
 {
-    // Software clipping: lines use Liang-Barsky; dots stay strictly within bounds.
-    auto line = [&](float x0, float y0, float x1, float y1, uint32_t col)
-    {
+    d.grad(x, y, w, h, 0x050C13FFu, 0x03070BFFu);
+    d.border(x, y, w, h, 1.0f, 0x263B4CFFu);
+
+    const float footer_h = 24.0f;
+    const float map_box_h = std::max(48.0f, h - footer_h);
+    float mx = x + 3.0f, my = y + 3.0f, mw = w - 6.0f, mh = map_box_h - 4.0f;
+    acv::tactical_map_fit_viewport(x + 3.0f, y + 3.0f, w - 6.0f, map_box_h - 4.0f, mx, my, mw, mh);
+
+    if (g_menu.tex_grey_earth > 0) {
+        d.image(g_menu.tex_grey_earth, mx, my, mw, mh, enabled ? 0xFFFFFFFFu : 0x7A90A090u);
+    }
+
+    auto clip_line = [&](float x0, float y0, float x1, float y1, uint32_t col) {
         const float dx = x1 - x0, dy = y1 - y0;
-        float a = 0, b = 1;
-        const float p[] = {-dx, dx, -dy, dy}, q[] = {x0 - x, x + w - x0, y0 - y, y + h - y0};
-        for (int i = 0; i < 4; ++i)
-        {
-            if (p[i] == 0)
-            {
-                if (q[i] < 0)
-                    return;
-            }
-            else
-            {
+        float a = 0.0f, b = 1.0f;
+        const float p[] = {-dx, dx, -dy, dy};
+        const float q[] = {x0 - mx, mx + mw - x0, y0 - my, my + mh - y0};
+        for (int i = 0; i < 4; ++i) {
+            if (p[i] == 0.0f) {
+                if (q[i] < 0.0f) return;
+            } else {
                 const float r = q[i] / p[i];
-                if (p[i] < 0)
-                    a = std::max(a, r);
-                else
-                    b = std::min(b, r);
+                if (p[i] < 0.0f) a = std::max(a, r);
+                else             b = std::min(b, r);
             }
         }
-        if (a <= b)
+        if (a <= b) {
             d.line(x0 + a * dx, y0 + a * dy, x0 + b * dx, y0 + b * dy, 1.0f, col);
+        }
     };
-    d.grad(x, y, w, h, 0x07121CFFu, 0x05090EFFu);
-    for (float gx = x + 32; gx < x + w; gx += 64)
-        line(gx, y, gx, y + h, 0x3A6C882Cu);
-    for (float gy = y + 32; gy < y + h; gy += 64)
-        line(x, gy, x + w, gy, 0x3A6C882Cu);
-    if (!enabled)
-    {
-        d.text(x + 16, y + 16, .85f, kOlDim, "MAP PAUSED", w - 32);
-        return;
-    }
+
     size_t count = 0;
     const auto *polys = acv::tactical_map_world_outlines(count);
-    const uint32_t coast_col = top_hero ? 0x58D4F788u : 0x54D4F778u;
-    for (size_t i = 0; i < count; ++i)
-        for (size_t j = 1; j < polys[i].count; ++j)
-        {
+    const uint32_t coast_col = enabled ? 0x46B8D466u : 0x32526438u;
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t j = 1; j < polys[i].count; ++j) {
             float x0, y0, x1, y1;
-            acv::tactical_map_project_viewport(polys[i].pts[j - 1].lon, polys[i].pts[j - 1].lat, x, y, w, h,
-                                               x0, y0);
-            acv::tactical_map_project_viewport(polys[i].pts[j].lon, polys[i].pts[j].lat, x, y, w, h, x1, y1);
-            line(x0, y0, x1, y1, coast_col);
+            acv::tactical_map_project_viewport(polys[i].pts[j - 1].lon, polys[i].pts[j - 1].lat,
+                                               mx, my, mw, mh, x0, y0);
+            acv::tactical_map_project_viewport(polys[i].pts[j].lon, polys[i].pts[j].lat,
+                                               mx, my, mw, mh, x1, y1);
+            clip_line(x0, y0, x1, y1, coast_col);
         }
-    if (top_hero && h > 64.0f) {
-        const float fade_h = std::min(56.0f, h * 0.28f);
-        d.grad(x, y + h - fade_h, w, fade_h, 0x06090D00u, 0x06090DE0u);
     }
-    /* Crisp glowing pilot location dots (strictly sans location names/text labels). */
+
+    /* Subtle CRT horizontal phosphor scanlines over the radar glass */
+    for (float sy_ln = my + 2.0f; sy_ln < my + mh - 1.0f; sy_ln += 4.0f) {
+        d.rect(mx, sy_ln, mw, 1.0f, 0x0000001Eu);
+    }
+    d.acvd_micro_reticle(mx, my, mw, mh, enabled ? 0x32DEC888u : 0x3A526466u);
+
+    const bool offline_mode = (acv::active_server_endpoint(g_menu.cfg).mode == acv::NetMode::Offline);
+    const uint64_t now_ms = now_steady_ms_early();
+
+    if (enabled && !offline_mode && mw > 40.0f) {
+        /* Gentle Halo 3 horizontal radar sweep line */
+        const float phase = static_cast<float>(now_ms % 9000ull) / 9000.0f;
+        const float sx_pos = mx + phase * mw;
+        const float trail_w = std::min(36.0f, sx_pos - mx);
+        if (trail_w > 1.5f) {
+            d.grad_h(sx_pos - trail_w, my + 1.0f, trail_w, mh - 2.0f, 0x32DEC800u, 0x32DEC822u);
+        }
+        d.rect(sx_pos, my + 1.0f, 1.2f, mh - 2.0f, 0x64F2DC48u);
+    }
+
     const auto snap = acv::tactical_map_snapshot();
-    for (const auto &dot : snap.regions)
-    {
-        float px, py;
-        acv::tactical_map_project_viewport(dot.lon, dot.lat, x, y, w, h, px, py);
-        if (px - 8.f >= x && px + 8.f <= x + w && py - 8.f >= y && py + 8.f <= y + h)
-        {
-            const bool has_ov = dot.overed_pilots > 0;
-            const bool has_in = dot.independent_pilots > 0;
-            const uint32_t rgb = has_ov ? 0xFF8A2A00u : 0x54D4F700u;
-            const float r = std::clamp(2.5f + std::sqrt(static_cast<float>(std::max(1, dot.pilots))) * 0.85f,
-                                       3.0f, 5.5f);
-            /* Soft outer radar bloom + crisp inner core + bright center pinpoint */
-            d.rect(px - r - 3.5f, py - r - 3.5f, (r + 3.5f) * 2.f, (r + 3.5f) * 2.f, rgb | 0x36u);
-            d.rect(px - r - 1.5f, py - r - 1.5f, (r + 1.5f) * 2.f, (r + 1.5f) * 2.f, rgb | 0x70u);
-            d.rect(px - r, py - r, r * 2.f, r * 2.f, rgb | 0xF0u);
-            d.rect(px - 1.f, py - 1.f, 2.f, 2.f, has_ov ? 0xFFF2DCFFu : 0xE8FCFFFFu);
-            if (has_ov && has_in) {
-                d.border(px - r - 2.5f, py - r - 2.5f, (r + 2.5f) * 2.f, (r + 2.5f) * 2.f, 1.1f, 0x54D4F7D8u);
-            }
-            if (dot.open_rooms > 0) {
-                d.border(px - r - 4.5f, py - r - 4.5f, (r + 4.5f) * 2.f, (r + 4.5f) * 2.f, 1.0f, 0x54D4F7C0u);
-            }
-            if (dot.in_match > 0) {
-                d.line(px - r - 5.f, py, px + r + 5.f, py, 1.2f, 0xFF5C57CCu);
-                d.line(px, py - r - 5.f, px, py + r + 5.f, 1.2f, 0xFF5C57CCu);
+    if (enabled && !offline_mode) {
+        const float pulse = 0.82f + 0.18f * std::sin(static_cast<float>(now_ms % 3200ull) * (6.2831853f / 3200.0f));
+        for (const auto &dot : snap.regions) {
+            float px_d = 0.0f, py_d = 0.0f;
+            acv::tactical_map_project_viewport(dot.lon, dot.lat, mx, my, mw, mh, px_d, py_d);
+            if (px_d >= mx + 4.0f && px_d <= mx + mw - 4.0f &&
+                py_d >= my + 4.0f && py_d <= my + mh - 4.0f) {
+                const bool has_ov = dot.overed_pilots > 0;
+                const bool has_in = dot.independent_pilots > 0;
+                const uint32_t halo_rgb = has_ov ? 0xFF8C2E00u : 0x32DEC800u;
+                const uint32_t mid_rgb  = has_ov ? 0xFFB44C00u : 0x5CE8F800u;
+                const float r = std::clamp(2.4f + std::sqrt(static_cast<float>(std::max(1, dot.pilots))) * 0.90f,
+                                           2.8f, 6.2f);
+                const uint32_t a_outer = static_cast<uint32_t>(std::lround(46.0f * pulse));
+                const uint32_t a_mid   = static_cast<uint32_t>(std::lround(118.0f * pulse));
+                /* Halo 3 city-light population flare: soft outer bloom + warm corona + white-hot core */
+                d.rect(px_d - r - 4.5f, py_d - r - 4.5f, (r + 4.5f) * 2.0f, (r + 4.5f) * 2.0f, halo_rgb | a_outer);
+                d.rect(px_d - r - 1.8f, py_d - r - 1.8f, (r + 1.8f) * 2.0f, (r + 1.8f) * 2.0f, mid_rgb | a_mid);
+                d.rect(px_d - r * 0.75f, py_d - r * 0.75f, r * 1.5f, r * 1.5f, mid_rgb | 0xF2u);
+                d.rect(px_d - 1.2f, py_d - 1.2f, 2.4f, 2.4f, has_ov ? 0xFFF8E6FFu : 0xEEFFFFFFu);
+                if (has_ov && has_in) {
+                    d.border(px_d - r - 2.6f, py_d - r - 2.6f, (r + 2.6f) * 2.0f, (r + 2.6f) * 2.0f, 1.0f, 0x32DEC8D8u);
+                }
+                if (dot.open_rooms > 0) {
+                    d.border(px_d - r - 4.8f, py_d - r - 4.8f, (r + 4.8f) * 2.0f, (r + 4.8f) * 2.0f, 1.0f, 0x52CBE8B8u);
+                }
+                if (dot.in_match > 0) {
+                    d.line(px_d - r - 5.5f, py_d, px_d + r + 5.5f, py_d, 1.1f, 0xFF645CC8u);
+                    d.line(px_d, py_d - r - 5.5f, px_d, py_d + r + 5.5f, 1.1f, 0xFF645CC8u);
+                }
             }
         }
     }
+
+    /* Telemetry footer strip inside the radar bezel */
+    const float fy = y + h - footer_h;
+    d.rect(x + 1.0f, fy, w - 2.0f, footer_h - 1.0f, 0x05080CEEu);
+    d.rect(x + 1.0f, fy, w - 2.0f, 1.0f, 0x243848FFu);
+    if (!enabled) {
+        d.rect(x + 10.0f, fy + 9.0f, 5.0f, 5.0f, kOlDim);
+        d.text(x + 20.0f, fy + 5.0f, 0.72f, kOlMuted, "RADAR PAUSED  //  NO NETWORK POLLING", w - 30.0f);
+    } else if (offline_mode) {
+        d.rect(x + 10.0f, fy + 9.0f, 5.0f, 5.0f, kOlDim);
+        d.text(x + 20.0f, fy + 5.0f, 0.72f, kOlMuted, "OFFLINE SOLO MODE  //  GLOBAL RADAR STANDBY", w - 30.0f);
+    } else if (snap.valid) {
+        char tbuf[160];
+        std::snprintf(tbuf, sizeof(tbuf), "%d %s   |   OVERED: %d   |   INDEP: %d   |   LOBBIES: %d   |   SORTIES: %d",
+                      snap.total_pilots,
+                      snap.total_pilots == 1 ? "PILOT ONLINE" : "PILOTS ONLINE",
+                      snap.overed_pilots, snap.independent_pilots, snap.open_rooms, snap.in_match);
+        d.rect(x + 10.0f, fy + 9.0f, 5.0f, 5.0f, snap.total_pilots > 0 ? kColAmberTicker : kColSeafoam);
+        d.text(x + 20.0f, fy + 5.0f, 0.70f, snap.total_pilots > 0 ? 0xF2E6CEFFu : kColCyanSoft, tbuf, w - 28.0f);
+    } else {
+        d.rect(x + 10.0f, fy + 9.0f, 5.0f, 5.0f, kColSeafoam);
+        d.text(x + 20.0f, fy + 5.0f, 0.72f, kColCyanSoft, "OVERED.LINK GLOBAL RADAR  //  ACQUIRING TELEMETRY...", w - 30.0f);
+    }
+}
+
+std::string format_pilots_online_count(int n)
+{
+    return std::to_string(n) + (n == 1 ? " PILOT ONLINE" : " PILOTS ONLINE");
 }
 
 std::string update_action_label()
@@ -8309,6 +8444,8 @@ std::string update_action_label()
         return "RESTART TO APPLY";
     case acv::UpdateStatus::Failed:
         return "UPDATE FAILED - RETRY";
+    case acv::UpdateStatus::Idle:
+        return g_menu.cfg.check_updates ? "CHECK FOR UPDATES" : "AUTO-CHECK OFF";
     default:
         return "UP TO DATE";
     }
@@ -8322,14 +8459,16 @@ void draw_update_pill(const DrawCtx &d, float x, float y, float w, float h, int 
     const bool ready = st.state == acv::UpdateStatus::ReadyToRestart;
     const bool failed = st.state == acv::UpdateStatus::Failed;
     const bool downloading = st.state == acv::UpdateStatus::Downloading;
+    const bool idle_manual = (st.state == acv::UpdateStatus::Idle);
     const bool busy = downloading || st.state == acv::UpdateStatus::Verifying ||
                       st.state == acv::UpdateStatus::Applying || st.state == acv::UpdateStatus::Checking;
-    const bool enabled = !paused && (available || ready || failed || downloading);
+    const bool enabled = !paused && (available || ready || failed || downloading || idle_manual);
     const uint32_t accent = paused      ? kOlDim
                             : available ? kOlOr
                             : ready     ? kOlOk
                             : failed    ? kOlErr
-                            : busy      ? kOlCy
+                            : busy      ? kColSeafoam
+                            : idle_manual ? kColCyanSoft
                                         : kOlDim;
     bool pad = false;
     if (enabled)
@@ -8347,8 +8486,11 @@ void draw_update_pill(const DrawCtx &d, float x, float y, float w, float h, int 
         d.rect(x + 1, y + 1, (w - 2) * fraction, h - 2, kOlCyBg);
     }
     const std::string label = update_action_label();
-    const float tw = acv_ui_text_width(label.c_str(), .78f);
-    d.text(x + std::max(8.f, (w - tw) / 2), y + (h - 12.48f) / 2, .78f, accent, label.c_str(), w - 16);
+    const char* tr = acv::i18n_ui(label.c_str());
+    const float tw = d.measure(tr, 0.76f, true);
+    const float th = static_cast<float>(ACV_UI_FONT_H) * 0.76f * d.text_scale;
+    d.raw_text(x + std::max(8.f, (w - std::min(tw, w - 16.f)) * 0.5f), y + (h - th) * 0.5f,
+               0.76f, accent, tr, w - 16.f);
     if (pad)
         d.draw_focus_frame(x, y, w, h);
 }
@@ -8411,35 +8553,39 @@ void draw_floating_status_toast_locked(const DrawCtx& d)
 
     DrawCtx td = d;
     td.dx = 0.0f;
-    td.dy = (1.0f - alpha) * -8.0f;
+    td.dy = (1.0f - alpha) * 6.0f;
     td.opacity = alpha;
 
     const char* tag = acv::i18n_ui(g_menu.status_is_err ? "ALERT" : "STATUS");
     const char* msg_tr = acv::i18n_ui(g_menu.status_msg.c_str());
-    const uint32_t acc = g_menu.status_is_err ? kColDangerHover : kColCyan;
-    const float tag_w = acv_ui_text_width(tag, 0.74f) + 14.0f;
-    const float msg_w = std::min(680.0f, acv_ui_text_width(msg_tr, 0.84f));
-    const float w = std::clamp(tag_w + msg_w + 42.0f, 240.0f, 780.0f);
+    const uint32_t acc = g_menu.status_is_err ? kColDangerHover : kColSeafoam;
+    const float tag_w = td.measure(tag, 0.72f, true) + 14.0f;
+    const float msg_w = std::min(620.0f, td.measure(msg_tr, 0.80f, true));
+    const float w = std::clamp(tag_w + msg_w + 42.0f, 240.0f, 740.0f);
     const float h = 34.0f;
-    const float x = (1280.0f - w) * 0.5f;
-    const float y = 12.0f;
+    /* Dock bottom-right above the MFD footer trench so toasts never cover top headers! */
+    const float x = 1230.0f - w;
+    const float y = (g_menu.mode == Mode::PrebootMenu) ? 612.0f : 576.0f;
 
-    td.rect(x - 3.0f, y - 2.0f, w + 6.0f, h + 6.0f, 0x02040866u);
-    td.grad(x, y, w, h, 0x0E1620F2u, 0x070B10F6u);
+    td.rect(x - 3.0f, y - 2.0f, w + 6.0f, h + 6.0f, 0x02040878u);
+    td.grad(x, y, w, h, 0x0E1720F6u, 0x060A0FFAu);
     td.border(x, y, w, h, 1.0f, acc);
     td.rect(x + 1.0f, y + 1.0f, 3.0f, h - 2.0f, acc);
     td.rect(x + 12.0f, y + 8.0f, tag_w, 18.0f, g_menu.status_is_err ? kOlErrBg : kOlCyBg);
     td.border(x + 12.0f, y + 8.0f, tag_w, 18.0f, 1.0f, acc);
-    td.raw_text(x + 18.0f, y + 10.0f, 0.74f, acc, tag, tag_w - 8.0f);
-    td.raw_text(x + 22.0f + tag_w, y + 9.0f, 0.84f,
-                g_menu.status_is_err ? 0xFFA29EFFu : 0xF0F8FFFFu,
+    const float th_tag = static_cast<float>(ACV_UI_FONT_H) * 0.72f * td.text_scale;
+    const float th_msg = static_cast<float>(ACV_UI_FONT_H) * 0.80f * td.text_scale;
+    td.raw_text(x + 18.0f, y + (h - th_tag) * 0.5f, 0.72f, acc, tag, tag_w - 8.0f);
+    td.raw_text(x + 22.0f + tag_w, y + (h - th_msg) * 0.5f, 0.80f,
+                g_menu.status_is_err ? 0xFFA8A4FFu : 0xF0F8FFFFu,
                 msg_tr, w - tag_w - 34.0f);
 }
 
-/* Delayed floating hover tooltip: stays completely hidden until the user pauses
- * on an interactive control for >= 850ms after moving pointer/focus, then fades in smoothly. */
+/* Delayed floating hover tooltip (in-game overlay only; pre-boot screens route all
+ * contextual help straight into the zero-occlusion bottom MFD amber ticker). */
 void draw_delayed_hover_tooltip_locked(const DrawCtx& d, bool in_game)
 {
+    if (!in_game) return;
     if (g_menu.modal != ModalKind::None) return;
     if (!g_menu.hover_tip_armed || g_menu.hover_tip_action == ACT_NONE) return;
     const uint64_t now = now_steady_ms();
@@ -8583,8 +8729,8 @@ void ensure_launcher_art_locked(AcvUiDraw* ui)
     g_menu.launcher_art_loaded = true;
     const auto paths = acv::resolve_active_paths(g_menu.cfg);
     std::vector<uint8_t> rgba;
-    if (acv::tactical_map_rasterize_grey_earth(1600, 900, rgba) && rgba.size() == 1600u * 900u * 4u) {
-        g_menu.tex_grey_earth = acv_ui_tex_upload_rgba8(ui, 1, 1600, 900, rgba.data());
+    if (acv::tactical_map_rasterize_grey_earth(860, 360, rgba) && rgba.size() == 860u * 360u * 4u) {
+        g_menu.tex_grey_earth = acv_ui_tex_upload_rgba8(ui, 1, 860, 360, rgba.data());
     }
     const std::string& acv_gd = !g_menu.cfg.acv_gamedata_root.empty()
         ? g_menu.cfg.acv_gamedata_root : g_menu.cfg.gamedata_root;
@@ -8658,41 +8804,78 @@ void pick_ac_preview_gprog_locked(std::string* out_path, std::string* out_key)
 {
     out_path->clear();
     out_key->clear();
+    namespace fs = std::filesystem;
 
-    auto try_prof = [&](const acv::SaveProfileInfo& p) -> bool {
-        if (!p.has_save || p.path.empty()) return false;
-        const std::filesystem::path gp =
-            std::filesystem::path(reinterpret_cast<const char8_t*>(p.path.c_str())) /
-            "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+    auto try_dir = [&](const fs::path& dir) -> bool {
+        if (dir.empty()) return false;
+        const fs::path gp = dir / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
         std::error_code ec;
-        if (!std::filesystem::is_regular_file(gp, ec)) return false;
+        if (fs::is_symlink(gp, ec) || ec) return false;
+        if (!fs::is_regular_file(gp, ec) || ec) return false;
+        const auto fsz = fs::file_size(gp, ec);
+        if (ec || fsz < 0x24000u) return false;
+        const auto mt = fs::last_write_time(gp, ec);
+        const auto mt_ticks = ec ? 0ll : static_cast<long long>(mt.time_since_epoch().count());
         const auto u8 = gp.u8string();
         out_path->assign(reinterpret_cast<const char*>(u8.data()), u8.size());
-        *out_key = *out_path + "|" + std::to_string(static_cast<long long>(p.mtime)) +
-                   "|" + std::to_string(p.total_bytes);
+        *out_key = *out_path + "|" + std::to_string(mt_ticks) + "|" + std::to_string(fsz);
         return true;
     };
+    auto try_prof = [&](const acv::SaveProfileInfo& p) -> bool {
+        if (!p.has_save || p.path.empty()) return false;
+        return try_dir(acv::setup::u8_path(p.path));
+    };
 
-    /* Both Game Hub Card 1 and Play Select's left OVEREDV card represent the user's
-     * OveredV World Mode AC when signed in (falling back to active_profile / showcase). */
-    if (g_menu.cfg.rpcn_verified) {
-        const std::string ov_acct = !acv::active_world_account(g_menu.cfg).empty()
-            ? acv::active_world_account(g_menu.cfg) : g_menu.cfg.rpcn_username;
-        const std::string ov_host = !acv::active_world_host(g_menu.cfg).empty()
-            ? acv::active_world_host(g_menu.cfg)
-            : (g_menu.cfg.rpcn_cred_host.empty() ? std::string("v.overed.link") : g_menu.cfg.rpcn_cred_host);
-        const int widx = acv::find_world_profile_for_account(g_menu.cfg, ov_acct, ov_host);
-        if (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) {
-            if (try_prof(g_menu.cfg.profiles[static_cast<size_t>(widx)])) return;
+    /* On ACV PlaySelect, dynamically populate the 3D Hangar with whichever save slot
+     * is currently hovered by mouse or focused by gamepad/keyboard! */
+    if (g_menu.preboot_screen == PrebootScreen::PlaySelect &&
+        g_menu.selected_title == overed::TitleId::Acv) {
+        if (g_menu.preview_target_empty_slot) {
+            return;
+        }
+        if (!g_menu.preview_target_profile_id.empty()) {
+            for (const auto& p : g_menu.cfg.profiles) {
+                if (p.id == g_menu.preview_target_profile_id) {
+                    (void)try_prof(p);
+                    return;
+                }
+            }
         }
     }
 
-    /* Otherwise prefer currently selected active_profile, then first profile with a save. */
-    for (const auto& p : g_menu.cfg.profiles) {
-        if (p.id == g_menu.cfg.active_profile && try_prof(p)) return;
-    }
-    for (const auto& p : g_menu.cfg.profiles) {
-        if (try_prof(p)) return;
+    const auto paths = acv::resolve_active_paths(g_menu.cfg);
+    const fs::path acv_gd = !g_menu.cfg.acv_gamedata_root.empty()
+        ? acv::setup::u8_path(g_menu.cfg.acv_gamedata_root)
+        : (acv::setup::u8_path(paths.data_dir) / "gamedata");
+
+    if (!g_menu.cfg.save_title_is_acvd) {
+        if (g_menu.cfg.rpcn_verified) {
+            const std::string ov_acct = !acv::active_world_account(g_menu.cfg).empty()
+                ? acv::active_world_account(g_menu.cfg) : g_menu.cfg.rpcn_username;
+            const std::string ov_host = "v.overed.link";
+            const int widx = acv::find_world_profile_for_account(g_menu.cfg, ov_acct, ov_host);
+            if (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) {
+                if (try_prof(g_menu.cfg.profiles[static_cast<size_t>(widx)])) return;
+            }
+        }
+        for (const auto& p : g_menu.cfg.profiles) {
+            if (p.id == g_menu.cfg.active_profile && try_prof(p)) return;
+        }
+        for (const auto& p : g_menu.cfg.profiles) {
+            if (try_prof(p)) return;
+        }
+    } else {
+        /* When save_title_is_acvd is active (e.g. returning to GameHub after ACVD),
+         * still resolve ACV's 3D Hangar AC directly from ACV's gamedata root! */
+        const std::string& acv_act = g_menu.cfg.acv_active_profile;
+        if (!acv_act.empty() && acv_act != "default") {
+            if (try_dir(acv_gd / "profiles" / acv::setup::u8_path(acv_act))) return;
+        }
+        if (try_dir(acv_gd / "savedata")) return;
+        std::error_code ec;
+        for (fs::directory_iterator it(acv_gd / "profiles", ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->is_directory(ec) && try_dir(it->path())) return;
+        }
     }
 }
 
@@ -8954,8 +9137,34 @@ void pick_acvd_preview_design_locked(std::string* out_path, std::string* out_key
         return true;
     };
 
+    /* On ACVD PlaySelect, dynamically populate the 3D Hangar with whichever save slot
+     * is currently hovered by mouse or focused by gamepad/keyboard! */
+    if (g_menu.preboot_screen == PrebootScreen::PlaySelect &&
+        g_menu.selected_title == overed::TitleId::Acvd) {
+        if (g_menu.preview_target_empty_slot) {
+            return;
+        }
+        if (!g_menu.preview_target_profile_id.empty()) {
+            for (const auto& p : g_menu.cfg.profiles) {
+                if (p.id == g_menu.preview_target_profile_id) {
+                    if (p.has_save && !p.path.empty()) (void)try_dir(acv::setup::u8_path(p.path));
+                    return;
+                }
+            }
+        }
+    }
+
     const auto paths = acv::resolve_active_paths(g_menu.cfg);
     const fs::path vd_gd = overed::title_root_dir(acv::setup::u8_path(paths.data_dir), overed::TitleId::Acvd) / "gamedata";
+    if (g_menu.cfg.save_title_is_acvd && g_menu.cfg.rpcn_verified) {
+        const std::string vd_acct = !acv::active_world_account(g_menu.cfg).empty()
+            ? acv::active_world_account(g_menu.cfg) : g_menu.cfg.rpcn_username;
+        const int widx = acv::find_world_profile_for_account(g_menu.cfg, vd_acct, "vd.overed.link");
+        if (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) {
+            const auto& wp = g_menu.cfg.profiles[static_cast<size_t>(widx)];
+            if (wp.has_save && !wp.path.empty() && try_dir(acv::setup::u8_path(wp.path))) return;
+        }
+    }
     const std::string active_id = g_menu.cfg.save_title_is_acvd
         ? g_menu.cfg.active_profile : g_menu.cfg.acvd_active_profile;
     if (!active_id.empty() && active_id != "default") {
@@ -8965,6 +9174,11 @@ void pick_acvd_preview_design_locked(std::string* out_path, std::string* out_key
     if (g_menu.cfg.save_title_is_acvd) {
         for (const auto& p : g_menu.cfg.profiles) {
             if (!p.path.empty() && try_dir(acv::setup::u8_path(p.path))) return;
+        }
+    } else {
+        std::error_code ec;
+        for (fs::directory_iterator it(vd_gd / "profiles", ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->is_directory(ec) && try_dir(it->path())) return;
         }
     }
 }
@@ -9217,32 +9431,130 @@ bool has_visible_update_banner_locked()
            st.state == acv::UpdateStatus::Failed;
 }
 
-void draw_earth_backdrop_locked(const DrawCtx& d, float map_opacity, bool show_dots)
+/* Universal V+VD "ACSIS Tactical MFD" pre-boot hardware shell:
+ * - Full physical window gunmetal chassis fill (16:10 / 21:9 ultrawide clean)
+ * - Bolted outer frame + 3R/5A/ACSIS stencils
+ * - Recessed Top Hardware Trench (navigation, screen title, live OveredLink LED)
+ * - 3-step CRT Glass Cavity (phosphor-slate gradient, 32px blueprint grid, faint scanlines)
+ * - Recessed Bottom Hardware Trench (ACVD warm amber-gold live contextual help ticker
+ *   on the left + flush UPDATE / BUG REPORT / QUIT switches on the right). */
+void draw_v_vd_mfd_shell_locked(const DrawCtx& base_d, const DrawCtx& sd, unsigned win_w, unsigned win_h,
+                                uint64_t now, const char* title, const char* default_hint,
+                                bool show_watermark = true)
 {
-    d.grad(0, 0, 1280, 720, 0x11151BFFu, 0x07090DFFu);
-    if (g_menu.tex_grey_earth > 0) {
-        const uint32_t alpha = static_cast<uint32_t>(std::clamp(map_opacity, 0.0f, 1.0f) * 255.0f);
-        d.image(g_menu.tex_grey_earth, 0, 0, 1280, 720, 0xD8E0E800u | alpha);
+    /* 1. Full physical window matte carbon-gunmetal chassis fill */
+    acv_ui_rect_grad_v(base_d.ui, 0.0f, 0.0f, static_cast<float>(win_w), static_cast<float>(win_h),
+                       kColBezelTop, kColBezelBot);
+    /* Subtle machined chassis seam lines & corner bolts */
+    base_d.rect(0.0f, 56.0f, 1280.0f, 1.0f, 0x050608B0u);
+    base_d.rect(0.0f, 653.0f, 1280.0f, 1.0f, 0x050608B0u);
+    for (float ry : { 112.0f, 360.0f, 608.0f }) {
+        base_d.rect(12.0f, ry - 4.0f, 8.0f, 8.0f, 0x22262BFFu);
+        base_d.border(12.0f, ry - 4.0f, 8.0f, 8.0f, 1.0f, 0x3D4650FFu);
+        base_d.rect(15.0f, ry - 1.0f, 2.0f, 2.0f, 0x090B0DFFu);
+        base_d.rect(1260.0f, ry - 4.0f, 8.0f, 8.0f, 0x22262BFFu);
+        base_d.border(1260.0f, ry - 4.0f, 8.0f, 8.0f, 1.0f, 0x3D4650FFu);
+        base_d.rect(1263.0f, ry - 1.0f, 2.0f, 2.0f, 0x090B0DFFu);
     }
-    /* Subtle tactical blueprint ticks & top/bottom radial vignette */
-    d.grad(0, 0, 1280, 110, 0x05070BD8u, 0x05070B00u);
-    d.grad(0, 560, 1280, 160, 0x05070B00u, 0x05070BE8u);
-    if (show_dots && g_menu.launch_blade != 2) {
-        const auto snap = acv::tactical_map_snapshot();
-        for (const auto& dot : snap.regions) {
-            float px = 0.0f, py = 0.0f;
-            acv::tactical_map_project_viewport(dot.lon, dot.lat, 0.0f, 0.0f, 1280.0f, 720.0f, px, py);
-            if (px >= 16.0f && px <= 1264.0f && py >= 16.0f && py <= 704.0f) {
-                const bool has_ov = dot.overed_pilots > 0;
-                const uint32_t rgb = has_ov ? 0xFF8A2A00u : 0x54D4F700u;
-                const float r = std::clamp(2.5f + std::sqrt(static_cast<float>(std::max(1, dot.pilots))) * 0.85f,
-                                           3.0f, 5.5f);
-                d.rect(px - r - 4.0f, py - r - 4.0f, (r + 4.0f) * 2.0f, (r + 4.0f) * 2.0f, rgb | 0x2Au);
-                d.rect(px - r - 1.5f, py - r - 1.5f, (r + 1.5f) * 2.0f, (r + 1.5f) * 2.0f, rgb | 0x62u);
-                d.rect(px - r, py - r, r * 2.0f, r * 2.0f, rgb | 0xD8u);
-                d.rect(px - 1.0f, py - 1.0f, 2.0f, 2.0f, has_ov ? 0xFFF4DCFFu : 0xEAFCFFFFu);
-            }
+    for (float rx : { 320.0f, 960.0f }) {
+        base_d.rect(rx - 7.0f, 3.0f, 14.0f, 7.0f, 0x22262BFFu);
+        base_d.border(rx - 7.0f, 3.0f, 14.0f, 7.0f, 1.0f, 0x3B444EFFu);
+        base_d.rect(rx - 7.0f, 710.0f, 14.0f, 7.0f, 0x22262BFFu);
+        base_d.border(rx - 7.0f, 710.0f, 14.0f, 7.0f, 1.0f, 0x3B444EFFu);
+    }
+    base_d.raw_text(1248.0f, 232.0f, 0.64f, 0x56616DFFu, "3R");
+    base_d.raw_text(1248.0f, 476.0f, 0.64f, 0x56616DFFu, "5A");
+
+    /* 2. Recessed Top Hardware Trench (x=36, y=12, w=1208, h=40) */
+    base_d.rect(36.0f, 12.0f, 1208.0f, 40.0f, kColInsetBg);
+    base_d.border(36.0f, 12.0f, 1208.0f, 40.0f, 1.0f, 0x2C3640FFu);
+    base_d.rect(37.0f, 13.0f, 1206.0f, 1.0f, 0x000000D0u);
+    if (title && title[0]) {
+        const char* tr_t = acv::i18n_ui(title);
+        const float tw = base_d.measure(tr_t, 0.94f, true);
+        const float th = static_cast<float>(ACV_UI_FONT_H) * 0.94f * base_d.text_scale;
+        const float tx = std::clamp(640.0f - tw * 0.5f, 380.0f, 890.0f);
+        base_d.rect(tx - 11.0f, 32.0f - 2.5f, 5.0f, 5.0f, kColTitleOrange);
+        base_d.raw_text(tx, 12.0f + (40.0f - th) * 0.5f, 0.94f, 0xEDF4F8FFu, tr_t, 500.0f);
+    }
+
+    /* 3. Main CRT Glass Cavity (x=36, y=58, w=1208, h=590) */
+    base_d.grad(36.0f, 58.0f, 1208.0f, 590.0f, kColScreenTop, kColScreenBot);
+    base_d.acv_blueprint_grid(38.0f, 60.0f, 1204.0f, 586.0f, 32.0f);
+    if (show_watermark) {
+        draw_v_chevron(base_d, 640.0f, 250.0f, 4.4f, false, 0x52CBE80Cu);
+    }
+    for (float sy_ln = 60.0f; sy_ln < 646.0f; sy_ln += 4.0f) {
+        base_d.rect(38.0f, sy_ln, 1204.0f, 1.0f, 0x00000018u);
+    }
+    /* 3-step metal-to-glass gasket */
+    base_d.border(36.0f, 58.0f, 1208.0f, 590.0f, 2.0f, 0x040608FFu);
+    base_d.border(38.0f, 60.0f, 1204.0f, 586.0f, 1.0f, 0x2B3A46FFu);
+    base_d.border(39.0f, 61.0f, 1202.0f, 584.0f, 1.0f, 0x32DEC820u);
+
+    /* 4. Recessed Bottom Hardware Trench (x=36, y=654, w=1208, h=48) */
+    base_d.rect(36.0f, 654.0f, 1208.0f, 48.0f, kColInsetBg);
+    base_d.border(36.0f, 654.0f, 1208.0f, 48.0f, 1.0f, 0x2C3640FFu);
+    base_d.rect(37.0f, 655.0f, 1206.0f, 1.0f, 0x000000D0u);
+
+    /* Flush right-hand MFD switches: [UPDATE ...] (when active) | [BUG REPORT] | [QUIT] */
+    DrawCtx bd = sd;
+    bd.dx = 0.0f;
+    bd.dy = 0.0f;
+    bd.opacity = 1.0f;
+    bd.focus_zone = acv::kNavZoneBottomBar;
+    const bool show_upd = has_visible_update_banner_locked();
+    float right_edge = 1236.0f;
+    const float btn_y = 660.0f, btn_h = 36.0f;
+    bd.acv_button(right_edge - 132.0f, btn_y, 132.0f, btn_h,
+                  now <= g_menu.confirm_quit_until_ms ? "CONFIRM QUIT?" : "QUIT",
+                  ACT_QUIT, 0, 2, 0.82f, 30);
+    right_edge -= 140.0f;
+    bd.acv_button(right_edge - 148.0f, btn_y, 148.0f, btn_h,
+                  "BUG REPORT", ACT_REPORT_BUG, 0, 0, 0.80f, 30);
+    right_edge -= 156.0f;
+    if (show_upd) {
+        draw_update_pill(bd, right_edge - 196.0f, btn_y, 196.0f, btn_h, 30);
+        right_edge -= 204.0f;
+    }
+
+    /* Left side of Bottom Trench: ACVD Warm Amber-Gold Live Contextual Help Ticker! */
+    const float ticker_max_w = std::max(260.0f, right_edge - 64.0f);
+    const int tip_act = (g_menu.hover_tip_action != ACT_NONE) ? g_menu.hover_tip_action : g_menu.last_tip_action;
+    const int tip_prm = (g_menu.hover_tip_action != ACT_NONE) ? g_menu.hover_tip_param  : g_menu.last_tip_param;
+    const auto tip = (g_menu.modal == ModalKind::None && tip_act != ACT_NONE)
+        ? acv::menu_action_tooltip(tip_act, tip_prm, false)
+        : acv::MenuTooltip{};
+    if (tip.valid()) {
+        const char* b_tr = acv::i18n_ui(tip.badge);
+        const char* t_tr = acv::i18n_ui(tip.title);
+        const char* l1_tr = acv::i18n_ui(tip.line1);
+        const char* l2_tr = (tip.line2 && tip.line2[0]) ? acv::i18n_ui(tip.line2) : "";
+        const uint32_t acc = tip.is_restart ? kColTitleOrange : kColAmberTicker;
+        base_d.rect(48.0f, 665.0f, 5.0f, 5.0f, acc);
+        const std::string head_ln = std::string("[") + b_tr + "] " + t_tr + "  //  " + l1_tr;
+        base_d.raw_text(60.0f, 659.0f, 0.76f, acc, head_ln.c_str(), ticker_max_w);
+        if (l2_tr && l2_tr[0]) {
+            base_d.raw_text(60.0f, 679.0f, 0.72f, kColTextDim, l2_tr, ticker_max_w);
+        } else if (default_hint && default_hint[0]) {
+            base_d.text(60.0f, 679.0f, 0.72f, kOlDim, default_hint, ticker_max_w);
         }
+    } else {
+        base_d.rect(48.0f, 666.0f, 5.0f, 5.0f, kColAmberTicker);
+        base_d.text(60.0f, 660.0f, 0.78f, kColAmberTicker,
+                    default_hint && default_hint[0]
+                        ? default_hint
+                        : "HOVER OR FOCUS ANY CONTROL FOR TACTICAL SPECIFICATIONS",
+                    ticker_max_w);
+        const bool kbm = (g_menu.cfg.button_glyphs == acv::ButtonGlyphMode::Kbm) ||
+                         (g_menu.cfg.button_glyphs == acv::ButtonGlyphMode::Auto &&
+                          !g_menu.nav.pad_focus_active());
+        const bool ps = (g_menu.cfg.button_glyphs == acv::ButtonGlyphMode::PlayStation);
+        const char* nav_sub = kbm
+            ? "[MOUSE / ARROWS] Navigate   [CLICK / ENTER] Select   [TAB] Switch Section   [ESC] Back"
+            : (ps ? "[D-PAD] Navigate   [X] Select   [O] Back   [L1/R1] Switch Section"
+                  : "[D-PAD] Navigate   [A] Select   [B] Back   [LB/RB] Switch Section");
+        base_d.text(60.0f, 680.0f, 0.70f, kOlMuted, nav_sub, ticker_max_w);
     }
 }
 
@@ -9349,10 +9661,21 @@ void draw_preboot_save_manager_body_locked(const DrawCtx& d, float px, float pw,
         }
 
         const float b0y = cy + 124.0f;
+        const bool is_active_prof = (selp.id == c.active_profile);
+        const bool can_set_active = (!is_active_prof && !selp.world_synced && !selp.gprog_world_bound);
+        if (can_set_active) {
+            const float bw4 = (cw - 24.0f) / 4.0f;
+            d.acv_button(cx,                 b0y, bw4, 34.0f, "PLAY SAVE",  ACT_PLAY_INDEP_SAVE, sidx, 1, 0.80f, 12);
+            d.acv_button(cx + (bw4 + 8)*1,   b0y, bw4, 34.0f, "SET ACTIVE", ACT_USE_PROFILE,     0,    0, 0.80f, 12);
+            d.acv_button(cx + (bw4 + 8)*2,   b0y, bw4, 34.0f, "+ NEW SAVE", ACT_NEW_PROFILE,     0,    0, 0.80f, 12);
+            d.acv_button(cx + (bw4 + 8)*3,   b0y, bw4, 34.0f, "CLONE SAVE", ACT_CLONE_PROFILE,   0,    0, 0.80f, 12);
+        } else {
+            const float bw3_top = (cw - 16.0f) / 3.0f;
+            d.acv_button(cx,                    b0y, bw3_top, 34.0f, "PLAY THIS SAVE", ACT_PLAY_INDEP_SAVE, sidx, 1, 0.84f, 12);
+            d.acv_button(cx + bw3_top + 8.0f,   b0y, bw3_top, 34.0f, "+ NEW SAVE",     ACT_NEW_PROFILE,     0,    0, 0.84f, 12);
+            d.acv_button(cx + (bw3_top + 8)*2,  b0y, bw3_top, 34.0f, "CLONE SAVE",     ACT_CLONE_PROFILE,   0,    0, 0.84f, 12);
+        }
         const float bw3 = (cw - 16.0f) / 3.0f;
-        d.acv_button(cx,                b0y, bw3, 34.0f, "PLAY THIS SAVE", ACT_PLAY_INDEP_SAVE, sidx, 1, 0.84f, 12);
-        d.acv_button(cx + bw3 + 8.0f,   b0y, bw3, 34.0f, "+ NEW SAVE",     ACT_NEW_PROFILE,     0,    0, 0.84f, 12);
-        d.acv_button(cx + (bw3 + 8)*2,  b0y, bw3, 34.0f, "CLONE SAVE",     ACT_CLONE_PROFILE,   0,    0, 0.84f, 12);
 
         const float b1y = b0y + 42.0f;
         d.acv_button(cx,                b1y, bw3, 34.0f, "+ PVP-READY",    ACT_NEW_PVP_PROFILE,   0, 0, 0.84f, 13);
@@ -9484,7 +9807,9 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         const bool is_acvd = (g_menu.selected_title == overed::TitleId::Acvd);
         const bool online_lock = acv::is_competitive_online(c);
         const int eff_fov = acv::effective_fov_offset(c);
-        const std::string fov_lbl = online_lock ? std::string("0 deg (Online Lock)") : acv::fov_offset_label(eff_fov);
+        const std::string fov_lbl = online_lock
+            ? std::string("0 deg (Online Lock)")
+            : (eff_fov == 0 ? std::string("Default (+0 deg)") : acv::fov_offset_label(eff_fov));
         const float fov_frac = static_cast<float>(acv::clamp_fov_offset(eff_fov) + 10) / 35.0f;
         const std::string vsync_lbl = c.vsync ? "ON" : (rsx_d3d12_tearing_supported() ? "OFF" : "OFF (comp)");
 
@@ -9585,7 +9910,11 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         const float r0 = top_y + 30.0f;
         const float rs = 26.2f;
         const float rh = 23.0f;
-        const std::string port_lbl = paths.portable_mode + (paths.portable_txt_present ? " (ON)" : "");
+        const std::string port_lbl = paths.portable_txt_present
+            ? std::string("ON (portable.txt)")
+            : ((paths.portable_mode == "xdg" || paths.portable_mode == "appdata")
+                   ? std::string("OFF (OS User Data)")
+                   : std::string("ON (App Folder)"));
         const std::string geom_lbl = acv::geometry_threads_label(c.geometry_threads) +
                                      (c.user_jq_native_override ? " (ENV)" : "");
         d.acv_setting_row(lx + 12, r0 + rs * 0, col_w - 24, rh, "Portable Mode", port_lbl.c_str(), ACT_TOGGLE_PORTABLE);
@@ -9710,10 +10039,11 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.border(lx + 14, stat_y, lw - 28, 66.0f, 1.0f, 0x3A5468FFu);
     if (snap.valid) {
         char line1[128], line2[128];
-        std::snprintf(line1, sizeof(line1), "LIVE ON OVERED.LINK:  %d PILOTS ONLINE", snap.total_pilots);
+        std::snprintf(line1, sizeof(line1), "LIVE ON OVERED.LINK:  %s",
+                      format_pilots_online_count(snap.total_pilots).c_str());
         std::snprintf(line2, sizeof(line2), "OveredV Accounts: %d   |   Independent: %d   |   Lobbies: %d   |   Sorties: %d",
                       snap.overed_pilots, snap.independent_pilots, snap.open_rooms, snap.in_match);
-        d.text(lx + 26, stat_y + 12, 0.96f, kColCyan, line1, lw - 52);
+        d.text(lx + 26, stat_y + 12, 0.96f, kColSeafoam, line1, lw - 52);
         d.text(lx + 26, stat_y + 38, 0.78f, kColText, line2, lw - 52);
     } else {
         d.text(lx + 26, stat_y + 16, 0.90f, kOlMuted, "Live pilot radar standing by (overed.link).", lw - 52);
@@ -9755,16 +10085,16 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
-        "- Fixed Workshop painted-AC mipmap decal corruption on zoom (#75)",
-        "- Added Community Server Bookmarks & Live Status Browser (#52)",
-        "- Guarded WorldRayCastPair async teardown & auto-staged flashMP3 (#70)",
-        "- Fixed Windows combat frame-pacing & multi-CCD label contention (#71)",
-        "- Added transactional in-process DEFLATE self-updater & Health UI (#40/#46)",
-        "- Fixed AltiVec vsubsws >256-particle close-range sky triangles (#21)",
-        "- Fixed ACVD 256-slot OffRT & OW Workshop/Sortie yellow glow (#34)",
-        "- Enlarged ACV/ACVD DLStaticHeap 4 MB -> 32 MB for long sessions (#27)",
-        "- 90 FPS Online (3x physics/netcode + OveredLink 90Hz) & 120 FPS Offline",
-        "- Startup & background PSO/Shader Precompilation + Rebuild Shader Cache",
+        "- Workshop & Hangar: Fixed custom AC decal mipmap artifacts on zoom (#75)",
+        "- Multiplayer: Added Community Server Bookmarks & Live Status Browser (#52)",
+        "- Stability: Fixed rare mission-exit crash & auto-staged PS3 MP3 audio (#70)",
+        "- Performance: Smoother Windows combat frame-pacing on multi-CCD CPUs (#71)",
+        "- Launcher: Built-in one-click self-updater & Dual-Title Health Inspector (#40)",
+        "- Graphics: Fixed close-range explosion particle sky artifacts (#21)",
+        "- Verdict Day: Fixed Workshop & Sortie Overed Weapon glow rendering (#34)",
+        "- Stability: Expanded graphics command buffer (4 MB -> 32 MB) for long sessions",
+        "- High-FPS: 90 FPS Online (OveredLink 90Hz) & 120 FPS Offline frame caps",
+        "- Shaders: Startup & background shader precompilation for stutter-free combat",
     };
     float ny = top_y + 42.0f;
     for (const char* line : kNotes) {
@@ -9775,39 +10105,45 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
                  "OPEN GITHUB RELEASES / CHANGELOG", ACT_OPEN_UPDATE_URL, 0, 0, 0.84f);
 }
 
-void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
+void draw_preboot_game_hub_locked(const DrawCtx& d, unsigned win_w, unsigned win_h, uint64_t now)
 {
-    draw_earth_backdrop_locked(d, g_menu.earth_opacity_cur, true);
-
     const float e = 1.0f - std::pow(1.0f - std::clamp(g_menu.screen_anim_t, 0.0f, 1.0f), 3.0f);
     DrawCtx sd = d;
-    sd.dx = (1.0f - e) * static_cast<float>(g_menu.screen_anim_dir) * 28.0f;
+    sd.dx = (1.0f - e) * static_cast<float>(g_menu.screen_anim_dir) * 24.0f;
     sd.opacity = d.opacity * (0.25f + 0.75f * e);
 
-    /* Top center iconic OVERED V logo + subtle version / live pilot telemetry */
-    draw_v_chevron(sd, 640.0f, 22.0f, 2.25f, true, kColTitleOrange, "OVERED");
-    const auto msnap = acv::tactical_map_snapshot();
-    std::string sub_hdr = "OVEREDV " OVEREDV_VERSION_STR;
-    if (msnap.valid && msnap.total_pilots > 0) {
-        sub_hdr += "   //   " + std::to_string(msnap.total_pilots) + " PILOTS ONLINE";
-    }
-    const char* sub_hdr_tr = acv::i18n_ui(sub_hdr.c_str());
-    const float sh_w = acv_ui_text_width(sub_hdr_tr, 0.80f);
-    sd.raw_text(640.0f - sh_w * 0.5f, 108.0f, 0.80f, kColCyanSoft, sub_hdr_tr);
+    draw_v_vd_mfd_shell_locked(
+        d, sd, win_w, win_h, now,
+        "OVEREDV  //  TACTICAL SORTIE HUB",
+        "SELECT A TITLE HANGAR BAY TO ENTER WORKSHOP & PLAY MODES, OR OPEN LIVE RADAR MAP",
+        /*show_watermark=*/false);
 
-    /* Compact Safe Mode indicator top-left when booted with --safe-mode */
-    if (g_menu.cfg.safe_mode_active) {
-        sd.grad(36, 18, 300, 32, 0x3D260AE8u, 0x1E1204E8u);
-        sd.border(36, 18, 300, 32, 1.0f, kColTitleOrange);
-        sd.rect(37, 19, 4, 30, kColTitleOrange);
-        sd.text(48, 27, 0.76f, kColTitleOrange, "SAFE MODE  //  720p WINDOWED / BALANCED", 280);
-    } else {
-        /* Warn immediately if a title is installed but PS3 firmware flashMP3.pic is missing
-         * (e.g. user moved/uninstalled RPCS3 after an older setup -> silent game audio). */
+    /* Top Hardware Trench left & right indicators */
+    const auto msnap = acv::tactical_map_snapshot();
+    {
+        DrawCtx hd = sd;
+        hd.dx = 0.0f;
+        hd.focus_zone = acv::kNavZoneTopBar;
+        draw_v_chevron(hd, 62.0f, 18.0f, 0.68f, false, kColTitleOrange);
+        hd.raw_text(82.0f, 23.0f, 0.84f, 0xEDF4F8FFu, "OVEREDV " OVEREDV_VERSION_STR);
+        if (msnap.valid) {
+            const uint32_t led = msnap.total_pilots > 0 ? kColAmberTicker : kColSeafoam;
+            hd.rect(236.0f, 29.0f, 6.0f, 6.0f, led);
+            const std::string ptxt = format_pilots_online_count(msnap.total_pilots);
+            hd.text(248.0f, 24.0f, 0.76f, led, ptxt.c_str(), 180.0f);
+        }
+        const char* lang_pill = (acv::i18n_locale() == acv::UiLocale::ZhCn) ? "LANG: 中文" : "LANG: EN";
+        hd.acv_button(1118.0f, 18.0f, 118.0f, 28.0f, lang_pill, ACT_CYCLE_UI_LANGUAGE, +1, 0, 0.76f, 3);
+    }
+
+    /* Alert banners inside upper CRT cavity if Safe Mode, missing flashMP3, or last-run crash */
+    float bay_y = 74.0f;
+    float bay_h = 486.0f;
+    {
         static uint64_t s_mp3_check_ms = 0;
         static bool     s_mp3_missing  = false;
         const uint64_t now_mp3 = now_steady_ms();
-        if (s_mp3_check_ms == 0 || (now_mp3 - s_mp3_check_ms) > 2000u) {
+        if (!g_menu.cfg.safe_mode_active && (s_mp3_check_ms == 0 || (now_mp3 - s_mp3_check_ms) > 2000u)) {
             s_mp3_check_ms = now_mp3;
             const auto rt_acv  = probe_game_files_locked(overed::TitleId::Acv);
             const auto rt_acvd = probe_game_files_locked(overed::TitleId::Acvd);
@@ -9819,279 +10155,203 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
             };
             s_mp3_missing = any_installed && !has_mp3(rt_acv.dev_flash) && !has_mp3(rt_acvd.dev_flash);
         }
-        if (s_mp3_missing) {
+        const bool has_crash = acv::diagnostics_last_run_crash_info().crashed;
+        if (g_menu.cfg.safe_mode_active || s_mp3_missing || has_crash) {
+            bay_y = 106.0f;
+            bay_h = 454.0f;
             sd.focus_zone = acv::kNavZoneTopBar;
-            sd.grad(36, 18, 412, 34, 0x4A2E0AE8u, 0x241604E8u);
-            sd.border(36, 18, 412, 34, 1.0f, kColTitleOrange);
-            sd.rect(37, 19, 4, 32, kColTitleOrange);
-            sd.text(48, 27, 0.76f, kColTitleOrange, "! NO AUDIO: flashMP3.pic MISSING (dev_flash)", 280);
-            sd.acv_button(336, 22, 104, 26, "OPEN DATA", ACT_OPEN_FOLDER, 0, 0, 0.74f);
+            if (g_menu.cfg.safe_mode_active) {
+                sd.grad(56.0f, 68.0f, 440.0f, 30.0f, 0x3D240EEAu, 0x1E1004EAu);
+                sd.border(56.0f, 68.0f, 440.0f, 30.0f, 1.0f, kColTitleOrange);
+                sd.rect(57.0f, 69.0f, 4.0f, 28.0f, kColTitleOrange);
+                sd.text(68.0f, 76.0f, 0.74f, kColTitleOrange, "SAFE MODE  //  720p WINDOWED / BALANCED", 416.0f);
+            } else if (s_mp3_missing) {
+                sd.grad(56.0f, 68.0f, 490.0f, 30.0f, 0x4A2C0AEAu, 0x241404EAu);
+                sd.border(56.0f, 68.0f, 490.0f, 30.0f, 1.0f, kColTitleOrange);
+                sd.rect(57.0f, 69.0f, 4.0f, 28.0f, kColTitleOrange);
+                sd.text(68.0f, 76.0f, 0.74f, kColTitleOrange, "! NO AUDIO: flashMP3.pic MISSING (dev_flash)", 356.0f);
+                sd.acv_button(434.0f, 70.0f, 106.0f, 26.0f, "OPEN DATA", ACT_OPEN_FOLDER, 0, 0, 0.72f, 4);
+            }
+            if (has_crash) {
+                sd.grad(868.0f, 68.0f, 356.0f, 30.0f, 0x4A181AEAu, 0x240A0CEAu);
+                sd.border(868.0f, 68.0f, 356.0f, 30.0f, 1.0f, kOlErr);
+                sd.rect(869.0f, 69.0f, 4.0f, 28.0f, kOlErr);
+                sd.text(880.0f, 76.0f, 0.76f, kOlFg, "! LAST RUN CRASHED", 190.0f);
+                sd.acv_button(1078.0f, 70.0f, 110.0f, 26.0f, "REPORT", ACT_REPORT_BUG, 0, 0, 0.74f, 5);
+                sd.acv_button(1194.0f, 70.0f, 26.0f, 26.0f, "X", ACT_DISMISS_CRASH, 0, 0, 0.74f, 5);
+            }
         }
     }
 
-    /* Compact last-run crash pill top-right if applicable + 1-click live UI Language button */
-    const bool has_crash_pill = acv::diagnostics_last_run_crash_info().crashed;
-    if (has_crash_pill) {
-        sd.focus_zone = acv::kNavZoneTopBar;
-        sd.grad(892, 18, 352, 34, 0x4A181AE8u, 0x240A0CE8u);
-        sd.border(892, 18, 352, 34, 1.0f, kOlErr);
-        sd.rect(893, 19, 4, 32, kOlErr);
-        sd.text(904, 27, 0.78f, kOlFg, "! LAST RUN CRASHED", 190);
-        sd.acv_button(1100, 22, 108, 26, "REPORT", ACT_REPORT_BUG, 0, 0, 0.78f);
-        sd.acv_button(1214, 22, 24, 26, "X", ACT_DISMISS_CRASH, 0, 0, 0.78f);
-    }
-    {
-        sd.focus_zone = acv::kNavZoneTopBar;
-        const char* lang_pill = (acv::i18n_locale() == acv::UiLocale::ZhCn) ? "LANG: 中文" : "LANG: EN";
-        sd.acv_button(1124, has_crash_pill ? 58.0f : 22.0f, 120.0f, 28.0f,
-                      lang_pill, ACT_CYCLE_UI_LANGUAGE, +1, 0, 0.78f);
-    }
-
-    /* Two Centered Symmetric Hero Game Cards (ARMORED CORE V | ARMORED CORE: VERDICT DAY) */
+    /* Twin Symmetric Hangar Sortie Bays (ARMORED CORE V | ARMORED CORE: VERDICT DAY) */
     sd.focus_zone = acv::kNavZoneContent;
-    const float card_y_base = 148.0f, card_w = 436.0f, card_h = 336.0f;
-    const float x_acv = 196.0f, x_acvd = 648.0f;
+    const float bay_w = 574.0f;
+    const float x_acv = 56.0f, x_acvd = 650.0f;
 
-    auto draw_not_installed_overlay = [&](float cx, float cy, bool hov, const char* msg) {
-        const uint32_t red_x = hov ? 0xFF4C4CE8u : 0xD83838CCu;
-        sd.line(cx + 1.0f, cy + 1.0f, cx + card_w - 1.0f, cy + card_h - 1.0f, 1.0f, red_x);
-        sd.line(cx + card_w - 1.0f, cy + 1.0f, cx + 1.0f, cy + card_h - 1.0f, 1.0f, red_x);
-        const float tw = acv_ui_text_width(msg, 0.96f);
-        const float max_tw = card_w - 36.0f;
-        const float draw_tw = std::min(tw, max_tw);
-        const float pill_w = std::min(card_w - 24.0f, draw_tw + 28.0f);
-        const float pill_h = 36.0f;
-        const float px = cx + (card_w - pill_w) * 0.5f;
-        const float py = cy + (card_h - pill_h) * 0.5f;
-        sd.rect(px, py, pill_w, pill_h, 0x090C11EAu);
-        sd.border(px, py, pill_w, pill_h, 1.0f, hov ? 0xFF5A5AE8u : 0xB83838CCu);
-        sd.text(cx + (card_w - draw_tw) * 0.5f, py + 9.0f, 0.96f, hov ? 0xFFD2D2FFu : 0xF0A8A8FFu, msg, max_tw);
+    auto draw_hangar_bay_card = [&](int bay_idx, float bx, overed::TitleId tid, bool files_ok,
+                                    bool has_3d, int tex_3d, int tex_logo, int lw, int lh,
+                                    const std::string& ac_name, uint32_t title_acc) {
+        bool pad_f = false;
+        const bool hov = sd.add_focus_hit(bx, bay_y, bay_w, bay_h, ACT_HUB_SELECT_GAME, bay_idx, 10, false, &pad_f);
+        g_menu.hub_card_anim[bay_idx] += ((hov ? 1.0f : 0.0f) - g_menu.hub_card_anim[bay_idx]) * g_menu.ui_lerp_k;
+        const float cy = bay_y - 2.0f * g_menu.hub_card_anim[bay_idx];
+
+        /* Recessed double-framed Hangar Viewport */
+        sd.rect(bx - 1.0f, cy - 1.0f, bay_w + 2.0f, bay_h + 2.0f, 0x030508D8u);
+        sd.grad(bx, cy, bay_w, bay_h, 0x101820FAu, 0x060A0FFCu);
+
+        const auto& td = overed::title_descriptor(tid);
+        const std::string pver = overed::title_port_version(tid, OVEREDV_VERSION_STR);
+        const std::string sku  = overed::title_sku_patch_label(tid);
+
+        if (files_ok && has_3d && tex_3d > 0) {
+            /* Full-color painted 3D AC standing on the [X] Hangar Bay deck! */
+            sd.image(tex_3d, bx + 2.0f, cy + 2.0f, bay_w - 4.0f, bay_h - 4.0f,
+                     hov ? 0xFFFFFFFFu : 0xE2ECF4F8u);
+            sd.grad(bx + 2.0f, cy + 2.0f, bay_w - 4.0f, 84.0f, 0x05080CD8u, 0x05080C00u);
+            /* Top-left scaled official disc logo (never covers the AC's head/torso!) */
+            if (tex_logo > 0 && lw > 0 && lh > 0) {
+                const float aspect = static_cast<float>(lw) / static_cast<float>(lh);
+                float dh = 76.0f, dw = dh * aspect;
+                if (dw > 270.0f) { dw = 270.0f; dh = dw / aspect; }
+                sd.image(tex_logo, bx + 17.5f, cy + 15.5f, dw, dh, 0x030508C0u);
+                sd.image(tex_logo, bx + 16.0f, cy + 14.0f, dw, dh, 0xFFFFFFFFu);
+            } else {
+                sd.raw_text(bx + 18.0f, cy + 18.0f, 1.12f, 0xF4FAFFFFu, td.display_name);
+            }
+        } else {
+            /* Clean hangar bay with centered official disc logo (or clean not-installed schematic) */
+            sd.acv_blueprint_grid(bx + 8.0f, cy + 8.0f, bay_w - 16.0f, bay_h - 86.0f, 32.0f);
+            if (tex_logo > 0 && lw > 0 && lh > 0) {
+                const float aspect = static_cast<float>(lw) / static_cast<float>(lh);
+                float dh = 164.0f, dw = dh * aspect;
+                if (dw > bay_w - 72.0f) { dw = bay_w - 72.0f; dh = dw / aspect; }
+                const float lx = bx + (bay_w - dw) * 0.5f;
+                const float ly = cy + (bay_h - 82.0f - dh) * 0.5f;
+                sd.image(tex_logo, lx + 2.0f, ly + 2.0f, dw, dh, 0x030508D0u);
+                sd.image(tex_logo, lx, ly, dw, dh, files_ok ? 0xF4FAFFFFu : 0xB8C6D298u);
+            } else {
+                const float mid_y = cy + (bay_h - 82.0f) * 0.5f;
+                draw_v_chevron(sd, bx + bay_w * 0.5f, mid_y - 36.0f, 1.85f, false,
+                               files_ok ? title_acc : 0x7A8C9C99u);
+                const float tw = sd.measure(td.display_name, 1.24f, true);
+                sd.raw_text(bx + (bay_w - tw) * 0.5f, mid_y + 24.0f, 1.24f,
+                            files_ok ? 0xEDF4F8FFu : 0xA4B4C2CCu, td.display_name);
+            }
+            if (!files_ok) {
+                const float pw = 368.0f, ph = 34.0f;
+                const float px = bx + (bay_w - pw) * 0.5f;
+                const float py = cy + bay_h - 134.0f;
+                sd.rect(px, py, pw, ph, 0x160A0AF0u);
+                sd.border(px, py, pw, ph, 1.0f, hov ? 0xFF726CFFu : 0xB8423EFFu);
+                sd.rect(px + 1.0f, py + 1.0f, 4.0f, ph - 2.0f, kOlErr);
+                const char* ni_msg = (tid == overed::TitleId::Acvd)
+                    ? "VERDICT DAY NOT INSTALLED  -  CLICK FOR SETUP"
+                    : "ARMORED CORE V NOT INSTALLED  -  CLICK FOR SETUP";
+                sd.text(px + 14.0f, py + 9.0f, 0.76f, hov ? 0xFFD8D6FFu : 0xF2B2AEFFu, ni_msg, pw - 24.0f);
+            }
+        }
+
+        /* Top-right military maturity & version stencil tags */
+        {
+            const std::string tag_str = std::string(td.maturity_badge) + "  " + pver;
+            const float tw = sd.measure(tag_str.c_str(), 0.72f, true);
+            const float pw = tw + 20.0f, ph = 22.0f;
+            const float px = bx + bay_w - pw - 14.0f, py = cy + 14.0f;
+            sd.rect(px, py, pw, ph, 0x060B10E8u);
+            sd.border(px, py, pw, ph, 1.0f, title_acc);
+            sd.rect(px + 1.0f, py + 1.0f, 3.0f, ph - 2.0f, title_acc);
+            const float th = static_cast<float>(ACV_UI_FONT_H) * 0.72f * sd.text_scale;
+            sd.raw_text(px + 11.0f, py + (ph - th) * 0.5f, 0.72f, 0xF4FAFFFFu, tag_str.c_str());
+        }
+
+        /* Lower Hangar ACVD ┌ ┐ └ ┘ Micro-Reticle Dossier Strip (h=74) */
+        const float dy = cy + bay_h - 76.0f, dh = 74.0f;
+        sd.grad(bx + 2.0f, dy - 18.0f, bay_w - 4.0f, 18.0f, 0x05080C00u, 0x05080CECu);
+        sd.rect(bx + 2.0f, dy, bay_w - 4.0f, dh, 0x081017F6u);
+        sd.rect(bx + 10.0f, dy + 6.0f, bay_w - 20.0f, 30.0f, 0x0E1A24ECu);
+        sd.rect(bx + 10.0f, dy + 38.0f, bay_w - 20.0f, 28.0f, 0x0A131BECu);
+        sd.acvd_micro_reticle(bx + 10.0f, dy + 6.0f, bay_w - 20.0f, 60.0f,
+                              hov ? kColSeafoam : (files_ok ? 0x3D6278CCu : 0x8A3C3ACCu));
+
+        const std::string unit_ln = !files_ok
+            ? (std::string("BAY 0") + std::to_string(bay_idx + 1) + "  //  AWAITING DISC OR ISO INSTALLATION")
+            : (!ac_name.empty()
+                   ? ("UNIT  //  " + ac_name)
+                   : (std::string("BAY 0") + std::to_string(bay_idx + 1) + "  //  " + td.display_name));
+        sd.rect(bx + 18.0f, dy + 18.0f, 5.0f, 5.0f, files_ok ? (hov ? kColSeafoam : title_acc) : kOlErr);
+        sd.text(bx + 30.0f, dy + 13.0f, 0.80f, hov ? 0xFFFFFFFFu : kColText, unit_ln.c_str(), 330.0f);
+
+        const char* cta = !files_ok
+            ? (hov ? "RUN SETUP  >" : "SETUP REQUIRED")
+            : (hov ? "ENTER WORKSHOP  >" : "SORTIE READY");
+        const uint32_t cta_col = !files_ok
+            ? (hov ? 0xFF8884FFu : 0xE26662FFu)
+            : (hov ? kColSeafoam : title_acc);
+        const float ctw = sd.measure(cta, 0.82f);
+        sd.text(bx + bay_w - 22.0f - ctw, dy + 13.0f, 0.82f, cta_col, cta);
+
+        const char* mode_desc = (tid == overed::TitleId::Acvd)
+            ? "VERDICT WAR  |  FREE BATTLE  |  UNAC & RPCS3 CROSSPLAY"
+            : "WORLD MODE  |  FREE BATTLE  |  INDEPENDENT & RPCS3 CROSSPLAY";
+        sd.text(bx + 30.0f, dy + 45.0f, 0.72f, kOlMuted, mode_desc, 380.0f);
+        const float skuw = sd.measure(sku.c_str(), 0.70f, true);
+        sd.raw_text(bx + bay_w - 22.0f - skuw, dy + 45.0f, 0.70f, kOlDim, sku.c_str());
+
+        /* Outer double-framed Hangar Bay border */
+        const uint32_t rim = !files_ok
+            ? (hov ? 0xFF6A66FFu : 0x7A2E30FFu)
+            : (hov ? kColSeafoam : 0x364E60FFu);
+        sd.rect(bx + 1.0f, cy + 1.0f, bay_w - 2.0f, hov ? 3.0f : 2.0f,
+                !files_ok ? kOlErr : (hov ? kColSeafoam : title_acc));
+        sd.border(bx, cy, bay_w, bay_h, hov ? 1.6f : 1.0f, rim);
+        sd.acv_corner_ticks(bx, cy, bay_w, bay_h, 10.0f, !files_ok ? kOlErr : (hov ? kColSeafoam : title_acc));
+        if (pad_f) sd.draw_focus_frame(bx, cy, bay_w, bay_h);
     };
 
-    /* ---- Card 1: ARMORED CORE V [BETA] ---- */
-    {
-        if (!g_menu.game_files_probed) probe_game_files_locked(overed::TitleId::Acv);
-        const bool files_ok = g_menu.game_files_ready;
-        bool pad_f = false;
-        const bool hov = sd.add_focus_hit(x_acv, card_y_base, card_w, card_h, ACT_HUB_SELECT_GAME, 0, 10, false, &pad_f);
-        g_menu.hub_card_anim[0] += ((hov ? 1.0f : 0.0f) - g_menu.hub_card_anim[0]) * g_menu.ui_lerp_k;
-        const float lift = -4.0f * g_menu.hub_card_anim[0];
-        const float card_y = card_y_base + lift;
-        sd.grad(x_acv, card_y, card_w, card_h, 0x101720F2u, 0x070B10F6u);
+    if (!g_menu.game_files_probed) probe_game_files_locked(overed::TitleId::Acv);
+    if (!g_menu.acvd_files_probed) probe_game_files_locked(overed::TitleId::Acvd);
 
-        if (!files_ok) {
-            draw_not_installed_overlay(x_acv, card_y, hov, "Armored Core V Not Installed");
-        } else {
-            const float body_h = card_h - 46.0f;
-            const bool  has_3d_head = g_menu.ac_preview_3d_bound && g_menu.tex_acv_head > 0;
-            /* Composite holographic 3D AC headshot in the background behind the logo. */
-            if (has_3d_head) {
-                sd.image(g_menu.tex_acv_head, x_acv + 2, card_y + 2, card_w - 4, card_h - 4,
-                         hov ? 0xE6F8FFE6u : 0xC8E4F8C8u);
-            }
-            if (g_menu.tex_acv_logo > 0 && g_menu.acv_logo_w > 0 && g_menu.acv_logo_h > 0) {
-                const float aspect = static_cast<float>(g_menu.acv_logo_w) / static_cast<float>(g_menu.acv_logo_h);
-                float logo_h = 186.0f;
-                float logo_w = logo_h * aspect;
-                const float max_w = card_w - 36.0f;
-                if (logo_w > max_w) {
-                    logo_w = max_w;
-                    logo_h = logo_w / aspect;
-                }
-                const float lx = x_acv + (card_w - logo_w) * 0.5f;
-                const float ly = card_y + (body_h - logo_h) * 0.5f;
-                const uint32_t logo_tint = hov ? 0xFFFFFFFFu : 0xF2F8FFFAu;
-                sd.image(g_menu.tex_acv_logo, lx + 2.0f, ly + 2.0f, logo_w, logo_h, 0x04070AD8u);
-                sd.image(g_menu.tex_acv_logo, lx, ly, logo_w, logo_h, logo_tint);
-            } else {
-                const float cy_mid = card_y + body_h * 0.5f;
-                draw_v_chevron(sd, x_acv + card_w * 0.5f, cy_mid - 30.0f, 1.85f, false,
-                               hov ? 0xFFA244FFu : kColTitleOrange);
-                const char* t_acv = "ARMORED CORE V";
-                const float tw = acv_ui_text_width(t_acv, 1.44f);
-                sd.text(x_acv + (card_w - tw) * 0.5f + 1.0f, cy_mid + 20.0f, 1.44f, 0x04070AE8u, t_acv);
-                sd.text(x_acv + (card_w - tw) * 0.5f, cy_mid + 19.0f, 1.44f, hov ? 0xFFFFFFFFu : 0xEDF5FAFFu, t_acv);
-            }
-        }
-        /* Bottom dark scrim */
-        sd.grad(x_acv + 2, card_y + card_h - 58.0f, card_w - 4, 56.0f, 0x05080D00u, 0x05080DF4u);
-        /* Top accent bar + border + corner brackets */
-        const uint32_t c1_accent = !files_ok
-            ? (hov ? 0xFF5A5AFFu : 0xB83838CCu)
-            : (hov ? kColTitleOrange : 0x54D4F7CCu);
-        const uint32_t c1_border = !files_ok
-            ? (hov ? 0xFF5A5AFFu : 0x7A2C30FFu)
-            : (hov ? 0x62E2FFFFu : 0x3E5A70FFu);
-        sd.rect(x_acv + 1, card_y + 1, card_w - 2, hov ? 3.0f : 2.0f, c1_accent);
-        sd.border(x_acv, card_y, card_w, card_h, hov ? 1.6f : 1.0f, c1_border);
-        sd.acv_corner_ticks(x_acv, card_y, card_w, card_h, 10.0f, c1_accent);
-        if (pad_f) sd.draw_focus_frame(x_acv, card_y, card_w, card_h);
+    draw_hangar_bay_card(0, x_acv, overed::TitleId::Acv, g_menu.game_files_ready,
+                         g_menu.ac_preview_3d_bound, g_menu.tex_acv_head,
+                         g_menu.tex_acv_logo, g_menu.acv_logo_w, g_menu.acv_logo_h,
+                         g_menu.ac_preview_ac_name, kColTitleOrange);
 
-        /* Per-title port version pill top-left + BETA maturity pill top-right */
-        const auto& acv_td = overed::title_descriptor(overed::TitleId::Acv);
-        const std::string acv_pver = overed::title_port_version(overed::TitleId::Acv, OVEREDV_VERSION_STR);
-        const std::string acv_sku  = overed::title_sku_patch_label(overed::TitleId::Acv);
-        {
-            const float vtw = acv_ui_text_width(acv_pver.c_str(), 0.74f);
-            const float vw = std::max(104.0f, vtw + 20.0f), vh = 24.0f;
-            const float vx = x_acv + 14.0f, vy = card_y + 14.0f;
-            sd.rect(vx, vy, vw, vh, 0x081722E8u);
-            sd.border(vx, vy, vw, vh, 1.0f, 0x3D6A86EEu);
-            sd.text(vx + (vw - vtw) * 0.5f, vy + 5.5f, 0.74f, kColCyanSoft, acv_pver.c_str());
+    draw_hangar_bay_card(1, x_acvd, overed::TitleId::Acvd, g_menu.acvd_files_ready,
+                         g_menu.acvd_preview_3d_bound, g_menu.tex_acvd_head,
+                         g_menu.tex_acvd_logo, g_menu.acvd_logo_w, g_menu.acvd_logo_h,
+                         g_menu.acvd_preview_ac_name, kColAmberTicker);
 
-            const float bw = 72.0f, bh = 24.0f;
-            const float bx = x_acv + card_w - bw - 14.0f, by = card_y + 14.0f;
-            sd.rect(bx, by, bw, bh, 0x0B2434E8u);
-            sd.border(bx, by, bw, bh, 1.1f, 0x54D4F7EEu);
-            const char* b_txt = acv_td.maturity_badge;
-            const float btw = acv_ui_text_width(b_txt, 0.80f);
-            sd.text(bx + (bw - btw) * 0.5f, by + 5.0f, 0.80f, 0x78EAFFFFu, b_txt);
-        }
+    /* Symmetric 3-Button Command Row: OPTIONS | FRIENDS & LIVE MAP | NEWS & PATCH NOTES */
+    const float row_y = bay_y + bay_h + 14.0f, row_h = 46.0f;
+    const float bw3 = (1168.0f - 24.0f) / 3.0f; /* 381.3 px each */
+    sd.acv_button(56.0f, row_y, bw3, row_h, "OPTIONS", ACT_PREBOOT_SCREEN,
+                  static_cast<int>(PrebootScreen::Options), 0, 0.94f, 11);
 
-        /* Clean bottom action prompt + SKU/patch tag (symmetric with Card 2) */
-        const char* p_lbl = !files_ok
-            ? (hov ? "OPEN GAME SETUP  >" : "SETUP REQUIRED")
-            : (hov ? "SELECT PLAY MODE  >" : "READY TO PLAY");
-        sd.text(x_acv + 18.0f, card_y + card_h - 32.0f, 0.90f,
-                !files_ok ? (hov ? 0xFF7070FFu : 0xE06060FFu) : (hov ? kColTitleOrange : kColCyan),
-                p_lbl, 220.0f);
-        const float acv_skuw = acv_ui_text_width(acv_sku.c_str(), 0.74f);
-        sd.text(x_acv + card_w - 18.0f - acv_skuw, card_y + card_h - 30.0f, 0.74f,
-                0x8FB7CEFFu, acv_sku.c_str());
-    }
+    const auto ssnap = acv::social_get_snapshot();
+    const size_t unread = ssnap.invites.size() + ssnap.friend_requests.size();
+    std::string fr_lbl = "FRIENDS & LIVE MAP";
+    if (unread > 0) fr_lbl += "  (" + std::to_string(unread) + " NEW)";
+    else if (msnap.valid && msnap.total_pilots > 0) fr_lbl += "  [" + std::to_string(msnap.total_pilots) + " LIVE]";
+    sd.acv_button(56.0f + bw3 + 12.0f, row_y, bw3, row_h, fr_lbl.c_str(), ACT_PREBOOT_SCREEN,
+                  static_cast<int>(PrebootScreen::Friends), 0, 0.90f, 11);
 
-    /* ---- Card 2: ARMORED CORE: VERDICT DAY [ALPHA] ---- */
-    {
-        if (!g_menu.acvd_files_probed) probe_game_files_locked(overed::TitleId::Acvd);
-        const bool vd_ok = g_menu.acvd_files_ready;
-        bool pad_f = false;
-        const bool hov = sd.add_focus_hit(x_acvd, card_y_base, card_w, card_h, ACT_HUB_SELECT_GAME, 1, 10, false, &pad_f);
-        g_menu.hub_card_anim[1] += ((hov ? 1.0f : 0.0f) - g_menu.hub_card_anim[1]) * g_menu.ui_lerp_k;
-        const float lift = -4.0f * g_menu.hub_card_anim[1];
-        const float card_y = card_y_base + lift;
-        const uint32_t vd_ember = 0xE88A2EFFu;
-
-        sd.grad(x_acvd, card_y, card_w, card_h, 0x101720F2u, 0x070B10F6u);
-
-        if (!vd_ok) {
-            draw_not_installed_overlay(x_acvd, card_y, hov, "Armored Core: Verdict Day Not Installed");
-        } else {
-            const float body_h = card_h - 46.0f;
-            const bool  has_vd_3d_head = g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_head > 0;
-            /* Composite holographic 3D ACVD headshot in the background behind the logo. */
-            if (has_vd_3d_head) {
-                sd.image(g_menu.tex_acvd_head, x_acvd + 2, card_y + 2, card_w - 4, card_h - 4,
-                         hov ? 0xE6F8FFE6u : 0xC8E4F8C8u);
-            }
-            if (g_menu.tex_acvd_logo > 0 && g_menu.acvd_logo_w > 0 && g_menu.acvd_logo_h > 0) {
-                const float aspect = static_cast<float>(g_menu.acvd_logo_w) / static_cast<float>(g_menu.acvd_logo_h);
-                float logo_h = 186.0f;
-                float logo_w = logo_h * aspect;
-                const float max_w = card_w - 36.0f;
-                if (logo_w > max_w) {
-                    logo_w = max_w;
-                    logo_h = logo_w / aspect;
-                }
-                const float lx = x_acvd + (card_w - logo_w) * 0.5f;
-                const float ly = card_y + (body_h - logo_h) * 0.5f;
-                const uint32_t logo_tint = hov ? 0xFFFFFFFFu : 0xF2F8FFFAu;
-                sd.image(g_menu.tex_acvd_logo, lx + 2.0f, ly + 2.0f, logo_w, logo_h, 0x04070AD8u);
-                sd.image(g_menu.tex_acvd_logo, lx, ly, logo_w, logo_h, logo_tint);
-            } else {
-                const float cy_mid = card_y + body_h * 0.5f;
-                draw_v_chevron(sd, x_acvd + card_w * 0.5f, cy_mid - 42.0f, 1.85f, false,
-                               hov ? 0xFFA244FFu : vd_ember);
-                const char* t_vd1 = "ARMORED CORE";
-                const char* t_vd2 = "VERDICT DAY";
-                const float tw1 = acv_ui_text_width(t_vd1, 1.24f);
-                const float tw2 = acv_ui_text_width(t_vd2, 1.44f);
-                sd.text(x_acvd + (card_w - tw1) * 0.5f, cy_mid + 12.0f, 1.24f,
-                        hov ? 0xFFFFFFFFu : 0xEDF5FAFFu, t_vd1);
-                sd.text(x_acvd + (card_w - tw2) * 0.5f + 1.0f, cy_mid + 37.0f, 1.44f, 0x04070AE8u, t_vd2);
-                sd.text(x_acvd + (card_w - tw2) * 0.5f,        cy_mid + 36.0f, 1.44f,
-                        hov ? 0xFFFFFFFFu : kColCyan, t_vd2);
-            }
-        }
-
-        /* Bottom dark scrim */
-        sd.grad(x_acvd + 2, card_y + card_h - 58.0f, card_w - 4, 56.0f, 0x05080D00u, 0x05080DF4u);
-        /* Top accent bar + border + corner brackets */
-        const uint32_t c2_accent = !vd_ok
-            ? (hov ? 0xFF5A5AFFu : 0xB83838CCu)
-            : (hov ? kColTitleOrange : 0x54D4F7CCu);
-        const uint32_t c2_border = !vd_ok
-            ? (hov ? 0xFF5A5AFFu : 0x7A2C30FFu)
-            : (hov ? 0x62E2FFFFu : 0x3E5A70FFu);
-        sd.rect(x_acvd + 1, card_y + 1, card_w - 2, hov ? 3.0f : 2.0f, c2_accent);
-        sd.border(x_acvd, card_y, card_w, card_h, hov ? 1.6f : 1.0f, c2_border);
-        sd.acv_corner_ticks(x_acvd, card_y, card_w, card_h, 10.0f, c2_accent);
-        if (pad_f) sd.draw_focus_frame(x_acvd, card_y, card_w, card_h);
-
-        /* Per-title port version pill top-left + ALPHA maturity pill top-right (mirrors Card 1) */
-        const auto& vd_td = overed::title_descriptor(overed::TitleId::Acvd);
-        const std::string vd_pver = overed::title_port_version(overed::TitleId::Acvd, OVEREDV_VERSION_STR);
-        const std::string vd_sku  = overed::title_sku_patch_label(overed::TitleId::Acvd);
-        {
-            const float vtw = acv_ui_text_width(vd_pver.c_str(), 0.74f);
-            const float vw = std::max(104.0f, vtw + 20.0f), vh = 24.0f;
-            const float vx = x_acvd + 14.0f, vy = card_y + 14.0f;
-            sd.rect(vx, vy, vw, vh, 0x261308E8u);
-            sd.border(vx, vy, vw, vh, 1.0f, 0xB86E28EEu);
-            sd.text(vx + (vw - vtw) * 0.5f, vy + 5.5f, 0.74f, 0xFFD094FFu, vd_pver.c_str());
-
-            const float bw = 72.0f, bh = 24.0f;
-            const float bx = x_acvd + card_w - bw - 14.0f, by = card_y + 14.0f;
-            sd.rect(bx, by, bw, bh, 0x3D1C0AE8u);
-            sd.border(bx, by, bw, bh, 1.1f, vd_ember);
-            const char* a_txt = vd_td.maturity_badge;
-            const float atw = acv_ui_text_width(a_txt, 0.80f);
-            sd.text(bx + (bw - atw) * 0.5f, by + 5.0f, 0.80f, 0xFFB85CFFu, a_txt);
-        }
-
-        /* Clean bottom action prompt + SKU/patch tag (symmetric with Card 1) */
-        const char* vd_prompt = !vd_ok
-            ? (hov ? "OPEN GAME SETUP  >" : "SETUP REQUIRED")
-            : (hov ? "SELECT PLAY MODE  >" : "READY TO PLAY");
-        sd.text(x_acvd + 18.0f, card_y + card_h - 32.0f, 0.90f,
-                !vd_ok ? (hov ? 0xFF7070FFu : 0xE06060FFu) : (hov ? kColTitleOrange : kColCyan),
-                vd_prompt, 220.0f);
-        const float vd_skuw = acv_ui_text_width(vd_sku.c_str(), 0.74f);
-        sd.text(x_acvd + card_w - 18.0f - vd_skuw, card_y + card_h - 30.0f, 0.74f,
-                0xC8A47EFFu, vd_sku.c_str());
-    }
-
-    /* Secondary Row Directly Below Cards: OPTIONS (~34%) | NEWS & PATCH NOTES (~66%) */
-    const float row2_y = 502.0f, row2_h = 52.0f;
-    sd.acv_button(196.0f, row2_y, 298.0f, row2_h, "OPTIONS", ACT_PREBOOT_SCREEN,
-                  static_cast<int>(PrebootScreen::Options), 0, 1.02f, 11);
     const auto motd = acv::server_announcement_snapshot();
     const bool has_motd = motd.active && !motd.message.empty() && motd.id != g_menu.dismissed_motd_id;
-    sd.acv_button(508.0f, row2_y, 576.0f, row2_h,
-                  has_motd ? "NEWS & PATCH NOTES   [LIVE NOTICE]" : "NEWS & PATCH NOTES",
-                  ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::News), 0, 1.00f, 11);
+    const float nx = 56.0f + (bw3 + 12.0f) * 2.0f;
+    sd.acv_button(nx, row_y, bw3, row_h,
+                  has_motd ? "NEWS & PATCH NOTES  [NOTICE]" : "NEWS & PATCH NOTES",
+                  ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::News), 0, 0.90f, 11);
     if (has_motd) {
-        sd.rect(509.0f, row2_y + 1.0f, 4.0f, row2_h - 2.0f, kColTitleOrange);
+        sd.rect(nx + 1.0f, row_y + 1.0f, 4.0f, row_h - 2.0f, kColTitleOrange);
     }
-
-    /* Bottom Action Bar: QUIT (left), conditional UPDATE (center ONLY when available), BUG REPORT (right) */
-    sd.focus_zone = acv::kNavZoneBottomBar;
-    const float bot_y = 644.0f, bot_h = 46.0f;
-    sd.acv_button(36.0f, bot_y, 176.0f, bot_h,
-                  now <= g_menu.confirm_quit_until_ms ? "CONFIRM QUIT?" : "QUIT",
-                  ACT_QUIT, 0, 2, 0.92f, 30);
-    if (has_visible_update_banner_locked()) {
-        draw_update_pill(sd, 490.0f, bot_y, 300.0f, bot_h, 30);
-    }
-    sd.acv_button(1044.0f, bot_y, 200.0f, bot_h, "BUG REPORT", ACT_REPORT_BUG, 0, 0, 0.90f, 30);
 }
 
-void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
+void draw_preboot_inline_setup_locked(const DrawCtx& d, unsigned win_w, unsigned win_h, uint64_t now)
 {
-    draw_earth_backdrop_locked(d, g_menu.earth_opacity_cur, false);
-
     const float e = 1.0f - std::pow(1.0f - std::clamp(g_menu.screen_anim_t, 0.0f, 1.0f), 3.0f);
     DrawCtx sd = d;
-    sd.dx = (1.0f - e) * static_cast<float>(g_menu.screen_anim_dir) * 28.0f;
+    sd.dx = (1.0f - e) * static_cast<float>(g_menu.screen_anim_dir) * 24.0f;
     sd.opacity = d.opacity * (0.20f + 0.80f * e);
 
     ensure_setup_app_initialized_locked();
@@ -10136,20 +10396,29 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
     const bool built_ready = (is_acvd_setup ? g_menu.acvd_files_ready : g_menu.game_files_ready) ||
                              sc.already_built || vm == acv::setup::ViewMode::Done;
 
-    /* Top Bar */
-    sd.focus_zone = acv::kNavZoneTopBar;
-    sd.acv_button(36.0f, 16.0f, 188.0f, 34.0f, "< BACK TO GAMES", ACT_PREBOOT_SCREEN,
-                  static_cast<int>(PrebootScreen::GameHub), 0, 0.84f, 1);
     const char* hdr = is_acvd_setup
-        ? "ARMORED CORE: VERDICT DAY [ALPHA]  //  SETUP"
+        ? "ARMORED CORE: VERDICT DAY [ALPHA]  //  GAME SETUP"
         : "ARMORED CORE V  //  GAME SETUP & FILES";
-    const float hw = acv_ui_text_width(hdr, 1.04f);
-    sd.text(640.0f - hw * 0.5f, 24.0f, 1.04f, is_acvd_setup ? 0xFFB85CFFu : 0xF2FAFFFFu, hdr);
-    if (vm != acv::setup::ViewMode::Building) {
-        sd.acv_button(922.0f, 16.0f, 166.0f, 34.0f, "INSTALL FOLDER...",
-                      ACT_SETUP_CHANGE_DATA_DIR, 0, 0, 0.80f, 2);
-        sd.acv_button(1096.0f, 16.0f, 148.0f, 34.0f, worker_busy ? "SCANNING..." : "RE-SCAN",
-                      ACT_SETUP_RESCAN, 0, 0, 0.84f, 2);
+    draw_v_vd_mfd_shell_locked(
+        d, sd, win_w, win_h, now, hdr,
+        "CONFIGURE DISC / ISO, OFFICIAL PATCH, RPCS3 DECRYPTION & PS3 FIRMWARE FOR ONE-TIME LOCAL BUILD");
+
+    /* Top Hardware Trench switches */
+    {
+        DrawCtx hd = sd;
+        hd.dx = 0.0f;
+        hd.focus_zone = acv::kNavZoneTopBar;
+        const PrebootScreen back_scr = (g_menu.preboot_prev_screen == PrebootScreen::PlaySelect && built_ready)
+            ? PrebootScreen::PlaySelect : PrebootScreen::GameHub;
+        const char* back_lbl = (back_scr == PrebootScreen::PlaySelect) ? "< WORKSHOP" : "< BACK TO GAMES";
+        hd.acv_button(44.0f, 17.0f, 168.0f, 30.0f, back_lbl, ACT_PREBOOT_SCREEN,
+                      static_cast<int>(back_scr), 0, 0.80f, 1);
+        if (vm != acv::setup::ViewMode::Building) {
+            hd.acv_button(936.0f, 17.0f, 154.0f, 30.0f, "INSTALL FOLDER...",
+                          ACT_SETUP_CHANGE_DATA_DIR, 0, 0, 0.76f, 2);
+            hd.acv_button(1098.0f, 17.0f, 138.0f, 30.0f, worker_busy ? "SCANNING..." : "RE-SCAN",
+                          ACT_SETUP_RESCAN, 0, 0, 0.80f, 2);
+        }
     }
 
     sd.focus_zone = acv::kNavZoneContent;
@@ -10157,7 +10426,7 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
 
     if (vm == acv::setup::ViewMode::Building || vm == acv::setup::ViewMode::Error) {
         const bool is_err = (vm == acv::setup::ViewMode::Error);
-        const float py = 74.0f, ph = 526.0f;
+        const float py = 82.0f, ph = 532.0f;
         sd.grad(bx, py, bw, ph, is_err ? 0x201014F6u : 0x0E1620F6u, 0x070B11F8u);
         sd.acv_chamfer_frame(bx, py, bw, ph, 14.0f, is_err ? kOlErr : kColTitleOrange);
         char st_hdr[128];
@@ -10169,7 +10438,7 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
                           std::max(1, step_idx), std::max(1, step_tot), step_name.c_str());
         }
         sd.acv_section_header(bx + 18.0f, py + 14.0f, bw - 36.0f, 32.0f, st_hdr,
-                              is_err ? kOlErr : kColTitleOrange, 0.92f);
+                              is_err ? kOlErr : kColTitleOrange, 0.90f);
 
         const std::string sub = is_err ? (err_msg.empty() ? "Build failed - inspect log below" : err_msg)
                                        : (!prog_lbl.empty() ? prog_lbl : step_detail);
@@ -10195,8 +10464,7 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
             sd.text(bar_x + 10.0f, bar_y + 3.0f, 0.80f, 0xFFFFFFFFu, pct, bar_w - 20.0f);
         }
 
-        /* Scrollable live / error log box */
-        const float lx = bx + 20.0f, ly = py + 116.0f, lw = bw - 40.0f, lh = 334.0f;
+        const float lx = bx + 20.0f, ly = py + 116.0f, lw = bw - 40.0f, lh = 340.0f;
         sd.rect(lx, ly, lw, lh, 0x05080DE8u);
         sd.border(lx, ly, lw, lh, 1.0f, 0x263A4CFFu);
         const int vis_lines = 16;
@@ -10213,7 +10481,6 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
             sd.text(lx + 10.0f, row_y, 0.74f, col, ln.c_str(), lw - 20.0f);
         }
 
-        /* Bottom controls inside build/error card */
         const float cy = py + ph - 58.0f;
         sd.acv_button(lx,           cy, 96.0f,  40.0f, "LOG UP",   ACT_SETUP_LOG_SCROLL, +5, 0, 0.80f, 15);
         sd.acv_button(lx + 104.0f,  cy, 108.0f, 40.0f, "LOG DOWN", ACT_SETUP_LOG_SCROLL, -5, 0, 0.80f, 15);
@@ -10228,11 +10495,10 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
                           ACT_SETUP_CANCEL_BUILD, 0, 2, 0.86f, 16);
         }
     } else {
-        /* Exact 4-Box Wireframe Layout: ISO INSTALL, UPDATE INSTALL, RPCS3 STUFF, FIRMWARE INSTALL */
         if (!boot_st.empty()) {
-            sd.text(bx, 60.0f, 0.78f, kColTitleOrange, boot_st.c_str(), bw);
+            sd.text(bx, 70.0f, 0.78f, kColTitleOrange, boot_st.c_str(), bw);
         } else if (vm == acv::setup::ViewMode::Done) {
-            sd.text(bx, 60.0f, 0.80f, kOlOk,
+            sd.text(bx, 70.0f, 0.80f, kOlOk,
                     is_acvd_setup
                         ? "ACVD game files built and verified! Choose Verdict War or Independent below."
                         : "Game files built and verified! Choose Log Into OveredV or Launch Independent below.",
@@ -10244,25 +10510,25 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
                 ? ("ACVD isolated data: " + acv::setup::path_u8(overed::title_root_dir(acv::setup::u8_path(dd), overed::TitleId::Acvd)) + "  (shares tools/)")
                 : ("Install / Data folder: " + dd);
             if (dsp.ok) dline += "  (" + acv::maint::format_bytes_human(dsp.available_bytes) + " free)";
-            sd.text(bx, 60.0f, 0.76f, kColCyanSoft, dline.c_str(), bw);
+            sd.text(bx, 70.0f, 0.76f, kColCyanSoft, dline.c_str(), bw);
         }
         auto draw_setup_box = [&](float y, const char* num, const char* title, const char* subtitle,
                                   const std::string& status, bool ok, bool warn_only) {
             const float bh = 86.0f;
             const uint32_t strip = ok ? kOlOk : (warn_only ? kColTitleOrange : kOlErr);
             sd.grad(bx, y, bw, bh, 0x0F1722F2u, 0x070B11F6u);
-            sd.border(bx, y, bw, bh, 1.1f, ok ? 0x3D6A5AFFu : 0x4E7A9BFFu);
+            sd.border(bx, y, bw, bh, 1.1f, ok ? 0x3D6A5AFFu : 0x3C5D74FFu);
             sd.rect(bx + 1.0f, y + 1.0f, 5.0f, bh - 2.0f, strip);
-            sd.acv_corner_ticks(bx, y, bw, bh, 7.0f, ok ? kOlOk : 0x54D4F7AAu);
+            sd.acvd_micro_reticle(bx, y, bw, bh, ok ? kOlOk : kColSeafoam);
 
             sd.text(bx + 18.0f, y + 10.0f, 0.78f, strip, num, 42.0f);
-            sd.text(bx + 52.0f, y + 8.0f,  1.02f, 0xF4FAFFFFu, title, 420.0f);
+            sd.text(bx + 52.0f, y + 8.0f,  1.00f, 0xF4FAFFFFu, title, 430.0f);
             sd.text(bx + 52.0f, y + 34.0f, 0.78f, ok ? kOlOk : (warn_only ? kColTitleOrange : 0xFFB8B4FFu),
                     status.c_str(), 490.0f);
             sd.text(bx + 52.0f, y + 58.0f, 0.72f, kOlMuted, subtitle, 490.0f);
         };
 
-        const float y0 = 84.0f, step_y = 96.0f;
+        const float y0 = 94.0f, step_y = 96.0f;
         /* Box 1: ISO INSTALL */
         const std::string disc_sub = std::string("Select ") + sdesc.title_id + " PS3_GAME folder or decrypted .iso.";
         const std::string disc_scan = std::string("Scanning for ") + sdesc.display_name + " disc...";
@@ -10287,7 +10553,7 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
         sd.acv_button(bx + bw - 214.0f, y0 + step_y + 22.0f, 200.0f, 42.0f, "BROWSE UPDATE / EBOOT",
                       ACT_SETUP_BROWSE_UPDATE, 0, 0, 0.78f, 11);
 
-        /* Box 3: RPCS3 STUFF (+ User ID Picker & 1-Click Save Import for ACV) */
+        /* Box 3: RPCS3 // DECRYPT & SAVE IMPORT */
         std::string rpcs3_sub = is_acvd_setup
             ? "Optional if files already decrypted. Also detects RPCS3 BLUS31194_DLC & saves."
             : "Optional if files already decrypted. Import any RPCS3 user's save right here.";
@@ -10298,7 +10564,7 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
                         (sv.pilot_name.empty() ? "Pilot" : sv.pilot_name) +
                         " (" + format_au_short(sv.money_au) + (sv.has_paint ? ", +emblems)" : ")");
         }
-        draw_setup_box(y0 + step_y * 2, "03", "RPCS3 STUFF  //  DECRYPT & SAVES",
+        draw_setup_box(y0 + step_y * 2, "03", "RPCS3  //  DECRYPT & SAVE IMPORT",
                        rpcs3_sub.c_str(),
                        sc.loaded ? sc.rpcs3_msg : "Scanning RPCS3 installations...",
                        sc.loaded && sc.rpcs3_ok, !sc.loaded || !sc.rpcs3_needed);
@@ -10329,8 +10595,7 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
         sd.acv_button(bx + bw - 214.0f, y0 + step_y * 3 + 22.0f, 200.0f, 42.0f, "BROWSE DEV_FLASH",
                       ACT_SETUP_BROWSE_FW, 0, sc.fw_ok ? 0 : 1, 0.80f, 13);
 
-        /* Primary Action Row directly below the 4 boxes */
-        const float act_y = y0 + step_y * 4 + 8.0f;
+        const float act_y = y0 + step_y * 4 + 6.0f;
         if (!built_ready) {
             std::string reason;
             if (!sc.loaded) reason = "Scanning your system...";
@@ -10342,796 +10607,508 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
             else reason = "All inputs ready (" + sc.compiler_msg + ") - click BUILD GAME to compile once locally.";
 
             sd.text(bx + 6.0f, act_y - 2.0f, 0.78f, sc.can_build ? kOlOk : kColTitleOrange, reason.c_str(), bw - 12.0f);
-            sd.acv_button(bx, act_y + 22.0f, bw, 56.0f,
+            sd.acv_button(bx, act_y + 20.0f, bw, 46.0f,
                           sc.can_build ? "BUILD GAME  (ONE-TIME LOCAL RECOMPILE)" : "BUILD GAME  (COMPLETE MISSING BOXES ABOVE)",
-                          ACT_SETUP_START_BUILD, 0, sc.can_build ? 1 : 0, 1.02f, 14);
-        } else if (is_acvd_setup) {
-            const float half_w = (bw - 14.0f) * 0.5f;
-            sd.acv_button(bx, act_y, half_w, 60.0f, "LOG INTO OVEREDV  (VERDICT WAR)",
-                          ACT_SETUP_GOTO_OVERED, 0, 1, 0.98f, 14);
-            sd.acv_button(bx + half_w + 14.0f, act_y, half_w, 60.0f,
-                          "LAUNCH INDEPENDENT  (NO LOGIN)",
-                          ACT_SETUP_GOTO_INDEP, 0, 0, 0.96f, 14);
-            sd.acv_button(bx + bw - 224.0f, act_y + 68.0f, 224.0f, 28.0f, "REBUILD ACVD FILES",
-                          ACT_SETUP_START_BUILD, 0, 0, 0.78f, 15);
-            sd.text(bx + 4.0f, act_y + 73.0f, 0.76f, kOlOk,
-                    "ACVD Alpha files verified (isolated under acvd/). Verdict War, Free Battle & RPCS3 crossplay ready.", bw - 240.0f);
+                          ACT_SETUP_START_BUILD, 0, sc.can_build ? 1 : 0, 0.98f, 14);
         } else {
             const float half_w = (bw - 14.0f) * 0.5f;
-            sd.acv_button(bx, act_y, half_w, 60.0f, "LOG INTO OVEREDV",
-                          ACT_SETUP_GOTO_OVERED, 0, 1, 1.04f, 14);
-            sd.acv_button(bx + half_w + 14.0f, act_y, half_w, 60.0f,
+            sd.acv_button(bx, act_y, half_w, 46.0f,
+                          is_acvd_setup ? "ENTER WORKSHOP  (VERDICT WAR)" : "ENTER WORKSHOP  (OVEREDV)",
+                          ACT_SETUP_GOTO_OVERED, 0, 1, 0.92f, 14);
+            sd.acv_button(bx + half_w + 14.0f, act_y, half_w, 46.0f,
                           "LAUNCH INDEPENDENT  (NO LOGIN)",
-                          ACT_SETUP_GOTO_INDEP, 0, 0, 0.96f, 14);
-            sd.acv_button(bx + bw - 224.0f, act_y + 68.0f, 224.0f, 28.0f, "REBUILD GAME FILES",
-                          ACT_SETUP_START_BUILD, 0, 0, 0.78f, 15);
-            sd.text(bx + 4.0f, act_y + 73.0f, 0.76f, kOlOk,
-                    "Game files verified and ready. You can re-open Setup anytime from Play Modes.", bw - 240.0f);
+                          ACT_SETUP_GOTO_INDEP, 0, 0, 0.90f, 14);
+            sd.acv_button(bx + bw - 224.0f, act_y + 50.0f, 224.0f, 24.0f,
+                          is_acvd_setup ? "REBUILD ACVD FILES" : "REBUILD GAME FILES",
+                          ACT_SETUP_START_BUILD, 0, 0, 0.74f, 15);
+            sd.text(bx + 4.0f, act_y + 54.0f, 0.74f, kOlOk,
+                    is_acvd_setup
+                        ? "ACVD Alpha files verified (isolated under acvd/). Verdict War, Free Battle & Crossplay ready."
+                        : "Game files verified and ready. Re-open Setup anytime from the Workshop top bar.",
+                    bw - 240.0f);
         }
     }
-
-    /* Bottom Action Bar matching wireframe: QUIT (left) | BUG REPORT (right) */
-    sd.focus_zone = acv::kNavZoneBottomBar;
-    const float bot_y = 644.0f, bot_h = 46.0f;
-    sd.acv_button(36.0f, bot_y, 176.0f, bot_h,
-                  now <= g_menu.confirm_quit_until_ms ? "CONFIRM QUIT?" : "QUIT",
-                  ACT_QUIT, 0, 2, 0.92f, 30);
-    sd.acv_button(1044.0f, bot_y, 200.0f, bot_h, "BUG REPORT", ACT_REPORT_BUG, 0, 0, 0.90f, 30);
 }
 
-void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
+/* ACVD Workshop-Style PlaySelect:
+ * - Left Workshop Command Rail (x=50..436): OVERED NETWORK (World Mode / Verdict War + Free Battle)
+ *   + INDEPENDENT // LOCAL SAVES (scrollable emblem save slots) + utility strip
+ * - Right Full-Stage 3D Hangar Bay (x=448..1228): full-color painted 3D AC standing on the [X] pad,
+ *   dynamically populated with whichever mode/save slot is hovered or focused, plus lower-right
+ *   ACVD ┌ ┐ └ ┘ micro-reticle pilot/unit dossier! */
+void draw_preboot_play_select_locked(const DrawCtx& d, unsigned win_w, unsigned win_h, uint64_t now)
 {
-    draw_earth_backdrop_locked(d, g_menu.earth_opacity_cur, true);
-
     const float e = 1.0f - std::pow(1.0f - std::clamp(g_menu.screen_anim_t, 0.0f, 1.0f), 3.0f);
     DrawCtx sd = d;
-    sd.dx = (1.0f - e) * static_cast<float>(g_menu.screen_anim_dir) * 32.0f;
+    sd.dx = (1.0f - e) * static_cast<float>(g_menu.screen_anim_dir) * 26.0f;
     sd.opacity = d.opacity * (0.20f + 0.80f * e);
 
-    /* Armored Core: Verdict Day [ALPHA] Play Modes (M3: Free Battle, Crossplay, Relay & Offline) */
-    if (g_menu.selected_title == overed::TitleId::Acvd) {
-        const uint32_t vd_ice   = 0x4CE2FFFFu;
-        const uint32_t vd_ember = 0xE88A2EFFu;
-        const int vd_pidx = acv::active_profile_index(g_menu.cfg);
-        std::string active_prof_label = "Default (BLUS31194)";
-        if (vd_pidx >= 0 && vd_pidx < static_cast<int>(g_menu.cfg.profiles.size())) {
-            const auto& vp = g_menu.cfg.profiles[static_cast<size_t>(vd_pidx)];
-            active_prof_label = vp.display_name + (vp.has_save ? ("  (" + format_au_short(vp.money_au) + ")") : "  (Fresh)");
-        }
+    const bool is_vd = (g_menu.selected_title == overed::TitleId::Acvd);
+    const auto& td = overed::title_descriptor(g_menu.selected_title);
+    const std::string hdr_title = std::string(td.display_name) + "  [" + td.maturity_badge + " " +
+                                  overed::title_port_version(g_menu.selected_title, OVEREDV_VERSION_STR) + "]  //  WORKSHOP";
+    draw_v_vd_mfd_shell_locked(
+        d, sd, win_w, win_h, now, hdr_title.c_str(),
+        "HOVER OR FOCUS ANY SORTIE MODE OR LOCAL SAVE TO INSPECT ITS 3D AC IN THE HANGAR BAY",
+        /*show_watermark=*/false);
 
-        sd.focus_zone = acv::kNavZoneTopBar;
-        sd.acv_button(36.0f, 16.0f, 180.0f, 34.0f, "< BACK TO GAMES", ACT_PREBOOT_SCREEN,
-                      static_cast<int>(PrebootScreen::GameHub), 0, 0.82f, 1);
-        sd.acv_button(224.0f, 16.0f, 172.0f, 34.0f, "SETUP / GAME FILES", ACT_PREBOOT_SCREEN,
-                      static_cast<int>(PrebootScreen::InlineSetup), 0, 0.80f, 2);
-        const auto& vd_td = overed::title_descriptor(overed::TitleId::Acvd);
-        const std::string vd_hdr = std::string("ARMORED CORE: VERDICT DAY  [") + vd_td.maturity_badge + " " +
-                                   overed::title_port_version(overed::TitleId::Acvd, OVEREDV_VERSION_STR) + "]";
-        const float hw = acv_ui_text_width(vd_hdr.c_str(), 0.92f);
-        sd.text(640.0f - hw * 0.5f, 24.0f, 0.92f, 0xFFB85CFFu, vd_hdr.c_str());
-
-        const auto msnap = acv::tactical_map_snapshot();
-        std::string r_stat = msnap.valid
-            ? (std::to_string(msnap.total_pilots) + " PILOTS ONLINE  |  " + OVEREDV_VERSION_STR)
-            : std::string("OVEREDV " OVEREDV_VERSION_STR);
-        const float rsw = acv_ui_text_width(r_stat.c_str(), 0.78f);
-        sd.text(1244.0f - rsw, 26.0f, 0.78f, kColCyanSoft, r_stat.c_str());
-
-        sd.focus_zone = acv::kNavZoneContent;
-        const float xL = 176.0f, xR = 648.0f, col_w = 456.0f;
-        const float base_opacity = sd.opacity;
-        {
-            const bool pad_on = g_menu.nav.pad_focus_active();
-            bool over_left = false, over_right = false;
-            if (pad_on) {
-                const int fa = g_menu.nav.focused_action();
-                const int fp = g_menu.nav.focused_param();
-                over_left = (fa == ACT_PLAY_OVERED || fa == ACT_PLAY_FREE_BATTLE ||
-                             fa == ACT_RPCN_TEST_LOGIN || fa == ACT_OPEN_RPCN_AUTH || fa == ACT_RPCN_LOGOUT ||
-                             (fa == ACT_PREBOOT_SCREEN && fp == static_cast<int>(PrebootScreen::Friends)));
-                over_right = (fa == ACT_PLAY_INDEP_SAVE || fa == ACT_CYCLE_INDEP_NET ||
-                              fa == ACT_OPEN_BACKUPS_MODAL || fa == ACT_NEW_PROFILE ||
-                              (fa == ACT_PREBOOT_SCREEN && (fp == static_cast<int>(PrebootScreen::SaveManager) ||
-                                                            fp == static_cast<int>(PrebootScreen::Options))));
-            } else {
-                over_left  = (sd.mx >= xL && sd.mx <= xL + col_w && sd.my >= 72.0f && sd.my <= 606.0f);
-                over_right = (sd.mx >= xR && sd.mx <= xR + col_w && sd.my >= 72.0f && sd.my <= 606.0f);
-            }
-            const float tgt_l = (over_right && !over_left) ? 0.45f : 1.0f;
-            const float tgt_r = (over_left && !over_right) ? 0.45f : 1.0f;
-            g_menu.play_col_alpha[0] += (tgt_l - g_menu.play_col_alpha[0]) * g_menu.ui_lerp_k;
-            g_menu.play_col_alpha[1] += (tgt_r - g_menu.play_col_alpha[1]) * g_menu.ui_lerp_k;
-        }
-
-        /* LEFT COLUMN: OVERED ACCOUNT (Verdict War + Free Battle & RPCS3 Crossplay) + FRIENDS */
-        sd.opacity = base_opacity * g_menu.play_col_alpha[0];
-        {
-            const float cy = 72.0f, ch = 478.0f;
-            sd.grad(xL, cy, col_w, ch, 0x0E1B26F4u, 0x060C12F8u);
-            const bool has_vd_3d_full = g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_full > 0;
-            if (has_vd_3d_full) {
-                sd.image(g_menu.tex_acvd_full, xL + 2, cy + 2, col_w - 4, 276.0f, 0xFFFFFFFFu);
-                sd.grad(xL + 2, cy + 2, col_w - 4, 58.0f, 0x05080DE4u, 0x05080D00u);
-                sd.grad(xL + 2, cy + 210.0f, col_w - 4, 70.0f, 0x060A1000u, 0x080D14FAu);
-            } else if (g_menu.tex_acvd_logo > 0 && g_menu.acvd_logo_w > 0 && g_menu.acvd_logo_h > 0) {
-                const float aspect = static_cast<float>(g_menu.acvd_logo_w) / static_cast<float>(g_menu.acvd_logo_h);
-                float logo_h = 132.0f;
-                float logo_w = logo_h * aspect;
-                const float max_w = col_w - 56.0f;
-                if (logo_w > max_w) {
-                    logo_w = max_w;
-                    logo_h = logo_w / aspect;
-                }
-                const float lx = xL + (col_w - logo_w) * 0.5f;
-                const float ly = cy + 44.0f + (192.0f - logo_h) * 0.5f;
-                sd.image(g_menu.tex_acvd_logo, lx + 1.5f, ly + 1.5f, logo_w, logo_h, 0x04070AB0u);
-                sd.image(g_menu.tex_acvd_logo, lx, ly, logo_w, logo_h, 0xF0F4F8E0u);
-            } else {
-                draw_v_chevron(sd, xL + col_w * 0.5f, cy + 114.0f, 1.55f, false, vd_ember);
-                const char* t1 = "ARMORED CORE";
-                const char* t2 = "VERDICT DAY";
-                const float w1 = acv_ui_text_width(t1, 1.18f);
-                const float w2 = acv_ui_text_width(t2, 1.44f);
-                sd.text(xL + (col_w - w1) * 0.5f, cy + 190.0f, 1.18f, 0xD6EAF6FFu, t1);
-                sd.text(xL + (col_w - w2) * 0.5f, cy + 214.0f, 1.44f, vd_ice, t2);
-            }
-            sd.border(xL, cy, col_w, ch, 1.2f, vd_ember);
-            sd.rect(xL + 1.0f, cy + 1.0f, col_w - 2.0f, 3.0f, vd_ember);
-            sd.acv_corner_ticks(xL, cy, col_w, ch, 9.0f, vd_ember);
-
-            /* Top overlay badge + LOG OUT */
-            sd.rect(xL + 14.0f, cy + 12.0f, 306.0f, 26.0f, 0x060B11D8u);
-            sd.border(xL + 14.0f, cy + 12.0f, 306.0f, 26.0f, 1.0f, vd_ember);
-            sd.text(xL + 22.0f, cy + 18.0f, 0.72f, 0xFFB85CFFu, "OVERED ACCOUNT  -  VERDICT WAR & FREE BATTLE", 292.0f);
-
-            if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
-                sd.acv_button(xL + col_w - 114.0f, cy + 12.0f, 100.0f, 26.0f, "LOG OUT",
-                              ACT_RPCN_LOGOUT, 0, 0, 0.76f, 10);
-            }
-
-            if (has_vd_3d_full && !g_menu.acvd_preview_ac_name.empty()) {
-                const std::string tag = "AC // " + g_menu.acvd_preview_ac_name;
-                sd.text(xL + 18.0f, cy + 236.0f, 0.72f, 0xA8C6DCE0u, tag.c_str(), col_w - 36.0f);
-            }
-
-            /* Recessed Interactive Account / Free Battle Box */
-            const float bx = xL + 16.0f, by = cy + 258.0f, bw = col_w - 32.0f, bh = 156.0f;
-            sd.grad(bx, by, bw, bh, 0x0E1620F6u, 0x070B11F8u);
-            sd.border(bx, by, bw, bh, 1.1f, g_menu.cfg.rpcn_verified ? vd_ember : 0x3D586EFFu);
-
-            if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
-                const std::string vd_acct = !acv::active_world_account(g_menu.cfg).empty()
-                    ? acv::active_world_account(g_menu.cfg) : g_menu.cfg.rpcn_username;
-                const std::string vd_host = !acv::active_world_host(g_menu.cfg).empty()
-                    ? acv::active_world_host(g_menu.cfg) : std::string("vd.overed.link");
-                const int widx = acv::find_world_profile_for_account(g_menu.cfg, vd_acct, vd_host);
-                const int emb_idx = (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) ? widx : vd_pidx;
-                const float ex = bx + 12.0f, ey = by + 12.0f, es = 72.0f;
-                sd.rect(ex, ey, es, es, 0x05080CFFu);
-                if (emb_idx >= 0 && emb_idx < static_cast<int>(g_menu.cfg.profiles.size())) {
-                    const int etex = get_profile_emblem_tex_locked(sd.ui, g_menu.cfg.profiles[static_cast<size_t>(emb_idx)]);
-                    if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
-                }
-                sd.border(ex, ey, es, es, 1.1f, vd_ember);
-
-                const float tx = ex + es + 14.0f, tw = bw - es - 36.0f;
-                sd.text(tx, by + 14.0f, 1.20f, 0xFFFFFFFFu, g_menu.cfg.rpcn_username.c_str(), tw - 76.0f);
-                sd.text(bx + bw - 78.0f, by + 18.0f, 0.74f, kOlOk, "VERIFIED");
-                std::string save_line;
-                if (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) {
-                    const auto& wp = g_menu.cfg.profiles[static_cast<size_t>(widx)];
-                    if (wp.has_save) {
-                        const std::string& pnm = !wp.online_pilot_name.empty() ? wp.online_pilot_name : wp.display_name;
-                        const uint32_t au = wp.online_money_au > 0 ? wp.online_money_au : wp.money_au;
-                        save_line = "[WORLD] " + pnm + "  (" + format_au_short(au) + ")";
-                    } else {
-                        save_line = "[EMPTY WORLD SLOT] Setup opens on launch";
-                    }
-                } else {
-                    save_line = "[NO WORLD SLOT YET] Setup opens on launch";
-                }
-                sd.text(tx, by + 43.0f, 0.78f, vd_ice, save_line.c_str(), tw);
-                const auto vd_probe = acv::world_pilot_probe_snapshot();
-                const bool vd_probe_match = wprobe_matches_account(vd_probe, vd_acct, vd_host);
-                std::string vd_sub;
-                if (vd_probe_match && vd_probe.checked && vd_probe.ok && vd_probe.found) {
-                    vd_sub = "Server: Verdict War pilot active";
-                    if (!vd_probe.team_name.empty()) vd_sub += "  |  Team " + vd_probe.team_name;
-                } else if (vd_probe_match && vd_probe.checked && vd_probe.ok && !vd_probe.found) {
-                    vd_sub = "Server: No Verdict War record yet (ready to enroll)";
-                } else if (vd_probe_match && vd_probe.loading) {
-                    vd_sub = "Checking OveredLink Verdict War server record...";
-                } else {
-                    vd_sub = "Verdict War World Mode, Free Battle, UNACs & RPCS3 Crossplay";
-                }
-                sd.text(tx, by + 65.0f, 0.72f, kOlMuted, vd_sub.c_str(), tw);
-
-                sd.acv_button(bx + 12.0f, by + 98.0f, 228.0f, 46.0f, "PLAY VERDICT WAR",
-                              ACT_PLAY_OVERED, 0, 1, 0.94f, 12);
-                sd.acv_button(bx + 248.0f, by + 98.0f, bw - 260.0f, 46.0f, "FREE BATTLE",
-                              ACT_PLAY_FREE_BATTLE, 0, 0, 0.90f, 12);
-            } else {
-                const bool has_saved_user = !g_menu.cfg.rpcn_username.empty();
-                const bool has_saved_pass = !g_menu.cfg.rpcn_password.empty();
-                if (has_saved_user) {
-                    sd.text(bx + 18.0f, by + 18.0f, 1.18f, 0xF4FAFFFFu, g_menu.cfg.rpcn_username.c_str(), bw - 140.0f);
-                    sd.text(bx + bw - 124.0f, by + 22.0f, 0.74f, vd_ice, "SAVED PILOT");
-                    sd.text(bx + 18.0f, by + 48.0f, 0.80f, kOlMuted,
-                            g_menu.rpcn_auth_busy ? g_menu.rpcn_auth_msg.c_str()
-                                                  : "Shared Overed account: ACVD Free Battle, Friends & Crossplay.",
-                            bw - 36.0f);
-                    if (has_saved_pass) {
-                        const std::string btn_lbl = g_menu.rpcn_auth_busy ? "SIGNING IN..." : "SIGN IN";
-                        sd.acv_button(bx + 16.0f, by + 88.0f, 232.0f, 48.0f, btn_lbl.c_str(),
-                                      ACT_RPCN_TEST_LOGIN, 0, 1, 0.98f, 12);
-                        sd.acv_button(bx + 258.0f, by + 88.0f, bw - 274.0f, 48.0f, "ACCOUNT...",
-                                      ACT_OPEN_RPCN_AUTH, 0, 0, 0.88f, 12);
-                    } else {
-                        sd.acv_button(bx + 16.0f, by + 88.0f, 194.0f, 48.0f, "SIGN IN",
-                                      ACT_OPEN_RPCN_AUTH, 0, 1, 0.98f, 12);
-                        sd.acv_button(bx + 220.0f, by + 88.0f, bw - 236.0f, 48.0f, "CREATE ACCOUNT",
-                                      ACT_OPEN_RPCN_AUTH, 1, 0, 0.88f, 12);
-                    }
-                } else {
-                    sd.text(bx + 18.0f, by + 18.0f, 1.12f, 0xF4FAFFFFu, "OVERED ACCOUNT (SHARED)", bw - 36.0f);
-                    sd.text(bx + 18.0f, by + 46.0f, 0.80f, kOlMuted,
-                            "Sign in for ACVD Free Battle, Co-op, Friends & RPCS3 Crossplay.", bw - 36.0f);
-                    sd.acv_button(bx + 16.0f, by + 88.0f, 188.0f, 48.0f, "SIGN IN",
-                                  ACT_OPEN_RPCN_AUTH, 0, 1, 0.98f, 12);
-                    sd.acv_button(bx + 214.0f, by + 88.0f, bw - 230.0f, 48.0f, "CREATE ACCOUNT",
-                                  ACT_OPEN_RPCN_AUTH, 1, 0, 0.88f, 12);
-                }
-            }
-
-            const char* ov_t = "OVEREDV // VD";
-            const float ov_tw = acv_ui_text_width(ov_t, 1.24f);
-            sd.text(xL + (col_w - ov_tw) * 0.5f, cy + 424.0f, 1.24f, 0xF4FAFFFFu, ov_t);
-            const char* ov_sub = "OVERED ACCOUNT  -  VERDICT WAR & FREE BATTLE";
-            const float ov_sw = acv_ui_text_width(ov_sub, 0.72f);
-            sd.text(xL + (col_w - ov_sw) * 0.5f, cy + 450.0f, 0.72f, 0xFFB85CFFu, ov_sub);
-
-            const auto ssnap = acv::social_get_snapshot();
-            const size_t unread = ssnap.invites.size() + ssnap.friend_requests.size();
-            const std::string fr_lbl = unread > 0 ? ("FRIENDS  (" + std::to_string(unread) + " NEW)") : "FRIENDS";
-            sd.acv_button(xL, 560.0f, col_w, 46.0f, fr_lbl.c_str(), ACT_PREBOOT_SCREEN,
-                          static_cast<int>(PrebootScreen::Friends), 0, 0.96f, 20);
-        }
-
-        /* RIGHT COLUMN: MANAGE SAVES (UNAC + ACV TRANSFER) + BACKUPS + INDEPENDENT / OFFLINE SAVES */
-        sd.opacity = base_opacity * g_menu.play_col_alpha[1];
-        {
-            const float half_r = (col_w - 8.0f) * 0.5f;
-            sd.acv_button(xR, 72.0f, half_r, 44.0f, "MANAGE SAVES", ACT_PREBOOT_SCREEN,
-                          static_cast<int>(PrebootScreen::SaveManager), 0, 0.90f, 13);
-            sd.acv_button(xR + half_r + 8.0f, 72.0f, half_r, 44.0f, "BACKUPS & RESTORE",
-                          ACT_OPEN_BACKUPS_MODAL, 0, 0, 0.84f, 13);
-
-            const float cy = 124.0f, ch = 426.0f;
-            sd.grad(xR, cy, col_w, ch, 0x0F1722F2u, 0x060A10F6u);
-            sd.border(xR, cy, col_w, ch, 1.1f, 0x4E7A9BFFu);
-            sd.rect(xR + 1, cy + 1, col_w - 2, 2.5f, vd_ice);
-            sd.acv_corner_ticks(xR, cy, col_w, ch, 9.0f, 0x4CE2FFCCu);
-
-            sd.text(xR + 14.0f, cy + 15.0f, 0.76f, kOlMuted, "INDEPENDENT / OFFLINE", 184.0f);
-            const char* net_lbl = (g_menu.indep_net_choice == 0) ? "NET: RELAY"
-                                : (g_menu.indep_net_choice == 1) ? "NET: OFFLINE"
-                                                                 : "NET: CUSTOM";
-            sd.acv_button(xR + col_w - 246.0f, cy + 10.0f, 138.0f, 26.0f, net_lbl,
-                          ACT_CYCLE_INDEP_NET, +1, 0, 0.74f, 14);
-            sd.acv_button(xR + col_w - 102.0f, cy + 10.0f, 88.0f, 26.0f, "SERVERS",
-                          ACT_OPEN_SERVER_BOOKMARKS, 0, g_menu.indep_net_choice == 2 ? 1 : 0, 0.74f, 14);
-
-            const float vx = xR + 12.0f, vy = cy + 44.0f, vw = col_w - 24.0f, vh = 312.0f;
-            sd.rect(vx, vy, vw, vh, 0x060A0FD0u);
-            sd.border(vx, vy, vw, vh, 1.0f, 0x243848CCu);
-
-            /* Hide [WORLD] profiles from Independent list (matches ACV Play Select). */
-            const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
-            const auto& profs = g_menu.cfg.profiles;
-            const float card_h = 86.0f, card_gap = 8.0f, stride = card_h + card_gap;
-            const float content_h = static_cast<float>(std::max<size_t>(1, indep_idxs.size())) * stride + 8.0f;
-            const float max_scroll = std::max(0.0f, content_h - vh);
-
-            if (g_menu.nav.pad_focus_active()) {
-                for (size_t row = 0; row < indep_idxs.size(); ++row) {
-                    const int idx = indep_idxs[row];
-                    if (g_menu.nav.is_focused(ACT_PLAY_INDEP_SAVE, idx, acv::kNavZoneContent)) {
-                        const float item_top = 8.0f + static_cast<float>(row) * stride;
-                        const float item_bot = item_top + card_h;
-                        if (item_top < g_menu.indep_save_scroll_target) g_menu.indep_save_scroll_target = item_top - 4.0f;
-                        else if (item_bot > g_menu.indep_save_scroll_target + vh) g_menu.indep_save_scroll_target = item_bot - vh + 4.0f;
-                        break;
-                    }
-                }
-            }
-            g_menu.indep_save_scroll_target = std::clamp(g_menu.indep_save_scroll_target, 0.0f, max_scroll);
-            g_menu.indep_save_scroll = std::clamp(g_menu.indep_save_scroll, 0.0f, max_scroll);
-
-            const float inner_w = (max_scroll > 0.5f) ? (vw - 20.0f) : (vw - 12.0f);
-            sd.scissor_push(vx + 1.0f, vy + 1.0f, vw - 2.0f, vh - 2.0f);
-            if (indep_idxs.empty()) {
-                sd.text(vx + 18.0f, vy + 24.0f, 0.86f, kOlMuted, "No Independent ACVD saves yet.", inner_w - 24.0f);
-                sd.acv_button(vx + 18.0f, vy + 62.0f, inner_w - 24.0f, 48.0f, "+ CREATE NEW ACVD SAVE",
-                              ACT_NEW_PROFILE, 0, 1, 0.90f, 15);
-            } else {
-                for (size_t row = 0; row < indep_idxs.size(); ++row) {
-                    const int idx = indep_idxs[row];
-                    const auto& p = profs[static_cast<size_t>(idx)];
-                    const float sy = vy + 6.0f + static_cast<float>(row) * stride - g_menu.indep_save_scroll;
-                    const bool vis = (sy + card_h > vy) && (sy < vy + vh);
-                    if (!vis) {
-                        if (!sd.suppress_focus && sd.focus_items) {
-                            const float proxy_y = (sy < vy) ? (vy + 1.0f) : (vy + vh - 2.0f);
-                            sd.focus_items->push_back(acv::MenuFocusItem{
-                                vx + 6.0f, proxy_y, inner_w, 0.25f, ACT_PLAY_INDEP_SAVE, idx, 15, false, sd.focus_zone, false });
-                        }
-                        continue;
-                    }
-                    const bool active = (p.id == g_menu.cfg.active_profile);
-                    bool pad_f = false;
-                    const bool hov = sd.add_focus_hit(vx + 6.0f, sy, inner_w, card_h, ACT_PLAY_INDEP_SAVE, idx, 15, false, &pad_f, active);
-                    sd.acv_gloss_bar(vx + 6.0f, sy, inner_w, card_h, active, hov, true);
-                    if (pad_f) sd.draw_focus_frame(vx + 6.0f, sy, inner_w, card_h);
-
-                    const float ex = vx + 16.0f, ey = sy + 11.0f, es = 64.0f;
-                    sd.rect(ex, ey, es, es, 0x05080CFFu);
-                    const int etex = get_profile_emblem_tex_locked(sd.ui, p);
-                    if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
-                    sd.border(ex, ey, es, es, 1.0f, hov ? vd_ice : 0x466A84FFu);
-
-                    const float tx = ex + es + 14.0f;
-                    const float tw = inner_w - (es + 94.0f);
-                    sd.text(tx, sy + 12.0f, 1.04f, hov ? 0xFFFFFFFFu : 0xE8F3FAFFu, p.display_name.c_str(), tw);
-                    const std::string tag = acv::format_profile_save_badge(p);
-                    const std::string l2 = (tag.empty() ? std::string("[FRESH]") : ("[" + tag + "]")) +
-                                           (p.has_save ? ("  " + format_au_short(p.money_au) + "  -  " + format_playtime_short(p.playtime_sec))
-                                                       : "  Start fresh ACVD pilot");
-                    sd.text(tx, sy + 38.0f, 0.80f, vd_ice, l2.c_str(), tw + 56.0f);
-                    sd.text(tx, sy + 60.0f, 0.74f, kOlDim, p.has_save ? ("Last played: " + p.mtime_str).c_str() : "Click to create & launch", tw + 56.0f);
-
-                    sd.text(vx + 6.0f + inner_w - 64.0f, sy + 14.0f, 0.84f,
-                            hov ? vd_ember : (active ? vd_ice : 0x567288AAu), "PLAY >");
-                }
-            }
-            sd.scissor_pop();
-
-            if (max_scroll > 0.5f) {
-                const float track_x = vx + vw - 9.0f, track_y = vy + 6.0f, track_h = vh - 12.0f;
-                sd.rect(track_x, track_y, 4.0f, track_h, 0x16222EFFu);
-                const float thumb_h = std::max(28.0f, track_h * (vh / content_h));
-                const float thumb_y = track_y + (track_h - thumb_h) * (g_menu.indep_save_scroll / max_scroll);
-                sd.rect(track_x, thumb_y, 4.0f, thumb_h, vd_ice);
-            }
-
-            const char* in_t = "INDEPENDENT";
-            const float in_tw = acv_ui_text_width(in_t, 1.28f);
-            sd.text(xR + (col_w - in_tw) * 0.5f, cy + 368.0f, 1.28f, 0xF4FAFFFFu, in_t);
-            const char* in_sub = "(NO LOGIN  -  RELAY / OFFLINE / CUSTOM + UNAC TOOLS)";
-            const float in_sw = acv_ui_text_width(in_sub, 0.74f);
-            sd.text(xR + (col_w - in_sw) * 0.5f, cy + 396.0f, 0.74f, vd_ice, in_sub);
-
-            sd.acv_button(xR, 560.0f, col_w, 46.0f, "GAME OPTIONS", ACT_PREBOOT_SCREEN,
-                          static_cast<int>(PrebootScreen::Options), 0, 0.96f, 20);
-        }
-        sd.opacity = base_opacity;
-
-        /* Bottom Action Bar */
-        sd.focus_zone = acv::kNavZoneBottomBar;
-        const float bot_y = 644.0f, bot_h = 46.0f;
-        sd.acv_button(36.0f, bot_y, 176.0f, bot_h,
-                      now <= g_menu.confirm_quit_until_ms ? "CONFIRM QUIT?" : "QUIT",
-                      ACT_QUIT, 0, 2, 0.92f, 30);
-        const float pill_x = 228.0f, pill_w = 800.0f;
-        sd.rect(pill_x, bot_y + 4.0f, pill_w, bot_h - 8.0f, 0x081018DCu);
-        sd.border(pill_x, bot_y + 4.0f, pill_w, bot_h - 8.0f, 1.0f, vd_ember);
-        const char* vd_mode_str = (g_menu.indep_net_choice == 0) ? "INDEPENDENT RELAY"
-                                : (g_menu.indep_net_choice == 1) ? "OFFLINE"
-                                                                 : "CUSTOM / LAN";
-        std::string vd_custom_live;
-        if (g_menu.indep_net_choice == 2) {
-            const int abm = acv::active_server_bookmark_index(g_menu.cfg);
-            const std::string key = (abm >= 0) ? g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(abm)].id
-                                               : std::string("__current__");
-            const auto lit = g_menu.server_live_cache.find(key);
-            if (abm >= 0) vd_custom_live += " [" + g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(abm)].name + "]";
-            if (lit != g_menu.server_live_cache.end() && lit->second.checked) {
-                vd_custom_live += " (" + lit->second.summary + ")";
-            } else if (g_menu.server_probe_busy) {
-                vd_custom_live += " (probing...)";
-            }
-        }
-        const std::string vd_pill = "ACVD  |  VERDICT WAR, FREE BATTLE OR " + std::string(vd_mode_str) +
-                                    vd_custom_live + "  |  SAVE: " + active_prof_label;
-        const float pw = acv_ui_text_width(vd_pill.c_str(), 0.76f);
-        sd.text(pill_x + std::max(12.0f, (pill_w - pw) * 0.5f), bot_y + 15.0f, 0.76f, 0xFFB85CFFu, vd_pill.c_str(), pill_w - 24.0f);
-        sd.acv_button(1044.0f, bot_y, 200.0f, bot_h, "BUG REPORT", ACT_REPORT_BUG, 0, 0, 0.90f, 30);
-        return;
-    }
-
-    /* Clean Top Bar: < BACK TO GAMES | SETUP / GAME FILES | ARMORED CORE V // PLAY MODE | Telemetry */
-    sd.focus_zone = acv::kNavZoneTopBar;
-    sd.acv_button(36.0f, 16.0f, 180.0f, 34.0f, "< BACK TO GAMES", ACT_PREBOOT_SCREEN,
-                  static_cast<int>(PrebootScreen::GameHub), 0, 0.82f, 1);
-    sd.acv_button(224.0f, 16.0f, 172.0f, 34.0f, "SETUP / GAME FILES", ACT_PREBOOT_SCREEN,
-                  static_cast<int>(PrebootScreen::InlineSetup), 0, 0.80f, 2);
-    const auto& acv_td = overed::title_descriptor(overed::TitleId::Acv);
-    const std::string acv_hdr = std::string("ARMORED CORE V  [") + acv_td.maturity_badge + " " +
-                                overed::title_port_version(overed::TitleId::Acv, OVEREDV_VERSION_STR) + "]  //  PLAY MODES";
-    const float hw = acv_ui_text_width(acv_hdr.c_str(), 0.94f);
-    sd.text(640.0f - hw * 0.5f, 24.0f, 0.94f, 0xF2FAFFFFu, acv_hdr.c_str());
-
+    /* Top Hardware Trench: < GAMES | SETUP / FILES | Title | Live OveredLink LED */
     const auto msnap = acv::tactical_map_snapshot();
-    std::string r_stat = msnap.valid
-        ? (std::to_string(msnap.total_pilots) + " PILOTS ONLINE  |  " + OVEREDV_VERSION_STR)
-        : std::string("OVEREDV " OVEREDV_VERSION_STR);
-    const float rsw = acv_ui_text_width(r_stat.c_str(), 0.78f);
-    sd.text(1244.0f - rsw, 26.0f, 0.78f, kColCyanSoft, r_stat.c_str());
+    {
+        DrawCtx hd = sd;
+        hd.dx = 0.0f;
+        hd.focus_zone = acv::kNavZoneTopBar;
+        hd.acv_button(44.0f, 17.0f, 148.0f, 30.0f, "< BACK TO GAMES", ACT_PREBOOT_SCREEN,
+                      static_cast<int>(PrebootScreen::GameHub), 0, 0.76f, 1);
+        hd.acv_button(198.0f, 17.0f, 152.0f, 30.0f, "SETUP / GAME FILES", ACT_PREBOOT_SCREEN,
+                      static_cast<int>(PrebootScreen::InlineSetup), 0, 0.74f, 2);
+        if (msnap.valid) {
+            const std::string pstr = format_pilots_online_count(msnap.total_pilots);
+            const float pw = hd.measure(pstr.c_str(), 0.74f);
+            const uint32_t led = msnap.total_pilots > 0 ? kColAmberTicker : kColSeafoam;
+            hd.rect(1230.0f - pw - 14.0f, 29.0f, 6.0f, 6.0f, led);
+            hd.text(1230.0f - pw, 24.0f, 0.74f, led, pstr.c_str());
+        }
+    }
 
     sd.focus_zone = acv::kNavZoneContent;
-    const float xL = 176.0f, xR = 648.0f, col_w = 456.0f;
     const auto wprobe = acv::world_pilot_probe_snapshot();
-    const float base_opacity = sd.opacity;
-    {
-        const bool pad_on = g_menu.nav.pad_focus_active();
-        bool over_left = false, over_right = false;
-        if (pad_on) {
-            const int fa = g_menu.nav.focused_action();
-            const int fp = g_menu.nav.focused_param();
-            over_left = (fa == ACT_PLAY_OVERED || fa == ACT_PLAY_FREE_BATTLE ||
-                         fa == ACT_RPCN_TEST_LOGIN || fa == ACT_OPEN_RPCN_AUTH || fa == ACT_RPCN_LOGOUT ||
-                         (fa == ACT_PREBOOT_SCREEN && fp == static_cast<int>(PrebootScreen::Friends)));
-            over_right = (fa == ACT_PLAY_INDEP_SAVE || fa == ACT_CYCLE_INDEP_NET ||
-                          fa == ACT_OPEN_BACKUPS_MODAL || fa == ACT_NEW_PROFILE ||
-                          (fa == ACT_PREBOOT_SCREEN && (fp == static_cast<int>(PrebootScreen::SaveManager) ||
-                                                        fp == static_cast<int>(PrebootScreen::Options))));
+    const std::string ov_host = td.default_server_host;
+    const std::string ov_acct = !acv::active_world_account(g_menu.cfg).empty()
+        ? acv::active_world_account(g_menu.cfg) : g_menu.cfg.rpcn_username;
+    const int world_pidx = g_menu.cfg.rpcn_verified
+        ? acv::find_world_profile_for_account(g_menu.cfg, ov_acct, ov_host) : -1;
+    const auto fb_plan = acv::resolve_launch_plan(
+        acv::LaunchIntent::FreeBattleOvered, g_menu.cfg, g_menu.indep_net_choice,
+        g_menu.cfg.active_profile, false, false, false);
+    const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
+
+    /* Track which profile/mode is hovered or focused this frame to populate the 3D Hangar & Dossier! */
+    int inspected_pidx = -1;
+    bool inspected_is_world = false;
+    bool inspected_is_fb = false;
+    bool any_save_hovered = false;
+
+    /* =========================================================================
+     * LEFT WORKSHOP COMMAND RAIL (x=50, y=68, w=388, h=572)
+     * ========================================================================= */
+    const float rx0 = 50.0f, rw0 = 388.0f;
+
+    /* ---- Section 1: OVERED NETWORK (World Mode / Verdict War + Free Battle) ---- */
+    const float s1_y = 68.0f, s1_h = 176.0f;
+    sd.grad(rx0, s1_y, rw0, s1_h, 0x0D161FF4u, 0x070C12F8u);
+    sd.acv_bracket_group(rx0, s1_y, rw0, s1_h, kColTitleOrange);
+    sd.acv_section_header(rx0 + 8.0f, s1_y + 6.0f, rw0 - 16.0f, 22.0f,
+                          is_vd ? "OVERED NETWORK  //  VERDICT WAR" : "OVERED NETWORK  //  WORLD MODE",
+                          kColTitleOrange, 0.78f);
+
+    if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
+        sd.rect(rx0 + 10.0f, s1_y + 34.0f, rw0 - 20.0f, 44.0f, kColInsetBg);
+        sd.border(rx0 + 10.0f, s1_y + 34.0f, rw0 - 20.0f, 44.0f, 1.0f, 0x355064FFu);
+        sd.rect(rx0 + 18.0f, s1_y + 44.0f, 5.0f, 5.0f, kOlOk);
+        sd.raw_text(rx0 + 29.0f, s1_y + 38.0f, 0.94f, 0xFFFFFFFFu, g_menu.cfg.rpcn_username.c_str(), 196.0f);
+        sd.text(rx0 + 230.0f, s1_y + 41.0f, 0.70f, kOlOk, "VERIFIED", 64.0f);
+        sd.acv_button(rx0 + rw0 - 96.0f, s1_y + 38.0f, 80.0f, 22.0f, "LOG OUT",
+                      ACT_RPCN_LOGOUT, 0, 0, 0.68f, 10);
+
+        const bool pm = wprobe_matches_account(wprobe, ov_acct, ov_host);
+        std::string srv_sub;
+        if (pm && wprobe.checked && wprobe.ok && wprobe.found) {
+            srv_sub = is_vd ? "Server: Verdict War active" : "Server: World record synced";
+            if (!wprobe.team_name.empty()) srv_sub += " | Team " + wprobe.team_name;
+        } else if (pm && wprobe.loading) {
+            srv_sub = "Checking OveredLink server record...";
         } else {
-            over_left  = (sd.mx >= xL && sd.mx <= xL + col_w && sd.my >= 72.0f && sd.my <= 606.0f);
-            over_right = (sd.mx >= xR && sd.mx <= xR + col_w && sd.my >= 72.0f && sd.my <= 606.0f);
+            srv_sub = "Shared OveredV & RPCS3 crossplay account";
         }
-        const float tgt_l = (over_right && !over_left) ? 0.45f : 1.0f;
-        const float tgt_r = (over_left && !over_right) ? 0.45f : 1.0f;
-        g_menu.play_col_alpha[0] += (tgt_l - g_menu.play_col_alpha[0]) * g_menu.ui_lerp_k;
-        g_menu.play_col_alpha[1] += (tgt_r - g_menu.play_col_alpha[1]) * g_menu.ui_lerp_k;
+        sd.text(rx0 + 29.0f, s1_y + 59.0f, 0.70f, kOlMuted, srv_sub.c_str(), rw0 - 46.0f);
+
+        /* Workshop Command Row 1: PLAY WORLD MODE / PLAY VERDICT WAR */
+        {
+            const float by = s1_y + 84.0f, bh = 40.0f;
+            const char* w_lbl = is_vd ? "PLAY VERDICT WAR" : "PLAY WORLD MODE";
+            bool pad_f = false;
+            const bool hov = sd.add_focus_hit(rx0 + 10.0f, by, rw0 - 20.0f, bh, ACT_PLAY_OVERED, 0, 11, false, &pad_f);
+            const float mid = std::floor(bh * 0.48f);
+            sd.rect(rx0 + 9.0f, by - 1.0f, rw0 - 18.0f, bh + 2.0f, 0x030508D0u);
+            sd.grad(rx0 + 10.0f, by, rw0 - 20.0f, mid, hov ? 0x9E3E20FFu : 0x6E2A14FFu, hov ? 0x5E220EFFu : 0x3F1709FFu);
+            sd.grad(rx0 + 10.0f, by + mid, rw0 - 20.0f, bh - mid, hov ? 0x3A1407FFu : 0x250C04FFu, hov ? 0x762E15FFu : 0x4F1E0DFFu);
+            sd.border(rx0 + 10.0f, by, rw0 - 20.0f, bh, 1.0f, hov ? kColSeafoam : kColTitleOrange);
+            sd.rect(rx0 + 11.0f, by + 1.0f, 3.0f, bh - 2.0f, hov ? kColSeafoam : 0xFFA470FFu);
+            sd.rect(rx0 + 20.0f, by + bh * 0.5f - 2.5f, 5.0f, 5.0f, hov ? kColSeafoam : 0xFFD0B0FFu);
+            const float th = static_cast<float>(ACV_UI_FONT_H) * 0.90f * sd.text_scale;
+            sd.text(rx0 + 34.0f, by + (bh - th) * 0.5f, 0.90f, 0xFFF8F2FFu, w_lbl, rw0 - 110.0f);
+            sd.raw_text(rx0 + rw0 - 44.0f, by + (bh - th) * 0.5f, 0.86f, hov ? kColSeafoam : 0xFFD0B0FFu, ">>");
+            if (pad_f) sd.draw_focus_frame(rx0 + 10.0f, by, rw0 - 20.0f, bh);
+            if (hov) {
+                any_save_hovered = true;
+                inspected_is_world = true;
+                inspected_pidx = world_pidx;
+            }
+        }
+        /* Workshop Command Row 2: FREE BATTLE */
+        {
+            const float by = s1_y + 129.0f, bh = 38.0f;
+            bool pad_f = false;
+            const bool hov = sd.add_focus_hit(rx0 + 10.0f, by, rw0 - 20.0f, bh, ACT_PLAY_FREE_BATTLE, 0, 12, false, &pad_f);
+            sd.acv_gloss_bar(rx0 + 10.0f, by, rw0 - 20.0f, bh, false, hov, true);
+            sd.rect(rx0 + 20.0f, by + bh * 0.5f - 2.5f, 5.0f, 5.0f, hov ? kColSeafoam : kColCyanSoft);
+            const float th = static_cast<float>(ACV_UI_FONT_H) * 0.84f * sd.text_scale;
+            sd.text(rx0 + 34.0f, by + (bh - th) * 0.5f, 0.84f, hov ? 0xFFFFFFFFu : kColText,
+                    "FREE BATTLE", rw0 - 160.0f);
+            sd.text(rx0 + rw0 - 134.0f, by + (bh - th) * 0.5f, 0.70f, kOlMuted, "LOBBIES / CO-OP", 114.0f);
+            if (pad_f) sd.draw_focus_frame(rx0 + 10.0f, by, rw0 - 20.0f, bh);
+            if (hov) {
+                any_save_hovered = true;
+                inspected_is_fb = true;
+                if (!fb_plan.profile_id.empty()) {
+                    for (size_t i = 0; i < g_menu.cfg.profiles.size(); ++i) {
+                        if (g_menu.cfg.profiles[i].id == fb_plan.profile_id) {
+                            inspected_pidx = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const bool has_saved_user = !g_menu.cfg.rpcn_username.empty();
+        const bool has_saved_pass = !g_menu.cfg.rpcn_password.empty();
+        sd.rect(rx0 + 10.0f, s1_y + 34.0f, rw0 - 20.0f, 76.0f, kColInsetBg);
+        sd.border(rx0 + 10.0f, s1_y + 34.0f, rw0 - 20.0f, 76.0f, 1.0f, 0x2F4658FFu);
+        if (has_saved_user) {
+            sd.raw_text(rx0 + 20.0f, s1_y + 42.0f, 0.96f, 0xF4FAFFFFu, g_menu.cfg.rpcn_username.c_str(), rw0 - 134.0f);
+            sd.text(rx0 + rw0 - 112.0f, s1_y + 45.0f, 0.70f, kColCyanSoft, "SAVED PILOT");
+            sd.text(rx0 + 20.0f, s1_y + 68.0f, 0.74f, kOlMuted,
+                    g_menu.rpcn_auth_busy ? g_menu.rpcn_auth_msg.c_str()
+                                          : "Sign in for World Mode, Free Battle & Crossplay.",
+                    rw0 - 40.0f);
+        } else {
+            sd.text(rx0 + 20.0f, s1_y + 42.0f, 0.92f, 0xF4FAFFFFu, "OVERED ACCOUNT (SHARED)", rw0 - 40.0f);
+            sd.text(rx0 + 20.0f, s1_y + 68.0f, 0.74f, kOlMuted,
+                    is_vd ? "Verdict War, Free Battle, UNACs & RPCS3 Crossplay."
+                          : "World Mode, 5 weekend bosses, Friends & Crossplay.",
+                    rw0 - 40.0f);
+        }
+        const float bw_half = (rw0 - 28.0f) * 0.5f;
+        if (has_saved_user && has_saved_pass) {
+            sd.acv_button(rx0 + 10.0f, s1_y + 118.0f, bw_half, 46.0f,
+                          g_menu.rpcn_auth_busy ? "SIGNING IN..." : "SIGN IN",
+                          ACT_RPCN_TEST_LOGIN, 0, 1, 0.90f, 12);
+            sd.acv_button(rx0 + 18.0f + bw_half, s1_y + 118.0f, bw_half, 46.0f,
+                          "ACCOUNT...", ACT_OPEN_RPCN_AUTH, 0, 0, 0.84f, 12);
+        } else {
+            sd.acv_button(rx0 + 10.0f, s1_y + 118.0f, bw_half - 16.0f, 46.0f,
+                          "SIGN IN", ACT_OPEN_RPCN_AUTH, 0, 1, 0.90f, 12);
+            sd.acv_button(rx0 + 2.0f + bw_half, s1_y + 118.0f, bw_half + 16.0f, 46.0f,
+                          "CREATE ACCOUNT", ACT_OPEN_RPCN_AUTH, 1, 0, 0.82f, 12);
+        }
     }
 
-    /* =====================================================================
-     * LEFT COLUMN: OVERED ACCOUNT (World Mode + Free Battle) + FRIENDS bar
-     * ===================================================================== */
-    sd.opacity = base_opacity * g_menu.play_col_alpha[0];
-    {
-        const float cy = 72.0f, ch = 478.0f;
-        sd.grad(xL, cy, col_w, ch, 0x0F1722F2u, 0x060A10F6u);
-        if (g_menu.ac_preview_3d_bound && g_menu.tex_acv_full > 0) {
-            sd.image(g_menu.tex_acv_full, xL + 2, cy + 2, col_w - 4, 276.0f, 0xFFFFFFFFu);
-        } else if (g_menu.tex_acv_logo > 0 && g_menu.acv_logo_w > 0 && g_menu.acv_logo_h > 0) {
-            const float aspect = static_cast<float>(g_menu.acv_logo_w) / static_cast<float>(g_menu.acv_logo_h);
-            float logo_h = 132.0f;
-            float logo_w = logo_h * aspect;
-            const float max_w = col_w - 56.0f;
-            if (logo_w > max_w) {
-                logo_w = max_w;
-                logo_h = logo_w / aspect;
+    /* ---- Section 2: INDEPENDENT // LOCAL SAVES (Hover/Focus populates 3D Hangar!) ---- */
+    const float s2_y = 252.0f, s2_h = 338.0f;
+    sd.grad(rx0, s2_y, rw0, s2_h, 0x0D161FF4u, 0x070C12F8u);
+    sd.acv_bracket_group(rx0, s2_y, rw0, s2_h, kColSeafoam);
+    sd.acv_section_header(rx0 + 8.0f, s2_y + 6.0f, rw0 - 16.0f, 22.0f,
+                          "INDEPENDENT  //  LOCAL SAVES", kColSeafoam, 0.78f);
+
+    const char* net_lbl = (g_menu.indep_net_choice == 0) ? "NET: RELAY"
+                        : (g_menu.indep_net_choice == 1) ? "NET: OFFLINE"
+                                                         : "NET: CUSTOM";
+    sd.acv_button(rx0 + 10.0f,  s2_y + 33.0f, 132.0f, 26.0f, net_lbl, ACT_CYCLE_INDEP_NET, +1, 0, 0.72f, 13);
+    sd.acv_button(rx0 + 148.0f, s2_y + 33.0f, 110.0f, 26.0f, "SERVERS",
+                  ACT_OPEN_SERVER_BOOKMARKS, 0, g_menu.indep_net_choice == 2 ? 1 : 0, 0.72f, 13);
+    sd.acv_button(rx0 + 264.0f, s2_y + 33.0f, 114.0f, 26.0f, "+ NEW SAVE",
+                  ACT_NEW_PROFILE, 0, 0, 0.72f, 13);
+
+    const float vx = rx0 + 10.0f, vy = s2_y + 65.0f, vw = rw0 - 20.0f, vh = s2_h - 74.0f;
+    sd.rect(vx, vy, vw, vh, 0x05090DD8u);
+    sd.border(vx, vy, vw, vh, 1.0f, 0x223646CCu);
+
+    const auto& profs = g_menu.cfg.profiles;
+    const float card_h = 58.0f, card_gap = 6.0f, stride = card_h + card_gap;
+    const float content_h = static_cast<float>(std::max<size_t>(1, indep_idxs.size())) * stride + 6.0f;
+    const float max_scroll = std::max(0.0f, content_h - vh);
+
+    if (g_menu.nav.pad_focus_active()) {
+        for (size_t row = 0; row < indep_idxs.size(); ++row) {
+            const int idx = indep_idxs[row];
+            if (g_menu.nav.is_focused(ACT_PLAY_INDEP_SAVE, idx, acv::kNavZoneContent)) {
+                const float item_top = 6.0f + static_cast<float>(row) * stride;
+                const float item_bot = item_top + card_h;
+                if (item_top < g_menu.indep_save_scroll_target) g_menu.indep_save_scroll_target = item_top - 4.0f;
+                else if (item_bot > g_menu.indep_save_scroll_target + vh) g_menu.indep_save_scroll_target = item_bot - vh + 4.0f;
+                break;
             }
-            const float lx = xL + (col_w - logo_w) * 0.5f;
-            const float ly = cy + 44.0f + (192.0f - logo_h) * 0.5f;
-            sd.image(g_menu.tex_acv_logo, lx + 1.5f, ly + 1.5f, logo_w, logo_h, 0x04070AB0u);
-            sd.image(g_menu.tex_acv_logo, lx, ly, logo_w, logo_h, 0xE2EEF8D8u);
         }
-        sd.grad(xL + 2, cy + 2, col_w - 4, 58.0f, 0x05080DE4u, 0x05080D00u);
-        sd.grad(xL + 2, cy + 210.0f, col_w - 4, 70.0f, 0x060A1000u, 0x080D14FAu);
-        sd.border(xL, cy, col_w, ch, 1.1f, 0x4E7A9BFFu);
-        sd.rect(xL + 1, cy + 1, col_w - 2, 2.5f, kColTitleOrange);
-        sd.acv_corner_ticks(xL, cy, col_w, ch, 9.0f, 0xFF8A2ACCu);
+    }
+    g_menu.indep_save_scroll_target = std::clamp(g_menu.indep_save_scroll_target, 0.0f, max_scroll);
+    g_menu.indep_save_scroll = std::clamp(g_menu.indep_save_scroll, 0.0f, max_scroll);
 
-        /* Top overlay inside card: Overed Account / Crossplay badge + LOG OUT when signed in */
-        sd.rect(xL + 14.0f, cy + 12.0f, 268.0f, 26.0f, 0x060B11D4u);
-        sd.border(xL + 14.0f, cy + 12.0f, 268.0f, 26.0f, 1.0f, 0x3D5F78CCu);
-        sd.text(xL + 22.0f, cy + 18.0f, 0.74f, kColCyanSoft, "OVERED ACCOUNT  -  RPCS3 CROSSPLAY", 256.0f);
+    const float inner_w = (max_scroll > 0.5f) ? (vw - 16.0f) : (vw - 10.0f);
+    sd.scissor_push(vx + 1.0f, vy + 1.0f, vw - 2.0f, vh - 2.0f);
+    if (indep_idxs.empty()) {
+        sd.text(vx + 14.0f, vy + 20.0f, 0.80f, kOlMuted, "No Independent local saves yet.", inner_w - 20.0f);
+        sd.acv_button(vx + 14.0f, vy + 54.0f, inner_w - 20.0f, 42.0f, "+ CREATE NEW INDEPENDENT SAVE",
+                      ACT_NEW_PROFILE, 0, 1, 0.82f, 15);
+    } else {
+        for (size_t row = 0; row < indep_idxs.size(); ++row) {
+            const int idx = indep_idxs[row];
+            const auto& p = profs[static_cast<size_t>(idx)];
+            const float sy = vy + 5.0f + static_cast<float>(row) * stride - g_menu.indep_save_scroll;
+            const bool vis = (sy + card_h > vy) && (sy < vy + vh);
+            if (!vis) {
+                if (!sd.suppress_focus && sd.focus_items) {
+                    const float proxy_y = (sy < vy) ? (vy + 1.0f) : (vy + vh - 2.0f);
+                    sd.focus_items->push_back(acv::MenuFocusItem{
+                        vx + 5.0f, proxy_y, inner_w, 0.25f, ACT_PLAY_INDEP_SAVE, idx, 15, false, sd.focus_zone, false });
+                }
+                continue;
+            }
+            const bool active = (p.id == g_menu.cfg.active_profile);
+            bool pad_f = false;
+            const bool hov = sd.add_focus_hit(vx + 5.0f, sy, inner_w, card_h, ACT_PLAY_INDEP_SAVE, idx, 15, false, &pad_f, active);
+            sd.acv_gloss_bar(vx + 5.0f, sy, inner_w, card_h, active, hov, true);
+            if (pad_f) sd.draw_focus_frame(vx + 5.0f, sy, inner_w, card_h);
+            if (hov) {
+                any_save_hovered = true;
+                inspected_pidx = idx;
+            }
 
-        if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
-            sd.acv_button(xL + col_w - 114.0f, cy + 12.0f, 100.0f, 26.0f, "LOG OUT",
-                          ACT_RPCN_LOGOUT, 0, 0, 0.76f, 10);
-        }
-
-        if (g_menu.ac_preview_3d_bound && !g_menu.ac_preview_ac_name.empty()) {
-            const std::string tag = "AC // " + g_menu.ac_preview_ac_name;
-            sd.text(xL + 18.0f, cy + 236.0f, 0.72f, 0xA8C6DCE0u, tag.c_str(), col_w - 36.0f);
-        }
-
-        /* Recessed Interactive Account / Pilot Card Box with explicit WORLD MODE & FREE BATTLE buttons */
-        const float bx = xL + 16.0f, by = cy + 258.0f, bw = col_w - 32.0f, bh = 156.0f;
-        sd.grad(bx, by, bw, bh, 0x0E1620F6u, 0x070B11F8u);
-        sd.border(bx, by, bw, bh, 1.1f, g_menu.cfg.rpcn_verified ? kColTitleOrange : 0x3D586EFFu);
-
-        if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
-            const std::string ov_acct = !acv::active_world_account(g_menu.cfg).empty()
-                ? acv::active_world_account(g_menu.cfg) : g_menu.cfg.rpcn_username;
-            const std::string ov_host = !acv::active_world_host(g_menu.cfg).empty()
-                ? acv::active_world_host(g_menu.cfg)
-                : (g_menu.cfg.rpcn_cred_host.empty() ? std::string("v.overed.link") : g_menu.cfg.rpcn_cred_host);
-            const int eidx = acv::find_world_profile_for_account(g_menu.cfg, ov_acct, ov_host);
-            const float ex = bx + 12.0f, ey = by + 12.0f, es = 72.0f;
+            const float ex = vx + 13.0f, ey = sy + 7.0f, es = 44.0f;
             sd.rect(ex, ey, es, es, 0x05080CFFu);
-            if (eidx >= 0 && eidx < static_cast<int>(g_menu.cfg.profiles.size())) {
-                const int etex = get_profile_emblem_tex_locked(sd.ui, g_menu.cfg.profiles[static_cast<size_t>(eidx)]);
-                if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
-            } else {
-                acv::SaveProfileInfo stub;
-                stub.id = "world_uninitialized";
-                stub.display_name = g_menu.cfg.rpcn_username;
-                stub.pilot_name = g_menu.cfg.rpcn_username;
-                const int etex = get_profile_emblem_tex_locked(sd.ui, stub);
-                if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
-            }
-            sd.border(ex, ey, es, es, 1.1f, kColTitleOrange);
+            const int etex = get_profile_emblem_tex_locked(sd.ui, p);
+            if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
+            sd.border(ex, ey, es, es, 1.0f, hov ? kColSeafoam : 0x3E6078FFu);
 
-            const float tx = ex + es + 14.0f, tw = bw - es - 36.0f;
-            sd.text(tx, by + 14.0f, 1.20f, 0xFFFFFFFFu, g_menu.cfg.rpcn_username.c_str(), tw - 76.0f);
-            sd.text(bx + bw - 78.0f, by + 18.0f, 0.74f, kOlOk, "VERIFIED");
-
-            std::string save_line;
-            if (eidx >= 0 && eidx < static_cast<int>(g_menu.cfg.profiles.size())) {
-                const auto& wp = g_menu.cfg.profiles[static_cast<size_t>(eidx)];
-                if (wp.has_save) {
-                    const std::string& pnm = !wp.online_pilot_name.empty() ? wp.online_pilot_name : wp.display_name;
-                    const uint32_t au = wp.online_money_au > 0 ? wp.online_money_au : wp.money_au;
-                    save_line = "[WORLD] " + pnm + "  (" + format_au_short(au) + ")";
-                } else {
-                    save_line = "[EMPTY WORLD SLOT] Setup opens on launch";
-                }
-            } else {
-                save_line = "[NO WORLD SLOT YET] Setup opens on launch";
-            }
-            sd.text(tx, by + 43.0f, 0.80f, kColTitleOrange, save_line.c_str(), tw);
-
-            std::string sub_line;
-            const bool probe_match = wprobe_matches_account(wprobe, ov_acct, ov_host);
-            if (probe_match && wprobe.checked && wprobe.ok && wprobe.found) {
-                sub_line = "Server: ";
-                if (!wprobe.team_name.empty()) sub_line += "Team " + wprobe.team_name + " | ";
-                sub_line += std::to_string(wprobe.parts_count) + " parts";
-                if (wprobe.grown_parts > 0) sub_line += " (" + std::to_string(wprobe.grown_parts) + " grown)";
-            } else if (probe_match && wprobe.checked && wprobe.ok && !wprobe.found) {
-                sub_line = "Server: No World record yet (ready to upload)";
-            } else if (probe_match && wprobe.loading) {
-                sub_line = "Checking OveredLink World server record...";
-            } else {
-                sub_line = "World Mode: 1 synced save | Free Battle: local save";
-            }
-            sd.text(tx, by + 65.0f, 0.75f, kOlMuted, sub_line.c_str(), tw);
-
-            /* Explicit two-mode buttons (retiring sticky WORLD MODE ON/OFF toggle!) */
-            sd.acv_button(bx + 12.0f, by + 98.0f, 238.0f, 46.0f, "PLAY WORLD MODE",
-                          ACT_PLAY_OVERED, 0, 1, 0.96f, 12);
-            sd.acv_button(bx + 258.0f, by + 98.0f, bw - 270.0f, 46.0f, "FREE BATTLE",
-                          ACT_PLAY_FREE_BATTLE, 0, 0, 0.88f, 12);
-        } else {
-            const bool has_saved_user = !g_menu.cfg.rpcn_username.empty();
-            const bool has_saved_pass = !g_menu.cfg.rpcn_password.empty();
-            if (has_saved_user) {
-                sd.text(bx + 18.0f, by + 18.0f, 1.18f, 0xF4FAFFFFu, g_menu.cfg.rpcn_username.c_str(), bw - 140.0f);
-                sd.text(bx + bw - 124.0f, by + 22.0f, 0.74f, kColCyanSoft, "SAVED PILOT");
-                sd.text(bx + 18.0f, by + 48.0f, 0.82f, kOlMuted,
-                        g_menu.rpcn_auth_busy ? g_menu.rpcn_auth_msg.c_str()
-                                              : "Sign in to your Overed account for World Mode & Free Battle.",
-                        bw - 36.0f);
-                if (has_saved_pass) {
-                    const std::string btn_lbl = g_menu.rpcn_auth_busy ? "SIGNING IN..." : "SIGN IN";
-                    sd.acv_button(bx + 16.0f, by + 88.0f, 232.0f, 48.0f, btn_lbl.c_str(),
-                                  ACT_RPCN_TEST_LOGIN, 0, 1, 0.98f, 12);
-                    sd.acv_button(bx + 258.0f, by + 88.0f, bw - 274.0f, 48.0f, "ACCOUNT...",
-                                  ACT_OPEN_RPCN_AUTH, 0, 0, 0.88f, 12);
-                } else {
-                    sd.acv_button(bx + 16.0f, by + 88.0f, 194.0f, 48.0f, "SIGN IN",
-                                  ACT_OPEN_RPCN_AUTH, 0, 1, 0.98f, 12);
-                    sd.acv_button(bx + 220.0f, by + 88.0f, bw - 236.0f, 48.0f, "CREATE ACCOUNT",
-                                  ACT_OPEN_RPCN_AUTH, 1, 0, 0.88f, 12);
-                }
-            } else {
-                sd.text(bx + 18.0f, by + 18.0f, 1.12f, 0xF4FAFFFFu, "OVERED ACCOUNT", bw - 36.0f);
-                sd.text(bx + 18.0f, by + 46.0f, 0.82f, kOlMuted,
-                        "Sign in for World Mode, 5 weekend bosses, Friends & Crossplay.", bw - 36.0f);
-                sd.acv_button(bx + 16.0f, by + 88.0f, 188.0f, 48.0f, "SIGN IN",
-                              ACT_OPEN_RPCN_AUTH, 0, 1, 0.98f, 12);
-                sd.acv_button(bx + 214.0f, by + 88.0f, bw - 230.0f, 48.0f, "CREATE ACCOUNT",
-                              ACT_OPEN_RPCN_AUTH, 1, 0, 0.88f, 12);
-            }
+            const float tx = ex + es + 10.0f;
+            const float tw = inner_w - (es + 74.0f);
+            sd.raw_text(tx, sy + 9.0f, 0.90f, hov ? 0xFFFFFFFFu : 0xE8F2F8FFu, p.display_name.c_str(), tw);
+            const std::string tag = acv::format_profile_save_badge(p);
+            const std::string l2 = (tag.empty() ? std::string("[FRESH]") : ("[" + tag + "]")) +
+                                   (p.has_save ? ("  " + format_au_short(p.money_au) + " | " + format_playtime_short(p.playtime_sec))
+                                               : "  Fresh pilot slot");
+            sd.text(tx, sy + 32.0f, 0.72f, hov ? kColSeafoam : kColCyanSoft, l2.c_str(), tw + 46.0f);
+            sd.text(vx + 5.0f + inner_w - 58.0f, sy + 10.0f, 0.76f,
+                    hov ? kColSeafoam : (active ? kColTitleOrange : 0x567288AAu), "PLAY >");
         }
+    }
+    sd.scissor_pop();
 
-        /* Card Footer Title: OVEREDV */
-        const char* ov_t = "OVEREDV";
-        const float ov_tw = acv_ui_text_width(ov_t, 1.32f);
-        sd.text(xL + (col_w - ov_tw) * 0.5f, cy + 424.0f, 1.32f, 0xF4FAFFFFu, ov_t);
-        const char* ov_sub = "OVERED ACCOUNT  -  WORLD MODE & FREE BATTLE";
-        const float ov_sw = acv_ui_text_width(ov_sub, 0.74f);
-        sd.text(xL + (col_w - ov_sw) * 0.5f, cy + 450.0f, 0.74f, kColTitleOrange, ov_sub);
+    if (max_scroll > 0.5f) {
+        const float track_x = vx + vw - 7.0f, track_y = vy + 5.0f, track_h = vh - 10.0f;
+        sd.rect(track_x, track_y, 3.5f, track_h, 0x15222EFFu);
+        const float thumb_h = std::max(24.0f, track_h * (vh / content_h));
+        const float thumb_y = track_y + (track_h - thumb_h) * (g_menu.indep_save_scroll / max_scroll);
+        sd.rect(track_x, thumb_y, 3.5f, thumb_h, kColSeafoam);
+    }
 
-        /* FRIENDS Bar Directly Below OVEREDV Card */
+    /* ---- Section 3: Workshop Utility Row (FRIENDS & MAP | SAVES & CODES | OPTIONS) ---- */
+    {
+        const float uy = 598.0f, uh = 42.0f;
+        const float uw = (rw0 - 16.0f) / 3.0f;
         const auto ssnap = acv::social_get_snapshot();
         const size_t unread = ssnap.invites.size() + ssnap.friend_requests.size();
-        const std::string fr_lbl = unread > 0 ? ("FRIENDS  (" + std::to_string(unread) + " NEW)") : "FRIENDS";
-        sd.acv_button(xL, 560.0f, col_w, 46.0f, fr_lbl.c_str(), ACT_PREBOOT_SCREEN,
-                      static_cast<int>(PrebootScreen::Friends), 0, 0.96f, 20);
+        const std::string fr_lbl = unread > 0 ? ("FRIENDS (" + std::to_string(unread) + ")") : "FRIENDS & MAP";
+        sd.acv_button(rx0, uy, uw, uh, fr_lbl.c_str(), ACT_PREBOOT_SCREEN,
+                      static_cast<int>(PrebootScreen::Friends), 0, 0.74f, 20);
+        sd.acv_button(rx0 + uw + 8.0f, uy, uw, uh, "SAVES & CODES", ACT_PREBOOT_SCREEN,
+                      static_cast<int>(PrebootScreen::SaveManager), 0, 0.74f, 20);
+        sd.acv_button(rx0 + (uw + 8.0f) * 2.0f, uy, uw, uh, "OPTIONS", ACT_PREBOOT_SCREEN,
+                      static_cast<int>(PrebootScreen::Options), 0, 0.76f, 20);
     }
 
-    /* =====================================================================
-     * RIGHT COLUMN: MANAGE SAVES + BACKUPS + Non-World Save List + OPTIONS
-     * ===================================================================== */
-    sd.opacity = base_opacity * g_menu.play_col_alpha[1];
-    {
-        const float half_r = (col_w - 8.0f) * 0.5f;
-        sd.acv_button(xR, 72.0f, half_r, 44.0f, "MANAGE SAVES", ACT_PREBOOT_SCREEN,
-                      static_cast<int>(PrebootScreen::SaveManager), 0, 0.90f, 13);
-        sd.acv_button(xR + half_r + 8.0f, 72.0f, half_r, 44.0f, "BACKUPS & RESTORE",
-                      ACT_OPEN_BACKUPS_MODAL, 0, 0, 0.84f, 13);
-
-        const float cy = 124.0f, ch = 426.0f;
-        sd.grad(xR, cy, col_w, ch, 0x0F1722F2u, 0x060A10F6u);
-        sd.border(xR, cy, col_w, ch, 1.1f, 0x4E7A9BFFu);
-        sd.rect(xR + 1, cy + 1, col_w - 2, 2.5f, kColCyan);
-        sd.acv_corner_ticks(xR, cy, col_w, ch, 9.0f, 0x54D4F7CCu);
-
-        sd.text(xR + 14.0f, cy + 15.0f, 0.76f, kOlMuted, "INDEPENDENT (NO LOGIN)", 184.0f);
-        const char* net_lbl = (g_menu.indep_net_choice == 0) ? "NET: RELAY"
-                            : (g_menu.indep_net_choice == 1) ? "NET: OFFLINE"
-                                                             : "NET: CUSTOM";
-        sd.acv_button(xR + col_w - 246.0f, cy + 10.0f, 138.0f, 26.0f, net_lbl,
-                      ACT_CYCLE_INDEP_NET, +1, 0, 0.74f, 14);
-        sd.acv_button(xR + col_w - 102.0f, cy + 10.0f, 88.0f, 26.0f, "SERVERS",
-                      ACT_OPEN_SERVER_BOOKMARKS, 0, g_menu.indep_net_choice == 2 ? 1 : 0, 0.74f, 14);
-
-        const float vx = xR + 12.0f, vy = cy + 44.0f, vw = col_w - 24.0f, vh = 312.0f;
-        sd.rect(vx, vy, vw, vh, 0x060A0FD0u);
-        sd.border(vx, vy, vw, vh, 1.0f, 0x243848CCu);
-
-        /* Hide [WORLD] profiles from Independent list via unified LaunchPlan filter! */
-        const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
-        const auto& profs = g_menu.cfg.profiles;
-        const float card_h = 86.0f, card_gap = 8.0f, stride = card_h + card_gap;
-        const float content_h = static_cast<float>(std::max<size_t>(1, indep_idxs.size())) * stride + 8.0f;
-        const float max_scroll = std::max(0.0f, content_h - vh);
-
-        if (g_menu.nav.pad_focus_active()) {
-            for (size_t row = 0; row < indep_idxs.size(); ++row) {
-                const int idx = indep_idxs[row];
-                if (g_menu.nav.is_focused(ACT_PLAY_INDEP_SAVE, idx, acv::kNavZoneContent)) {
-                    const float item_top = 8.0f + static_cast<float>(row) * stride;
-                    const float item_bot = item_top + card_h;
-                    if (item_top < g_menu.indep_save_scroll_target) g_menu.indep_save_scroll_target = item_top - 4.0f;
-                    else if (item_bot > g_menu.indep_save_scroll_target + vh) g_menu.indep_save_scroll_target = item_bot - vh + 4.0f;
-                    break;
-                }
-            }
+    /* Update dynamic 3D Hangar target profile when hovering/focusing a mode or save row!
+     * When the cursor moves into open space (nothing hovered), keep the last inspected save
+     * or fall back cleanly to the primary World / active save so the hangar stays populated. */
+    if (any_save_hovered) {
+        if (inspected_pidx >= 0 && inspected_pidx < static_cast<int>(profs.size())) {
+            const auto& ip = profs[static_cast<size_t>(inspected_pidx)];
+            g_menu.preview_target_profile_id = ip.id;
+            g_menu.preview_target_empty_slot = !ip.has_save;
+        } else if (inspected_is_world || inspected_is_fb) {
+            g_menu.preview_target_profile_id.clear();
+            g_menu.preview_target_empty_slot = true;
         }
-        g_menu.indep_save_scroll_target = std::clamp(g_menu.indep_save_scroll_target, 0.0f, max_scroll);
-        g_menu.indep_save_scroll = std::clamp(g_menu.indep_save_scroll, 0.0f, max_scroll);
-
-        const float inner_w = (max_scroll > 0.5f) ? (vw - 20.0f) : (vw - 12.0f);
-        sd.scissor_push(vx + 1.0f, vy + 1.0f, vw - 2.0f, vh - 2.0f);
-        if (indep_idxs.empty()) {
-            sd.text(vx + 18.0f, vy + 24.0f, 0.86f, kOlMuted, "No Independent saves yet (World slots are kept separate).", inner_w - 24.0f);
-            sd.acv_button(vx + 18.0f, vy + 62.0f, inner_w - 24.0f, 48.0f, "+ CREATE NEW INDEPENDENT SAVE",
-                          ACT_NEW_PROFILE, 0, 1, 0.90f, 15);
+    } else if (g_menu.preview_target_profile_id.empty() && !g_menu.preview_target_empty_slot) {
+        if (world_pidx >= 0 && world_pidx < static_cast<int>(profs.size()) &&
+            profs[static_cast<size_t>(world_pidx)].has_save) {
+            g_menu.preview_target_profile_id = profs[static_cast<size_t>(world_pidx)].id;
         } else {
-            for (size_t row = 0; row < indep_idxs.size(); ++row) {
-                const int idx = indep_idxs[row];
-                const auto& p = profs[static_cast<size_t>(idx)];
-                const float sy = vy + 6.0f + static_cast<float>(row) * stride - g_menu.indep_save_scroll;
-                const bool vis = (sy + card_h > vy) && (sy < vy + vh);
-                if (!vis) {
-                    if (!sd.suppress_focus && sd.focus_items) {
-                        const float proxy_y = (sy < vy) ? (vy + 1.0f) : (vy + vh - 2.0f);
-                        sd.focus_items->push_back(acv::MenuFocusItem{
-                            vx + 6.0f, proxy_y, inner_w, 0.25f, ACT_PLAY_INDEP_SAVE, idx, 15, false, sd.focus_zone, false });
-                    }
-                    continue;
-                }
-                const bool active = (p.id == g_menu.cfg.active_profile);
-                bool pad_f = false;
-                const bool hov = sd.add_focus_hit(vx + 6.0f, sy, inner_w, card_h, ACT_PLAY_INDEP_SAVE, idx, 15, false, &pad_f, active);
-                sd.acv_gloss_bar(vx + 6.0f, sy, inner_w, card_h, active, hov, true);
-                if (pad_f) sd.draw_focus_frame(vx + 6.0f, sy, inner_w, card_h);
-
-                const float ex = vx + 16.0f, ey = sy + 11.0f, es = 64.0f;
-                sd.rect(ex, ey, es, es, 0x05080CFFu);
-                const int etex = get_profile_emblem_tex_locked(sd.ui, p);
-                if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
-                sd.border(ex, ey, es, es, 1.0f, hov ? kColCyan : 0x466A84FFu);
-
-                const float tx = ex + es + 14.0f;
-                const float tw = inner_w - (es + 94.0f);
-                sd.text(tx, sy + 12.0f, 1.04f, hov ? 0xFFFFFFFFu : 0xE8F3FAFFu, p.display_name.c_str(), tw);
-                const std::string tag = acv::format_profile_save_badge(p);
-                const std::string l2 = (tag.empty() ? std::string("[EMPTY]") : ("[" + tag + "]")) +
-                                       (p.has_save ? ("  " + format_au_short(p.money_au) + "  -  " + format_playtime_short(p.playtime_sec))
-                                                   : "  Start fresh pilot");
-                sd.text(tx, sy + 38.0f, 0.80f, kColCyanSoft, l2.c_str(), tw + 56.0f);
-                sd.text(tx, sy + 60.0f, 0.74f, kOlDim, p.has_save ? ("Last played: " + p.mtime_str).c_str() : "Click to create & launch", tw + 56.0f);
-
-                sd.text(vx + 6.0f + inner_w - 64.0f, sy + 14.0f, 0.84f,
-                        hov ? kColTitleOrange : (active ? kColCyan : 0x567288AAu), "PLAY >");
+            const int aidx = acv::active_profile_index(g_menu.cfg);
+            if (aidx >= 0 && aidx < static_cast<int>(profs.size())) {
+                g_menu.preview_target_profile_id = profs[static_cast<size_t>(aidx)].id;
+                g_menu.preview_target_empty_slot = !profs[static_cast<size_t>(aidx)].has_save;
             }
         }
-        sd.scissor_pop();
-
-        if (max_scroll > 0.5f) {
-            const float track_x = vx + vw - 9.0f, track_y = vy + 6.0f, track_h = vh - 12.0f;
-            sd.rect(track_x, track_y, 4.0f, track_h, 0x16222EFFu);
-            const float thumb_h = std::max(28.0f, track_h * (vh / content_h));
-            const float thumb_y = track_y + (track_h - thumb_h) * (g_menu.indep_save_scroll / max_scroll);
-            sd.rect(track_x, thumb_y, 4.0f, thumb_h, kColCyan);
-        }
-
-        const char* in_t = "INDEPENDENT";
-        const float in_tw = acv_ui_text_width(in_t, 1.28f);
-        sd.text(xR + (col_w - in_tw) * 0.5f, cy + 368.0f, 1.28f, 0xF4FAFFFFu, in_t);
-        const char* in_sub = "(NO LOGIN  -  MULTIPLE LOCAL SAVES)";
-        const float in_sw = acv_ui_text_width(in_sub, 0.78f);
-        sd.text(xR + (col_w - in_sw) * 0.5f, cy + 396.0f, 0.78f, kColCyanSoft, in_sub);
-
-        sd.acv_button(xR, 560.0f, col_w, 46.0f, "GAME OPTIONS", ACT_PREBOOT_SCREEN,
-                      static_cast<int>(PrebootScreen::Options), 0, 0.96f, 20);
     }
-    sd.opacity = base_opacity;
 
-    /* Pre-launch Summary Pill (centered in bottom bar between QUIT and BUG REPORT) */
+    /* Resolve currently displayed dossier profile */
+    const acv::SaveProfileInfo* dossier_prof = nullptr;
+    if (inspected_pidx >= 0 && inspected_pidx < static_cast<int>(profs.size())) {
+        dossier_prof = &profs[static_cast<size_t>(inspected_pidx)];
+    } else if (!g_menu.preview_target_profile_id.empty()) {
+        for (const auto& p : profs) {
+            if (p.id == g_menu.preview_target_profile_id) { dossier_prof = &p; break; }
+        }
+    }
+    if (!dossier_prof && !g_menu.preview_target_empty_slot) {
+        if (world_pidx >= 0 && world_pidx < static_cast<int>(profs.size())) {
+            dossier_prof = &profs[static_cast<size_t>(world_pidx)];
+        } else if (!indep_idxs.empty()) {
+            dossier_prof = &profs[static_cast<size_t>(indep_idxs.front())];
+        }
+    }
+
+    /* =========================================================================
+     * RIGHT FULL-STAGE 3D HANGAR BAY (x=450, y=68, w=778, h=572)
+     * ========================================================================= */
+    const float hx = 450.0f, hy = 68.0f, hw = 778.0f, hh = 572.0f;
+    sd.rect(hx - 1.0f, hy - 1.0f, hw + 2.0f, hh + 2.0f, 0x030508D8u);
+    sd.grad(hx, hy, hw, hh, 0x0D161FFAu, 0x05090DFCu);
+
+    const bool has_3d = is_vd
+        ? (g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_full > 0)
+        : (g_menu.ac_preview_3d_bound && g_menu.tex_acv_full > 0);
+    const int tex_3d = is_vd ? g_menu.tex_acvd_full : g_menu.tex_acv_full;
+    const bool loading_3d = is_vd
+        ? (!g_menu.acvd_preview_inflight_key.empty())
+        : (!g_menu.ac_preview_inflight_key.empty());
+    const std::string& ac_3d_name = is_vd ? g_menu.acvd_preview_ac_name : g_menu.ac_preview_ac_name;
+
+    if (has_3d && !g_menu.preview_target_empty_slot) {
+        sd.image(tex_3d, hx + 2.0f, hy + 2.0f, hw - 4.0f, hh - 4.0f, 0xFFFFFFFFu);
+        sd.grad(hx + 2.0f, hy + 2.0f, hw - 4.0f, 76.0f, 0x05080CD0u, 0x05080C00u);
+        sd.grad(hx + 2.0f, hy + hh - 64.0f, hw - 4.0f, 62.0f, 0x05080C00u, 0x05080CE0u);
+    } else {
+        sd.acv_blueprint_grid(hx + 8.0f, hy + 8.0f, hw - 16.0f, hh - 16.0f, 32.0f);
+        /* Empty / Fresh Save Slot Schematic Reticle */
+        const float cx = hx + hw * 0.44f, cy = hy + hh * 0.45f;
+        sd.acvd_micro_reticle(cx - 170.0f, cy - 54.0f, 340.0f, 108.0f, 0x32DEC866u);
+        draw_v_chevron(sd, cx, cy - 38.0f, 1.35f, false, 0x52CBE844u);
+        const char* emp_t = loading_3d
+            ? "ASSEMBLING 3D AC SCHEMATIC..."
+            : (g_menu.preview_target_empty_slot
+                   ? "FRESH PILOT SLOT  //  NO AC ASSEMBLED YET"
+                   : "HANGAR BAY STANDBY");
+        const float etw = sd.measure(emp_t, 0.84f);
+        sd.text(cx - etw * 0.5f, cy + 20.0f, 0.84f, loading_3d ? kColSeafoam : kOlMuted, emp_t);
+    }
+
+    /* Top-left subtle official disc logo + Top-right Hangar Bay telemetry stencil */
+    const int tex_logo = is_vd ? g_menu.tex_acvd_logo : g_menu.tex_acv_logo;
+    const int lw = is_vd ? g_menu.acvd_logo_w : g_menu.acv_logo_w;
+    const int lh = is_vd ? g_menu.acvd_logo_h : g_menu.acv_logo_h;
+    if (tex_logo > 0 && lw > 0 && lh > 0) {
+        const float aspect = static_cast<float>(lw) / static_cast<float>(lh);
+        float dh = 64.0f, dw = dh * aspect;
+        if (dw > 240.0f) { dw = 240.0f; dh = dw / aspect; }
+        sd.image(tex_logo, hx + 17.5f, hy + 13.5f, dw, dh, 0x030508B8u);
+        sd.image(tex_logo, hx + 16.0f, hy + 12.0f, dw, dh, 0xF4FAFFECu);
+    }
+
+    {
+        std::string bay_tag = loading_3d
+            ? std::string("LOADING UNIT GEOMETRY...")
+            : (inspected_is_world || (dossier_prof && dossier_prof->world_synced)
+                   ? (is_vd ? "BAY 01  //  VERDICT WAR [SYNCED]" : "BAY 01  //  WORLD MODE [SYNCED]")
+                   : (inspected_is_fb ? "BAY 02  //  FREE BATTLE [OVERED]" : "BAY 03  //  INDEPENDENT WORKSHOP"));
+        const float btw = sd.measure(bay_tag.c_str(), 0.72f);
+        const float bpw = btw + 24.0f, bph = 24.0f;
+        const float bpx = hx + hw - bpw - 14.0f, bpy = hy + 14.0f;
+        const uint32_t bcol = loading_3d ? kColSeafoam
+            : ((inspected_is_world || (dossier_prof && dossier_prof->world_synced)) ? kColTitleOrange : kColCyanSoft);
+        sd.rect(bpx, bpy, bpw, bph, 0x05090EE8u);
+        sd.border(bpx, bpy, bpw, bph, 1.0f, bcol);
+        sd.rect(bpx + 8.0f, bpy + 9.5f, 5.0f, 5.0f, bcol);
+        sd.text(bpx + 17.0f, bpy + 5.5f, 0.72f, bcol, bay_tag.c_str());
+    }
+
+    /* Lower-Left Active Launch Plan Telemetry Strip inside Hangar Stage */
     {
         acv::LaunchIntent pill_intent = g_menu.cfg.rpcn_verified
-            ? acv::LaunchIntent::WorldMode
-            : acv::LaunchIntent::Independent;
+            ? acv::LaunchIntent::WorldMode : acv::LaunchIntent::Independent;
         std::string pill_indep_id = g_menu.cfg.active_profile;
-        const int fa = g_menu.nav.pad_focus_active() ? g_menu.nav.focused_action() : g_menu.hover_tip_action;
-        const int fp = g_menu.nav.pad_focus_active() ? g_menu.nav.focused_param()  : g_menu.hover_tip_param;
-        if (fa == ACT_PLAY_FREE_BATTLE) {
+        if (inspected_is_fb) {
             pill_intent = acv::LaunchIntent::FreeBattleOvered;
-        } else if (fa == ACT_PLAY_INDEP_SAVE) {
-            pill_intent = acv::LaunchIntent::Independent;
-            if (fp >= 0 && fp < static_cast<int>(g_menu.cfg.profiles.size())) {
-                pill_indep_id = g_menu.cfg.profiles[static_cast<size_t>(fp)].id;
-            }
-        } else if (fa == ACT_PLAY_OVERED) {
+        } else if (inspected_is_world) {
             pill_intent = acv::LaunchIntent::WorldMode;
+        } else if (dossier_prof && !dossier_prof->world_synced) {
+            pill_intent = acv::LaunchIntent::Independent;
+            pill_indep_id = dossier_prof->id;
         }
-        const std::string pill_host = overed::title_descriptor(overed::TitleId::Acv).default_server_host;
-        const bool pm = wprobe_matches_account(wprobe, g_menu.cfg.rpcn_username, pill_host);
+        const bool pm = wprobe_matches_account(wprobe, g_menu.cfg.rpcn_username, ov_host);
         const auto plan = acv::resolve_launch_plan(
             pill_intent, g_menu.cfg, g_menu.indep_net_choice, pill_indep_id,
             pm && wprobe.checked, pm && wprobe.ok, pm && wprobe.found);
-        const float px = 228.0f, py = 648.0f, pw = 800.0f, ph = 38.0f;
-        const uint32_t pcol = (plan.intent == acv::LaunchIntent::WorldMode) ? kColTitleOrange : kColCyan;
-        sd.rect(px, py, pw, ph, 0x070C12E8u);
-        sd.border(px, py, pw, ph, 1.0f, pcol);
-        sd.rect(px + 1.0f, py + 1.0f, 4.0f, ph - 2.0f, pcol);
-        std::string pill_txt = plan.summary_pill;
-        if (plan.intent == acv::LaunchIntent::Independent && g_menu.indep_net_choice == 2) {
-            const int abm = acv::active_server_bookmark_index(g_menu.cfg);
-            const std::string key = (abm >= 0) ? g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(abm)].id
-                                               : std::string("__current__");
-            if (abm >= 0) {
-                pill_txt += " [" + g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(abm)].name + "]";
-            } else {
-                pill_txt += " [" + g_menu.cfg.custom_server_host + ":" + std::to_string(g_menu.cfg.custom_server_port) + "]";
-            }
-            const auto lit = g_menu.server_live_cache.find(key);
-            if (lit != g_menu.server_live_cache.end() && lit->second.checked) {
-                pill_txt += "  -  " + lit->second.summary;
-            } else if (g_menu.server_probe_busy) {
-                pill_txt += "  -  probing server...";
-            }
-        }
-        const float sw = acv_ui_text_width(pill_txt.c_str(), 0.78f);
-        const float stx = px + std::max(14.0f, (pw - std::min(sw, pw - 24.0f)) * 0.5f);
-        sd.text(stx, py + 11.0f, 0.78f, plan.ready ? 0xEEF6FCFFu : kColTitleOrange,
-                pill_txt.c_str(), pw - 24.0f);
+        const float px = hx + 14.0f, py = hy + hh - 42.0f, pw = 326.0f, ph = 28.0f;
+        const uint32_t pcol = (plan.intent == acv::LaunchIntent::WorldMode) ? kColTitleOrange : kColSeafoam;
+        sd.rect(px, py, pw, ph, 0x060B10EAu);
+        sd.border(px, py, pw, ph, 1.0f, 0x2F485AFFu);
+        sd.rect(px + 1.0f, py + 1.0f, 3.0f, ph - 2.0f, pcol);
+        sd.text(px + 10.0f, py + 7.0f, 0.70f, 0xDCEAF4FFu, plan.summary_pill.c_str(), pw - 16.0f);
     }
 
-    /* Clean Bottom Action Bar */
-    sd.focus_zone = acv::kNavZoneBottomBar;
-    const float bot_y = 644.0f, bot_h = 46.0f;
-    sd.acv_button(36.0f, bot_y, 176.0f, bot_h,
-                  now <= g_menu.confirm_quit_until_ms ? "CONFIRM QUIT?" : "QUIT",
-                  ACT_QUIT, 0, 2, 0.92f, 30);
-    sd.acv_button(1044.0f, bot_y, 200.0f, bot_h, "BUG REPORT", ACT_REPORT_BUG, 0, 0, 0.90f, 30);
+    /* Lower-Right ACVD ┌ ┐ └ ┘ Micro-Reticle Pilot & Unit Dossier (x=786, y=506, w=428, h=120) */
+    {
+        const float dx = hx + hw - 442.0f, dy = hy + hh - 134.0f, dw = 428.0f, dh = 120.0f;
+        sd.rect(dx, dy, dw, dh, 0x060C12F2u);
+        sd.border(dx, dy, dw, dh, 1.0f, 0x2E4758EEu);
+        sd.acvd_micro_reticle(dx, dy, dw, dh, kColSeafoam);
+
+        /* Left 96x96 Emblem Frame */
+        const float ex = dx + 12.0f, ey = dy + 12.0f, es = 96.0f;
+        sd.rect(ex, ey, es, es, 0x04070BFFu);
+        int etex = 0;
+        if (dossier_prof) {
+            etex = get_profile_emblem_tex_locked(sd.ui, *dossier_prof);
+        } else if (g_menu.cfg.rpcn_verified && !g_menu.cfg.rpcn_username.empty()) {
+            acv::SaveProfileInfo stub;
+            stub.id = "world_uninitialized";
+            stub.display_name = g_menu.cfg.rpcn_username;
+            stub.pilot_name = g_menu.cfg.rpcn_username;
+            etex = get_profile_emblem_tex_locked(sd.ui, stub);
+        }
+        if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
+        sd.border(ex, ey, es, es, 1.0f,
+                  (dossier_prof && dossier_prof->world_synced) ? kColTitleOrange : kColSeafoam);
+
+        /* Right 3 Alternating Petrol-Slate / Charcoal Telemetry Bands */
+        const float bx = ex + es + 12.0f, bw = dw - es - 36.0f;
+        sd.rect(bx, dy + 12.0f, bw, 30.0f, 0x0F1C26F0u);
+        sd.rect(bx, dy + 45.0f, bw, 30.0f, 0x0A131BF0u);
+        sd.rect(bx, dy + 78.0f, bw, 30.0f, 0x0F1C26F0u);
+
+        const std::string u_str = (!g_menu.preview_target_empty_slot && has_3d && !ac_3d_name.empty())
+            ? ("UNIT // " + ac_3d_name)
+            : (g_menu.preview_target_empty_slot ? "UNIT // UNINITIALIZED FRAME" : "UNIT // STANDARD AC");
+        const std::string p_str = dossier_prof
+            ? ("PILOT // " + (!dossier_prof->online_pilot_name.empty() ? dossier_prof->online_pilot_name
+                              : (!dossier_prof->pilot_name.empty() ? dossier_prof->pilot_name : dossier_prof->display_name)))
+            : ("PILOT // " + (g_menu.cfg.rpcn_username.empty() ? std::string("NEW RAVEN") : g_menu.cfg.rpcn_username));
+        std::string f_str;
+        if (dossier_prof && dossier_prof->has_save) {
+            const uint32_t au = (dossier_prof->world_synced && dossier_prof->online_money_au > 0)
+                ? dossier_prof->online_money_au
+                : dossier_prof->money_au;
+            f_str = format_au_short(au) + "   |   " + format_playtime_short(dossier_prof->playtime_sec);
+        } else {
+            f_str = "0 Au   |   NEW PILOT SLOT";
+        }
+
+        sd.rect(bx + 8.0f, dy + 24.5f, 4.5f, 4.5f, kColSeafoam);
+        sd.text(bx + 18.0f, dy + 19.0f, 0.80f, 0xFFFFFFFFu, u_str.c_str(), bw - 24.0f);
+
+        sd.rect(bx + 8.0f, dy + 57.5f, 4.5f, 4.5f, kColTitleOrange);
+        sd.text(bx + 18.0f, dy + 52.0f, 0.78f, kColText, p_str.c_str(), bw - 24.0f);
+
+        sd.rect(bx + 8.0f, dy + 90.5f, 4.5f, 4.5f, kColAmberTicker);
+        sd.text(bx + 18.0f, dy + 85.0f, 0.76f, kColAmberTicker, f_str.c_str(), bw - 24.0f);
+    }
+
+    sd.border(hx, hy, hw, hh, 1.2f, 0x364F62FFu);
+    sd.rect(hx + 1.0f, hy + 1.0f, hw - 2.0f, 2.5f, is_vd ? kColAmberTicker : kColTitleOrange);
+    sd.acv_corner_ticks(hx, hy, hw, hh, 10.0f, kColSeafoam);
 }
 
 void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
@@ -11152,60 +11129,75 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
     d.suppress_focus = (g_menu.modal != ModalKind::None);
 
     if (g_menu.preboot_screen == PrebootScreen::GameHub) {
-        draw_preboot_game_hub_locked(d, now);
+        draw_preboot_game_hub_locked(d, win_w, win_h, now);
         draw_modal_dialog_locked(d, win_w, win_h);
         return;
     }
     if (g_menu.preboot_screen == PrebootScreen::PlaySelect) {
-        draw_preboot_play_select_locked(d, now);
+        draw_preboot_play_select_locked(d, win_w, win_h, now);
         draw_modal_dialog_locked(d, win_w, win_h);
         return;
     }
     if (g_menu.preboot_screen == PrebootScreen::InlineSetup) {
-        draw_preboot_inline_setup_locked(d, now);
+        draw_preboot_inline_setup_locked(d, win_w, win_h, now);
         draw_modal_dialog_locked(d, win_w, win_h);
         return;
     }
 
-    /* Clean full-frame Sub-View Shell (Options / News / Friends / SaveManager) */
-    draw_earth_backdrop_locked(d, g_menu.earth_opacity_cur, false);
-
+    /* Universal V+VD MFD Sub-View Shell (Options / News / Friends / SaveManager) */
     const float se = 1.0f - std::pow(1.0f - std::clamp(g_menu.screen_anim_t, 0.0f, 1.0f), 3.0f);
     DrawCtx sd = d;
-    sd.dx = (1.0f - se) * static_cast<float>(g_menu.screen_anim_dir) * 28.0f;
+    sd.dx = (1.0f - se) * static_cast<float>(g_menu.screen_anim_dir) * 24.0f;
     sd.opacity = d.opacity * (0.20f + 0.80f * se);
 
-    const float fx = 56.0f, fy = 22.0f, fw = 1168.0f, fh = 610.0f;
-    sd.grad(fx, fy, fw, fh, 0x101822EEu, 0x070B10F5u);
-    sd.acv_blueprint_grid(fx + 10.0f, fy + 10.0f, fw - 20.0f, fh - 20.0f, 32.0f);
-    sd.acv_chamfer_frame(fx, fy, fw, fh, 16.0f, kColCyan);
+    const char* sub_title = (g_menu.preboot_screen == PrebootScreen::Options)     ? "OVEREDV  //  SYSTEM & GAME OPTIONS"
+                          : (g_menu.preboot_screen == PrebootScreen::News)        ? "OVEREDV  //  NEWS & PATCH NOTES"
+                          : (g_menu.preboot_screen == PrebootScreen::Friends)     ? "OVEREDV  //  FRIENDS & GLOBAL RADAR"
+                          : g_menu.cfg.save_title_is_acvd                         ? "VERDICT DAY  //  SAVE PROFILES & UNAC CODES"
+                                                                                  : "ARMORED CORE V  //  SAVE PROFILES & CODES";
+    const char* sub_hint = (g_menu.preboot_screen == PrebootScreen::Friends)
+        ? "LIVE GLOBAL POPULATION RADAR  -  AMBER = OVERED PILOTS, SEAFOAM = INDEPENDENT PILOTS"
+        : "HOVER OR FOCUS ANY SETTING OR ACTION FOR TACTICAL SPECIFICATIONS";
+
+    draw_v_vd_mfd_shell_locked(d, sd, win_w, win_h, now, sub_title, sub_hint,
+                               /*show_watermark=*/g_menu.preboot_screen != PrebootScreen::Friends);
 
     const float px = 72.0f, pw = 1136.0f;
-    sd.focus_zone = acv::kNavZoneTopBar;
-    const char* back_lbl = (g_menu.preboot_prev_screen == PrebootScreen::PlaySelect) ? "< BACK TO PLAY MODES" : "< BACK TO GAMES";
-    sd.acv_button(px, 34.0f, 214.0f, 34.0f, back_lbl, ACT_PREBOOT_SCREEN,
-                  static_cast<int>(g_menu.preboot_prev_screen), 0, 0.84f, 1);
+    {
+        DrawCtx hd = sd;
+        hd.dx = 0.0f;
+        hd.focus_zone = acv::kNavZoneTopBar;
+        const char* back_lbl = (g_menu.preboot_prev_screen == PrebootScreen::PlaySelect)
+            ? "< BACK TO WORKSHOP" : "< BACK TO GAMES";
+        hd.acv_button(44.0f, 17.0f, 196.0f, 30.0f, back_lbl, ACT_PREBOOT_SCREEN,
+                      static_cast<int>(g_menu.preboot_prev_screen), 0, 0.78f, 1);
 
-    const char* sub_title = (g_menu.preboot_screen == PrebootScreen::Options)     ? "OVEREDV  //  OPTIONS"
-                          : (g_menu.preboot_screen == PrebootScreen::News)        ? "OVEREDV  //  NEWS & PATCH NOTES"
-                          : (g_menu.preboot_screen == PrebootScreen::Friends)     ? "OVEREDV  //  FRIENDS & ONLINE HUB"
-                          : g_menu.cfg.save_title_is_acvd                         ? "ARMORED CORE: VERDICT DAY  //  MANAGE SAVES"
-                                                                                  : "OVEREDV  //  MANAGE SAVES";
-    sd.text(px + 234.0f, 41.0f, 1.12f, kColTitleOrange, sub_title, 560.0f);
-    sd.text(px + pw - 160.0f, 44.0f, 0.82f, kColCyanSoft, OVEREDV_VERSION_STR, 160.0f);
+        /* Active Title Context Switcher in Options (SAVES / SYSTEM) & SaveManager */
+        const bool show_title_ctx =
+            (g_menu.preboot_screen == PrebootScreen::SaveManager) ||
+            (g_menu.preboot_screen == PrebootScreen::Options &&
+             (g_menu.settings_tab == 3 || g_menu.settings_tab == 4));
+        if (show_title_ctx) {
+            const bool is_vd_ctx = g_menu.cfg.save_title_is_acvd;
+            hd.acv_button(964.0f, 17.0f, 132.0f, 30.0f, "ACV (V)",
+                          ACT_HUB_SELECT_GAME, 10, !is_vd_ctx ? 1 : 0, 0.76f, 2);
+            hd.acv_button(1102.0f, 17.0f, 134.0f, 30.0f, "ACVD (VD)",
+                          ACT_HUB_SELECT_GAME, 11, is_vd_ctx ? 1 : 0, 0.76f, 2);
+        }
+    }
 
     if (g_menu.preboot_screen == PrebootScreen::Options) {
-        sd.grad(px, 118.0f, pw, 496.0f, 0x0C131BF0u, 0x070B10F5u);
-        sd.border(px, 118.0f, pw, 496.0f, 1.0f, 0x3D5B74EEu);
+        sd.grad(px, 112.0f, pw, 524.0f, 0x0B121AF0u, 0x060A0FF5u);
+        sd.border(px, 112.0f, pw, 524.0f, 1.0f, 0x355066EEu);
         sd.focus_zone = acv::kNavZoneTopTabs;
         const char* tab_names[5] = { "DISPLAY & AUDIO", "CONTROLS", "AIM & RETICLE", "SAVES", "SYSTEM & SETUP" };
-        const float tab_w = 196.0f;
+        const float tab_w = 228.0f;
         for (int pass = 0; pass < 2; ++pass) {
             for (int i = 0; i < 5; ++i) {
                 if ((i == g_menu.settings_tab) == (pass == 1)) {
-                    draw_folder_tab(sd, px + static_cast<float>(i) * (tab_w - 1.0f), 118.0f, tab_w,
+                    draw_folder_tab(sd, px + static_cast<float>(i) * (tab_w - 1.0f), 112.0f, tab_w,
                                     tab_names[i], i == g_menu.settings_tab, ACT_SETTINGS_TAB, i,
-                                    (i == 3) ? kOlCy : kOlOr);
+                                    (i == 3) ? kColSeafoam : kColTitleOrange);
                 }
             }
         }
@@ -11214,25 +11206,18 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
         td.dx += (1.0f - te) * static_cast<float>(g_menu.tab_anim_dir) * 18.0f;
         td.opacity *= (0.30f + 0.70f * te);
         td.focus_zone = acv::kNavZoneContent;
-        draw_preboot_options_locked(td, px, pw, 130.0f, 470.0f);
+        draw_preboot_options_locked(td, px, pw, 124.0f, 498.0f);
     } else if (g_menu.preboot_screen == PrebootScreen::News) {
         sd.focus_zone = acv::kNavZoneContent;
-        draw_preboot_news_locked(sd, px, pw, 82.0f, 534.0f);
+        draw_preboot_news_locked(sd, px, pw, 74.0f, 560.0f);
     } else if (g_menu.preboot_screen == PrebootScreen::Friends) {
         sd.focus_zone = acv::kNavZoneContent;
-        draw_ingame_online_page_locked(sd, px, 82.0f, 534.0f);
+        draw_ingame_online_page_locked(sd, px, 74.0f, 560.0f);
     } else {
         sd.focus_zone = acv::kNavZoneContent;
-        draw_preboot_save_manager_body_locked(sd, px, pw, 82.0f, 534.0f);
+        draw_preboot_save_manager_body_locked(sd, px, pw, 74.0f, 560.0f);
     }
 
-    /* Clean Bottom Action Bar */
-    sd.focus_zone = acv::kNavZoneBottomBar;
-    const float bot_y = 646.0f, bot_h = 46.0f;
-    sd.acv_button(36.0f, bot_y, 176.0f, bot_h,
-                  now <= g_menu.confirm_quit_until_ms ? "CONFIRM QUIT?" : "QUIT",
-                  ACT_QUIT, 0, 2, 0.92f, 30);
-    sd.acv_button(1044.0f, bot_y, 200.0f, bot_h, "BUG REPORT", ACT_REPORT_BUG, 0, 0, 0.90f, 30);
     draw_modal_dialog_locked(d, win_w, win_h);
 }
 
@@ -12158,95 +12143,6 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         d.acv_button(gx + gw - 128.0f, fy, 128.0f, 36.0f, "CLOSE", ACT_MODAL_CANCEL, 0, 0, 0.84f, 20);
         return;
     }
-    if (g_menu.modal == ModalKind::DualAudioLang)
-    {
-        if (!g_menu.dual_audio_cache_valid) {
-            g_menu.dual_audio_plan_cache = acv::resolve_dual_audio_mount_plan(g_menu.cfg);
-            g_menu.dual_audio_cache_valid = true;
-        }
-        const auto& dp = g_menu.dual_audio_plan_cache;
-        const float mw = 860.0f, mh = 486.0f;
-        const float mx = (1280.0f - mw) * 0.5f;
-        const float my = (720.0f - mh) * 0.5f;
-        d.add_hit(mx, my, mw, mh, ACT_NONE, 0);
-        d.grad(mx, my, mw, mh, 0x131E2AF8u, 0x070B11FAu);
-        d.acv_chamfer_frame(mx, my, mw, mh, 14.0f, kColCyan);
-        d.acv_section_header(mx + 20.0f, my + 14.0f, mw - 40.0f, 32.0f,
-                             "VOICE DUBBING & IN-GAME SUBTITLES  //  VFS SELECTOR",
-                             kColTitleOrange, 0.92f);
-
-        const float gx = mx + 20.0f, gw = mw - 40.0f;
-        const bool is_vd = g_menu.cfg.save_title_is_acvd;
-        const std::string& cur_v = is_vd ? g_menu.cfg.acvd_voice_language : g_menu.cfg.acv_voice_language;
-        const std::string& cur_t = is_vd ? g_menu.cfg.acvd_text_language : g_menu.cfg.acv_text_language;
-        const std::string& cur_sec = is_vd ? g_menu.cfg.acvd_secondary_disc_path : g_menu.cfg.acv_secondary_disc_path;
-
-        const float cy = my + 54.0f, ch = 80.0f;
-        const bool has_fb = (dp.voice_fell_back || dp.text_fell_back);
-        const uint32_t strip_col = has_fb ? kColTitleOrange
-                                          : ((dp.voice_routed || dp.text_routed) ? kOlOk : kColCyan);
-        d.rect(gx, cy, gw, ch, 0x0A141EE8u);
-        d.border(gx, cy, gw, ch, 1.0f, 0x3A5870FFu);
-        d.rect(gx + 1.0f, cy + 1.0f, 4.0f, ch - 2.0f, strip_col);
-
-        const std::string title_line = std::string("ACTIVE TITLE (") +
-                                       (is_vd ? "ARMORED CORE: VERDICT DAY" : "ARMORED CORE V") +
-                                       "):  Primary Disc " + dp.primary_serial +
-                                       " (Native Audio: " + acv::voice_language_label(dp.primary_voice_lang) + ")";
-        d.text(gx + 14.0f, cy + 9.0f, 0.78f, 0xF4FAFFFFu, title_line.c_str(), gw - 28.0f);
-
-        std::string mount_line;
-        if (has_fb) {
-            mount_line = "FALLBACK ACTIVE: " + dp.fallback_reason;
-        } else if (dp.voice_routed || dp.text_routed) {
-            mount_line = std::string("VFS MOUNT ARMED: Voice = ") +
-                         (dp.voice_routed ? (std::string(acv::voice_language_label(dp.requested_voice_lang)) + " [Secondary SKU]")
-                                          : (std::string(acv::voice_language_label(dp.primary_voice_lang)) + " [Primary Disc]")) +
-                         "   |   Text & Subtitles = " +
-                         (dp.text_routed ? acv::text_language_label(dp.effective_vfs_text_lang)
-                                         : acv::text_language_label(dp.primary_base_lang));
-        } else {
-            mount_line = "STATUS: Using native primary disc voice audio and text/subtitle FMGs.";
-        }
-        d.text(gx + 14.0f, cy + 33.0f, 0.73f, has_fb ? kColTitleOrange : ((dp.voice_routed || dp.text_routed) ? kOlOk : kColCyanSoft),
-               mount_line.c_str(), gw - 28.0f);
-        d.text(gx + 14.0f, cy + 54.0f, 0.70f, kOlMuted,
-               "Read-only VFS routing: BGM, weapon SFX, regulation.bnd, and save profiles remain untouched (safe online & offline).",
-               gw - 28.0f);
-
-        const float sy = cy + ch + 16.0f;
-        d.acv_setting_row(gx, sy, gw, 36.0f, "In-Game Voice Dubbing",
-                          acv::voice_language_label(cur_v), ACT_CYCLE_VOICE_LANG);
-        d.acv_setting_row(gx, sy + 46.0f, gw, 36.0f, "In-Game Text & Subtitles",
-                          acv::text_language_label(cur_t), ACT_CYCLE_TEXT_LANG);
-
-        const float py = sy + 100.0f, ph = 136.0f;
-        d.rect(gx, py, gw, ph, 0x05090EE8u);
-        d.border(gx, py, gw, ph, 1.0f, 0x263A4CFFu);
-        const std::string sec_hdr = std::string("SECONDARY REGIONAL DISC (") +
-                                    (is_vd ? "e.g. JP BLJM61014 / Asia BLAS50618" : "e.g. JP BLJM60378 / Asia BLAS50448") + ")";
-        d.text(gx + 14.0f, py + 10.0f, 0.78f, kColCyan, sec_hdr.c_str(), gw - 28.0f);
-        const std::string path_disp = cur_sec.empty()
-            ? std::string("(not set - optional for subtitles; required for cross-region Japanese/English voice dubbing)")
-            : cur_sec;
-        d.text(gx + 14.0f, py + 36.0f, 0.74f, cur_sec.empty() ? kOlMuted : 0xF4FAFFFFu,
-               path_disp.c_str(), gw - 28.0f);
-
-        const uint32_t vcol = !dp.secondary.configured ? kOlMuted : (dp.secondary.valid ? kOlOk : kColTitleOrange);
-        d.text(gx + 14.0f, py + 60.0f, 0.72f, vcol, dp.secondary.status_summary.c_str(), gw - 28.0f);
-
-        d.acv_button(gx + 14.0f, py + 88.0f, 250.0f, 36.0f, "SET SECONDARY DISC PATH...",
-                     ACT_EDIT_SECONDARY_DISC, 0, 1, 0.76f, 15);
-        d.acv_button(gx + 274.0f, py + 88.0f, 140.0f, 36.0f, "CLEAR PATH",
-                     ACT_CLEAR_SECONDARY_DISC, 0, 0, 0.76f, 15);
-
-        const float fy = my + mh - 50.0f;
-        d.text(gx, fy + 8.0f, 0.72f, kOlMuted,
-               "Changes apply on next game launch. Missing or mismatched secondary files fall back automatically.",
-               gw - 150.0f);
-        d.acv_button(gx + gw - 128.0f, fy, 128.0f, 36.0f, "CLOSE", ACT_MODAL_CANCEL, 0, 0, 0.84f, 20);
-        return;
-    }
     if (g_menu.modal == ModalKind::Maintenance)
     {
         if (!g_menu.cached_paths_valid) {
@@ -12770,8 +12666,8 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
         }
     }
 
-    /* ---- Right Column Top: PILOT PROFILE CARD or ACTIVE ROOM HUB ---- */
-    const float card_h = 248.0f;
+    /* ---- Right Column Top: Compact PILOT PROFILE CARD or ACTIVE ROOM HUB (188px) ---- */
+    const float card_h = 188.0f;
     d.acv_bracket_group(rx, top_y, col_w, card_h);
     if (!g_menu.social_focus_pilot.empty()) {
         const std::string& pid = g_menu.social_focus_pilot;
@@ -12779,13 +12675,13 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
         const bool is_fr = acv::social_is_friend(pid);
         const bool is_bl = acv::social_is_blocked(pid);
 
-        d.acv_section_header(rx + 10, top_y + 6, col_w - 20, 22, "PILOT PROFILE", kColCyan, 0.82f);
-        d.rect(rx + 14, top_y + 34, col_w - 28, 86, kColInsetBg);
-        d.border(rx + 14, top_y + 34, col_w - 28, 86, 1.0f, kColCyan);
+        d.acv_section_header(rx + 10, top_y + 6, col_w - 20, 22, "PILOT PROFILE", kColSeafoam, 0.80f);
+        d.rect(rx + 14, top_y + 32, col_w - 28, 72, kColInsetBg);
+        d.border(rx + 14, top_y + 32, col_w - 28, 72, 1.0f, kColSeafoam);
 
-        d.text(rx + 28, top_y + 42, 1.24f, 0xFFFFFFFFu, pid.c_str(), 320.0f);
-        if (is_fr) d.text(rx + col_w - 118, top_y + 46, 0.84f, 0x4CE88CFFu, "[FRIEND]", 96.0f);
-        else if (is_bl) d.text(rx + col_w - 126, top_y + 46, 0.84f, kColDangerHover, "[BLOCKED]", 104.0f);
+        d.raw_text(rx + 26, top_y + 38, 1.08f, 0xFFFFFFFFu, pid.c_str(), 320.0f);
+        if (is_fr) d.text(rx + col_w - 118, top_y + 41, 0.78f, 0x4CE88CFFu, "[FRIEND]", 96.0f);
+        else if (is_bl) d.text(rx + col_w - 126, top_y + 41, 0.78f, kColDangerHover, "[BLOCKED]", 104.0f);
 
         uint32_t scol = kColTextDim;
         char sline[96] = "Status: Offline (or on another server)";
@@ -12795,7 +12691,7 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
                           static_cast<unsigned long long>(pinfo.room_id),
                           static_cast<unsigned>(pinfo.cur_players), static_cast<unsigned>(pinfo.max_players));
         } else if (pinfo.status == acv::PilotPresenceStatus::InRoom) {
-            scol = kColCyan;
+            scol = kColSeafoam;
             std::snprintf(sline, sizeof(sline), "Status: IN LOBBY  (Room #%llu, %u/%u pilots)",
                           static_cast<unsigned long long>(pinfo.room_id),
                           static_cast<unsigned>(pinfo.cur_players), static_cast<unsigned>(pinfo.max_players));
@@ -12805,27 +12701,27 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
             std::snprintf(sline, sizeof(sline), "Status: ONLINE on %s",
                           ep_p.host.empty() ? "v.overed.link" : ep_p.host.c_str());
         }
-        d.text(rx + 28, top_y + 74, 0.88f, scol, sline, col_w - 56);
+        d.text(rx + 26, top_y + 62, 0.80f, scol, sline, col_w - 52);
         const auto ep_card = acv::active_server_endpoint(g_menu.cfg);
-        d.text(rx + 28, top_y + 96, 0.80f, kColTextDim,
+        d.text(rx + 26, top_y + 82, 0.72f, kColTextDim,
                (ep_card.protocol == acv::ServerProtocol::Rpcn)
-                   ? "Connected via OveredLink RPCN (own server | RPCS3 crossplay)"
-                   : "Peer IP protected by forced relay (198.18.x.x virtual endpoint)",
-               col_w - 56);
+                   ? "Connected via OveredLink RPCN (RPCS3 crossplay)"
+                   : "Peer IP protected by forced relay (198.18.x.x)",
+               col_w - 52);
 
-        d.acv_button(rx + 14,  top_y + 132, 246, 42, is_fr ? "REMOVE FRIEND" : "+ ADD FRIEND",
-                     ACT_SOCIAL_CARD_TOGGLE_FRIEND, 0, is_fr ? 0 : 1, 0.90f);
-        d.acv_button(rx + 272, top_y + 132, 246, 42, "INVITE TO LOBBY",
-                     ACT_SOCIAL_CARD_INVITE, 0, can_invite_now ? 1 : 3, 0.90f);
-        d.acv_button(rx + 14,  top_y + 186, 246, 42, is_bl ? "UNBLOCK PILOT" : "BLOCK PILOT",
-                     ACT_SOCIAL_CARD_TOGGLE_BLOCK, 0, is_bl ? 0 : 2, 0.90f);
-        d.acv_button(rx + 272, top_y + 186, 246, 42,
+        d.acv_button(rx + 14,  top_y + 111, 250, 32, is_fr ? "REMOVE FRIEND" : "+ ADD FRIEND",
+                     ACT_SOCIAL_CARD_TOGGLE_FRIEND, 0, is_fr ? 0 : 1, 0.80f);
+        d.acv_button(rx + 272, top_y + 111, 258, 32, "INVITE TO LOBBY",
+                     ACT_SOCIAL_CARD_INVITE, 0, can_invite_now ? 1 : 3, 0.80f);
+        d.acv_button(rx + 14,  top_y + 149, 250, 32, is_bl ? "UNBLOCK PILOT" : "BLOCK PILOT",
+                     ACT_SOCIAL_CARD_TOGGLE_BLOCK, 0, is_bl ? 0 : 2, 0.80f);
+        d.acv_button(rx + 272, top_y + 149, 258, 32,
                      (acv::social_has_active_gui() && !g_menu.social_invite_mode) ? "CLOSE PROFILE -> GAME" : "BACK TO ROOM HUB",
-                     ACT_SOCIAL_CARD_CLOSE, 0, 0, 0.88f);
+                     ACT_SOCIAL_CARD_CLOSE, 0, 0, 0.78f);
     } else {
-        d.acv_section_header(rx + 10, top_y + 6, col_w - 20, 22, "ACTIVE ONLINE SESSION & ROOM HUB", kColCyan, 0.82f);
-        d.rect(rx + 14, top_y + 34, col_w - 28, 150, kColInsetBg);
-        d.border(rx + 14, top_y + 34, col_w - 28, 150, 1.0f, 0x364452FFu);
+        d.acv_section_header(rx + 10, top_y + 6, col_w - 20, 22, "ACTIVE ONLINE SESSION & ROOM HUB", kColSeafoam, 0.80f);
+        d.rect(rx + 14, top_y + 32, col_w - 28, 108, kColInsetBg);
+        d.border(rx + 14, top_y + 32, col_w - 28, 108, 1.0f, 0x324656FFu);
 
         const auto ep = acv::active_server_endpoint(g_menu.cfg);
         const std::string self_id = snap.self_online_id.empty() ? effective_pilot_name(g_menu.cfg) : snap.self_online_id;
@@ -12852,7 +12748,7 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
                           ep.mode_tag.c_str(), ep.host.c_str(),
                           net_st.reconnect_attempts > 0 ? net_st.reconnect_attempts : 1);
         } else if (ep.mode == acv::NetMode::Offline) {
-            std::snprintf(srv_line, sizeof(srv_line), "OFFLINE MODE  (Switch to OVERED or INDEPENDENT in Pre-Boot Menu)");
+            std::snprintf(srv_line, sizeof(srv_line), "OFFLINE MODE  (Switch to OVERED or INDEPENDENT in Workshop)");
         } else if (rpcn_err_buf[0]) {
             srv_col = kColDangerHover;
             std::snprintf(srv_line, sizeof(srv_line), "RPCN ERROR [%s]: %s", ep.mode_tag.c_str(), rpcn_err_buf);
@@ -12861,7 +12757,7 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
                           ep.mode_tag.c_str(), world_on ? "+WORLD" : "", ep.host.c_str(), ep.port,
                           ep.protocol == acv::ServerProtocol::Rpcn ? "Own RPCN" : "PSNR");
         }
-        d.text(rx + 26, top_y + 42, 0.84f, srv_col, srv_line, col_w - 52);
+        d.text(rx + 24, top_y + 39, 0.80f, srv_col, srv_line, col_w - 48);
 
         if (snap.room.in_room) {
             const bool in_match = ((snap.room.flags & 0x40000001u) != 0);
@@ -12870,75 +12766,73 @@ void draw_ingame_online_page_locked(const DrawCtx& d, float px, float top_y, flo
                           static_cast<unsigned long long>(snap.room.room_id),
                           snap.room.members.size(), static_cast<unsigned>(snap.room.max_members),
                           in_match ? "IN SORTIE" : "LOBBY");
-            d.text(rx + 26, top_y + 68, 0.90f, in_match ? kColTitleOrange : kColCyan, rline, col_w - 52);
-            d.text(rx + 26, top_y + 92, 0.80f, kColTextDim, "Room Pilots (click to view Pilot Card / Add Friend):", col_w - 52);
-            float cx = rx + 26.0f;
-            float cy = top_y + 114.0f;
+            d.text(rx + 24, top_y + 62, 0.82f, in_match ? kColTitleOrange : kColSeafoam, rline, col_w - 48);
+            float cx = rx + 24.0f;
+            float cy = top_y + 84.0f;
             const size_t show_n = (snap.room.members.size() > 6) ? 5u : snap.room.members.size();
             for (size_t i = 0; i < show_n; i++) {
                 const float chip_w = 152.0f;
-                d.acv_button(cx, cy, chip_w, 28, snap.room.members[i].c_str(),
-                             ACT_SOCIAL_ROOM_MEMBER, static_cast<int>(i), 0, 0.84f);
+                d.acv_button(cx, cy, chip_w, 24, snap.room.members[i].c_str(),
+                             ACT_SOCIAL_ROOM_MEMBER, static_cast<int>(i), 0, 0.76f);
                 cx += chip_w + 8.0f;
                 if (cx + chip_w > rx + col_w - 20.0f) {
-                    cx = rx + 26.0f;
-                    cy += 34.0f;
+                    cx = rx + 24.0f;
+                    cy += 27.0f;
                 }
             }
             if (snap.room.members.size() > 6) {
                 char more_buf[24];
                 std::snprintf(more_buf, sizeof(more_buf), "+%zu MORE", snap.room.members.size() - 5u);
-                d.rect(cx, cy, 152.0f, 28.0f, 0x091620DDu);
-                d.border(cx, cy, 152.0f, 28.0f, 1.0f, 0x4E82A6AAu);
-                d.text(cx + 38.0f, cy + 7.0f, 0.84f, kColCyanSoft, more_buf, 130.0f);
+                d.rect(cx, cy, 152.0f, 24.0f, 0x091620DDu);
+                d.border(cx, cy, 152.0f, 24.0f, 1.0f, 0x4E82A6AAu);
+                d.text(cx + 38.0f, cy + 5.0f, 0.76f, kColCyanSoft, more_buf, 130.0f);
             }
         } else {
             if (world_on) {
                 const auto& wc = acv::world_config();
                 char wline[128];
-                std::snprintf(wline, sizeof(wline), "WORLD MODE (BETA): ACTIVE @ %s:%u",
+                std::snprintf(wline, sizeof(wline), "WORLD / VERDICT WAR: ACTIVE @ %s:%u",
                               wc.gate_host.c_str(), static_cast<unsigned>(wc.gate_port));
-                d.text(rx + 26, top_y + 68, 0.86f, kColAccent, wline, col_w - 52);
-                d.text(rx + 26, top_y + 94, 0.84f, kColText, "Not currently in a Free Battle lobby.", col_w - 52);
-                d.text(rx + 26, top_y + 118, 0.82f, kColTextDim,
-                       "Create or join a Free Battle lobby to invite friends directly.", col_w - 52);
-                d.text(rx + 26, top_y + 142, 0.82f, kColCyanSoft,
-                       "Tip: Accept incoming RPCS3 friend requests on the left, or invite via lobby.", col_w - 52);
+                d.text(rx + 24, top_y + 64, 0.80f, kColAccent, wline, col_w - 48);
+                d.text(rx + 24, top_y + 88, 0.78f, kColTextDim,
+                       "Create or join a Free Battle lobby to invite friends directly.", col_w - 48);
+                d.text(rx + 24, top_y + 110, 0.76f, kColCyanSoft,
+                       "Accept incoming OveredV & RPCS3 friend requests on the left.", col_w - 48);
             } else {
-                d.text(rx + 26, top_y + 74, 0.88f, kColText, "Not currently in a Free Battle lobby.", col_w - 52);
-                d.text(rx + 26, top_y + 98, 0.84f, kColTextDim,
-                       "Create or join a Free Battle lobby in ACV to invite friends directly.", col_w - 52);
-                d.text(rx + 26, top_y + 122, 0.84f, kColCyanSoft,
-                       "Tip: Accept incoming RPCS3 friend requests on the left, or invite via lobby.", col_w - 52);
+                d.text(rx + 24, top_y + 66, 0.82f, kColText, "Not currently in a Free Battle lobby.", col_w - 48);
+                d.text(rx + 24, top_y + 90, 0.78f, kColTextDim,
+                       "Create or join a Free Battle lobby in-game to invite friends directly.", col_w - 48);
+                d.text(rx + 24, top_y + 112, 0.76f, kColCyanSoft,
+                       "Accept incoming OveredV & RPCS3 friend requests on the left.", col_w - 48);
             }
         }
 
-        d.acv_button(rx + 14,  top_y + 196, 340, 38, "COPY ROOM DETAILS",
-                     ACT_SOCIAL_COPY_ROOM, 0, snap.room.in_room ? 1 : 3, 0.88f);
-        d.acv_button(rx + 362, top_y + 196, 168, 38, "REFRESH", ACT_SOCIAL_REFRESH, 0, 0, 0.88f);
+        d.acv_button(rx + 14,  top_y + 147, 340, 32, "COPY ROOM DETAILS",
+                     ACT_SOCIAL_COPY_ROOM, 0, snap.room.in_room ? 1 : 3, 0.82f);
+        d.acv_button(rx + 362, top_y + 147, 168, 32, "REFRESH", ACT_SOCIAL_REFRESH, 0, 0, 0.82f);
     }
 
-    /* ---- Right Column Bottom: ONLINE SETTINGS & LIVE PILOT SUMMARY ---- */
-    const float bot_y = top_y + card_h + 12.0f;
-    const float bot_h = grp_h - card_h - 12.0f;
+    /* ---- Right Column Bottom: HALO 3-STYLE LIVE GLOBAL POPULATION RADAR MAP ---- */
+    const float bot_y = top_y + card_h + 10.0f;
+    const float bot_h = grp_h - card_h - 10.0f;
     d.acv_bracket_group(rx, bot_y, col_w, bot_h);
-    d.acv_section_header(rx + 10, bot_y + 6, col_w - 20, 22, "ONLINE SETTINGS", kColCyan, 0.82f);
-    d.acv_setting_row(rx + 12, bot_y + 34, col_w - 24, 34, "Discord Rich Presence (Optional)",
-                      g_menu.cfg.discord_rpc ? "ON (Auto)" : "OFF", ACT_TOGGLE_DISCORD_RPC);
-    const auto msnap = acv::tactical_map_snapshot();
-    char mline[128];
-    if (acv::active_server_endpoint(g_menu.cfg).mode == acv::NetMode::Offline) {
-        std::snprintf(mline, sizeof(mline), "Offline Solo Mode - Pilot Map standby");
-    } else if (msnap.valid) {
-        std::snprintf(mline, sizeof(mline), "Pilot Map (overed.link): %d online  |  %d lobbies  |  %d sorties",
-                      msnap.total_pilots, msnap.open_rooms, msnap.in_match);
-    } else {
-        std::snprintf(mline, sizeof(mline), "Pilot Map: https://overed.link/  (press REFRESH to poll)");
-    }
-    d.text(rx + 18, bot_y + 78, 0.82f, kColCyanSoft, mline, col_w - 36);
+    d.acv_section_header(rx + 10, bot_y + 6, col_w - 20, 22,
+                         "LIVE GLOBAL POPULATION RADAR  //  OVERED.LINK", kColAmberTicker, 0.78f);
+
+    const float map_h = std::max(120.0f, bot_h - 70.0f);
+    draw_blade_map(d, rx + 12.0f, bot_y + 32.0f, col_w - 24.0f, map_h, g_menu.indep_map);
+
+    const float ctrl_y = bot_y + 36.0f + map_h;
+    const float half_cw = (col_w - 32.0f) * 0.5f;
+    d.acv_button(rx + 12.0f, ctrl_y, half_cw, 26.0f,
+                 g_menu.indep_map ? "RADAR: LIVE" : "RADAR: PAUSED",
+                 ACT_TOGGLE_INDEP_MAP, 0, g_menu.indep_map ? 1 : 0, 0.74f);
+    d.acv_button(rx + 20.0f + half_cw, ctrl_y, half_cw, 26.0f,
+                 g_menu.cfg.discord_rpc ? "DISCORD RPC: ON" : "DISCORD RPC: OFF",
+                 ACT_TOGGLE_DISCORD_RPC, 0, 0, 0.74f);
     if (!snap.last_feedback.empty()) {
-        d.text(rx + 18, bot_y + 96, 0.80f, snap.last_feedback_err ? kColDangerHover : 0x4CE88CFFu,
-               snap.last_feedback.c_str(), col_w - 36);
+        d.text(rx + 16.0f, bot_y + 9.0f, 0.70f, snap.last_feedback_err ? kColDangerHover : 0x4CE88CFFu,
+               snap.last_feedback.c_str(), col_w - 32.0f);
     }
 }
 
@@ -13314,7 +13208,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         const int ov_eff_fov = acv::effective_fov_offset(g_menu.cfg);
         const std::string ov_fov = ov_online
             ? std::string("0 deg (Online Lock)")
-            : acv::fov_offset_label(ov_eff_fov);
+            : (ov_eff_fov == 0 ? std::string("Default (+0 deg)") : acv::fov_offset_label(ov_eff_fov));
         const float ov_fov_frac = static_cast<float>(acv::clamp_fov_offset(ov_eff_fov) + 10) / 35.0f;
         const std::string ov_vsync = g_menu.cfg.vsync
             ? "ON" : (rsx_d3d12_tearing_supported() ? "OFF" : "OFF (compositor)");
@@ -14610,6 +14504,31 @@ extern "C" void acv_launcher_options_init(void)
     acv::config_init(g_menu.cfg, std::getenv("PS3_SAVEDATA_ROOT"));
     if (const char* env_lang = std::getenv("OVEREDV_UI_LANG"); env_lang && env_lang[0]) {
         g_menu.cfg.ui_language = acv::ui_locale_code(acv::parse_ui_locale(env_lang));
+    } else if (!ps3_no_user_input()) {
+        std::error_code ini_ec;
+        if (g_menu.cfg.ini_path.empty() ||
+            !std::filesystem::is_regular_file(acv::setup::u8_path(g_menu.cfg.ini_path), ini_ec)) {
+            /* First unconfigured interactive boot: honor OS Chinese locale automatically. */
+            acv::UiLocale os_loc = acv::UiLocale::En;
+#ifdef _WIN32
+            wchar_t wloc[64] = {};
+            if (GetUserDefaultLocaleName(wloc, 64) > 0) {
+                char u8loc[64] = {};
+                for (size_t i = 0; i < 63 && wloc[i]; ++i) {
+                    u8loc[i] = (wloc[i] < 128) ? static_cast<char>(wloc[i]) : '?';
+                }
+                os_loc = acv::parse_ui_locale(u8loc);
+            }
+#else
+            const char* lc = std::getenv("LC_ALL");
+            if (!lc || !lc[0]) lc = std::getenv("LC_MESSAGES");
+            if (!lc || !lc[0]) lc = std::getenv("LANG");
+            if (lc && lc[0]) os_loc = acv::parse_ui_locale(lc);
+#endif
+            if (os_loc == acv::UiLocale::ZhCn) {
+                g_menu.cfg.ui_language = "zh-CN";
+            }
+        }
     }
     acv::i18n_set_locale_code(g_menu.cfg.ui_language.c_str());
     if (env_tid == overed::TitleId::Acvd) {
@@ -15649,4 +15568,196 @@ extern "C" void acv_launcher_prework(void)
         acvd_playtime_start(prof_dir);
     }
     install_osk_host_if_interactive();
+}
+
+extern "C" int acv_launcher_cli_prelaunch(int* argc, char*** argv)
+{
+    if (!argc || !argv || !*argv || *argc <= 0) return -1;
+
+    bool want_help = false;
+    bool want_version = false;
+    bool want_setup = false;
+    bool want_portable = false;
+    bool want_safe_mode = false;
+    bool want_rollback = false;
+    bool want_uninstall = false;
+    bool uninstall_keep_saves = true;
+    bool uninstall_yes = false;
+    std::string uninstall_backup_zip;
+    std::string explicit_data_dir;
+    std::string explicit_src_root;
+    std::string explicit_ps3recomp;
+    std::string explicit_title;
+
+    int out_c = 1;
+    char** av = *argv;
+    for (int i = 1; i < *argc; ++i) {
+        const char* a = av[i];
+        if (!a) continue;
+        if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0) {
+            want_help = true;
+        } else if (std::strcmp(a, "-V") == 0 || std::strcmp(a, "--version") == 0) {
+            want_version = true;
+        } else if (std::strcmp(a, "--setup") == 0 ||
+                   std::strcmp(a, "--reconfigure") == 0 ||
+                   std::strcmp(a, "--legacy-setup") == 0) {
+            want_setup = true;
+        } else if (std::strcmp(a, "--portable") == 0) {
+            want_portable = true;
+        } else if (std::strcmp(a, "--safe-mode") == 0) {
+            want_safe_mode = true;
+        } else if (std::strcmp(a, "--rollback") == 0) {
+            want_rollback = true;
+        } else if (std::strcmp(a, "--uninstall") == 0) {
+            want_uninstall = true;
+        } else if (std::strcmp(a, "--keep-saves") == 0) {
+            uninstall_keep_saves = true;
+        } else if (std::strcmp(a, "--remove-saves") == 0) {
+            uninstall_keep_saves = false;
+        } else if ((std::strcmp(a, "--backup-saves") == 0) && i + 1 < *argc) {
+            uninstall_backup_zip = av[++i];
+        } else if (std::strncmp(a, "--backup-saves=", 15) == 0) {
+            uninstall_backup_zip = a + 15;
+        } else if (std::strcmp(a, "-y") == 0 || std::strcmp(a, "--yes") == 0) {
+            uninstall_yes = true;
+        } else if (std::strcmp(a, "--title") == 0 && i + 1 < *argc) {
+            explicit_title = av[++i];
+        } else if (std::strncmp(a, "--title=", 8) == 0) {
+            explicit_title = a + 8;
+        } else if (std::strcmp(a, "--data-dir") == 0 && i + 1 < *argc) {
+            explicit_data_dir = av[++i];
+        } else if (std::strncmp(a, "--data-dir=", 11) == 0) {
+            explicit_data_dir = a + 11;
+        } else if (std::strcmp(a, "--src-root") == 0 && i + 1 < *argc) {
+            explicit_src_root = av[++i];
+        } else if (std::strncmp(a, "--src-root=", 11) == 0) {
+            explicit_src_root = a + 11;
+        } else if (std::strcmp(a, "--ps3recomp") == 0 && i + 1 < *argc) {
+            explicit_ps3recomp = av[++i];
+        } else if (std::strncmp(a, "--ps3recomp=", 12) == 0) {
+            explicit_ps3recomp = a + 12;
+        } else {
+            av[out_c++] = av[i];
+        }
+    }
+    av[out_c] = nullptr;
+    *argc = out_c;
+
+    if (want_version) {
+        std::printf("OveredV %s\n", OVEREDV_VERSION_STR);
+        std::fflush(stdout);
+        return 0;
+    }
+    if (want_help) {
+        std::printf(
+            "OveredV %s - Armored Core V & Verdict Day Native PC Port\n"
+            "\n"
+            "Usage: OveredV [options] [EBOOT.elf]\n"
+            "\n"
+            "Options:\n"
+            "  --setup, --reconfigure  Open the built-in Game Setup & Install screen\n"
+            "  --title <acv|acvd>      Select Armored Core V (acv) or Verdict Day (acvd)\n"
+            "  --portable              Use portable data directory next to the executable\n"
+            "  --safe-mode             Boot in 720p windowed safe mode without writing INI\n"
+            "  --data-dir <DIR>        Override OveredV data/install directory\n"
+            "  --src-root <DIR>        Override OveredV source/scripts directory\n"
+            "  --ps3recomp <DIR>       Override ps3recomp directory\n"
+            "  --rollback              Restore previous OveredV binary backup (.old)\n"
+            "  --uninstall             Remove OveredV compiled data/caches (--keep-saves default)\n"
+            "    --keep-saves          Preserve save profiles during --uninstall (default)\n"
+            "    --remove-saves        Also delete local save profiles during --uninstall\n"
+            "    --backup-saves <ZIP>  Export all save profiles to <ZIP> before --uninstall\n"
+            "    -y, --yes             Run --uninstall non-interactively\n"
+            "  -V, --version           Print OveredV version and exit\n"
+            "  -h, --help              Show this help message and exit\n",
+            OVEREDV_VERSION_STR);
+        std::fflush(stdout);
+        return 0;
+    }
+
+    if (!explicit_title.empty()) {
+        const auto tid = overed::title_id_from_key(explicit_title.c_str());
+        const char* tkey = overed::title_descriptor(tid).key;
+        acv::setup::setup_export("OVERED_TITLE", tkey);
+        ps3_setenv("OVERED_TITLE", tkey);
+    }
+    if (!explicit_src_root.empty()) {
+        acv::setup::setup_export("OVEREDV_SRC_ROOT", explicit_src_root);
+        ps3_setenv("OVEREDV_SRC_ROOT", explicit_src_root.c_str());
+    }
+    if (!explicit_ps3recomp.empty()) {
+        acv::setup::setup_export("OVEREDV_PS3RECOMP_DIR", explicit_ps3recomp);
+        ps3_setenv("OVEREDV_PS3RECOMP_DIR", explicit_ps3recomp.c_str());
+    }
+    if (want_safe_mode) {
+        acv::setup::setup_export("OVEREDV_SAFE_MODE", "1");
+        ps3_setenv("OVEREDV_SAFE_MODE", "1");
+    }
+    if (want_setup) {
+        acv::setup::setup_export("OVEREDV_SETUP_ONLY", "1");
+        acv::setup::setup_export("OVEREDV_OPEN_SETUP", "1");
+        ps3_setenv("OVEREDV_SETUP_ONLY", "1");
+        ps3_setenv("OVEREDV_OPEN_SETUP", "1");
+    }
+
+    const std::string self_bin = current_app_binary_path_u8();
+    std::string app_dir;
+    if (!self_bin.empty()) {
+        app_dir = acv::setup::path_u8(acv::setup::u8_path(self_bin).parent_path());
+    }
+    if (!explicit_data_dir.empty()) {
+        acv::setup::setup_export("OVEREDV_DATA_DIR", explicit_data_dir);
+        ps3_setenv("OVEREDV_DATA_DIR", explicit_data_dir.c_str());
+    } else if (want_portable && !app_dir.empty()) {
+        acv::setup::setup_export("OVEREDV_DATA_DIR", app_dir);
+        acv::setup::setup_export("OVEREDV_PORTABLE_MODE", "portable (--portable)");
+        ps3_setenv("OVEREDV_DATA_DIR", app_dir.c_str());
+        ps3_setenv("OVEREDV_PORTABLE_MODE", "portable (--portable)");
+    }
+
+    if (want_rollback || want_uninstall) {
+        acv::LauncherConfig tmp_cfg;
+        const auto ap = acv::resolve_active_paths(tmp_cfg);
+        const std::string data_dir = ap.data_dir;
+
+        if (want_rollback) {
+            const char* appimg = std::getenv("APPIMAGE");
+            const std::string rb_target = (appimg && *appimg) ? std::string(appimg) : self_bin;
+            const auto rres = acv::maint::apply_rollback(data_dir, rb_target);
+            std::fprintf(rres.ok ? stdout : stderr, "%s\n", rres.message.c_str());
+            std::fflush(nullptr);
+            return rres.ok ? 0 : 1;
+        }
+        if (!uninstall_yes) {
+#ifndef _WIN32
+            if (isatty(STDIN_FILENO)) {
+                std::printf("Uninstall OveredV data from '%s' (%s)? [y/N]: ",
+                            data_dir.c_str(),
+                            uninstall_keep_saves ? "keeping saves" : "DELETING SAVES");
+                std::fflush(stdout);
+                char line[32] = {};
+                if (!std::fgets(line, sizeof(line), stdin) || (line[0] != 'y' && line[0] != 'Y')) {
+                    std::printf("Aborted.\n");
+                    return 1;
+                }
+            } else
+#endif
+            {
+                std::fprintf(stderr, "Refusing non-interactive --uninstall without --yes (-y).\n");
+                return 1;
+            }
+        }
+        acv::maint::UninstallOptions uopts;
+        uopts.keep_saves = uninstall_keep_saves;
+        uopts.export_saves_zip_path = uninstall_backup_zip;
+        uopts.clear_custom_pointer = true;
+        uopts.portable_app_dir = app_dir;
+        uopts.remove_portable_txt = ap.portable_txt_present;
+        const auto ures = acv::maint::uninstall_overedv_data(data_dir, uopts);
+        std::fprintf(ures.ok ? stdout : stderr, "%s\n", ures.message.c_str());
+        std::fflush(nullptr);
+        return ures.ok ? 0 : 1;
+    }
+
+    return -1;
 }

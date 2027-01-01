@@ -54,6 +54,56 @@
 
 namespace acv::setup {
 
+inline std::string path_u8(const std::filesystem::path& p);
+inline std::filesystem::path u8_path(const std::string& s);
+
+/* Shared source/toolkit root discovery across InlineSetup, CLI prelaunch, and Windows bootstrapper. */
+inline std::string find_overedv_src_root(const std::string& explicit_root = "",
+                                         const std::string& fallback_dir = ".")
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto has_builder = [&](const fs::path& p) {
+        return !p.empty() && fs::is_regular_file(p / "scripts" / "overedv_builder.py", ec) && !ec;
+    };
+    if (!explicit_root.empty() && has_builder(u8_path(explicit_root))) {
+        return explicit_root;
+    }
+    if (const char* sr = std::getenv("OVEREDV_SRC_ROOT"); sr && *sr && has_builder(u8_path(sr))) {
+        return sr;
+    }
+    if (const char* ad = std::getenv("APPDIR"); ad && *ad) {
+        const fs::path p = u8_path(ad) / "usr" / "share" / "overedv";
+        if (has_builder(p)) return path_u8(p);
+    }
+#ifdef _WIN32
+    wchar_t exe_buf[4096] = {};
+    if (GetModuleFileNameW(nullptr, exe_buf, 4096) > 0) {
+        fs::path ed = fs::path(exe_buf).parent_path();
+        for (int up = 0; up < 4 && !ed.empty(); ++up) {
+            if (has_builder(ed)) return path_u8(ed);
+            const fs::path p = ed.parent_path();
+            if (p == ed) break;
+            ed = p;
+        }
+    }
+#else
+    fs::path ed = fs::read_symlink("/proc/self/exe", ec).parent_path();
+    for (int up = 0; up < 4 && !ed.empty(); ++up) {
+        if (has_builder(ed)) return path_u8(ed);
+        if (has_builder(ed / "share" / "overedv")) return path_u8(ed / "share" / "overedv");
+        const fs::path p = ed.parent_path();
+        if (p == ed) break;
+        ed = p;
+    }
+#endif
+    const fs::path cwd = fs::current_path(ec);
+    if (!ec && has_builder(cwd)) {
+        return path_u8(cwd);
+    }
+    return !explicit_root.empty() ? explicit_root : fallback_dir;
+}
+
 inline void append_utf8_cp(std::string& out, uint32_t cp)
 {
     if (cp < 0x80u) {
@@ -689,6 +739,7 @@ struct ScanState {
     std::string dlc_rap;
     bool already_built = false;
     bool can_build = false;
+    bool scan_failed = false;
 };
 
 enum class ViewMode { Configure, Building, Done, Error };
@@ -1625,8 +1676,22 @@ struct SetupApp {
             if (rc != 0) {
                 std::lock_guard<std::mutex> lk(mtx);
                 if (!scan.loaded) {
-                    bootstrap_status = "Auto-scan failed (builder exit " + std::to_string(rc) + ") - verify Python / permissions and click Re-Scan.";
+                    std::error_code bec;
+                    const bool script_ok = !builder_script.empty() &&
+                                           std::filesystem::is_regular_file(u8_path(builder_script), bec) && !bec;
+                    std::string tail_err;
+                    for (auto it = logs.rbegin(); it != logs.rend(); ++it) {
+                        if (!it->empty()) { tail_err = *it; break; }
+                    }
+                    if (!script_ok) {
+                        bootstrap_status = "Setup toolkit script missing (" + builder_script + "). Re-extract the full release archive.";
+                    } else if (!tail_err.empty()) {
+                        bootstrap_status = "System scan did not complete: " + tail_err;
+                    } else {
+                        bootstrap_status = "System scan did not complete (exit " + std::to_string(rc) + ") - click Re-Scan.";
+                    }
                     scan.loaded = true;
+                    scan.scan_failed = true;
                     scan.disc_ok = false;
                     scan.eboot_ok = false;
                     scan.fw_ok = false;
@@ -1634,11 +1699,11 @@ struct SetupApp {
                     scan.rpcs3_needed = false;
                     scan.compiler_ok = false;
                     scan.can_build = false;
-                    scan.disc_msg = "Auto-scan did not complete - browse manually or click Re-Scan.";
-                    scan.eboot_msg = "Auto-scan did not complete - click Re-Scan to retry.";
-                    scan.fw_msg = "Auto-scan did not complete - browse dev_flash/ or click Re-Scan.";
-                    scan.rpcs3_msg = "Auto-scan did not complete.";
-                    scan.compiler_msg = "Build-tool check failed - click Re-Scan to retry.";
+                    scan.disc_msg = "Not checked yet - fix scan warning above or browse your disc folder / ISO.";
+                    scan.eboot_msg = "Not checked yet - click Re-Scan to retry.";
+                    scan.fw_msg = "Not checked yet - browse dev_flash/ or click Re-Scan.";
+                    scan.rpcs3_msg = "Optional (not checked yet).";
+                    scan.compiler_msg = "Not checked yet - click Re-Scan to retry.";
                 }
             }
             worker_running.store(false);

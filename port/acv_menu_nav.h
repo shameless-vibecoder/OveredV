@@ -557,13 +557,20 @@ private:
                 if (n >= 0)
                     return n;
             }
-            if (dir == kMenuPadUp)
+            if (dir == kMenuPadUp) {
+                if (cur.zone == kNavZoneTopBar && has_zone(kNavZoneBottomBar, items)) {
+                    int b = find_best_in_dir(cur_idx, kMenuPadDown, items, kNavZoneBottomBar, false);
+                    return (b >= 0) ? b : find_first_in_zone(kNavZoneBottomBar, items);
+                }
                 return find_best_in_dir(cur_idx, dir, items, kNavZoneTopBar, false);
+            }
             if (dir == kMenuPadDown)
             {
-                n = find_best_in_dir(cur_idx, dir, items, kNavZoneTopTabs, false);
+                if (has_zone(kNavZoneTopTabs, items))
+                    return find_active_tab(kNavZoneTopTabs, items);
+                n = find_best_in_dir(cur_idx, dir, items, kNavZoneContent, false);
                 if (n < 0)
-                    n = find_best_in_dir(cur_idx, dir, items, kNavZoneContent, false);
+                    n = find_first_in_zone(kNavZoneContent, items);
                 if (n < 0)
                     n = find_best_in_dir(cur_idx, dir, items, kNavZoneBottomBar, false);
                 return n;
@@ -636,9 +643,15 @@ private:
                 if (n < 0) n = find_first_in_zone(kNavZoneContent, items);
                 return n;
             }
-            if (dir == kMenuPadUp && has_zone(kNavZoneBottomBar, items)) {
-                int n = find_best_in_dir(cur_idx, kMenuPadDown, items, kNavZoneBottomBar, false);
-                return (n >= 0) ? n : find_first_in_zone(kNavZoneBottomBar, items);
+            if (dir == kMenuPadUp) {
+                if (has_zone(kNavZoneTopBar, items)) {
+                    int n = find_best_in_dir(cur_idx, kMenuPadUp, items, kNavZoneTopBar, false);
+                    return (n >= 0) ? n : find_first_in_zone(kNavZoneTopBar, items);
+                }
+                if (has_zone(kNavZoneBottomBar, items)) {
+                    int n = find_best_in_dir(cur_idx, kMenuPadDown, items, kNavZoneBottomBar, false);
+                    return (n >= 0) ? n : find_first_in_zone(kNavZoneBottomBar, items);
+                }
             }
             return -1;
         }
@@ -655,6 +668,10 @@ private:
                 return n;
             }
             if (dir == kMenuPadDown) {
+                if (has_zone(kNavZoneTopBar, items)) {
+                    int n = find_best_in_dir(cur_idx, kMenuPadUp, items, kNavZoneTopBar, false);
+                    return (n >= 0) ? n : find_first_in_zone(kNavZoneTopBar, items);
+                }
                 if (has_zone(kNavZoneTopTabs, items)) {
                     return find_active_tab(kNavZoneTopTabs, items);
                 }
@@ -671,6 +688,11 @@ private:
                 }
                 if (dir == kMenuPadUp && has_zone(kNavZoneTopTabs, items)) {
                     return find_active_tab(kNavZoneTopTabs, items);
+                }
+                if (dir == kMenuPadUp && has_zone(kNavZoneTopBar, items)) {
+                    int t = find_best_in_dir(cur_idx, kMenuPadUp, items, kNavZoneTopBar, true);
+                    if (t < 0) t = find_best_in_dir(cur_idx, kMenuPadUp, items, kNavZoneTopBar, false);
+                    if (t >= 0) return t;
                 }
                 if (dir == kMenuPadDown && has_zone(kNavZoneBottomBar, items)) {
                     int b = find_best_in_dir(cur_idx, kMenuPadDown, items, kNavZoneBottomBar, true);

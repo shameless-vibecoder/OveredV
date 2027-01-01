@@ -252,19 +252,39 @@ const char* translate_dynamic_zh(const char* text)
     if (starts_with(sv, "Auto (") && ends_with(sv, ")")) {
         return put_dyn_ring("自动 (" + std::string(sv.substr(6u, sv.size() - 7u)) + ")");
     }
-    /* "OVEREDV vX.Y.Z   //   N PILOTS ONLINE" */
+    /* "OVEREDV vX.Y.Z   //   N PILOT(S) ONLINE" */
     {
         const size_t p = sv.find("   //   ");
-        if (starts_with(sv, "OVEREDV ") && p != std::string_view::npos && ends_with(sv, " PILOTS ONLINE")) {
-            const auto n = sv.substr(p + 8u, sv.size() - (p + 8u) - 14u);
-            return put_dyn_ring(std::string(sv.substr(0, p)) + "   //   " + std::string(n) + " 名佣兵在线");
+        if (starts_with(sv, "OVEREDV ") && p != std::string_view::npos &&
+            (ends_with(sv, " PILOTS ONLINE") || ends_with(sv, " PILOT ONLINE"))) {
+            const size_t sfx = ends_with(sv, " PILOTS ONLINE") ? 14u : 13u;
+            const auto n = sv.substr(p + 8u, sv.size() - (p + 8u) - sfx);
+            return put_dyn_ring(std::string(sv.substr(0, p)) + "   //   " + std::string(n) + " 名驾驶员在线");
         }
     }
-    /* "LIVE ON OVERED.LINK:  N PILOTS ONLINE" */
-    if (starts_with(sv, "LIVE ON OVERED.LINK:") && ends_with(sv, " PILOTS ONLINE")) {
-        std::string_view mid = sv.substr(20u, sv.size() - 20u - 14u);
+    /* "LIVE ON OVERED.LINK:  N PILOT(S) ONLINE" */
+    if (starts_with(sv, "LIVE ON OVERED.LINK:") &&
+        (ends_with(sv, " PILOTS ONLINE") || ends_with(sv, " PILOT ONLINE"))) {
+        const size_t sfx = ends_with(sv, " PILOTS ONLINE") ? 14u : 13u;
+        std::string_view mid = sv.substr(20u, sv.size() - 20u - sfx);
         while (!mid.empty() && mid.front() == ' ') mid.remove_prefix(1u);
-        return put_dyn_ring("OVERED.LINK 实时在线：" + std::string(mid) + " 名佣兵");
+        return put_dyn_ring("OVERED.LINK 实时在线：" + std::string(mid) + " 名驾驶员");
+    }
+    /* Bare "N PILOT(S) ONLINE" & radar telemetry strip "N PILOT(S) ONLINE   |   OVERED: ..." */
+    if ((ends_with(sv, " PILOTS ONLINE") || ends_with(sv, " PILOT ONLINE")) &&
+        std::isdigit(static_cast<unsigned char>(sv[0]))) {
+        const size_t sfx = ends_with(sv, " PILOTS ONLINE") ? 14u : 13u;
+        return put_dyn_ring(std::string(sv.substr(0, sv.size() - sfx)) + " 名驾驶员在线");
+    }
+    if (sv.find("   |   OVERED: ") != std::string_view::npos &&
+        std::isdigit(static_cast<unsigned char>(sv[0]))) {
+        std::string out(sv);
+        replace_all(out, " PILOTS ONLINE", " 名驾驶员在线");
+        replace_all(out, " PILOT ONLINE", " 名驾驶员在线");
+        replace_all(out, "INDEP: ", "独立: ");
+        replace_all(out, "LOBBIES: ", "大厅: ");
+        replace_all(out, "SORTIES: ", "出击: ");
+        return put_dyn_ring(out);
     }
     /* "OveredV Accounts: A   |   Independent: B   |   Lobbies: C   |   Sorties: D" */
     if (starts_with(sv, "OveredV Accounts: ")) {
@@ -395,6 +415,38 @@ const char* translate_dynamic_zh(const char* text)
     if (starts_with(sv, "SETUP ERROR  //  ")) {
         return put_dyn_ring("安装错误  //  " + std::string(sv.substr(17u)));
     }
+    /* "FRIENDS & LIVE MAP  [N LIVE]" */
+    if (starts_with(sv, "FRIENDS & LIVE MAP  [") && ends_with(sv, " LIVE]")) {
+        const auto n = sv.substr(21u, sv.size() - 21u - 6u);
+        return put_dyn_ring("好友与实时地图  [" + std::string(n) + " 在线]");
+    }
+    /* Workshop & Hangar dynamic unit / pilot / bay dossiers */
+    if (starts_with(sv, "UNIT  //  ")) {
+        return put_dyn_ring("机体  //  " + std::string(sv.substr(10u)));
+    }
+    if (starts_with(sv, "UNIT // ")) {
+        std::string rest(sv.substr(8u));
+        if (rest == "UNINITIALIZED FRAME") rest = "未初始化机体";
+        else if (rest == "STANDARD AC") rest = "标准配置 AC";
+        return put_dyn_ring("机体 // " + rest);
+    }
+    if (starts_with(sv, "PILOT // ")) {
+        std::string out = "驾驶员 // " + std::string(sv.substr(9u));
+        replace_all(out, " | Team ", " | 小队 ");
+        replace_all(out, "NEW RAVEN", "新佣兵");
+        return put_dyn_ring(out);
+    }
+    if (starts_with(sv, "BAY 03  //  ")) {
+        std::string rest(sv.substr(12u));
+        if (rest == "INDEPENDENT WORKSHOP") rest = "独立机库";
+        return put_dyn_ring("03号机库  //  " + rest);
+    }
+    if (starts_with(sv, "[") && sv.find("  Fresh pilot slot") != std::string_view::npos) {
+        std::string out(sv);
+        replace_all(out, "[FRESH]", "[全新]");
+        replace_all(out, "  Fresh pilot slot", "  新佣兵槽位");
+        return put_dyn_ring(out);
+    }
     /* Common prefix status notifications */
     struct PrefixMap {
         const char* en_pfx;
@@ -471,11 +523,14 @@ UiLocale parse_ui_locale(const char* code)
     if (!code || !*code) return UiLocale::En;
     char low[32];
     size_t n = 0;
-    while (code[n] && n + 1u < sizeof(low)) {
-        const char ch = code[n];
+    for (size_t i = 0; code[i] && n + 1u < sizeof(low); ++i) {
+        const char ch = code[i];
         if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
-            ++code;
             continue;
+        }
+        /* Strip POSIX encoding/modifier suffixes (.UTF-8, .utf8, @euro, etc.) */
+        if (ch == '.' || ch == '@') {
+            break;
         }
         low[n] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
         if (low[n] == '_') low[n] = '-';
@@ -483,8 +538,9 @@ UiLocale parse_ui_locale(const char* code)
     }
     low[n] = '\0';
     if (std::strcmp(low, "zh-cn") == 0 || std::strcmp(low, "zh-hans") == 0 ||
-        std::strcmp(low, "zh-sg") == 0 || std::strcmp(low, "zh") == 0 ||
-        std::strcmp(low, "cn") == 0 || std::strcmp(low, "chs") == 0) {
+        std::strcmp(low, "zh-hans-cn") == 0 || std::strcmp(low, "zh-sg") == 0 ||
+        std::strcmp(low, "zh") == 0 || std::strcmp(low, "cn") == 0 ||
+        std::strcmp(low, "chs") == 0) {
         return UiLocale::ZhCn;
     }
     return UiLocale::En;

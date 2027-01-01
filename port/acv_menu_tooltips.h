@@ -686,8 +686,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         if (param == 3) return { "TAB", "SAVE PROFILES", "OVERED World = 1 synced save/account. Independent & Offline = unlimited local saves.", "Clone, backup (.zip), RPCS3 import, PvP saves, and AC/Emblem share codes.", false, false };
         return { "TAB", "SYSTEM SETTINGS", "Setup/Install wizard, Portable mode, Geometry threads, SPURS, folders & updates.", "", false, false };
     case ACT_HUB_SELECT_GAME:
-        if (param == 1) {
-            return { "BETA", "ARMORED CORE: VERDICT DAY",
+        if ((param & 1) == 1) {
+            return { "ALPHA", "ARMORED CORE: VERDICT DAY [ALPHA]",
                      "Setup or play Armored Core: Verdict Day (BLUS31194 v01.02) online or offline.",
                      "Verdict War World Mode, Free Battle, Co-op, UNACs & RPCS3 crossplay ready.", false, false };
         }

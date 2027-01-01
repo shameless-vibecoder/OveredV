@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Build the all-in-one clean-room OveredV Linux AppImage (OveredV-x86_64.AppImage).
 #
-# Architecture (Soulbrandt-style split host + graphical setup wizard + game wrapper):
-#   - usr/bin/OveredV        : clean-room split host binary (ZERO copyrighted game code)
-#   - usr/bin/overedv-setup  : native ACV-themed SDL2 graphical Setup & Recompiler Wizard
+# Architecture (Soulbrandt-style clean-room single-executable split host):
+#   - usr/bin/OveredV        : clean-room split host + Overed Hub + Inline Setup (ZERO game code)
 #   - usr/lib/               : bundled non-base shared libs (vkd3d, glslang, SPIRV, SDL2/SDL3)
 #   - usr/share/overedv/     : clean-room Python lifters, headers, and freestanding module glue
 #
@@ -54,10 +53,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Auto-build clean-room split host + native graphical setup wizard when missing,
+# Auto-build clean-room split host when missing,
 # not configured in split mode, or --rebuild is passed.
 HOST_BIN="$HOST_BUILD/OveredV"
-SETUP_BIN="$HOST_BUILD/overedv-setup"
 CACHE_FILE="$HOST_BUILD/CMakeCache.txt"
 SPLIT_CONFIRMED=0
 if [ -f "$CACHE_FILE" ] \
@@ -66,8 +64,8 @@ if [ -f "$CACHE_FILE" ] \
     && grep -qx "PS3RECOMP_FFMPEG_RUNTIME:BOOL=ON" "$CACHE_FILE"; then
     SPLIT_CONFIRMED=1
 fi
-if [ "$REBUILD" = "1" ] || [ "$SPLIT_CONFIRMED" != "1" ] || [ ! -x "$HOST_BIN" ] || [ ! -x "$SETUP_BIN" ]; then
-    echo "==> Building clean-room split host & setup wizard in $HOST_BUILD"
+if [ "$REBUILD" = "1" ] || [ "$SPLIT_CONFIRMED" != "1" ] || [ ! -x "$HOST_BIN" ]; then
+    echo "==> Building clean-room split host in $HOST_BUILD"
     cmake -S "$DIR/port" -B "$HOST_BUILD" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER="${CC:-clang}" \
@@ -77,7 +75,7 @@ if [ "$REBUILD" = "1" ] || [ "$SPLIT_CONFIRMED" != "1" ] || [ ! -x "$HOST_BIN" ]
         -DPS3RECOMP_RSX_D3D12_VKD3D=ON \
         -DPS3RECOMP_RSX_VULKAN=ON \
         -DPS3RECOMP_FFMPEG_RUNTIME=ON
-    cmake --build "$HOST_BUILD" --target OveredV overedv-setup -j "$JOBS"
+    cmake --build "$HOST_BUILD" --target OveredV -j "$JOBS"
 fi
 
 if [ ! -f "$CACHE_FILE" ] \
@@ -88,8 +86,8 @@ if [ ! -f "$CACHE_FILE" ] \
     exit 1
 fi
 
-if [ ! -x "$HOST_BIN" ] || [ ! -x "$SETUP_BIN" ]; then
-    echo "ERROR: Expected split binaries not found: $HOST_BIN / $SETUP_BIN" >&2
+if [ ! -x "$HOST_BIN" ]; then
+    echo "ERROR: Expected split binary not found: $HOST_BIN" >&2
     exit 1
 fi
 
@@ -166,9 +164,8 @@ mkdir -p \
     "$APPDIR/usr/share/overedv/ps3recomp"
 printf 'OveredV AppDir staging marker\n' > "$APPDIR/.overedv-appdir-marker"
 
-echo "==> Staging clean-room OveredV host, Setup Wizard, and recompiler toolkit"
+echo "==> Staging clean-room OveredV host and recompiler toolkit"
 install -m 0755 "$HOST_BIN" "$APPDIR/usr/bin/OveredV"
-install -m 0755 "$SETUP_BIN" "$APPDIR/usr/bin/overedv-setup"
 
 # Stage clean-room Python scripts & manifests
 for f in overedv_builder.py ps3_iso.py acv_setup.py build_spu_jobs.py gen_prx_glue.py rap2rifkey.py spu_table.json acvd_spu_table.json toolchain.json; do
@@ -290,7 +287,7 @@ is_bundle_candidate() {
 }
 
 echo "==> Bundling non-base shared libraries"
-LDD_OUT="$(ldd "$HOST_BIN"; printf '\n'; ldd "$SETUP_BIN")"
+LDD_OUT="$(ldd "$HOST_BIN")"
 PARSED_LIBS="$(python3 -B - "$LDD_OUT" <<'PY'
 import re, sys
 text = sys.argv[1]
@@ -360,11 +357,11 @@ fi
 
 # Report host glibc ABI floor
 if command -v readelf >/dev/null 2>&1; then
-    MAX_GLIBC="$(python3 -B - "$APPDIR/usr/bin/OveredV" "$APPDIR/usr/bin/overedv-setup" "$APPDIR/usr/lib" <<'PY'
+    MAX_GLIBC="$(python3 -B - "$APPDIR/usr/bin/OveredV" "$APPDIR/usr/lib" <<'PY'
 import re, subprocess, sys
 from pathlib import Path
 
-files = [Path(sys.argv[1]), Path(sys.argv[2])] + sorted(Path(sys.argv[3]).glob("*.so*"))
+files = [Path(sys.argv[1])] + sorted(Path(sys.argv[2]).glob("*.so*"))
 best = None
 for f in files:
     if not f.is_file():
@@ -709,30 +706,17 @@ export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONDONTWRITEBYTECODE=1
 
 FORCE_SETUP=0
-LEGACY_SETUP=0
-SETUP_EXTRA_ARGS=()
 GAME_ARGS=()
 if [ "$UNINSTALL_CLI" = 1 ]; then
-    exec "$HERE/usr/bin/overedv-setup" \
+    exec "$HERE/usr/bin/OveredV" \
         --src-root "$HERE/usr/share/overedv" \
         --ps3recomp "$HERE/usr/share/overedv/ps3recomp" \
         --data-dir "$DATA_BASE" \
         "$@"
-elif [ $# -gt 0 ] && [ "$1" = "--legacy-setup" ]; then
-    LEGACY_SETUP=1
-    shift
-    SETUP_EXTRA_ARGS=("$@")
-elif [ $# -gt 0 ] && { [ "$1" = "--setup" ] || [ "$1" = "--reconfigure" ]; }; then
+elif [ $# -gt 0 ] && { [ "$1" = "--setup" ] || [ "$1" = "--reconfigure" ] || [ "$1" = "--legacy-setup" ]; }; then
     FORCE_SETUP=1
     shift
-    SETUP_EXTRA_ARGS=("$@")
-    for _arg in "${SETUP_EXTRA_ARGS[@]}"; do
-        case "$_arg" in
-            --screenshot|--mock-state|-h|--help)
-                LEGACY_SETUP=1
-                ;;
-        esac
-    done
+    GAME_ARGS=("$@")
 else
     GAME_ARGS=("$@")
 fi
@@ -922,23 +906,6 @@ resolve_game_paths
 
 export OVEREDV_SRC_ROOT="$HERE/usr/share/overedv"
 export OVEREDV_PS3RECOMP_DIR="$HERE/usr/share/overedv/ps3recomp"
-
-if [ "$LEGACY_SETUP" = "1" ]; then
-    "$HERE/usr/bin/overedv-setup" \
-        --src-root "$HERE/usr/share/overedv" \
-        --ps3recomp "$HERE/usr/share/overedv/ps3recomp" \
-        --data-dir "$DATA_BASE" \
-        "${SETUP_EXTRA_ARGS[@]}"
-    SETUP_RC=$?
-    if [ "$SETUP_RC" -ne 42 ]; then
-        exit "$SETUP_RC"
-    fi
-    resolve_game_paths
-    if ! is_ready_to_play; then
-        echo "ERROR: Setup finished but required game files are still missing in $DATA_BASE." >&2
-        exit 1
-    fi
-fi
 
 EXPLICIT_ELF_ARG=0
 _SKIP_NEXT_VAL=0

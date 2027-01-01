@@ -212,7 +212,7 @@ jobs:
               -DPS3RECOMP_FFMPEG_RUNTIME=ON \
               -DPS3RECOMP_FFMPEG_INCLUDE_DIR="$FFMPEG_DIR/include" \
               -DPS3RECOMP_VULKAN_INCLUDE_DIR="$DEPS_DIR/include"
-          cmake --build work/build_host --target OveredV overedv-setup -j "$(nproc)"
+          cmake --build work/build_host --target OveredV -j "$(nproc)"
 
       - name: Package & verify OveredV-x86_64.AppImage
         run: |
@@ -258,7 +258,7 @@ jobs:
           for req in ("overedv", "ps3recomp", "at3_standalone", "mbedtls", "monocypher", "smaa", "volk", "SDL2", "ffmpeg", "vkd3d"):
               assert (lic_root / req).is_dir() and any((lic_root / req).iterdir()), f"Missing license bundle: {req}"
 
-          files = [appdir / "usr/bin/OveredV", appdir / "usr/bin/overedv-setup"] + libs
+          files = [appdir / "usr/bin/OveredV"] + libs
           max_ver = (0, 0, 0)
           for f in files:
               out = subprocess.run(["readelf", "-V", str(f)], capture_output=True, text=True, check=True).stdout
@@ -270,10 +270,8 @@ jobs:
           assert max_ver <= (2, 35, 99), f"GLIBC floor too new for universal portability: {max_ver}"
           PY
 
-          # Headless smoke test of bundled Setup Wizard inside AppImage
-          APPIMAGE_EXTRACT_AND_RUN=1 SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software \
-            ./dist/OveredV-x86_64.AppImage --setup --screenshot /tmp/ci_linux_wiz.bmp
-          test -s /tmp/ci_linux_wiz.bmp
+          # Headless smoke test of single-executable OveredV AppImage CLI & bundled builder
+          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/OveredV-x86_64.AppImage --help >/dev/null
           ls -lh dist/OveredV-x86_64.AppImage
 
       - uses: actions/upload-artifact@v7
@@ -567,15 +565,15 @@ jobs:
           '@ | python -B - "$stage"
           if ($LASTEXITCODE -ne 0) { throw "Windows clean-room verification failed" }
 
-          # Smoke-test OveredV.exe --setup --screenshot headless (Start-Process -Wait for GUI subsystem exe)
-          $env:SDL_VIDEODRIVER = "dummy"
-          $env:SDL_RENDER_DRIVER = "software"
-          $wizBmp = Join-Path $env:RUNNER_TEMP "ci_win_wiz.bmp"
+          # Smoke-test OveredV.exe & bin\OveredV-Host.exe headless (--help exits 0 cleanly without GPU)
           $proc = Start-Process -FilePath "$stage\OveredV.exe" `
-            -ArgumentList "--setup", "--screenshot", $wizBmp `
+            -ArgumentList "--help" `
             -NoNewWindow -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "OveredV.exe setup smoke test failed ($($proc.ExitCode))" }
-          if (-not (Test-Path $wizBmp) -or (Get-Item $wizBmp).Length -eq 0) { throw "Setup screenshot not created" }
+          if ($proc.ExitCode -ne 0) { throw "OveredV.exe --help smoke test failed ($($proc.ExitCode))" }
+          $hproc = Start-Process -FilePath "$stage\bin\OveredV-Host.exe" `
+            -ArgumentList "--help" `
+            -NoNewWindow -Wait -PassThru
+          if ($hproc.ExitCode -ne 0) { throw "OveredV-Host.exe --help smoke test failed ($($hproc.ExitCode))" }
 
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\OveredV-win64.zip" -CompressionLevel Optimal
           Get-Item dist\OveredV-win64.zip | Format-Table Name, Length

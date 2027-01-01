@@ -549,54 +549,45 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# Graphical First-Run Setup Wizard (overedv-setup)
-# Clean-room SDL2 GUI using port/acv_font.h (zero game files required).
+# Lightweight Zero-SDL2 Top-Level Bootstrapper & CLI Maintenance Stub (overedv-setup)
+# All graphical setup lives inside OveredV's unified D3D12 Overed Hub (InlineSetup).
 # ---------------------------------------------------------------------------
 if(OVEREDV_SPLIT OR NOT WIN32)
-    find_package(SDL2 QUIET)
-    if(SDL2_FOUND)
-        if(WIN32)
-            add_executable(overedv-setup WIN32 overedv_setup_gui.cpp acv_cjk_font.cpp acv_i18n.cpp)
-            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
-                target_sources(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
-            endif()
-            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.ico")
-                target_sources(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
-            endif()
-        else()
-            add_executable(overedv-setup overedv_setup_gui.cpp acv_cjk_font.cpp acv_i18n.cpp)
+    if(WIN32)
+        add_executable(overedv-setup WIN32 overedv_setup_gui.cpp)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
+            target_sources(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
         endif()
-        target_include_directories(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-        target_compile_definitions(overedv-setup PRIVATE "OVEREDV_VERSION_STR=\"v${PROJECT_VERSION}-beta\"")
-        if(TARGET SDL2::SDL2)
-            target_link_libraries(overedv-setup PRIVATE SDL2::SDL2)
-        else()
-            target_include_directories(overedv-setup PRIVATE ${SDL2_INCLUDE_DIRS})
-            target_link_libraries(overedv-setup PRIVATE ${SDL2_LIBRARIES})
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.ico")
+            target_sources(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
         endif()
-        if(WIN32)
-            target_compile_definitions(overedv-setup PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-            target_link_libraries(overedv-setup PRIVATE comdlg32 shell32 ole32 uuid user32 gdi32)
-            if(MSVC)
-                target_link_options(overedv-setup PRIVATE "/ENTRY:mainCRTStartup")
-                if(PS3RECOMP_STATIC_CRT)
-                    target_link_options(overedv-setup PRIVATE
-                        "/NODEFAULTLIB:libucrt.lib"
-                        "/DEFAULTLIB:ucrt.lib"
-                        "/NODEFAULTLIB:msvcrt.lib"
-                        "/NODEFAULTLIB:msvcprt.lib"
-                        "/NODEFAULTLIB:vcruntime.lib"
-                    )
-                endif()
-            endif()
-        else()
-            target_link_libraries(overedv-setup PRIVATE pthread m)
-        endif()
+    else()
+        add_executable(overedv-setup overedv_setup_gui.cpp)
+    endif()
+    target_include_directories(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(overedv-setup PRIVATE "OVEREDV_VERSION_STR=\"v${PROJECT_VERSION}-beta\"")
+    if(WIN32)
+        target_compile_definitions(overedv-setup PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+        target_link_libraries(overedv-setup PRIVATE comdlg32 shell32 ole32 uuid user32 gdi32)
         if(MSVC)
-            target_compile_options(overedv-setup PRIVATE /utf-8 /W3 /wd4100 /Zc:__cplusplus)
-        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-            target_compile_options(overedv-setup PRIVATE -Wall -Wextra -Wno-unused-parameter)
+            target_link_options(overedv-setup PRIVATE "/ENTRY:mainCRTStartup")
+            if(PS3RECOMP_STATIC_CRT)
+                target_link_options(overedv-setup PRIVATE
+                    "/NODEFAULTLIB:libucrt.lib"
+                    "/DEFAULTLIB:ucrt.lib"
+                    "/NODEFAULTLIB:msvcrt.lib"
+                    "/NODEFAULTLIB:msvcprt.lib"
+                    "/NODEFAULTLIB:vcruntime.lib"
+                )
+            endif()
         endif()
+    else()
+        target_link_libraries(overedv-setup PRIVATE pthread m)
+    endif()
+    if(MSVC)
+        target_compile_options(overedv-setup PRIVATE /utf-8 /W3 /wd4100 /Zc:__cplusplus)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(overedv-setup PRIVATE -Wall -Wextra -Wno-unused-parameter)
     endif()
 endif()
 

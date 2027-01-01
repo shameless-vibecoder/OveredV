@@ -139,7 +139,7 @@ jobs:
           /tmp/test_acv_i18n
           clang++ $FLAGS port/tests/test_acv_sortie_telemetry.cpp port/acv_sortie_telemetry.cpp -o /tmp/test_acv_sortie_telemetry
           /tmp/test_acv_sortie_telemetry
-          clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp port/acv_cjk_font.cpp port/acv_i18n.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
+          clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport -pthread port/overedv_setup_gui.cpp -o /tmp/overedv-setup
           /tmp/overedv-setup --help >/dev/null
 
       - name: Run Python test suites

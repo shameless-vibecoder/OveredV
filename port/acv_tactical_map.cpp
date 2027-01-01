@@ -1682,27 +1682,28 @@ bool tactical_map_rasterize_grey_earth(int w, int h, std::vector<uint8_t>& out_r
                 edge = std::clamp(std::sqrt(gx * gx + gy * gy) * 1.25f, 0.0f, 1.0f);
             }
 
-            float r = 10.0f, g = 13.0f, b = 17.0f;
+            float r = 5.0f, g = 11.0f, b = 17.0f;
             if (land > 0.001f) {
-                const float lr = 43.0f;
-                const float lg = 48.0f;
-                const float lb = 55.0f;
+                /* Halo 3 / ACV phosphor-CRT night-lit landmass */
+                const float lr = 20.0f;
+                const float lg = 42.0f;
+                const float lb = 54.0f;
                 r = r * (1.0f - land) + lr * land;
                 g = g * (1.0f - land) + lg * land;
                 b = b * (1.0f - land) + lb * land;
             }
             if (edge > 0.001f) {
-                const float ea = edge * 0.52f;
-                r = r * (1.0f - ea) + 96.0f * ea;
-                g = g * (1.0f - ea) + 106.0f * ea;
-                b = b * (1.0f - ea) + 118.0f * ea;
+                const float ea = edge * 0.68f;
+                r = r * (1.0f - ea) + 56.0f * ea;
+                g = g * (1.0f - ea) + 148.0f * ea;
+                b = b * (1.0f - ea) + 174.0f * ea;
             }
             const double lon = (static_cast<double>(x) / static_cast<double>(w)) * 360.0 - 180.0;
             const double lon_mod = std::fabs(std::fmod(lon + 180.0 + 15.0, 30.0) - 15.0);
             const float lon_grid = std::clamp(1.0f - static_cast<float>(lon_mod / (380.0 / w)), 0.0f, 1.0f) * 0.45f;
             const float grid = std::max(lat_grid, lon_grid);
             if (grid > 0.001f) {
-                r += 7.0f * grid; g += 9.0f * grid; b += 11.0f * grid;
+                r += 6.0f * grid; g += 14.0f * grid; b += 18.0f * grid;
             }
             r = std::clamp(r * static_cast<float>(vig), 0.0f, 255.0f);
             g = std::clamp(g * static_cast<float>(vig), 0.0f, 255.0f);

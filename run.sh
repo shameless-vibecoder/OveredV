@@ -118,20 +118,16 @@ if [ -z "$OVEREDV_BIN" ]; then
     fi
 fi
 
-# Allow `./run.sh --setup` to launch the sibling graphical Setup & Recompiler Wizard directly.
-if [ $# -gt 0 ] && { [ "$1" = "--setup" ] || [ "$1" = "--reconfigure" ]; }; then
-    SETUP_BIN=""
-    for cand in "$(dirname "${OVEREDV_BIN:-$DIR/work/build_host/OveredV}")/overedv-setup" \
-                "$DIR/work/build_host/overedv-setup" \
-                "$DIR/build/overedv-setup"; do
-        if [ -x "$cand" ]; then
-            SETUP_BIN="$cand"
-            break
-        fi
-    done
-    if [ -n "$SETUP_BIN" ]; then
-        exec "$SETUP_BIN" "$@"
-    fi
+# Allow `./run.sh --setup` (or `--help`/`--version`/`--rollback`/`--uninstall`) to run directly via the unified OveredV executable.
+if [ $# -gt 0 ]; then
+    case "$1" in
+        --setup|--reconfigure|--legacy-setup|-h|--help|-V|--version|--rollback|--uninstall)
+            if [ -n "$OVEREDV_BIN" ] && [ -x "$OVEREDV_BIN" ]; then
+                export OVEREDV_DATA_DIR="${OVEREDV_DATA_DIR:-$DIR}"
+                exec "$OVEREDV_BIN" "$@"
+            fi
+            ;;
+    esac
 fi
 
 if [ -z "$OVEREDV_BIN" ] || [ ! -x "$OVEREDV_BIN" ]; then

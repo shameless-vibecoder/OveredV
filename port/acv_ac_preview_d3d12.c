@@ -35,11 +35,11 @@ extern void rsx_d3d12_queue_unlock(void);
 #define ACV_PREV_MAX_TEX     128
 #define ACV_PREV_SRVS_PER_MAT 5u
 #define ACV_PREV_CB_STRIDE   256u
-/* 1.5x supersampled offscreen render targets (sampled via 4-tap SSAA in AcvUiDraw). */
-#define ACV_PREV_HEAD_W      1320u
-#define ACV_PREV_HEAD_H      1008u
-#define ACV_PREV_FULL_W      1356u
-#define ACV_PREV_FULL_H      828u
+/* 1.5x-2.0x supersampled offscreen render targets (sampled via 4-tap SSAA in AcvUiDraw). */
+#define ACV_PREV_HEAD_W      1152u
+#define ACV_PREV_HEAD_H      864u
+#define ACV_PREV_FULL_W      1254u
+#define ACV_PREV_FULL_H      858u
 
 typedef struct {
     float m[16]; /* row-major 4x4 */
@@ -155,35 +155,62 @@ static const char s_bg_vs[] =
 static const char s_bg_ps[] =
     "cbuffer BgCB : register(b0) { float4 params; float4 accent; };\n"
     "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "float seg_dist(float2 p, float2 a, float2 b) {\n"
+    "    float2 pa = p - a, ba = b - a;\n"
+    "    float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-5));\n"
+    "    return length(pa - ba * h);\n"
+    "}\n"
     "float4 main(PSIn i) : SV_Target {\n"
     "    float2 uv = i.uv;\n"
     "    float is_full = params.x;\n"
-    "    float3 top_c = lerp(float3(0.034, 0.030, 0.026), float3(0.040, 0.035, 0.029), is_full);\n"
-    "    float3 bot_c = lerp(float3(0.058, 0.048, 0.038), float3(0.068, 0.054, 0.040), is_full);\n"
-    "    float3 col = lerp(top_c, bot_c, pow(saturate(uv.y), 1.40));\n"
-    "    /* Warm overhead hangar bay beam from upper-right */\n"
-    "    float beam_x = (uv.x - (0.62 - uv.y * 0.22)) * 2.3;\n"
-    "    float beam = exp(-beam_x * beam_x * 2.8) * smoothstep(1.05, 0.05, uv.y);\n"
-    "    col += float3(0.155, 0.120, 0.082) * beam * (is_full > 0.5 ? 0.95 : 1.05);\n"
-    "    /* Subtle warm sunlit hangar haze behind AC */\n"
-    "    float2 rim_l = (uv - float2(0.38, is_full > 0.5 ? 0.42 : 0.48)) * float2(1.10, 1.30);\n"
-    "    col += float3(0.095, 0.074, 0.052) * exp(-dot(rim_l, rim_l) * 3.8);\n"
-    "    /* Warm industrial hangar ember glow from lower-right bay */\n"
-    "    float2 rim_r = uv - float2(0.82, 0.90);\n"
-    "    col += (accent.rgb * 0.40 + float3(0.45, 0.22, 0.07)) * 0.12 * exp(-dot(rim_r, rim_r) * 4.2);\n"
-    "    /* Hangar deck + warm floor reflection in full-body view */\n"
-    "    if (is_full > 0.5) {\n"
-    "        float fy = smoothstep(0.66, 0.92, uv.y);\n"
-    "        float cx = abs(uv.x - 0.50);\n"
-    "        float ring = exp(-pow((uv.y - 0.84) * 10.0, 2.0)) * exp(-cx * cx * 8.0);\n"
-    "        col = lerp(col, float3(0.015, 0.014, 0.013), fy * 0.68);\n"
-    "        col += (accent.rgb * 0.35 + float3(0.55, 0.34, 0.14)) * ring * 0.20;\n"
+    "    /* Warm oiled-carbon ACV/ACVD hangar bay backdrop */\n"
+    "    float3 top_c = float3(0.030, 0.033, 0.036);\n"
+    "    float3 mid_c = float3(0.058, 0.050, 0.042);\n"
+    "    float3 col = lerp(top_c, mid_c, pow(saturate(uv.y * 1.25), 1.35));\n"
+    "    /* Structural vertical hangar bay ribs in background */\n"
+    "    float rib = smoothstep(0.018, 0.0, abs(frac(uv.x * (is_full > 0.5 ? 5.0 : 3.5)) - 0.5));\n"
+    "    col *= (1.0 - rib * 0.22 * smoothstep(0.74, 0.20, uv.y));\n"
+    "    /* Warm tungsten overhead hangar bay spotlight shaft */\n"
+    "    float cx_spot = (is_full > 0.5) ? 0.44 : 0.50;\n"
+    "    float beam_x = (uv.x - (cx_spot + 0.14 - uv.y * 0.20)) * 2.1;\n"
+    "    float beam = exp(-beam_x * beam_x * 2.6) * smoothstep(1.02, 0.04, uv.y);\n"
+    "    col += float3(0.145, 0.112, 0.076) * beam;\n"
+    "    /* Subtle warm atmospheric back-haze behind mech silhouette */\n"
+    "    float2 rim_l = (uv - float2(cx_spot, 0.46)) * float2(1.15, 1.25);\n"
+    "    col += float3(0.090, 0.070, 0.050) * exp(-dot(rim_l, rim_l) * 3.4);\n"
+    "    col += (accent.rgb * 0.35 + float3(0.42, 0.20, 0.07)) * 0.09 * exp(-dot(rim_l, rim_l) * 5.0);\n"
+    "    /* Concrete hangar floor + perspective ACVD [X] sortie-pad markings */\n"
+    "    float horizon = (is_full > 0.5) ? 0.67 : 0.72;\n"
+    "    if (uv.y > horizon) {\n"
+    "        float fy = saturate((uv.y - horizon) / max(1.0 - horizon, 0.01));\n"
+    "        float z = 1.0 / max(fy + 0.16, 0.16);\n"
+    "        float fx = (uv.x - cx_spot) * z * (is_full > 0.5 ? 1.55 : 1.85);\n"
+    "        float fz = (z - 2.35) * 0.68;\n"
+    "        float3 deck = lerp(float3(0.045, 0.043, 0.041), float3(0.018, 0.018, 0.019), saturate(fy * 1.15));\n"
+    "        /* Subtle hangar concrete slab grid */\n"
+    "        float gx = smoothstep(0.035, 0.0, abs(frac(fx * 0.85 + 0.5) - 0.5));\n"
+    "        float gz = smoothstep(0.045, 0.0, abs(frac(fz * 0.85 + 0.5) - 0.5));\n"
+    "        deck *= (1.0 - max(gx, gz) * 0.26);\n"
+    "        /* Painted ACVD Workshop sortie box + diagonal [X] hazard cross */\n"
+    "        float2 fp = float2(fx, fz);\n"
+    "        float2 bext = float2(0.96, 0.88);\n"
+    "        float box_edge = max(abs(fp.x) - bext.x, abs(fp.y) - bext.y);\n"
+    "        float box_line = smoothstep(0.045, 0.012, abs(box_edge)) * step(abs(fp.x), bext.x + 0.06) * step(abs(fp.y), bext.y + 0.06);\n"
+    "        float d1 = seg_dist(fp, float2(-bext.x, -bext.y), float2(bext.x, bext.y));\n"
+    "        float d2 = seg_dist(fp, float2(-bext.x,  bext.y), float2(bext.x, -bext.y));\n"
+    "        float x_line = smoothstep(0.040, 0.010, min(d1, d2));\n"
+    "        float fade_pad = smoothstep(0.0, 0.14, fy) * smoothstep(1.02, 0.72, fy);\n"
+    "        deck = lerp(deck, float3(0.58, 0.20, 0.11), saturate(box_line) * 0.52 * fade_pad);\n"
+    "        deck = lerp(deck, float3(0.62, 0.66, 0.70), saturate(x_line * (1.0 - box_line * 0.6)) * 0.26 * fade_pad);\n"
+    "        /* Warm floor pool light beneath AC feet */\n"
+    "        float pool = exp(-dot(fp * float2(0.85, 0.95), fp * float2(0.85, 0.95)) * 1.35);\n"
+    "        deck += (accent.rgb * 0.22 + float3(0.32, 0.22, 0.12)) * pool * 0.18;\n"
+    "        col = lerp(col, deck, smoothstep(0.0, 0.08, fy));\n"
     "    }\n"
-    "    /* Fine tactical scanline texture */\n"
-    "    float scan = 0.988 + 0.012 * sin(uv.y * 420.0);\n"
-    "    /* Soft vignette framing the AC */\n"
+    "    /* Subtle horizontal CRT scanline modulation (<= 2%) + vignette */\n"
+    "    float scan = 0.986 + 0.014 * sin(uv.y * 432.0);\n"
     "    float2 v = uv * 2.0 - 1.0;\n"
-    "    float vig = 1.0 - saturate(dot(v * float2(0.74, 0.68), v * float2(0.74, 0.68))) * 0.54;\n"
+    "    float vig = 1.0 - saturate(dot(v * float2(0.72, 0.68), v * float2(0.72, 0.68))) * 0.52;\n"
     "    return float4(col * scan * vig, 1.0);\n"
     "}\n";
 
@@ -356,28 +383,13 @@ static const char s_ac_ps[] =
     "    float3 fill_c   = float3(0.98, 0.88, 0.76) * 0.86;\n"
     "    float3 bounce_c = float3(1.00, 0.78, 0.56) * 0.32;\n"
     "    float3 rim_c    = float3(1.00, 0.82, 0.62) * 0.42;\n"
-    "    float3 lit;\n"
-    "    if (cam_pos.w < 0.5) {\n"
-    "        /* Holographic tactical projection behind Hub logos: flat key + strong Fresnel rim + scanlines */\n"
-    "        float3 L_holo  = normalize(float3(-0.78, 0.36, -0.50));\n"
-    "        float  ndl_h   = saturate(dot(N, L_holo));\n"
-    "        float  rim_h   = pow(1.0 - ndv, 2.15);\n"
-    "        float  luma    = saturate(dot(albedo, float3(0.299, 0.587, 0.114)));\n"
-    "        float  scan    = 0.78 + 0.22 * sin(i.pos.y * 1.570796);\n"
-    "        float3 holo_c  = float3(0.16, 0.74, 1.00);\n"
-    "        float3 core_c  = float3(0.58, 0.94, 1.00);\n"
-    "        float  shade   = (0.20 + 0.55 * ndl_h + 0.30 * luma) * scan;\n"
-    "        float3 col_h   = (holo_c * shade + core_c * rim_h * 1.35 * scan) * 1.15;\n"
-    "        float  alpha_h = saturate((0.34 + 0.52 * rim_h + 0.18 * ndl_h) * scan);\n"
-    "        return float4(lin_to_srgb(aces_tonemap(col_h)), alpha_h);\n"
-    "    } else {\n"
-    "        float key_wrap  = pow(ndl_k, 1.02);\n"
-    "        lit = albedo * (amb + key_c * key_wrap + fill_c * ndl_f + bounce_c * ndl_b + rim_c * ndl_r * 0.15);\n"
-    "        lit += spec_tint * (key_c * (sp_k * 0.72 + sp_b * 0.45) + fill_c * sp_f * 0.45 + rim_c * sp_r * 0.28);\n"
-    "        lit += rim_c * fres * (0.16 + 0.45 * saturate(dot(N, L_rim) * 0.5 + 0.5));\n"
-    "        float ground_ao = lerp(0.58, 1.0, smoothstep(flags.y, flags.y + 1.25, i.wpos.y));\n"
-    "        lit *= ground_ao;\n"
-    "    }\n"
+    "    /* Full-color 6-zone paint + UV1 decals + GarageLighting.bin PBR-lite across BOTH GameHub and PlaySelect */\n"
+    "    float key_wrap  = pow(ndl_k, 1.02);\n"
+    "    float3 lit = albedo * (amb + key_c * key_wrap + fill_c * ndl_f + bounce_c * ndl_b + rim_c * ndl_r * 0.15);\n"
+    "    lit += spec_tint * (key_c * (sp_k * 0.72 + sp_b * 0.45) + fill_c * sp_f * 0.45 + rim_c * sp_r * 0.28);\n"
+    "    lit += rim_c * fres * (0.16 + 0.45 * saturate(dot(N, L_rim) * 0.5 + 0.5));\n"
+    "    float ground_ao = lerp(0.58, 1.0, smoothstep(flags.y, flags.y + 1.25, i.wpos.y));\n"
+    "    lit *= ground_ao;\n"
     "    return float4(lin_to_srgb(aces_tonemap(lit)), 1.0);\n"
     "}\n";
 
@@ -1242,8 +1254,8 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
     p->cl->lpVtbl->RSSetViewports(p->cl, 1, &vp);
     p->cl->lpVtbl->RSSetScissorRects(p->cl, 1, &sc);
 
-    /* 1. Hangar backdrop (full-body view only; headshot keeps transparent alpha to composite in front of the Hub logo) */
-    if (view_idx != 0) {
+    /* 1. Hangar backdrop (drawn in BOTH GameHub hero bays and PlaySelect Workshop stage) */
+    {
         AcvAcBgCB bg;
         bg.params[0] = (float)view_idx;
         bg.params[1] = time_sec;
@@ -1264,41 +1276,47 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
     const float aspect = (float)w / (float)h;
     float target[3], eye[3];
     const float up[3] = { 0.0f, 1.0f, 0.0f };
-    float fov_deg = 34.0f;
+    float fov_deg = 32.0f;
     float yaw = 0.0f;
     float pivot_x = 0.0f, pivot_z = 0.0f;
 
     if (view_idx == 0) {
-        /* Heroic Close-Up 3/4 Headshot (fixed lens/distance, zero sway, matched vertical anchor) */
-        target[0] = p->head_center[0];
-        target[1] = p->head_center[1] - 0.14f; /* visor/head aligned consistently across all head shapes */
-        target[2] = p->head_center[2] - 0.05f;
-        pivot_x = p->head_center[0];
-        pivot_z = p->head_center[2];
-        fov_deg = 26.0f; /* telephoto mecha portrait lens */
-        const float dist = 4.2f; /* identical zoom across both cards regardless of shoulder/weapon width */
-        yaw = (p->head_yaw != 0.0f) ? p->head_yaw : 0.46f; /* static mirrored 3/4 hero angle */
-        eye[0] = target[0];
-        eye[1] = target[1] - 0.28f; /* subtle low-angle hero look-up */
-        eye[2] = target[2] - dist;
-    } else {
-        /* Full-body Garage Workshop Hero Shot (Play Select) */
+        /* GameHub Hangar Bay Shot: full-color painted 3/4 stance framed cleanly right-of-logo */
         const float fw = p->full_bb_max[0] - p->full_bb_min[0];
         const float fh = p->full_bb_max[1] - p->full_bb_min[1];
-        target[0] = 0.5f * (p->full_bb_min[0] + p->full_bb_max[0]);
-        /* Aim slightly above vertical midpoint so the top mode badges sit in open air above the AC */
-        target[1] = p->full_bb_min[1] + fh * 0.55f;
+        target[0] = 0.5f * (p->full_bb_min[0] + p->full_bb_max[0]) + fw * 0.08f;
+        target[1] = p->full_bb_min[1] + fh * 0.54f;
         target[2] = 0.10f * (p->full_bb_min[2] + p->full_bb_max[2]);
-        pivot_x = target[0];
+        pivot_x = 0.5f * (p->full_bb_min[0] + p->full_bb_max[0]);
         pivot_z = 0.0f;
-        fov_deg = 32.0f;
+        fov_deg = 30.0f;
         const float half_fov_v = (fov_deg * 0.5f) * 0.01745329f;
-        const float dist_v = (fh * 0.68f) / tanf(half_fov_v);
-        const float dist_h = (fw * 0.66f) / (tanf(half_fov_v) * aspect);
-        const float dist = fmaxf(fmaxf(dist_v, dist_h), 12.2f);
-        yaw = -0.08f + 0.15f * sinf(time_sec * 0.35f);
+        const float dist_v = (fh * 0.62f) / tanf(half_fov_v);
+        const float dist_h = (fw * 0.62f) / (tanf(half_fov_v) * aspect);
+        const float dist = fmaxf(fmaxf(dist_v, dist_h), 10.6f);
+        yaw = ((p->head_yaw != 0.0f) ? p->head_yaw : 0.34f) + 0.05f * sinf(time_sec * 0.30f);
         eye[0] = target[0];
-        eye[1] = target[1] + fh * 0.02f;
+        eye[1] = target[1] - fh * 0.03f;
+        eye[2] = target[2] - dist;
+    } else {
+        /* ACVD Workshop Full-Stage Hangar Hero Shot (Play Select): grounded feet on [X] sortie pad,
+         * shifted slightly left-of-center so the lower-right micro-reticle dossier sits in clear space. */
+        const float fw = p->full_bb_max[0] - p->full_bb_min[0];
+        const float fh = p->full_bb_max[1] - p->full_bb_min[1];
+        const float cx_mid = 0.5f * (p->full_bb_min[0] + p->full_bb_max[0]);
+        target[0] = cx_mid - fw * 0.10f;
+        target[1] = p->full_bb_min[1] + fh * 0.51f;
+        target[2] = 0.10f * (p->full_bb_min[2] + p->full_bb_max[2]);
+        pivot_x = cx_mid;
+        pivot_z = 0.0f;
+        fov_deg = 31.0f;
+        const float half_fov_v = (fov_deg * 0.5f) * 0.01745329f;
+        const float dist_v = (fh * 0.64f) / tanf(half_fov_v);
+        const float dist_h = (fw * 0.64f) / (tanf(half_fov_v) * aspect);
+        const float dist = fmaxf(fmaxf(dist_v, dist_h), 11.8f);
+        yaw = -0.22f + 0.14f * sinf(time_sec * 0.32f);
+        eye[0] = target[0];
+        eye[1] = target[1] + fh * 0.03f;
         eye[2] = target[2] - dist;
     }
 
