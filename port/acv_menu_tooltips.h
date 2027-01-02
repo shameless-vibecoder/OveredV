@@ -687,11 +687,11 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "TAB", "SYSTEM SETTINGS", "Setup/Install wizard, Portable mode, Geometry threads, SPURS, folders & updates.", "", false, false };
     case ACT_HUB_SELECT_GAME:
         if ((param & 1) == 1) {
-            return { "ALPHA", "ARMORED CORE: VERDICT DAY [ALPHA]",
+            return { "ALPHA", "ARMORED CORE: VERDICT DAY",
                      "Setup or play Armored Core: Verdict Day (BLUS31194 v01.02) online or offline.",
                      "Verdict War World Mode, Free Battle, Co-op, UNACs & RPCS3 crossplay ready.", false, false };
         }
-        return { "BETA", "ARMORED CORE V [BETA]",
+        return { "BETA", "ARMORED CORE V",
                  "Open Armored Core V play modes: OveredV Online/World or Independent multi-save.",
                  "Supports RPCS3 crossplay, World Mode, and unlimited local save profiles.", false, false };
     case ACT_PREBOOT_SCREEN:
@@ -728,6 +728,11 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Moves the selected local save to recoverable trash (restorable via Backups).",
                  "Your Account Server-Synced World save and default slot cannot be deleted here.", true, false };
     case ACT_PLAY_OVERED:
+        if (param == 1) {
+            return { "PLAY", "LAUNCH VERDICT WAR + FREE BATTLE",
+                     "Plays Verdict War, Online Free Battle, UNACs & Story on your 1 synced save.",
+                     "Local Saves stay untouched. Use Clone -> Local anytime for sandbox builds.", false, false };
+        }
         return { "PLAY", "LAUNCH ONLINE (WORLD + FREE BATTLE)",
                  "Plays World Mode / Verdict War, Online Free Battle & Story on your 1 synced save.",
                  "Local Saves stay untouched. Use Clone -> Local anytime for sandbox builds.", false, false };

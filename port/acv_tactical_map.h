@@ -101,10 +101,12 @@ struct WorldPilotProbe {
 };
 
 bool world_pilot_probe_build_url(const std::string& host, int http_port, bool use_https,
-                                 const std::string& callsign, std::string& out_url);
+                                 const std::string& callsign, std::string& out_url,
+                                 const char* title = "");
 bool world_pilot_probe_parse_json(const std::string& pilot_json, WorldPilotProbe& out);
 void world_pilot_probe_start(const std::string& host, int http_port, bool use_https,
-                             const std::string& callsign, bool force = false);
+                             const std::string& callsign, bool force = false,
+                             const char* title = "");
 void world_pilot_probe_clear();
 WorldPilotProbe world_pilot_probe_snapshot();
 
@@ -124,5 +126,6 @@ struct WorldResetSaveResult {
 bool world_reset_save_parse_json(const std::string& resp_json, WorldResetSaveResult& out);
 bool world_reset_server_save(const std::string& host, int http_port, bool use_https,
                              const std::string& username, const std::string& password,
-                             const std::string& confirm_username, WorldResetSaveResult& out);
+                             const std::string& confirm_username, WorldResetSaveResult& out,
+                             const char* title = "");
 } // namespace acv

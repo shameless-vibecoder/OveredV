@@ -3,6 +3,23 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.17-beta] - 2027-01-03
+
+### Unified V+VD Tactical MFD Launcher Overhaul, Save-First 3D Hangar Workshop, Live Global Radar & Single-Exe Setup
+- **Unified V+VD Tactical MFD Launcher & Live Global Population Radar (`port/acv_menu.cpp`, `port/acv_overlay_d3d12.c`, `port/acv_tactical_map.cpp`):**
+  - Redesigned the Overed Hub and Workshop around a cohesive 5th-generation *Armored Core V* + *Verdict Day* tactical MFD chassis with live `[# Pilots Online] | OVEREDV [Version] | [LANG]` telemetry, zero-occlusion bottom amber specification ticker, and full `125%` UI text scale + `100%` English / Simplified Chinese (`zh-CN`) localization coverage (`2,172` externalized strings & `182/182` localized tooltips).
+  - Moved the global Earth map out of the launcher backdrop into a dedicated night-lit **Live Global Population Radar** inside **`Friends & Live Map`**, keeping the main Hub and Workshop hangars clean and readable.
+  - Retired the legacy external SDL2 setup window so Linux ships a single `OveredV` executable inside `OveredV-x86_64.AppImage` and Windows `OveredV.exe` delegates graphical setup directly to the unified D3D12 **Inline Setup** screen (`port/overedv_setup_gui.cpp`).
+- **Save-First (`Equip -> Launch`) Workshop & World-to-Local Clone Unbinding (`port/acv_menu.cpp`, `port/acv_config.cpp`, `port/acv_launch_plan.h`):**
+  - Reworked the title Workshop into an explicit **Save-First** layout separating **1. Account Save (`SERVER-SYNCED`)** from **2. Local Saves (`SANDBOX & OFFLINE`)** and dynamically adapting **3. Launch** to whichever save is `[EQUIPPED]` (`LAUNCH ONLINE (WORLD / VERDICT WAR + FREE BATTLE)` with inline `CLONE -> LOCAL` / `LOCAL -> WORLD` transfers vs. `OVERED FREE BATTLE` / `LAUNCH INDEPENDENT / OFFLINE SOLO / CUSTOM >>` with World Server OFF).
+  - Hovering or focusing any unequipped save slot previews its painted 3D AC and Pilot Dossier (`PREVIEWING // <Name>`) without losing your `[EQUIPPED]` selection, and cloning a `world_<Account>` save to a Local Save automatically clears `GPROG.DAT` World sync flags while mirroring authoritative online pilot name, Au, and playtime into the offline block.
+- **3D Hangar AC Portrait Framing, Per-Mesh UV1 Decals & ACVD Lighting Parity (`port/acv_ac_preview_d3d12.c`, `port/acv_flver_loader.cpp`, `port/acv_emblem_tex.cpp`):**
+  - Framed 3D Hub and Workshop ACs as front-facing head/shoulders/core portraits anchored analytically to `head_center` on the `2:3` rule-of-thirds line regardless of leg height or antenna span, backed by a darkened midnight-blue hangar wall with centered official *Armored Core V* and *Verdict Day* logos.
+  - Fixed cross-mesh UV1 decal projection baking in Garage pose, multi-layer pilot emblem `USRDIR` resolution, and *Verdict Day* 2-channel XY DXT1 normal (`B=0`) + R/G specular (`B=128`) unpacking so V and VD 3D models match in contrast and lighting.
+- **No game module rebuild required** when updating from `v0.9.7-beta` .. `v0.9.16-beta` (`spu_schema=6`, `abi=4` unchanged).
+
+---
+
 ## [v0.9.16-beta] - 2027-01-01
 
 ### Native SPURS `jq_pm` 90 FPS CPU Push (`#76`), Workshop `KT-3N4` Texture Flicker Fix (`#75`) & ACVD Verdict War / Regulation / Cursor Fixes

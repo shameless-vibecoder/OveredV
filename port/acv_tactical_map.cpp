@@ -1306,10 +1306,15 @@ ServerAnnouncement server_announcement_snapshot() {
 }
 
 bool world_pilot_probe_build_url(const std::string& host, int port, bool https,
-                                 const std::string& callsign, std::string& out) {
+                                 const std::string& callsign, std::string& out,
+                                 const char* title) {
     out.clear();
     if (!valid_callsign_query(callsign)) return false;
-    const std::string path = "/api/pilot?name=" + callsign;
+    std::string path = "/api/pilot?name=" + callsign;
+    if (title && (std::strcmp(title, "acv") == 0 || std::strcmp(title, "acvd") == 0)) {
+        path += "&title=";
+        path += title;
+    }
     return build_validated_url(host, port, https, path.c_str(), out);
 }
 
@@ -1321,9 +1326,10 @@ bool world_pilot_probe_parse_json(const std::string& text, WorldPilotProbe& out)
 }
 
 void world_pilot_probe_start(const std::string& host, int port, bool https,
-                             const std::string& callsign, bool force) {
+                             const std::string& callsign, bool force,
+                             const char* title) {
     std::string url;
-    const bool valid = world_pilot_probe_build_url(host, port, https, callsign, url);
+    const bool valid = world_pilot_probe_build_url(host, port, https, callsign, url, title);
     auto& state = pilot_probe_client();
     std::lock_guard lock(state.mutex);
     if (!valid) {
@@ -1391,7 +1397,8 @@ bool world_reset_save_parse_json(const std::string& text, WorldResetSaveResult& 
 
 bool world_reset_server_save(const std::string& host, int port, bool https,
                              const std::string& username, const std::string& password,
-                             const std::string& confirm_username, WorldResetSaveResult& out) {
+                             const std::string& confirm_username, WorldResetSaveResult& out,
+                             const char* title) {
     out = {};
     std::string url;
     if (!build_validated_url(host, port, https, "/api/rpcn/world/reset-save", url)) {
@@ -1400,7 +1407,11 @@ bool world_reset_server_save(const std::string& host, int port, bool https,
     }
     std::string payload = "{\"username\":" + json_escape_string(username) +
                           ",\"password\":" + json_escape_string(password) +
-                          ",\"confirm_username\":" + json_escape_string(confirm_username) + "}";
+                          ",\"confirm_username\":" + json_escape_string(confirm_username);
+    if (title && (std::strcmp(title, "acv") == 0 || std::strcmp(title, "acvd") == 0)) {
+        payload += ",\"title\":" + json_escape_string(title);
+    }
+    payload += "}";
     int http_code = 0;
     std::string resp_body;
     const bool transport_ok = http_post_json(url, payload, http_code, resp_body);

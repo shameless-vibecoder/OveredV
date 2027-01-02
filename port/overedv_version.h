@@ -1,5 +1,5 @@
 #pragma once
 
 #ifndef OVEREDV_VERSION_STR
-#define OVEREDV_VERSION_STR "v0.9.16-beta"
+#define OVEREDV_VERSION_STR "v0.9.17-beta"
 #endif

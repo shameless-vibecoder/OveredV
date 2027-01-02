@@ -4318,8 +4318,10 @@ bool profile_clone(LauncherConfig& cfg, const std::string& src_id, const std::st
             read_gprog_save_summary(path_to_u8(dst), gs) && gs.valid &&
             (src_world || gs.world_bound)) {
             std::string prep_err;
-            (void)prepare_gprog_for_offline_to_online_upload(cloned_gprog, &prep_err,
-                                                            /*world_to_local_clone=*/true);
+            if (!prepare_gprog_for_offline_to_online_upload(cloned_gprog, &prep_err,
+                                                            /*world_to_local_clone=*/true)) {
+                return rollback(prep_err.empty() ? "Failed unbinding cloned World GPROG.DAT" : prep_err.c_str());
+            }
         }
     }
 

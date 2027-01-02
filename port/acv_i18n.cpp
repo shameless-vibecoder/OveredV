@@ -193,8 +193,57 @@ const char* translate_dynamic_zh(const char* text)
         replace_all(out, "INDEPENDENT", "独立模式");
         replace_all(out, "slot ", "槽位 ");
         replace_all(out, "Offline Solo", "离线单机");
+        replace_all(out, "Official Relay (no login)", "官方中继（免登录）");
         replace_all(out, "Public Relay", "公共中继");
         replace_all(out, "Custom / LAN", "自定义 / 局域网");
+        return put_dyn_ring(out);
+    }
+    /* Save-First Workshop dynamic prefixes & telemetry chips */
+    if (starts_with(sv, "3. LAUNCH  //  LOCAL: ")) {
+        return put_dyn_ring("3. 出击启动  //  本地存档: " + std::string(sv.substr(22u)));
+    }
+    if (starts_with(sv, "[WORLD + FREE BATTLE]  ")) {
+        return put_dyn_ring("[世界模式 + 自由对战]  " + std::string(sv.substr(23u)));
+    }
+    if (starts_with(sv, "[VERDICT WAR + FREE BATTLE]  ")) {
+        return put_dyn_ring("[裁决战争 + 自由对战]  " + std::string(sv.substr(29u)));
+    }
+    if (starts_with(sv, "[LOCAL]  ")) {
+        return put_dyn_ring("[本地]  " + std::string(sv.substr(9u)));
+    }
+    if (starts_with(sv, "SAVED PILOT: ")) {
+        return put_dyn_ring("已保存账号: " + std::string(sv.substr(13u)));
+    }
+    if (starts_with(sv, "EQUIPPED  //  LOCAL SAVE [") && ends_with(sv, "]")) {
+        return put_dyn_ring("已选用  //  本地存档 [" + std::string(sv.substr(26u, sv.size() - 27u)) + "]");
+    }
+    if (starts_with(sv, "PREVIEWING  //  ")) {
+        std::string out(sv);
+        replace_all(out, "PREVIEWING  //  ", "预览中  //  ");
+        replace_all(out, "ACCOUNT SYNCED SAVE", "账号云端同步存档");
+        replace_all(out, "LOCAL SAVE", "本地存档");
+        replace_all(out, "[CLICK TO EQUIP]", "[点击选用]");
+        replace_all(out, "[PRESS A TO EQUIP]", "[按 A 选用]");
+        replace_all(out, "[PRESS X TO EQUIP]", "[按 X 选用]");
+        return put_dyn_ring(out);
+    }
+    if (starts_with(sv, "WORLD MODE + FREE BATTLE  //  ") ||
+        starts_with(sv, "VERDICT WAR + FREE BATTLE  //  ") ||
+        starts_with(sv, "OVERED FREE BATTLE  //  ") ||
+        starts_with(sv, "INDEPENDENT RELAY  //  ") ||
+        starts_with(sv, "OFFLINE SOLO  //  ") ||
+        starts_with(sv, "CUSTOM / LAN  //  ")) {
+        std::string out(sv);
+        replace_all(out, "WORLD MODE + FREE BATTLE  //  ", "世界模式 + 自由对战  //  ");
+        replace_all(out, "VERDICT WAR + FREE BATTLE  //  ", "裁决战争 + 自由对战  //  ");
+        replace_all(out, "OVERED FREE BATTLE  //  ", "OVERED 自由对战  //  ");
+        replace_all(out, "INDEPENDENT RELAY  //  ", "独立中继联机  //  ");
+        replace_all(out, "OFFLINE SOLO  //  ", "离线单机模式  //  ");
+        replace_all(out, "CUSTOM / LAN  //  ", "自定义 / 局域网  //  ");
+        replace_all(out, "Server synced", "服务器已同步");
+        replace_all(out, "New server slot", "新服务器存档槽位");
+        replace_all(out, "OveredLink synced", "OveredLink 云端同步");
+        replace_all(out, "(World OFF)", "（世界服务器关闭）");
         return put_dyn_ring(out);
     }
     if (starts_with(sv, "Elasticity: ")) {
