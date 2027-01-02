@@ -1,25 +1,26 @@
 # OveredV — Armored Core V (`BLUS30516` v01.03) & Verdict Day (`BLUS31194` v01.02) Setup & Build Guide
 
-This repository contains **zero game assets, keys, or Sony firmware bytes**. To run the static recompilation, supply your own legally dumped PlayStation 3 disc files (`BLUS30516` for Armored Core V and/or `BLUS31194` for Armored Core: Verdict Day) and PS3 firmware modules (official updates `01.03` / `01.02` are downloaded automatically by OveredV Setup).
+This repository contains **zero game assets, keys, or Sony firmware bytes**. To run the static recompilation, simply supply your own legally dumped PlayStation 3 disc files (`BLUS30516` for Armored Core V and/or `BLUS31194` for Armored Core: Verdict Day) — official Sony title updates (`01.03` / `01.02`), official PS3 system firmware (`4.93`), and portable build + headless decryption tools are downloaded and verified automatically on demand by OveredV Setup.
 
-## 0. Quickest Path — All-in-One Graphical Setup AppImage (Recommended)
+## 0. Quickest Path — All-in-One Graphical Setup (Recommended)
 
-`OveredV-x86_64.AppImage` packages the clean-room `OveredV` split host (`OVEREDV_SPLIT=ON`), the native ACV-themed SDL2 graphical **Setup & Recompiler Wizard** (`overedv-setup`), bundled runtime libraries (`vkd3d 2.1`, `glslang`, `SPIRV-Tools`, portable `SDL2`, LGPL MPEG-2 `FFmpeg`), and clean-room Python lifters + freestanding headers into a single executable with **zero game bytes inside**:
+`OveredV-x86_64.AppImage` (Linux / Steam Deck) and `OveredV-win64.zip` (Windows 10/11) package the clean-room `OveredV` split host (`OVEREDV_SPLIT=ON`), the inline D3D12 **Overed Hub Setup Wizard**, bundled runtime libraries, and clean-room Python lifters + freestanding headers with **zero game bytes inside**:
 
 ```bash
 # Build the clean-room all-in-one AppImage (requires clang, lld, cmake, ninja, SDL2, vkd3d)
 ./scripts/build_appimage.sh
 
-# Launch! First run opens the graphical Setup Wizard (auto-detects RPCS3, disc, v01.03,
-# firmware, decrypts via RPCS3 if needed, compiles freestanding overedv_game.so locally,
-# then boots straight into Armored Core V). Future runs skip setup automatically.
+# Launch! First run opens Inline Setup in the Overed Hub: select your BLUS30516 / BLUS31194
+# PS3_GAME folder or decrypted .iso and click BUILD GAME. Setup auto-downloads official updates,
+# official PS3 firmware, headless RPCS3 (if not already installed), and portable LLVM on demand,
+# then compiles freestanding overedv_game.so / overedvd_game.so locally.
 ./OveredV-x86_64.AppImage
 
-# Re-open the graphical Setup Wizard anytime:
+# Re-open Inline Setup anytime:
 ./OveredV-x86_64.AppImage --setup
 ```
 
-On the player's machine, **no Python or C/C++ compiler install is required** — if Python (`>= 3.10`) or `clang`/`lld` is missing, the Setup Wizard automatically downloads pinned, SHA-256-verified portable builds from `scripts/toolchain.json` into `<data_dir>/tools/` and links `overedv_game.so` / `overedv_game.dll` completely freestanding.
+On the player's machine, **no Python, C/C++ compiler, or manual RPCS3 / PS3 firmware installation is required** — Setup automatically downloads pinned, SHA-256-verified portable archives from `scripts/toolchain.json` into `<data_dir>/tools/` on demand and links `overedv_game` / `overedvd_game` completely freestanding.
 
 ### Minimum GPU Driver Baselines & Windows SmartScreen / Defender Setup
 

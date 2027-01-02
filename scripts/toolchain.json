@@ -1,5 +1,5 @@
 {
-  "comment": "Pinned portable toolchain archives auto-downloaded on demand by OveredV Setup into <data_dir>/tools/ so players never need to install Python or a C/C++ compiler. Every archive is verified by exact byte size and SHA-256 before extraction.",
+  "comment": "Pinned portable toolchain and official PS3 firmware archives auto-downloaded on demand by OveredV Setup into <data_dir>/tools/ and <data_dir>/setup/cache/ so players never need to manually install Python, a C/C++ compiler, RPCS3, or PS3 system software. Every archive is verified by exact byte size and SHA-256 before extraction.",
   "tools": {
     "python-win64": {
       "version": "3.13.9",
@@ -24,6 +24,30 @@
       "url": "https://github.com/shameless-vibecoder/OveredV/releases/download/toolchain-llvm-22.1.8/llvm-linux-x64-22.1.8-1.tar.xz",
       "size": 101260936,
       "sha256": "9f61969ec2ae990cb82c5dbf1b93e44b881e53be9d33d7e32680cb0d69f292dd"
+    },
+    "7zr-win64": {
+      "version": "26.07",
+      "url": "https://github.com/ip7z/7zip/releases/download/26.07/7zr.exe",
+      "size": 601600,
+      "sha256": "62eaefc9b69b9e9946438f552ba465521988c10611ed5e703e6bbb15747f2beb"
+    },
+    "rpcs3-win64": {
+      "version": "0.0.44-20822",
+      "url": "https://github.com/RPCS3/rpcs3-binaries-win/releases/download/build-7d90c050f7240248a2882a19512ff3953570df0a/rpcs3-v0.0.44-20822-7d90c050_win64_msvc.7z",
+      "size": 36706651,
+      "sha256": "bfc9fe537e19306a0da22a2aefbf8d7ff12e9d7608697e458bf4c2d971cad696"
+    },
+    "rpcs3-linux-x64": {
+      "version": "0.0.44-20822",
+      "url": "https://github.com/RPCS3/rpcs3-binaries-linux/releases/download/build-7d90c050f7240248a2882a19512ff3953570df0a/rpcs3-v0.0.44-20822-7d90c050_linux64.AppImage",
+      "size": 84121840,
+      "sha256": "504d2aa0196b69d6d9ce176fe6c77f7f5e8e870d4009cb7cb3e5882dbf5f96d2"
+    },
+    "ps3-firmware-pup": {
+      "version": "4.93",
+      "url": "http://dus01.ps3.update.playstation.net/update/ps3/image/us/2026_0318_a2b60b6ac1d2e49e230144345616927c/PS3UPDAT.PUP",
+      "size": 206197916,
+      "sha256": "158471fd834f8ea8036136b6aab43cd86c7ba73d79ca30e0af3c0fe0001cf365"
     }
   }
 }

@@ -464,6 +464,36 @@ const char* translate_dynamic_zh(const char* text)
     if (starts_with(sv, "SETUP ERROR  //  ")) {
         return put_dyn_ring("安装错误  //  " + std::string(sv.substr(17u)));
     }
+    if (starts_with(sv, "Headless RPCS3 ") && ends_with(sv, " will download automatically")) {
+        std::string out(sv);
+        replace_all(out, "Headless RPCS3 ", "无界面 RPCS3 ");
+        replace_all(out, " will download automatically", " 将自动下载");
+        return put_dyn_ring(out);
+    }
+    if (starts_with(sv, "Official PS3 Firmware ") && ends_with(sv, " will download & unpack automatically")) {
+        std::string out(sv);
+        replace_all(out, "Official PS3 Firmware ", "官方 PS3 系统固件 ");
+        replace_all(out, " will download & unpack automatically", " 将自动下载并静默解压");
+        return put_dyn_ring(out);
+    }
+    if (starts_with(sv, "Local PS3 firmware PUP selected (") && ends_with(sv, "; will unpack headlessly)")) {
+        std::string out(sv);
+        replace_all(out, "Local PS3 firmware PUP selected (", "已选择本地 PS3 固件 PUP（");
+        replace_all(out, "; will unpack headlessly)", "；将静默解压）");
+        return put_dyn_ring(out);
+    }
+    if (starts_with(sv, "Found in PS3 ") && ends_with(sv, "dev_flash (will auto-decrypt headlessly)")) {
+        std::string out(sv);
+        replace_all(out, "Found in PS3 ", "已在 PS3 ");
+        replace_all(out, "dev_flash (will auto-decrypt headlessly)", "dev_flash 中找到（将静默解密）");
+        return put_dyn_ring(out);
+    }
+    if (starts_with(sv, "Portable LLVM ") && ends_with(sv, " will download automatically")) {
+        std::string out(sv);
+        replace_all(out, "Portable LLVM ", "便携版 LLVM ");
+        replace_all(out, " will download automatically", " 将自动下载");
+        return put_dyn_ring(out);
+    }
     /* "FRIENDS & LIVE MAP  [N LIVE]" */
     if (starts_with(sv, "FRIENDS & LIVE MAP  [") && ends_with(sv, " LIVE]")) {
         const auto n = sv.substr(21u, sv.size() - 21u - 6u);

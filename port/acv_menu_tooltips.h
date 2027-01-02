@@ -769,8 +769,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Leave untouched to download and verify official v01.03 automatically.", false, false };
     case ACT_SETUP_BROWSE_RPCS3:
         return { "SETUP", "BROWSE RPCS3",
-                 "Locate your RPCS3 executable or config directory for decryption & saves.",
-                 "Optional if EBOOT.elf and firmware PRXs are already decrypted.", false, false };
+                 "Optional: point Setup at an existing RPCS3 install to import saves or DLC.",
+                 "Leave untouched to download headless RPCS3 automatically on demand.", false, false };
     case ACT_SETUP_CYCLE_RPCS3_USER:
         return { "SETUP", "SELECT RPCS3 USER ID",
                  "Switch between detected RPCS3 dev_hdd0/home/<user> accounts.",
@@ -781,11 +781,12 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Never overwrites existing saves or silently skips when default exists.", false, false };
     case ACT_SETUP_BROWSE_FW:
         return { "SETUP", "BROWSE PS3 FIRMWARE",
-                 "Select RPCS3 dev_flash/ or folder with libsre.sprx & libspurs_jq.sprx.",
-                 "Install official PS3 firmware in RPCS3 first if not auto-detected.", false, false };
+                 "Optional: select a local PS3 dev_flash/ folder or Sony PS3UPDAT.PUP file.",
+                 "Leave untouched to download and unpack official PS3 firmware automatically.", false, false };
     case ACT_SETUP_RESCAN:
         return { "SETUP", "RE-SCAN FILES",
-                 "Re-scan disc, Update 01.03, RPCS3, firmware, and compiler readiness.", "", false, false };
+                 "Re-scan disc, Update 01.03, RPCS3, firmware, and compiler readiness.",
+                 "Also clears any invalid manual file/folder overrides back to auto-download.", false, false };
     case ACT_SETUP_START_BUILD:
         return { "SETUP", "BUILD GAME FILES",
                  "Lift & compile your local BLUS30516 v01.03 files into overedv_game.",

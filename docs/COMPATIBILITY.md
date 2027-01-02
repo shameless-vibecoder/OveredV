@@ -2,10 +2,10 @@
 
 Falsifiable compatibility specification across **Titles**, **PlayStation 3 SKUs**, **Operating Systems & GPU Drivers**, and **Offline / Online Play Modes**.
 
-- **Host Launcher / Runtime Version:** `OveredV v0.9.17-beta`
+- **Host Launcher / Runtime Version:** `OveredV v0.9.18-beta`
 - **Per-Title Runtime Versions:**
-  - *Armored Core V* (`BLUS30516` Update `01.03`): **`v0.9.17-beta` (`BETA`)**
-  - *Armored Core: Verdict Day* (`BLUS31194` Update `01.02`): **`v0.9.17-alpha` (`ALPHA`)**
+  - *Armored Core V* (`BLUS30516` Update `01.03`): **`v0.9.18-beta` (`BETA`)**
+  - *Armored Core: Verdict Day* (`BLUS31194` Update `01.02`): **`v0.9.18-alpha` (`ALPHA`)**
 
 Both per-title version and maturity strings appear directly on the Overed Hub hero cards, in the Play Modes header, at the top of `overedv.log`, and in `Report a Bug` diagnostic summaries.
 
@@ -15,8 +15,8 @@ Both per-title version and maturity strings appear directly on the Overed Hub he
 
 | Title | SKU / Product Code | Media / Region | Required Sony Patch | Native `OveredV` Status | `OveredLink` (`overed.link`) Crossplay via RPCS3 `0.0.43+` |
 |---|---|---|---|---|---|
-| **Armored Core V** | **`BLUS30516`** | US Blu-ray Disc | **`01.03`** *(auto-downloaded by Setup)* | **Supported (`BETA` · `v0.9.17-beta`)** | **Supported** (`v.overed.link:31313` + `:50017` World Mode) |
-| **Armored Core: Verdict Day** | **`BLUS31194`** | US Blu-ray Disc | **`01.02`** *(auto-downloaded by Setup)* | **Supported (`ALPHA` · `v0.9.17-alpha`)** | **Supported** (`vd.overed.link:31313` + `:50011` Verdict War) |
+| **Armored Core V** | **`BLUS30516`** | US Blu-ray Disc | **`01.03`** *(auto-downloaded by Setup)* | **Supported (`BETA` · `v0.9.18-beta`)** | **Supported** (`v.overed.link:31313` + `:50017` World Mode) |
+| **Armored Core: Verdict Day** | **`BLUS31194`** | US Blu-ray Disc | **`01.02`** *(auto-downloaded by Setup)* | **Supported (`ALPHA` · `v0.9.18-alpha`)** | **Supported** (`vd.overed.link:31313` + `:50011` Verdict War) |
 | Armored Core V | `BLES01440` | EU Blu-ray Disc | `01.03` | Not yet lifted *(Milestone 3 `#46`)* | Supported (`OVERED` Free Battle / Co-op via RPCS3) |
 | Armored Core V | `BLJS10150` | JP Blu-ray Disc | `01.04` | Not yet lifted *(Milestone 3 `#46`)* | Supported (`OVERED` Free Battle / Co-op via RPCS3) |
 | Armored Core: Verdict Day | `BLES01898` / `NPEB01440` | EU Disc / PSN Digital | `01.02` | Not yet lifted *(Milestone 3 `#46`)* | Supported (`OVERED` Free Battle / Co-op via RPCS3) |
@@ -25,7 +25,7 @@ Both per-title version and maturity strings appear directly on the Overed Hub he
 | Armored Core V / Verdict Day | `BLAS50448` / `BLAS50618` | Asia Disc | Latest | Not yet lifted *(Milestone 3 `#46`)* | Untested |
 | Unpatched `01.00` base disc | Any | Any | Missing `01.03` / `01.02` | **Unsupported** *(run inline Setup to install official update)* | **Unsupported** *(mismatched regulation)* |
 
-> **Required PS3 Firmware Modules (`dev_flash/sys/external/`):** `libsre.sprx`, `libspurs_jq.sprx`, and `flashMP3.pic` from official PS3 firmware `4.84`–`4.92+` (copied locally into `<data_dir>/setup/` during one-time Setup so RPCS3 is not required at runtime).
+> **PS3 Firmware Modules (`dev_flash/sys/external/`):** `libsre.sprx`, `libspurs_jq.sprx`, and `flashMP3.pic` from official PS3 firmware `4.84`–`4.93+` (downloaded, unpacked headlessly, and staged automatically into `<data_dir>/tools/ps3_dev_flash/` during one-time Setup — no manual RPCS3 or firmware installation required).
 
 ---
 
@@ -41,7 +41,7 @@ Both per-title version and maturity strings appear directly on the Overed Hub he
 | **Linux / Windows `x64`** | **Intel Arc** (Alchemist / Battlemage) & Iris Xe | Vulkan (`ANV`) / Native DX12 | Mesa `24.2+` / Intel `31.0.101.5333` | Mesa `24.3+` / Intel `32.0.101.5768+` | **Experimental** |
 | macOS / ARM64 / 32-bit OS / DX11-only GPUs | Any | N/A | N/A | N/A | **Unsupported** (`x86_64` SSE4.1/AVX + DX12 `FL 12_0` / Vulkan 1.2 required) |
 
-### Known Hardware / Platform Caveats (`v0.9.17-beta`)
+### Known Hardware / Platform Caveats (`v0.9.18-beta`)
 - **Windows multi-CCD Ryzen 9 Zen 2 (`3900X` / `3950X`):** Active movement/combat frame-rate ceiling (~30–40 FPS vs. 60–120 FPS static) is under active profiling and investigation in [`#76`](https://github.com/shameless-vibecoder/OveredV/issues/76) / [`#71`](https://github.com/shameless-vibecoder/OveredV/issues/71).
 - **Windows clean-VM inline Setup (`#33`):** Native Windows 10/11 first-run qualification remains gated on [`#38`](https://github.com/shameless-vibecoder/OveredV/issues/38) / [`#33`](https://github.com/shameless-vibecoder/OveredV/issues/33).
 

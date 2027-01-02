@@ -724,10 +724,12 @@ struct ScanState {
     bool fw_ok = false;
     std::string fw_status;
     std::string fw_path;
+    std::string fw_pup_path;
     std::string fw_msg = "Scanning...";
 
     bool rpcs3_needed = false;
     bool rpcs3_ok = true;
+    std::string rpcs3_status;
     std::string rpcs3_bin;
     std::string rpcs3_msg = "Scanning...";
 
@@ -951,11 +953,14 @@ struct SetupApp {
             s.fw_ok = json_get_bool(fw, "ok");
             s.fw_status = json_get_string(fw, "status");
             s.fw_path = json_get_string(fw, "dev_flash");
+            s.fw_pup_path = json_get_string(fw, "pup_path");
+            if (s.fw_path.empty()) s.fw_path = s.fw_pup_path;
             s.fw_msg = json_get_string(fw, "message");
 
             const std::string rp = json_get_object(line, "rpcs3");
             s.rpcs3_needed = json_get_bool(rp, "needed");
             s.rpcs3_ok = json_get_bool(rp, "ok");
+            s.rpcs3_status = json_get_string(rp, "status");
             s.rpcs3_bin = json_get_string(rp, "binary");
             s.rpcs3_msg = json_get_string(rp, "message");
 

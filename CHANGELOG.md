@@ -3,6 +3,18 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.18-beta] - 2027-01-03
+
+### Zero-Touch Inline Setup — Automatic Headless RPCS3 & Official PS3 Firmware Unpacking
+- **Zero-Touch First-Run Setup (`scripts/overedv_builder.py`, `scripts/toolchain.json`, `port/acv_menu.cpp`, `port/acv_setup_engine.h`):**
+  - Eliminated the manual RPCS3 and PS3 firmware (`PS3UPDAT.PUP` / `dev_flash`) installation prerequisites for new players. Point **Box 01** at your `BLUS30516` / `BLUS31194` `PS3_GAME/` dump or decrypted `.iso` and click **Build Game** — Boxes `02` (Title Update), `03` (Decryption), and `04` (PS3 System Firmware) are now ready out of the box.
+  - If RPCS3 is already installed on the machine, Setup auto-detects it (and any existing RPCS3 saves/DLC) as before. Otherwise, Setup automatically downloads and SHA-256-verifies an unmodified official upstream RPCS3 binary (`v0.0.44-20822`, via standalone public-domain `7zr.exe` on Windows or `.AppImage` on Linux) into `<data_dir>/tools/rpcs3/`.
+  - If no `dev_flash` firmware directory is present, Setup automatically downloads and SHA-256-verifies official Sony PS3 System Software `4.93` (`PS3UPDAT.PUP`), unpacks `libsre.sprx`, `libspurs_jq.sprx`, and `flashMP3.pic` completely headlessly (`--allow-any-location --headless --installfw`, zero GUI windows or popups) into `<data_dir>/tools/ps3_dev_flash/` (shared across both ACV and ACVD), and removes the temporary 206 MB `.PUP` cache afterward.
+  - Added direct **`BROWSE .PUP`** file selection on Box 04 alongside **`BROWSE DEV_FLASH`**, automatic invalid-override clearing on **`RESCAN`**, Windows `OneDrive\Desktop` path compatibility, VC++ 2015–2022 Redistributable preflight diagnostics, and automatic headless `vulkan-1.dll` load-time stub generation for bare Windows VMs without Vulkan GPU drivers.
+- **No game module rebuild required** when updating from `v0.9.7-beta` .. `v0.9.17-beta` (`spu_schema=6`, `abi=4` unchanged).
+
+---
+
 ## [v0.9.17-beta] - 2027-01-03
 
 ### Unified V+VD Tactical MFD Launcher Overhaul, Save-First 3D Hangar Workshop, Live Global Radar & Single-Exe Setup

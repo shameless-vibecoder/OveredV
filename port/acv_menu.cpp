@@ -1208,7 +1208,7 @@ void open_inline_setup_locked()
     g_menu.nav.focus_target(ACT_SETUP_BROWSE_DISC, 0, acv::kNavZoneContent);
 }
 
-void start_setup_browse_locked(int action_id)
+void start_setup_browse_locked(int action_id, int param = 0)
 {
     ensure_setup_app_initialized_locked();
     if (!g_menu.setup_app || g_menu.setup_browse_busy.exchange(true)) return;
@@ -1220,7 +1220,7 @@ void start_setup_browse_locked(int action_id)
     }
     void* hwnd = rsx_d3d12_hwnd();
     const overed::TitleId browse_tid = g_menu.selected_title;
-    g_menu.setup_browse_thread = std::thread([action_id, hwnd, browse_tid]() {
+    g_menu.setup_browse_thread = std::thread([action_id, param, hwnd, browse_tid]() {
         const auto& bdesc = overed::title_descriptor(browse_tid);
         acv::setup::OsPickResult res;
         if (action_id == ACT_SETUP_BROWSE_DISC) {
@@ -1245,7 +1245,15 @@ void start_setup_browse_locked(int action_id)
                                                   "RPCS3 Executable | *.AppImage *.appimage *rpcs3* *RPCS3*",
                                                   L"RPCS3 Executable (rpcs3.exe)\0*rpcs3*.exe;*.exe\0All Files (*.*)\0*.*\0");
         } else if (action_id == ACT_SETUP_BROWSE_FW) {
-            res = acv::setup::pick_os_path_native(hwnd, false, "Select PS3 dev_flash or Firmware Folder");
+            if (param == 1) {
+                res = acv::setup::pick_os_path_native(hwnd, true,
+                                                      "Select Sony PS3 Firmware File (PS3UPDAT.PUP)",
+                                                      "PS3 Firmware PUP (*.PUP *.pup);;All Files (*)",
+                                                      "PS3 Firmware PUP | *.PUP *.pup",
+                                                      L"PS3 Firmware PUP (*.pup)\0*.pup\0All Files (*.*)\0*.*\0");
+            } else {
+                res = acv::setup::pick_os_path_native(hwnd, false, "Select PS3 dev_flash or Firmware Folder");
+            }
         } else if (action_id == ACT_SETUP_CHANGE_DATA_DIR) {
             res = acv::setup::pick_os_path_native(hwnd, false, "Select OveredV Install / Data Folder");
         } else if (action_id == ACT_MAINT_MOVE_DATA_DIR) {
@@ -3869,7 +3877,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_SETUP_CHANGE_DATA_DIR:
     case ACT_MAINT_MOVE_DATA_DIR:
     case ACT_MAINT_IMPORT_SETTINGS:
-        start_setup_browse_locked(action);
+        start_setup_browse_locked(action, param);
         break;
     case ACT_SETUP_CYCLE_RPCS3_USER: {
         refresh_setup_rpcs3_saves_locked();
@@ -3909,12 +3917,18 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     }
     case ACT_SETUP_RESCAN:
         ensure_setup_app_initialized_locked();
-        refresh_setup_rpcs3_saves_locked();
         if (g_menu.setup_app && !g_menu.setup_app->worker_running.load()) {
             {
                 std::lock_guard<std::mutex> slk(g_menu.setup_app->mtx);
                 g_menu.setup_app->mode = acv::setup::ViewMode::Configure;
+                if (g_menu.setup_app->scan.loaded) {
+                    if (!g_menu.setup_app->scan.disc_ok)  g_menu.setup_app->override_disc.clear();
+                    if (!g_menu.setup_app->scan.eboot_ok) g_menu.setup_app->override_eboot.clear();
+                    if (!g_menu.setup_app->scan.rpcs3_ok) g_menu.setup_app->override_rpcs3.clear();
+                    if (!g_menu.setup_app->scan.fw_ok)    g_menu.setup_app->override_fw.clear();
+                }
             }
+            refresh_setup_rpcs3_saves_locked();
             g_menu.setup_app->start_scan();
             const auto& td = overed::title_descriptor(g_menu.selected_title);
             set_status_locked(std::string("Re-scanning ") + td.title_id + " disc, Update " +
@@ -10424,6 +10438,7 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
+        "- Setup: Auto-downloads headless RPCS3 & official PS3 firmware on demand",
         "- Launcher: V+VD MFD UI, Save-First 3D Hangar Workshop & Live Friends Radar",
         "- Workshop & Hangar: Fixed custom AC decal mipmap artifacts on zoom (#75)",
         "- High-FPS: 90 FPS Online (OveredLink 90Hz) & 120 FPS Offline frame caps",
@@ -10433,7 +10448,6 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
         "- Launcher: Built-in one-click self-updater & Dual-Title Health Inspector (#40)",
         "- Graphics: Fixed close-range explosion particle sky artifacts (#21)",
         "- Verdict Day: Fixed Workshop & Sortie Overed Weapon glow rendering (#34)",
-        "- Shaders: Startup & background shader precompilation for stutter-free combat",
     };
     float ny = top_y + 42.0f;
     for (const char* line : kNotes) {
@@ -10892,10 +10906,10 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, unsigned win_w, unsigned
         sd.acv_button(bx + bw - 214.0f, y0 + step_y + 22.0f, 200.0f, 42.0f, "BROWSE UPDATE / EBOOT",
                       ACT_SETUP_BROWSE_UPDATE, 0, 0, 0.78f, 11);
 
-        /* Box 3: RPCS3 // DECRYPT & SAVE IMPORT */
+        /* Box 3: RPCS3 // AUTO-DECRYPT & SAVE IMPORT */
         std::string rpcs3_sub = is_acvd_setup
-            ? "Optional if files already decrypted. Also detects RPCS3 BLUS31194_DLC & saves."
-            : "Optional if files already decrypted. Import any RPCS3 user's save right here.";
+            ? "Auto-downloads headless RPCS3 if needed, or browse existing RPCS3 for DLC/saves."
+            : "Auto-downloads headless RPCS3 if needed, or browse existing RPCS3 to import saves.";
         if (!is_acvd_setup && !g_menu.setup_rpcs3_saves.empty()) {
             const int si = std::clamp(g_menu.setup_rpcs3_save_idx, 0, static_cast<int>(g_menu.setup_rpcs3_saves.size()) - 1);
             const auto& sv = g_menu.setup_rpcs3_saves[static_cast<size_t>(si)];
@@ -10903,7 +10917,7 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, unsigned win_w, unsigned
                         (sv.pilot_name.empty() ? "Pilot" : sv.pilot_name) +
                         " (" + format_au_short(sv.money_au) + (sv.has_paint ? ", +emblems)" : ")");
         }
-        draw_setup_box(y0 + step_y * 2, "03", "RPCS3  //  DECRYPT & SAVE IMPORT",
+        draw_setup_box(y0 + step_y * 2, "03", "RPCS3  //  AUTO-DECRYPT & SAVE IMPORT",
                        rpcs3_sub.c_str(),
                        sc.loaded ? sc.rpcs3_msg : "Scanning RPCS3 installations...",
                        sc.loaded && sc.rpcs3_ok, !sc.loaded || !sc.rpcs3_needed);
@@ -10926,13 +10940,15 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, unsigned win_w, unsigned
                           ACT_SETUP_BROWSE_RPCS3, 0, 0, 0.80f, 12);
         }
 
-        /* Box 4: FIRMWARE INSTALL */
-        draw_setup_box(y0 + step_y * 3, "04", "FIRMWARE INSTALL  //  PS3 DEV_FLASH",
-                       "Auto-detects libsre & libspurs_jq (shared across ACV & ACVD), or browse dev_flash.",
+        /* Box 4: FIRMWARE INSTALL // PS3 SYSTEM SOFTWARE */
+        draw_setup_box(y0 + step_y * 3, "04", "FIRMWARE INSTALL  //  PS3 SYSTEM SOFTWARE",
+                       "Auto-downloads official PS3 firmware (shared across ACV & ACVD), or browse dev_flash / PUP.",
                        sc.loaded ? sc.fw_msg : "Scanning PS3 dev_flash...",
                        sc.loaded && sc.fw_ok, !sc.loaded);
-        sd.acv_button(bx + bw - 214.0f, y0 + step_y * 3 + 22.0f, 200.0f, 42.0f, "BROWSE DEV_FLASH",
-                      ACT_SETUP_BROWSE_FW, 0, sc.fw_ok ? 0 : 1, 0.80f, 13);
+        sd.acv_button(bx + bw - 310.0f, y0 + step_y * 3 + 22.0f, 152.0f, 42.0f, "BROWSE DEV_FLASH",
+                      ACT_SETUP_BROWSE_FW, 0, sc.fw_ok ? 0 : 1, 0.76f, 13);
+        sd.acv_button(bx + bw - 150.0f, y0 + step_y * 3 + 22.0f, 136.0f, 42.0f, "BROWSE .PUP",
+                      ACT_SETUP_BROWSE_FW, 1, 0, 0.78f, 13);
 
         const float act_y = y0 + step_y * 4 + 6.0f;
         if (!built_ready) {

@@ -210,6 +210,17 @@ release:
   `<data_dir>/tools/python` when no Python >= 3.10 is present):
   **PSF-2.0** (official Windows embeddable package from <https://www.python.org/>;
   Linux standalone package from <https://github.com/astral-sh/python-build-standalone>).
+- **7-Zip `7zr.exe` 26.07** (on-demand standalone console unpacker downloaded
+  into `<data_dir>/tools/7zr` on Windows when extracting `.7z` tool archives):
+  **Public Domain** (<https://github.com/ip7z/7zip>).
+- **RPCS3** (optional on-demand external CLI tool; **not** bundled inside or
+  linked with `OveredV` releases): **GPL-2.0-only** (<https://github.com/RPCS3/rpcs3>).
+  When a player has not already installed RPCS3 locally, OveredV Setup downloads
+  the unmodified official upstream release archive directly from
+  <https://github.com/RPCS3/rpcs3-binaries-win> or
+  <https://github.com/RPCS3/rpcs3-binaries-linux> into `<data_dir>/tools/rpcs3/`
+  and invokes it solely as a separate headless child process (`--headless --installfw`
+  and `--decrypt`) to prepare the player's own PS3 files locally.
 
 ## Trademarks
 

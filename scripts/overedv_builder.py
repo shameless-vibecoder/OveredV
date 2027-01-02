@@ -68,6 +68,21 @@ def current_llvm_tool_key() -> str:
     return "llvm-win64" if os.name == "nt" else "llvm-linux-x64"
 
 
+def current_rpcs3_tool_key() -> str:
+    return "rpcs3-win64" if os.name == "nt" else "rpcs3-linux-x64"
+
+
+def is_ps3_pup_file(path: Path) -> bool:
+    """Return True if path looks like an official Sony PS3UPDAT.PUP firmware container."""
+    try:
+        if not path.is_file() or path.stat().st_size < (16 << 20):
+            return False
+        with path.open("rb") as f:
+            return f.read(5) == b"SCEUF"
+    except OSError:
+        return False
+
+
 def _is_windows() -> bool:
     return os.name == "nt"
 
@@ -365,6 +380,652 @@ def _download_with_curl(
                 proc.stderr.close()
             except OSError:
                 pass
+
+
+def download_verified_file(
+    url: str,
+    dst_file: Path,
+    exp_size: int,
+    exp_sha: str,
+    em: Emitter,
+    label_prefix: str,
+    *,
+    progress_scale: float = 0.85,
+    timeout_s: float = 600.0,
+) -> Path:
+    """Download url into dst_file atomically, verifying exact byte size and SHA-256."""
+    url = url.strip()
+    exp_sha = exp_sha.strip().lower()
+    if not url or not exp_sha or exp_size <= 0:
+        raise RuntimeError(f"{label_prefix} download entry is missing url, size, or sha256")
+    if dst_file.is_file() and not dst_file.is_symlink() and dst_file.stat().st_size == exp_size:
+        if sha256_file(dst_file) == exp_sha:
+            return dst_file
+
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    dl_tmp = dst_file.parent / f".dl_{dst_file.name}.{os.getpid()}.tmp"
+    try:
+        em.emit("log", line=f"Downloading {label_prefix} ({exp_size / (1024 * 1024):.1f} MB)...")
+        last_dl_err: Exception | None = None
+        got = 0
+        got_sha = ""
+        use_curl_fallback = False
+        is_http = url.lower().startswith(("http://", "https://"))
+        for attempt in range(1, 4):
+            try:
+                if use_curl_fallback and is_http:
+                    got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, progress_scale, timeout_s)
+                else:
+                    req = urllib.request.Request(url, headers={"User-Agent": SETUP_USER_AGENT})
+                    h = hashlib.sha256()
+                    got = 0
+                    t0 = time.monotonic()
+                    last_emit = 0.0
+                    ctx = _ssl_context() if url.lower().startswith("https://") else None
+                    with urllib.request.urlopen(req, timeout=60, context=ctx) as resp, open(dl_tmp, "wb") as out:
+                        while True:
+                            if time.monotonic() - t0 > timeout_s:
+                                raise RuntimeError(f"{label_prefix} download timed out after {int(timeout_s)} seconds")
+                            chunk = resp.read(256 * 1024)
+                            if not chunk:
+                                break
+                            if got + len(chunk) > exp_size:
+                                raise RuntimeError(
+                                    f"{label_prefix} download exceeded expected size ({exp_size} bytes)"
+                                )
+                            out.write(chunk)
+                            h.update(chunk)
+                            got += len(chunk)
+                            now = time.monotonic()
+                            if now - last_emit >= 0.25 or got >= exp_size:
+                                last_emit = now
+                                frac = min(1.0, got / float(exp_size))
+                                elapsed = max(0.05, now - t0)
+                                eta = (elapsed / frac - elapsed) if frac > 0.02 else None
+                                em.emit(
+                                    "progress",
+                                    fraction=frac * progress_scale,
+                                    done=got,
+                                    total=exp_size,
+                                    eta_s=eta,
+                                    label=f"Downloading {label_prefix}: {got / (1024*1024):.1f} / {exp_size / (1024*1024):.1f} MB",
+                                )
+                    got_sha = h.hexdigest().lower()
+                if got < exp_size and attempt < 3:
+                    raise OSError(f"Incomplete download ({got} / {exp_size} bytes)")
+                last_dl_err = None
+                break
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
+                last_dl_err = exc
+                dl_tmp.unlink(missing_ok=True)
+                if attempt < 3:
+                    if not use_curl_fallback and is_http and _find_system_curl():
+                        use_curl_fallback = True
+                        em.emit(
+                            "log",
+                            line=f"{label_prefix} download attempt {attempt}/3 failed ({exc}); retrying via system curl...",
+                        )
+                    else:
+                        em.emit("log", line=f"{label_prefix} download attempt {attempt}/3 failed ({exc}); retrying...")
+                    time.sleep(2.0 * attempt)
+                else:
+                    raise RuntimeError(f"Failed downloading {label_prefix} from {url}:\n{exc}") from exc
+        if last_dl_err is not None:
+            raise RuntimeError(f"Failed downloading {label_prefix}: {last_dl_err}")
+
+        if got != exp_size or got_sha != exp_sha:
+            raise RuntimeError(
+                f"{label_prefix} download integrity check failed!\n"
+                f"Expected: {exp_sha} ({exp_size} bytes)\n"
+                f"Got:      {got_sha} ({got} bytes)"
+            )
+        _retry_replace(dl_tmp, dst_file)
+        return dst_file
+    finally:
+        dl_tmp.unlink(missing_ok=True)
+
+
+def _parse_pe_dll_imports(pe_path: Path, target_dll_lower: str) -> list[str]:
+    """Extract named symbol imports for target_dll_lower from a 64-bit Windows PE executable."""
+    data = pe_path.read_bytes()
+    if len(data) < 0x100 or data[:2] != b"MZ":
+        return []
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 > len(data) or data[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+        return []
+    num_sections = struct.unpack_from("<H", data, e_lfanew + 6)[0]
+    opt_size = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+    opt_off = e_lfanew + 24
+    if opt_off + opt_size > len(data) or opt_size < 128:
+        return []
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic != 0x20B:  # PE32+
+        return []
+    imp_rva, imp_size = struct.unpack_from("<II", data, opt_off + 120)
+    if imp_rva == 0 or imp_size == 0:
+        return []
+    sec_off = opt_off + opt_size
+    sections: list[tuple[int, int, int, int]] = []
+    for idx in range(num_sections):
+        so = sec_off + idx * 40
+        if so + 40 > len(data):
+            break
+        vsize, va, rawsize, rawptr = struct.unpack_from("<IIII", data, so + 8)
+        sections.append((va, max(vsize, rawsize), rawsize, rawptr))
+
+    def rva_to_off(rva: int) -> int | None:
+        for va, span, rawsize, rawptr in sections:
+            if va <= rva < va + span and (rva - va) < rawsize:
+                off = rawptr + (rva - va)
+                return off if 0 <= off < len(data) else None
+        return None
+
+    def read_cstr(off: int | None) -> str:
+        if off is None or off >= len(data):
+            return ""
+        end = data.find(b"\x00", off)
+        if end == -1:
+            end = min(len(data), off + 256)
+        return data[off:end].decode("ascii", errors="ignore")
+
+    desc_off = rva_to_off(imp_rva)
+    if desc_off is None:
+        return []
+    want = target_dll_lower.lower()
+    symbols: list[str] = []
+    seen: set[str] = set()
+    while desc_off + 20 <= len(data):
+        oft, _ts, _fc, name_rva, ft = struct.unpack_from("<IIIII", data, desc_off)
+        desc_off += 20
+        if oft == 0 and name_rva == 0 and ft == 0:
+            break
+        dll_name = read_cstr(rva_to_off(name_rva))
+        if dll_name.lower() != want:
+            continue
+        thunk_off = rva_to_off(oft or ft)
+        if thunk_off is None:
+            continue
+        while thunk_off + 8 <= len(data):
+            val = struct.unpack_from("<Q", data, thunk_off)[0]
+            thunk_off += 8
+            if val == 0:
+                break
+            if val & (1 << 63):
+                continue
+            sym = read_cstr(rva_to_off((val & 0x7FFFFFFF) + 2))
+            if sym and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", sym) and sym not in seen:
+                seen.add(sym)
+                symbols.append(sym)
+    return symbols
+
+
+def _check_windows_vc_redist() -> None:
+    """Verify Microsoft VC++ 2015-2022 x64 runtime DLLs required by headless rpcs3.exe."""
+    if os.name != "nt":
+        return
+    missing: list[str] = []
+    for dll_name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll"):
+        try:
+            ctypes.WinDLL(dll_name)
+        except OSError:
+            missing.append(dll_name)
+    if missing:
+        raise RuntimeError(
+            f"Microsoft Visual C++ 2015-2022 Redistributable (x64) is missing ({', '.join(missing)}).\n"
+            "Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe "
+            "(or run: winget install Microsoft.VCRedist.2015+.x64), then click BUILD GAME again."
+        )
+
+
+def _ensure_windows_vulkan_loader_for_headless(
+    rpcs3_dir: Path,
+    data_dir: Path,
+    src_root: Path,
+    em: Emitter,
+    explicit_clang: str | None = None,
+) -> None:
+    """Ensure rpcs3.exe can resolve vulkan-1.dll load-time imports even on fresh Windows VMs
+    with no Vulkan GPU driver installed (headless --installfw / --decrypt uses Null renderer)."""
+    if os.name != "nt":
+        return
+    stub_dll = rpcs3_dir / "vulkan-1.dll"
+    try:
+        ctypes.WinDLL("vulkan-1.dll")
+        # System Vulkan loader is present; remove any old fallback stub so system loader wins.
+        if stub_dll.is_file():
+            stub_dll.unlink(missing_ok=True)
+        return
+    except OSError:
+        pass
+    if stub_dll.is_file() and stub_dll.stat().st_size > 1024:
+        return
+    rpcs3_exe = rpcs3_dir / "rpcs3.exe"
+    syms = _parse_pe_dll_imports(rpcs3_exe, "vulkan-1.dll") if rpcs3_exe.is_file() else []
+    if not syms:
+        return
+    em.emit("log", line="No system vulkan-1.dll found; generating minimal headless loader stub for RPCS3...")
+    comp = ensure_compiler(data_dir, src_root, em, explicit_clang=explicit_clang)
+    with tempfile.TemporaryDirectory(prefix="vk_stub_", dir=str(rpcs3_dir)) as td:
+        td_p = Path(td)
+        c_src = td_p / "vulkan_stub.c"
+        obj_p = td_p / "vulkan_stub.obj"
+        out_tmp = td_p / "vulkan-1.dll"
+        lines = [
+            "int __stdcall _DllMainCRTStartup(void* h, unsigned r, void* p) { (void)h; (void)r; (void)p; return 1; }",
+        ]
+        for s in syms:
+            if s in ("vkGetInstanceProcAddr", "vkGetDeviceProcAddr"):
+                lines.append(f"__declspec(dllexport) void* {s}(void) {{ return (void*)0; }}")
+            elif s.startswith(("vkCreate", "vkEnumerate", "vkAllocate")):
+                lines.append(f"__declspec(dllexport) int {s}(void) {{ return -3; }}")
+            else:
+                lines.append(f"__declspec(dllexport) int {s}(void) {{ return 0; }}")
+        c_src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        clang_bin = str(comp["clang"])
+        lld_bin = str(comp["lld"])
+        is_clang_cl = Path(clang_bin).name.lower().startswith("clang-cl")
+        cc_cmd = (
+            [clang_bin, "/c", "/O1", "/GS-", str(c_src), f"/Fo{obj_p}"]
+            if is_clang_cl
+            else [clang_bin, "--target=x86_64-pc-windows-msvc", "-c", "-O1", "-fno-stack-protector", str(c_src), "-o", str(obj_p)]
+        )
+        _run_logged(cc_cmd, td_p, em)
+        ld_cmd = [
+            lld_bin,
+            "/DLL",
+            "/NODEFAULTLIB",
+            "/ENTRY:_DllMainCRTStartup",
+            f"/OUT:{out_tmp}",
+            str(obj_p),
+        ]
+        _run_logged(ld_cmd, td_p, em)
+        _retry_replace(out_tmp, stub_dll)
+
+
+def ensure_7zr_win64(data_dir: Path, src_root: Path, em: Emitter) -> Path:
+    """Download and verify standalone public-domain 7zr.exe on Windows for .7z extraction."""
+    tools_mf = load_toolchain_manifest(src_root)
+    entry = tools_mf.get("7zr-win64") or {}
+    url = str(entry.get("url") or "").strip()
+    exp_sha = str(entry.get("sha256") or "").strip().lower()
+    exp_size = int(entry.get("size") or 0)
+    if not url or not exp_sha or exp_size <= 0:
+        raise RuntimeError("7zr-win64 entry is missing from scripts/toolchain.json")
+    dst_dir = data_dir / "tools" / "7zr"
+    exe_path = dst_dir / "7zr.exe"
+    stamp = dst_dir / ".toolchain.stamp"
+    if exe_path.is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == exp_sha:
+        if exe_path.stat().st_size == exp_size:
+            return exe_path
+    download_verified_file(
+        url,
+        exe_path,
+        exp_size,
+        exp_sha,
+        em,
+        f"7-Zip unpacker {entry.get('version', '')}".strip(),
+        progress_scale=0.95,
+        timeout_s=120.0,
+    )
+    stamp.write_text(exp_sha + "\n", encoding="utf-8")
+    return exe_path
+
+
+def _safe_extract_7z(archive_path: Path, unpack_tmp: Path, seven_zr: Path) -> None:
+    """Extract a .7z archive using verified 7zr.exe and reject symlinks/reparse points."""
+    proc = subprocess.run(
+        [str(seven_zr), "x", "-y", "-bd", f"-o{unpack_tmp}", str(archive_path)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+        creationflags=_WIN_NO_WINDOW,
+    )
+    if proc.returncode != 0:
+        tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-600:]
+        raise RuntimeError(f"7zr.exe failed extracting {archive_path.name} (exit {proc.returncode}):\n{tail}")
+    unpack_real = unpack_tmp.resolve()
+    for root_s, dirnames, filenames in os.walk(unpack_tmp, followlinks=False):
+        root_p = Path(root_s)
+        for nm in [*dirnames, *filenames]:
+            cand = root_p / nm
+            if cand.is_symlink():
+                raise RuntimeError(f"Refusing symlink inside 7z archive: {cand}")
+            if os.name == "nt":
+                st = cand.lstat()
+                if getattr(st, "st_file_attributes", 0) & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                    raise RuntimeError(f"Refusing reparse point inside 7z archive: {cand}")
+            cand.resolve().relative_to(unpack_real)
+
+
+def ensure_headless_rpcs3(
+    data_dir: Path,
+    src_root: Path,
+    em: Emitter,
+    *,
+    explicit_rpcs3: str | None = None,
+    explicit_clang: str | None = None,
+    require_isolated: bool = False,
+) -> str:
+    """Locate an existing RPCS3 executable or download & verify pinned headless RPCS3 on demand."""
+    is_win = _is_windows()
+    rpcs3_tool_dir = data_dir / "tools" / "rpcs3"
+    portable_bin = (rpcs3_tool_dir / "rpcs3.exe") if is_win else (rpcs3_tool_dir / "rpcs3.AppImage")
+
+    if not require_isolated:
+        rpcs3_dirs = find_rpcs3_dirs([data_dir, src_root])
+        found = find_rpcs3_binary(rpcs3_dirs, explicit=explicit_rpcs3, data_dir=data_dir)
+        if found:
+            if is_win and Path(found).resolve() == portable_bin.resolve():
+                _check_windows_vc_redist()
+                _ensure_windows_vulkan_loader_for_headless(rpcs3_tool_dir, data_dir, src_root, em, explicit_clang)
+            return found
+        if explicit_rpcs3:
+            raise RuntimeError(
+                f"Selected RPCS3 executable was not found: {explicit_rpcs3}\n"
+                "Click RESCAN to clear the override and let OveredV download headless RPCS3 automatically."
+            )
+    elif portable_bin.is_file() and (is_win or os.access(portable_bin, os.X_OK)):
+        if is_win:
+            _check_windows_vc_redist()
+            _ensure_windows_vulkan_loader_for_headless(rpcs3_tool_dir, data_dir, src_root, em, explicit_clang)
+        return str(portable_bin)
+
+    tools_mf = load_toolchain_manifest(src_root)
+    key = current_rpcs3_tool_key()
+    entry = tools_mf.get(key) or {}
+    url = str(entry.get("url") or "").strip()
+    exp_sha = str(entry.get("sha256") or "").strip().lower()
+    exp_size = int(entry.get("size") or 0)
+    if not url or not exp_sha or exp_size <= 0:
+        raise RuntimeError(f"RPCS3 not found locally and {key} is not pinned in scripts/toolchain.json")
+
+    if is_win:
+        _check_windows_vc_redist()
+
+    label = f"Headless RPCS3 {entry.get('version', '')}".strip()
+    rpcs3_tool_dir.parent.mkdir(parents=True, exist_ok=True)
+    stamp = rpcs3_tool_dir / ".toolchain.stamp"
+    if not (portable_bin.is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == exp_sha):
+        if is_win:
+            seven_zr = ensure_7zr_win64(data_dir, src_root, em)
+            dl_tmp = rpcs3_tool_dir.parent / f".dl_rpcs3.{os.getpid()}.7z"
+            unpack_tmp = rpcs3_tool_dir.parent / f".unpack_rpcs3.{os.getpid()}"
+            try:
+                download_verified_file(url, dl_tmp, exp_size, exp_sha, em, label, progress_scale=0.85, timeout_s=600.0)
+                em.emit("progress", fraction=0.90, done=exp_size, total=exp_size, label=f"Extracting {label}...")
+                if unpack_tmp.exists():
+                    shutil.rmtree(unpack_tmp)
+                unpack_tmp.mkdir(parents=True, exist_ok=True)
+                _safe_extract_7z(dl_tmp, unpack_tmp, seven_zr)
+                if not (unpack_tmp / "rpcs3.exe").is_file():
+                    raise RuntimeError(f"Extracted {label}, but rpcs3.exe was not found in archive root")
+                # Never carry a portable/ subfolder inside tools/rpcs3 so RPCS3_CONFIG_DIR always isolates runs.
+                if (unpack_tmp / "portable").exists():
+                    shutil.rmtree(unpack_tmp / "portable", ignore_errors=True)
+                (unpack_tmp / ".toolchain.stamp").write_text(exp_sha + "\n", encoding="utf-8")
+                backup = rpcs3_tool_dir.parent / f".old_rpcs3.{os.getpid()}"
+                if backup.exists():
+                    shutil.rmtree(backup)
+                if rpcs3_tool_dir.exists():
+                    _retry_replace(rpcs3_tool_dir, backup)
+                _retry_replace(unpack_tmp, rpcs3_tool_dir)
+                if backup.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
+            finally:
+                dl_tmp.unlink(missing_ok=True)
+                if unpack_tmp.exists():
+                    shutil.rmtree(unpack_tmp, ignore_errors=True)
+        else:
+            unpack_tmp = rpcs3_tool_dir.parent / f".unpack_rpcs3.{os.getpid()}"
+            try:
+                if unpack_tmp.exists():
+                    shutil.rmtree(unpack_tmp)
+                unpack_tmp.mkdir(parents=True, exist_ok=True)
+                dst_app = unpack_tmp / "rpcs3.AppImage"
+                download_verified_file(url, dst_app, exp_size, exp_sha, em, label, progress_scale=0.95, timeout_s=600.0)
+                os.chmod(dst_app, 0o755)
+                (unpack_tmp / ".toolchain.stamp").write_text(exp_sha + "\n", encoding="utf-8")
+                backup = rpcs3_tool_dir.parent / f".old_rpcs3.{os.getpid()}"
+                if backup.exists():
+                    shutil.rmtree(backup)
+                if rpcs3_tool_dir.exists():
+                    _retry_replace(rpcs3_tool_dir, backup)
+                _retry_replace(unpack_tmp, rpcs3_tool_dir)
+                if backup.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
+            finally:
+                if unpack_tmp.exists():
+                    shutil.rmtree(unpack_tmp, ignore_errors=True)
+        em.emit("progress", fraction=1.0, done=exp_size, total=exp_size, label=f"{label} ready")
+
+    if is_win:
+        _ensure_windows_vulkan_loader_for_headless(rpcs3_tool_dir, data_dir, src_root, em, explicit_clang)
+    if not portable_bin.is_file():
+        raise RuntimeError(f"Headless RPCS3 staged into {rpcs3_tool_dir}, but {portable_bin.name} is missing")
+    return str(portable_bin)
+
+
+def ensure_ps3_firmware(
+    data_dir: Path,
+    src_root: Path,
+    em: Emitter,
+    *,
+    rpcs3_bin: str | None = None,
+    local_pup: Path | None = None,
+    explicit_clang: str | None = None,
+) -> Path:
+    """Ensure official PS3 dev_flash modules (libsre.sprx, libspurs_jq.sprx, flashMP3.pic)
+    exist under <data_dir>/tools/ps3_dev_flash/ by downloading & headlessly unpacking Sony
+    PS3UPDAT.PUP when no existing dev_flash is present."""
+    shared_df = data_dir / "tools" / "ps3_dev_flash"
+    ext_dir = shared_df / "sys" / "external"
+    if (
+        local_pup is None
+        and not shared_df.is_symlink()
+        and (ext_dir / "libsre.sprx").is_file()
+        and is_sce_encrypted(ext_dir / "libsre.sprx")
+        and (ext_dir / "libspurs_jq.sprx").is_file()
+        and is_sce_encrypted(ext_dir / "libspurs_jq.sprx")
+        and (ext_dir / "flashMP3.pic").is_file()
+        and is_elf_file(ext_dir / "flashMP3.pic")
+    ):
+        return shared_df
+
+    downloaded_cached_pup: Path | None = None
+    if local_pup is not None:
+        if not is_ps3_pup_file(local_pup):
+            raise RuntimeError(f"Selected file is not a valid Sony PS3UPDAT.PUP firmware file: {local_pup}")
+        pup_to_use = local_pup.resolve()
+    else:
+        tools_mf = load_toolchain_manifest(src_root)
+        pup_entry = tools_mf.get("ps3-firmware-pup") or {}
+        url = str(pup_entry.get("url") or "").strip()
+        exp_sha = str(pup_entry.get("sha256") or "").strip().lower()
+        exp_size = int(pup_entry.get("size") or 0)
+        if not url or not exp_sha or exp_size <= 0:
+            raise RuntimeError("ps3-firmware-pup entry is missing from scripts/toolchain.json")
+        cache_dir = data_dir / "setup" / "cache"
+        cached_pup = cache_dir / "PS3UPDAT.PUP"
+        download_verified_file(
+            url,
+            cached_pup,
+            exp_size,
+            exp_sha,
+            em,
+            f"Official PS3 Firmware {pup_entry.get('version', '4.93')}".strip(),
+            progress_scale=0.80,
+            timeout_s=600.0,
+        )
+        pup_to_use = cached_pup.resolve()
+        downloaded_cached_pup = pup_to_use
+
+    is_win = _is_windows()
+    # Never run --installfw against a user's external portable/ Windows RPCS3 folder (portable/
+    # overrides RPCS3_CONFIG_DIR and would mutate their personal emulator folder).
+    need_isolated_rpcs3 = bool(
+        is_win
+        and rpcs3_bin
+        and not rpcs3_bin.startswith("flatpak:")
+        and (Path(rpcs3_bin).parent / "portable").is_dir()
+    )
+    resolved_rpcs3 = (
+        rpcs3_bin
+        if (rpcs3_bin and not need_isolated_rpcs3)
+        else ensure_headless_rpcs3(
+            data_dir,
+            src_root,
+            em,
+            explicit_clang=explicit_clang,
+            require_isolated=need_isolated_rpcs3,
+        )
+    )
+
+    unlock_root = data_dir / "setup" / "unlock"
+    unlock_root.mkdir(parents=True, exist_ok=True)
+    pup_work = Path(tempfile.mkdtemp(prefix=f"pup_{os.getpid()}_", dir=str(unlock_root))).resolve()
+    cfg_dir = pup_work / "cfg"
+    home_dir = pup_work / "home"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    home_dir.mkdir(parents=True, exist_ok=True)
+    stage_df = data_dir / "tools" / f".stage_ps3_dev_flash.{os.getpid()}"
+    try:
+        is_flatpak = resolved_rpcs3.startswith("flatpak:")
+        is_appimage = (not is_flatpak) and resolved_rpcs3.lower().endswith(".appimage")
+        pup_input = pup_to_use
+        if is_flatpak:
+            # Copy PUP inside unlock_root so Flatpak --filesystem=<unlock_root> can read it cleanly.
+            pup_input = pup_work / "PS3UPDAT.PUP"
+            shutil.copy2(pup_to_use, pup_input)
+
+        def _find_extracted_dev_flash() -> Path | None:
+            for cand in (
+                cfg_dir / "rpcs3" / "dev_flash",
+                cfg_dir / "dev_flash",
+                home_dir / ".config" / "rpcs3" / "dev_flash",
+            ):
+                ext = cand / "sys" / "external"
+                if (
+                    (ext / "libsre.sprx").is_file()
+                    and is_sce_encrypted(ext / "libsre.sprx")
+                    and (ext / "libspurs_jq.sprx").is_file()
+                    and is_sce_encrypted(ext / "libspurs_jq.sprx")
+                ):
+                    return cand
+            return None
+
+        attempts: list[tuple[bool, bool, str]] = [(True, False, "headless")]
+        if is_appimage:
+            attempts.append((True, True, "headless-no-fuse"))
+        attempts.append((False, is_appimage, "headless-legacy"))
+
+        last_out = ""
+        last_rc = 0
+        found_df: Path | None = None
+        for allow_loc, extract_run, tag in attempts:
+            cmd_args: list[str] = []
+            if allow_loc:
+                cmd_args.append("--allow-any-location")
+            cmd_args.extend(["--headless", "--installfw", str(pup_input)])
+            env = clean_host_env(strip_appimage=True)
+            env["QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES"] = "1"
+            env["RPCS3_CONFIG_DIR"] = str(cfg_dir) + ("\\" if is_win else "")
+            env["XDG_CONFIG_HOME"] = str(cfg_dir)
+            if not is_win:
+                env["HOME"] = str(home_dir)
+            if extract_run and is_appimage:
+                env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+
+            if is_flatpak:
+                app_id = resolved_rpcs3.split(":", 1)[1]
+                cmd = [
+                    "flatpak", "run",
+                    f"--filesystem={unlock_root}",
+                    "--env=QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES=1",
+                    f"--env=RPCS3_CONFIG_DIR={cfg_dir}",
+                    f"--env=XDG_CONFIG_HOME={cfg_dir}",
+                    app_id,
+                    *cmd_args,
+                ]
+            else:
+                cmd = [resolved_rpcs3, *cmd_args]
+
+            em.emit("log", line=f"Unpacking PS3 firmware modules headlessly ({tag})...")
+            em.emit("progress", fraction=0.88, done=1, total=1, label="Unpacking PS3 system firmware (headless)...")
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=240,
+                    creationflags=_WIN_NO_WINDOW,
+                )
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 740:
+                    raise RuntimeError(
+                        f"RPCS3 ({cmd[0]}) is configured to require Administrator privileges (WinError 740).\n"
+                        "Right-click rpcs3.exe -> Properties -> Compatibility -> uncheck 'Run this program as an administrator', then retry."
+                    ) from exc
+                raise RuntimeError(f"Could not launch RPCS3 ({cmd[0]}): {exc}") from exc
+            last_rc = proc.returncode
+            last_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            if is_win and last_rc in (-1073741515, 0xC0000135):
+                _check_windows_vc_redist()
+            found_df = _find_extracted_dev_flash()
+            if found_df is not None:
+                break
+
+        if found_df is None:
+            tail = last_out[-900:].strip()
+            raise RuntimeError(
+                f"Headless RPCS3 failed unpacking PS3UPDAT.PUP (exit {last_rc})."
+                + (f"\n{tail}" if tail else "")
+            )
+
+        if stage_df.exists():
+            shutil.rmtree(stage_df)
+        (stage_df / "sys" / "external").mkdir(parents=True, exist_ok=True)
+        for rel_str in (
+            "sys/external/libsre.sprx",
+            "sys/external/libspurs_jq.sprx",
+            "sys/external/flashMP3.pic",
+            "vsh/etc/version.txt",
+        ):
+            src_f = found_df / rel_str
+            if src_f.is_file():
+                dst_f = stage_df / rel_str
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_f, dst_f)
+
+        if not (stage_df / "sys" / "external" / "flashMP3.pic").is_file():
+            em.emit("log", line="WARNING: flashMP3.pic was not present in PS3UPDAT.PUP.")
+
+        shared_df.parent.mkdir(parents=True, exist_ok=True)
+        backup = shared_df.parent / f".old_ps3_dev_flash.{os.getpid()}"
+        if backup.exists():
+            shutil.rmtree(backup)
+        if shared_df.exists():
+            _retry_replace(shared_df, backup)
+        _retry_replace(stage_df, shared_df)
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+
+        fw_ver = detect_ps3_fw_version(shared_df)
+        em.emit("log", line=f"Staged clean PS3 {fw_ver or ''} firmware modules into {shared_df}.")
+        em.emit("progress", fraction=1.0, done=1, total=1, label="PS3 firmware unpacked")
+        if downloaded_cached_pup is not None:
+            downloaded_cached_pup.unlink(missing_ok=True)
+        return shared_df
+    finally:
+        shutil.rmtree(pup_work, ignore_errors=True)
+        if stage_df.exists():
+            shutil.rmtree(stage_df, ignore_errors=True)
 
 
 def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_prefix: str = "Portable LLVM") -> None:
@@ -2169,21 +2830,34 @@ def find_rpcs3_dirs(extra_dirs: list[Path]) -> list[Path]:
     return out
 
 
-def find_rpcs3_binary(rpcs3_dirs: list[Path], explicit: str | None = None) -> str | None:
+def find_rpcs3_binary(
+    rpcs3_dirs: list[Path],
+    explicit: str | None = None,
+    *,
+    data_dir: Path | None = None,
+) -> str | None:
+    is_win = _is_windows()
     if explicit:
         p = Path(explicit)
         if p.is_file():
             return str(p)
-        if shutil.which(explicit):
-            return shutil.which(explicit)
+        if p.is_dir():
+            for cand in ([p / "rpcs3.exe"] if is_win else sorted(p.glob("rpcs3*.AppImage")) + [p / "rpcs3"]):
+                if cand.is_file() and (is_win or os.access(cand, os.X_OK)):
+                    return str(cand)
+        hit_exp = shutil.which(explicit)
+        if hit_exp:
+            return hit_exp
+        return None
     # Check beside portable .AppImage.home folders and Steam Deck / EmuDeck Applications dir
     home = Path.home()
     extra_parents: list[Path] = []
-    is_win = _is_windows()
     for rd in rpcs3_dirs:
         extra_parents.extend([rd, rd.parent, rd.parent.parent, rd.parent.parent.parent])
     if not is_win:
         extra_parents.extend([home / "Applications", home / "AppImages", home / "Emulation" / "tools"])
+    if data_dir is not None:
+        extra_parents.append(data_dir / "tools" / "rpcs3")
     for parent in extra_parents:
         if not parent.is_dir():
             continue
@@ -2688,7 +3362,7 @@ def scan_environment(
             continue
         if all(d.resolve() != anc_r for d in rpcs3_dirs):
             rpcs3_dirs.insert(0, anc)
-    rpcs3_exe = find_rpcs3_binary(rpcs3_dirs, explicit=rpcs3_bin)
+    rpcs3_exe = find_rpcs3_binary(rpcs3_dirs, explicit=rpcs3_bin, data_dir=data_dir)
 
     # 1. Base disc folder (PS3_GAME/) OR decrypted PS3 ISO (.iso / .dec.iso)
     ps3_iso_mod = _load_ps3_iso_module(src_root)
@@ -2946,11 +3620,23 @@ def scan_environment(
     elif eboot_status == "decrypted" and not patch_game_dir:
         eboot_msg = f"EBOOT.elf verified (will auto-download official v{upd_ver} patch data, {upd_sz_lbl})"
 
-    # 3. PS3 Firmware modules (libsre & libspurs_jq — shared across titles!)
+    # 3. PS3 Firmware modules (libsre & libspurs_jq — shared across titles, or auto-downloaded PUP!)
+    tools_mf = load_toolchain_manifest(src_root)
+    pup_entry = tools_mf.get("ps3-firmware-pup") or {}
+    pup_pinned = bool(pup_entry.get("url") and pup_entry.get("sha256") and int(pup_entry.get("size") or 0) > 0)
+
     fw_dirs: list[Path] = []
+    explicit_pup: Path | None = None
+    explicit_fw_invalid_file = False
     if firmware_dir:
         fp = Path(firmware_dir)
-        fw_dirs.extend([fp, fp / "sys" / "external", fp / "dev_flash" / "sys" / "external"])
+        if fp.is_file():
+            if is_ps3_pup_file(fp):
+                explicit_pup = fp.resolve()
+            else:
+                explicit_fw_invalid_file = True
+        else:
+            fw_dirs.extend([fp, fp / "sys" / "external", fp / "dev_flash" / "sys" / "external"])
     else:
         if os.environ.get("PS3_DEV_FLASH"):
             df = Path(os.environ["PS3_DEV_FLASH"])
@@ -2958,6 +3644,7 @@ def scan_environment(
         if env_map.get("PS3_DEV_FLASH"):
             df = Path(env_map["PS3_DEV_FLASH"])
             fw_dirs.extend([df / "sys" / "external", df])
+        fw_dirs.append(data_dir / "tools" / "ps3_dev_flash" / "sys" / "external")
         for base in search_roots:
             fw_dirs.extend([base / "work" / "firmware", base / "gamedata" / "dev_flash" / "sys" / "external"])
         for rd in rpcs3_dirs:
@@ -2967,9 +3654,10 @@ def scan_environment(
         "libsre": {"prx": None, "sprx": None},
         "libspurs_jq": {"prx": None, "sprx": None},
     }
-    fw_mismatch = False
+    fw_mismatch = explicit_fw_invalid_file
     dev_flash_dir = None
     flash_mp3_pic = None
+    found_pup_path: str | None = str(explicit_pup) if explicit_pup is not None else None
     for d in fw_dirs:
         if not d.is_dir():
             continue
@@ -2998,21 +3686,34 @@ def scan_environment(
     fw_ver = detect_ps3_fw_version(Path(dev_flash_dir) if dev_flash_dir else None)
     fw_ver_tag = f"PS3 {fw_ver} " if fw_ver else "PS3 "
 
-    if fw_found["libsre"]["prx"] and fw_found["libspurs_jq"]["prx"]:
+    if explicit_pup is not None:
+        fw_status = "pup"
+        fw_msg = f"Local PS3 firmware PUP selected ({explicit_pup.name}; will unpack headlessly)"
+    elif fw_found["libsre"]["prx"] and fw_found["libspurs_jq"]["prx"]:
         fw_status = "decrypted"
         fw_msg = f"{fw_ver_tag}libsre.prx & libspurs_jq.prx verified"
     elif (fw_found["libsre"]["prx"] or fw_found["libsre"]["sprx"]) and (
         fw_found["libspurs_jq"]["prx"] or fw_found["libspurs_jq"]["sprx"]
     ):
         fw_status = "encrypted"
-        fw_msg = f"Found in {fw_ver_tag}dev_flash (will auto-decrypt via RPCS3)"
+        fw_msg = f"Found in {fw_ver_tag}dev_flash (will auto-decrypt headlessly)"
+    elif not firmware_dir and not fw_mismatch and pup_pinned:
+        fw_status = "auto_download"
+        pup_mb = int(pup_entry["size"]) / (1024 * 1024)
+        fw_msg = (
+            f"Official PS3 Firmware {pup_entry.get('version', '4.93')} ({pup_mb:.1f} MB) "
+            "will download & unpack automatically"
+        )
     else:
         fw_status = "missing"
-        fw_msg = (
-            "Invalid firmware PRX (expected decrypted PS3 PPC64 libsre.prx & libspurs_jq.prx)"
-            if fw_mismatch
-            else "Not found - install PS3 firmware in RPCS3 or browse to dev_flash/"
-        )
+        if explicit_fw_invalid_file:
+            fw_msg = "Invalid firmware file (expected Sony PS3UPDAT.PUP or dev_flash/ folder; click RESCAN for auto-download)"
+        elif fw_mismatch:
+            fw_msg = "Invalid firmware PRX (expected decrypted PS3 PPC64 libsre.prx & libspurs_jq.prx)"
+        elif firmware_dir:
+            fw_msg = f"No dev_flash firmware modules found in {firmware_dir} (click RESCAN to auto-download)"
+        else:
+            fw_msg = "Not found - browse to PS3 dev_flash/ or PS3UPDAT.PUP"
 
     # 4. Optional DLC (.rap + DLC game overlay dir) and RPCS3 saves (scan ALL dev_hdd0/home/* user IDs)
     dlc_rap = None
@@ -3088,7 +3789,6 @@ def scan_environment(
 
     # 5. Compiler (local clang+lld OR shared portable LLVM in <data_dir>/tools/llvm)
     comp = find_compiler(data_dir, explicit_clang=clang_path)
-    tools_mf = load_toolchain_manifest(src_root)
     llvm_entry = tools_mf.get(current_llvm_tool_key()) or {}
     llvm_pinned = bool(llvm_entry.get("url") and llvm_entry.get("sha256") and int(llvm_entry.get("size") or 0) > 0)
     if comp["clang"] and comp["lld"]:
@@ -3127,13 +3827,39 @@ def scan_environment(
         except Exception:
             pass
 
-    needs_decrypt = (eboot_status in ("encrypted", "pkg", "auto_download")) or (fw_status == "encrypted")
-    decrypt_ok = (not needs_decrypt) or bool(rpcs3_exe)
+    needs_decrypt = (eboot_status in ("encrypted", "pkg", "auto_download")) or (
+        fw_status in ("encrypted", "pup", "auto_download")
+    )
+    rpcs3_entry = tools_mf.get(current_rpcs3_tool_key()) or {}
+    rpcs3_pinned = bool(rpcs3_entry.get("url") and rpcs3_entry.get("sha256") and int(rpcs3_entry.get("size") or 0) > 0)
+    if rpcs3_bin and not rpcs3_exe:
+        rpcs3_status = "missing"
+        decrypt_ok = False
+        rpcs3_msg = f"Selected RPCS3 executable not found: {rpcs3_bin} (click RESCAN for auto-download)"
+    elif rpcs3_exe:
+        rpcs3_status = "ready"
+        decrypt_ok = True
+        rpcs3_msg = f"Found ({rpcs3_exe})"
+    elif not needs_decrypt:
+        rpcs3_status = "not_needed"
+        decrypt_ok = True
+        rpcs3_msg = "Not needed (files already decrypted)"
+    elif rpcs3_pinned:
+        rpcs3_status = "auto_download"
+        decrypt_ok = True
+        rp_mb = int(rpcs3_entry["size"]) / (1024 * 1024)
+        rpcs3_msg = f"Headless RPCS3 {rpcs3_entry.get('version', '')} ({rp_mb:.0f} MB) will download automatically"
+    else:
+        rpcs3_status = "missing"
+        decrypt_ok = False
+        rpcs3_msg = "Install RPCS3 to auto-decrypt files"
+
     eboot_ok = eboot_status in ("decrypted", "encrypted", "pkg", "auto_download")
+    fw_ok = fw_status in ("decrypted", "encrypted", "pup", "auto_download")
     can_build = bool(
         disc_ok
         and eboot_ok
-        and fw_status in ("decrypted", "encrypted")
+        and fw_ok
         and decrypt_ok
         and comp_ok
     )
@@ -3141,6 +3867,8 @@ def scan_environment(
     disk_ok, disk_free, disk_req, disk_msg = check_disk_space_preflight(title_dir, {
         "disc": {"ok": disc_ok, "kind": disc_kind, "path": found_disc},
         "eboot": {"status": eboot_status},
+        "firmware": {"status": fw_status},
+        "rpcs3": {"status": rpcs3_status},
         "compiler": {"status": comp_status},
         "already_built": already_built,
     })
@@ -3171,7 +3899,7 @@ def scan_environment(
             "message": eboot_msg,
         },
         "firmware": {
-            "ok": fw_status in ("decrypted", "encrypted"),
+            "ok": fw_ok,
             "status": fw_status,
             "libsre_prx": fw_found["libsre"]["prx"],
             "libsre_sprx": fw_found["libsre"]["sprx"],
@@ -3179,18 +3907,16 @@ def scan_environment(
             "libspurs_jq_sprx": fw_found["libspurs_jq"]["sprx"],
             "flash_mp3_pic": flash_mp3_pic,
             "dev_flash": dev_flash_dir,
+            "pup_path": found_pup_path,
             "message": fw_msg,
         },
         "rpcs3": {
             "needed": needs_decrypt,
             "ok": decrypt_ok,
+            "status": rpcs3_status,
             "binary": rpcs3_exe,
             "dirs": [str(d) for d in rpcs3_dirs],
-            "message": (
-                "Not needed (files already decrypted)"
-                if not needs_decrypt
-                else (f"Found ({rpcs3_exe})" if rpcs3_exe else "Install RPCS3 to auto-decrypt files")
-            ),
+            "message": rpcs3_msg,
         },
         "compiler": {
             "ok": comp_ok,
@@ -3234,6 +3960,12 @@ def estimate_required_build_bytes(data_dir: Path, info: dict) -> int:
     eboot = info.get("eboot") or {}
     if eboot.get("status") == "auto_download":
         need += 150 * mib
+    fw = info.get("firmware") or {}
+    if fw.get("status") in ("auto_download", "pup"):
+        need += 550 * mib
+    rp = info.get("rpcs3") or {}
+    if rp.get("status") == "auto_download":
+        need += 220 * mib
     comp = info.get("compiler") or {}
     if comp.get("status") == "auto_download":
         need += 700 * mib
@@ -3410,6 +4142,8 @@ def decrypt_with_rpcs3(
                 raise RuntimeError("RPCS3 decryption timed out after 120 seconds")
 
             last_rc = proc.returncode
+            if is_win and last_rc in (-1073741515, 0xC0000135):
+                _check_windows_vc_redist()
             combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
             if combined:
                 last_out = combined
@@ -4241,20 +4975,60 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         if not info["eboot"]["elf_path"]:
             eboot_bin_resolved = pkg_eboot_bin
 
+    rpcs3_bin_resolved = info["rpcs3"]["binary"]
+    need_rpcs3_now = bool(
+        (not info["eboot"]["elf_path"] and eboot_bin_resolved)
+        or info["firmware"]["status"] in ("encrypted", "pup", "auto_download")
+    )
+    if need_rpcs3_now and not rpcs3_bin_resolved:
+        rpcs3_bin_resolved = ensure_headless_rpcs3(
+            data_dir,
+            src_root,
+            em,
+            explicit_rpcs3=args.rpcs3,
+            explicit_clang=args.clang,
+        )
+
+    fw_dev_flash_resolved = info["firmware"]["dev_flash"]
+    fw_libsre_prx = info["firmware"]["libsre_prx"]
+    fw_libsre_sprx = info["firmware"]["libsre_sprx"]
+    fw_jq_prx = info["firmware"]["libspurs_jq_prx"]
+    fw_jq_sprx = info["firmware"]["libspurs_jq_sprx"]
+    fw_flash_mp3 = info["firmware"].get("flash_mp3_pic")
+    if info["firmware"]["status"] in ("auto_download", "pup"):
+        local_pup = Path(info["firmware"]["pup_path"]) if info["firmware"].get("pup_path") else None
+        unpacked_df = ensure_ps3_firmware(
+            data_dir,
+            src_root,
+            em,
+            rpcs3_bin=rpcs3_bin_resolved,
+            local_pup=local_pup,
+            explicit_clang=args.clang,
+        )
+        fw_dev_flash_resolved = str(unpacked_df)
+        info["firmware"]["dev_flash"] = fw_dev_flash_resolved
+        fw_ext = unpacked_df / "sys" / "external"
+        fw_libsre_sprx = str((fw_ext / "libsre.sprx").resolve())
+        fw_jq_sprx = str((fw_ext / "libspurs_jq.sprx").resolve())
+        if (fw_ext / "flashMP3.pic").is_file():
+            fw_flash_mp3 = str((fw_ext / "flashMP3.pic").resolve())
+            info["firmware"]["flash_mp3_pic"] = fw_flash_mp3
+
     to_decrypt: list[Path] = []
     if not info["eboot"]["elf_path"] and eboot_bin_resolved:
         to_decrypt.append(eboot_bin_resolved)
-    if not info["firmware"]["libsre_prx"] and info["firmware"]["libsre_sprx"]:
-        to_decrypt.append(Path(info["firmware"]["libsre_sprx"]))
-    if not info["firmware"]["libspurs_jq_prx"] and info["firmware"]["libspurs_jq_sprx"]:
-        to_decrypt.append(Path(info["firmware"]["libspurs_jq_sprx"]))
+    if not fw_libsre_prx and fw_libsre_sprx:
+        to_decrypt.append(Path(fw_libsre_sprx))
+    if not fw_jq_prx and fw_jq_sprx:
+        to_decrypt.append(Path(fw_jq_sprx))
 
     decrypted_map: dict[Path, Path] = {}
     unlock_root = title_dir / "setup" / "unlock"
     try:
         if to_decrypt:
+            assert rpcs3_bin_resolved is not None
             decrypted_map = decrypt_with_rpcs3(
-                info["rpcs3"]["binary"],
+                rpcs3_bin_resolved,
                 to_decrypt,
                 unlock_root,
                 em,
@@ -4274,14 +5048,14 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             else decrypted_map[eboot_bin_resolved]
         )
         libsre_src = (
-            Path(info["firmware"]["libsre_prx"])
-            if info["firmware"]["libsre_prx"]
-            else decrypted_map[Path(info["firmware"]["libsre_sprx"])]
+            Path(fw_libsre_prx)
+            if fw_libsre_prx
+            else decrypted_map[Path(fw_libsre_sprx)]
         )
         libspurs_jq_src = (
-            Path(info["firmware"]["libspurs_jq_prx"])
-            if info["firmware"]["libspurs_jq_prx"]
-            else decrypted_map[Path(info["firmware"]["libspurs_jq_sprx"])]
+            Path(fw_jq_prx)
+            if fw_jq_prx
+            else decrypted_map[Path(fw_jq_sprx)]
         )
 
         eboot_elf = work / "game" / "EBOOT.elf"
@@ -4291,8 +5065,8 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         stage_file(eboot_elf_src, eboot_elf)
         stage_file(libsre_src, libsre_prx)
         stage_file(libspurs_jq_src, libspurs_jq_prx)
-        if info["firmware"].get("flash_mp3_pic"):
-            stage_file(Path(info["firmware"]["flash_mp3_pic"]), flash_mp3_pic_dst)
+        if fw_flash_mp3:
+            stage_file(Path(fw_flash_mp3), flash_mp3_pic_dst)
         else:
             flash_mp3_pic_dst.unlink(missing_ok=True)
     finally:

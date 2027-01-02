@@ -1699,6 +1699,178 @@ class TestOveredvBuilder(unittest.TestCase):
                 flat = "\n".join(" ".join(c) for c in seen_cmds)
                 self.assertIn(f"-DOVERED_SKU_EDGEGEOM_EA={exp_edge_ea}", flat)
 
+    def test_headless_rpcs3_and_firmware_auto_bootstrap(self) -> None:
+        import shutil
+
+        # 1. toolchain.json pins all 8 portable toolchain & PS3 firmware entries cleanly.
+        mf = ob.load_toolchain_manifest(ROOT)
+        for req_key in (
+            "python-win64",
+            "python-linux-x64",
+            "llvm-win64",
+            "llvm-linux-x64",
+            "7zr-win64",
+            "rpcs3-win64",
+            "rpcs3-linux-x64",
+            "ps3-firmware-pup",
+        ):
+            self.assertIn(req_key, mf, req_key)
+            ent = mf[req_key]
+            self.assertTrue(str(ent.get("url", "")).startswith(("http://", "https://")), req_key)
+            self.assertGreater(int(ent.get("size", 0)), 100_000, req_key)
+            self.assertRegex(str(ent.get("sha256", "")), r"^[0-9a-f]{64}$", req_key)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            clean_src = root / "clean_src"
+            (clean_src / "scripts").mkdir(parents=True)
+            for fn in ("spu_table.json", "acvd_spu_table.json", "toolchain.json", "ps3_iso.py"):
+                shutil.copy2(ROOT / "scripts" / fn, clean_src / "scripts" / fn)
+
+            acv_disc = root / "acv_disc"
+            (acv_disc / "PS3_GAME" / "USRDIR").mkdir(parents=True)
+            (acv_disc / "PS3_GAME" / "PARAM.SFO").write_bytes(make_param_sfo({
+                "TITLE_ID": "BLUS30516",
+                "TITLE": "ARMORED CORE V",
+                "APP_VER": "01.00",
+                "CATEGORY": "DG",
+            }))
+
+            # 2. Brand-new machine with ZERO RPCS3 and ZERO dev_flash is immediately can_build=True
+            #    when given only a valid game disc!
+            with mock.patch.object(ob, "find_rpcs3_dirs", return_value=[]), mock.patch.object(
+                ob, "find_rpcs3_binary", return_value=None
+            ), mock.patch.dict(os.environ, {"PS3_DEV_FLASH": "", "RPCS3_DIR": ""}, clear=False):
+                sc = ob.scan_environment(data_dir, clean_src, vfs_root=str(acv_disc), title="acv")
+            self.assertTrue(sc["disc"]["ok"])
+            self.assertEqual(sc["eboot"]["status"], "auto_download")
+            self.assertTrue(sc["firmware"]["ok"])
+            self.assertEqual(sc["firmware"]["status"], "auto_download")
+            self.assertTrue(sc["rpcs3"]["ok"])
+            self.assertEqual(sc["rpcs3"]["status"], "auto_download")
+            self.assertTrue(sc["can_build"])
+
+            # 3. Explicit invalid --rpcs3 or --firmware overrides reject cleanly instead of masking;
+            #    explicit valid .PUP file sets firmware.status == "pup".
+            bad_file = root / "not_a_pup.bin"
+            bad_file.write_bytes(b"NOT_SCEUF")
+            valid_pup = root / "PS3UPDAT.PUP"
+            with valid_pup.open("wb") as fp:
+                fp.write(b"SCEUF\x00\x00\x00")
+                fp.seek((16 << 20) + 15)
+                fp.write(b"\x00")
+            self.assertTrue(ob.is_ps3_pup_file(valid_pup))
+            self.assertFalse(ob.is_ps3_pup_file(bad_file))
+
+            with mock.patch.object(ob, "find_rpcs3_dirs", return_value=[]), mock.patch.dict(
+                os.environ, {"PS3_DEV_FLASH": "", "RPCS3_DIR": ""}, clear=False
+            ):
+                sc_bad_rp = ob.scan_environment(
+                    data_dir, clean_src, vfs_root=str(acv_disc), rpcs3_bin=str(root / "missing_rpcs3"), title="acv"
+                )
+                self.assertFalse(sc_bad_rp["rpcs3"]["ok"])
+                self.assertFalse(sc_bad_rp["can_build"])
+
+                sc_bad_fw = ob.scan_environment(
+                    data_dir, clean_src, vfs_root=str(acv_disc), firmware_dir=str(bad_file), title="acv"
+                )
+                self.assertFalse(sc_bad_fw["firmware"]["ok"])
+                self.assertFalse(sc_bad_fw["can_build"])
+
+                sc_pup = ob.scan_environment(
+                    data_dir, clean_src, vfs_root=str(acv_disc), firmware_dir=str(valid_pup), title="acv"
+                )
+                self.assertTrue(sc_pup["firmware"]["ok"])
+                self.assertEqual(sc_pup["firmware"]["status"], "pup")
+                self.assertEqual(sc_pup["firmware"]["pup_path"], str(valid_pup.resolve()))
+
+            # 4. PE32+ import parser accurately extracts vulkan-1.dll symbols for headless stubbing.
+            pe_path = root / "synthetic_pe64.exe"
+            pe_buf = bytearray(0x800)
+            pe_buf[0:2] = b"MZ"
+            struct.pack_into("<I", pe_buf, 0x3C, 0x80)
+            pe_buf[0x80:0x84] = b"PE\x00\x00"
+            struct.pack_into("<HHIIIHH", pe_buf, 0x84, 0x8664, 1, 0, 0, 0, 0xF0, 0x22)
+            struct.pack_into("<H", pe_buf, 0x98, 0x20B)  # PE32+
+            struct.pack_into("<II", pe_buf, 0x98 + 120, 0x1000, 40)  # Import Directory RVA=0x1000
+            sec_off = 0x98 + 0xF0
+            pe_buf[sec_off:sec_off + 6] = b".rdata"
+            struct.pack_into("<IIII", pe_buf, sec_off + 8, 0x400, 0x1000, 0x400, 0x400)
+            # At raw 0x400 (RVA 0x1000): 1 IMAGE_IMPORT_DESCRIPTOR + null terminator
+            struct.pack_into("<IIIII", pe_buf, 0x400, 0x1030, 0, 0, 0x1050, 0x1030)
+            # Thunks at raw 0x430 (RVA 0x1030): two 64-bit hint/name RVAs + 0
+            struct.pack_into("<QQQ", pe_buf, 0x430, 0x1060, 0x1080, 0)
+            pe_buf[0x450:0x45D] = b"VULKAN-1.dll\x00"
+            pe_buf[0x460:0x473] = b"\x01\x00vkCreateInstance\x00"
+            pe_buf[0x480:0x498] = b"\x02\x00vkGetInstanceProcAddr\x00"
+            pe_path.write_bytes(pe_buf)
+            self.assertEqual(
+                ob._parse_pe_dll_imports(pe_path, "vulkan-1.dll"),
+                ["vkCreateInstance", "vkGetInstanceProcAddr"],
+            )
+
+            # 5. End-to-end Linux headless RPCS3 + PS3UPDAT.PUP auto-download & unpack (including
+            #    RPCS3 teardown SIGABRT=-6 tolerance and cached PUP cleanup).
+            if os.name != "nt":
+                fake_src = root / "src"
+                (fake_src / "scripts").mkdir(parents=True)
+                shutil.copy2(ROOT / "scripts" / "spu_table.json", fake_src / "scripts" / "spu_table.json")
+                shutil.copy2(ROOT / "scripts" / "acvd_spu_table.json", fake_src / "scripts" / "acvd_spu_table.json")
+                fake_appimage = root / "fake_rpcs3.AppImage"
+                fake_appimage.write_text(
+                    "#!/bin/sh\n"
+                    "if [ \"$1\" = \"--headless\" ] && [ \"$2\" = \"--installfw\" ]; then\n"
+                    "  mkdir -p \"$RPCS3_CONFIG_DIR/rpcs3/dev_flash/sys/external\" \"$RPCS3_CONFIG_DIR/rpcs3/dev_flash/vsh/etc\"\n"
+                    "  printf 'SCE\\000FAKE_LIBSRE_SPRX_PAYLOAD_0123456789' > \"$RPCS3_CONFIG_DIR/rpcs3/dev_flash/sys/external/libsre.sprx\"\n"
+                    "  printf 'SCE\\000FAKE_JQ_SPRX_PAYLOAD_0123456789' > \"$RPCS3_CONFIG_DIR/rpcs3/dev_flash/sys/external/libspurs_jq.sprx\"\n"
+                    "  printf '\\177ELFFAKE_FLASHMP3_PIC_PAYLOAD_0123456789' > \"$RPCS3_CONFIG_DIR/rpcs3/dev_flash/sys/external/flashMP3.pic\"\n"
+                    "  printf 'release:04.9300:\\n' > \"$RPCS3_CONFIG_DIR/rpcs3/dev_flash/vsh/etc/version.txt\"\n"
+                    "  exit 134\n"
+                    "fi\n"
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                fake_appimage.chmod(0o755)
+                app_sha = ob.sha256_file(fake_appimage)
+                pup_sha = ob.sha256_file(valid_pup)
+                (fake_src / "scripts" / "toolchain.json").write_text(
+                    json.dumps({
+                        "tools": {
+                            "rpcs3-linux-x64": {
+                                "version": "0.0.44-test",
+                                "url": fake_appimage.as_uri(),
+                                "size": fake_appimage.stat().st_size,
+                                "sha256": app_sha,
+                            },
+                            "ps3-firmware-pup": {
+                                "version": "4.93",
+                                "url": valid_pup.as_uri(),
+                                "size": valid_pup.stat().st_size,
+                                "sha256": pup_sha,
+                            },
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                em = ob.Emitter(json_mode=False)
+                with mock.patch.object(ob, "find_rpcs3_dirs", return_value=[]):
+                    rp_bin = ob.ensure_headless_rpcs3(data_dir, fake_src, em)
+                    self.assertTrue(Path(rp_bin).is_file())
+                    df_path = ob.ensure_ps3_firmware(data_dir, fake_src, em, rpcs3_bin=rp_bin)
+                    self.assertTrue((df_path / "sys" / "external" / "libsre.sprx").is_file())
+                    self.assertTrue((df_path / "sys" / "external" / "libspurs_jq.sprx").is_file())
+                    self.assertTrue((df_path / "sys" / "external" / "flashMP3.pic").is_file())
+                    self.assertEqual(ob.detect_ps3_fw_version(df_path), "4.93")
+                    # Cached PS3UPDAT.PUP is cleaned up after staging dev_flash
+                    self.assertFalse((data_dir / "setup" / "cache" / "PS3UPDAT.PUP").exists())
+
+                    # Second title (acvd) immediately finds staged tools/rpcs3 & tools/ps3_dev_flash!
+                    sc_vd = ob.scan_environment(data_dir, fake_src, title="acvd")
+                    self.assertEqual(sc_vd["rpcs3"]["status"], "ready")
+                    self.assertEqual(sc_vd["firmware"]["status"], "encrypted")
+                    self.assertIn("4.93", sc_vd["firmware"]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

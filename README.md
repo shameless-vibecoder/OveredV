@@ -13,21 +13,21 @@
 
 OveredV is a clean-room static recompilation of *Armored Core V* and *Armored Core: Verdict Day* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). **No game files, assets, encryption keys, or Sony firmware are included.**
 
-**Current release:** **`v0.9.17-beta`**
-- **Armored Core V (`BETA` · `v0.9.17-beta`, US `BLUS30516` v01.03 only):** Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem/Decals, FMVs, **30 / 60 / 90 FPS (offline & online)** + **120 FPS (offline)**, Startup & Background PSO/Shader Precompilation, Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** (`v.overed.link`) are playable.
-- **Armored Core: Verdict Day (`ALPHA` · `v0.9.17-alpha`, US `BLUS31194` v01.02 only):** **Verdict War World Mode (`vd.overed.link`)**, **Online Free Battle, Co-op, Hardcore Leaderboards & OveredV ↔ RPCS3 crossplay** via [OveredLink](https://github.com/shameless-vibecoder/OveredLink), plus **30 / 60 / 90 FPS (offline & online)** + **120 FPS (offline)**, Startup & Background PSO/Shader Precompilation, 16:10/21:9/32:9 Ultrawide + FOV, KB+M mouse menus & dynamic glyphs, live 3D Hub preview, read-only ACV → ACVD save import, and native EdgeGeometry thread pool.
+**Current release:** **`v0.9.18-beta`**
+- **Armored Core V (`BETA` · `v0.9.18-beta`, US `BLUS30516` v01.03 only):** Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem/Decals, FMVs, **30 / 60 / 90 FPS (offline & online)** + **120 FPS (offline)**, Startup & Background PSO/Shader Precompilation, Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** (`v.overed.link`) are playable.
+- **Armored Core: Verdict Day (`ALPHA` · `v0.9.18-alpha`, US `BLUS31194` v01.02 only):** **Verdict War World Mode (`vd.overed.link`)**, **Online Free Battle, Co-op, Hardcore Leaderboards & OveredV ↔ RPCS3 crossplay** via [OveredLink](https://github.com/shameless-vibecoder/OveredLink), plus **30 / 60 / 90 FPS (offline & online)** + **120 FPS (offline)**, Startup & Background PSO/Shader Precompilation, 16:10/21:9/32:9 Ultrawide + FOV, KB+M mouse menus & dynamic glyphs, live 3D Hub preview, read-only ACV → ACVD save import, and native EdgeGeometry thread pool.
 
 ## Quick Start
 
-No terminal, Python, or C++ compiler install required — Setup downloads portable build tools and official updates (**`01.03`** for ACV, **`01.02`** for ACVD) automatically.
+No terminal, Python, C++ compiler, or manual RPCS3 / firmware setup required — Setup downloads portable build & headless decryption tools, official PS3 firmware (`4.93`), and official title updates (**`01.03`** for ACV, **`01.02`** for ACVD) automatically.
 
 1. Download the latest build from [Releases](https://github.com/shameless-vibecoder/OveredV/releases/latest):
    - **Linux / Steam Deck:** `OveredV-x86_64.AppImage` (mark executable and run)
    - **Windows 10/11 (x64, DX12):** `OveredV-win64.zip` (extract and run `OveredV.exe`)
-2. Open the **Overed Hub** and click **Armored Core V** or **Armored Core: Verdict Day** to run inline Setup — point it at your legal `BLUS30516` and/or `BLUS31194` dump (`PS3_GAME/` folder or decrypted `.iso` / `.dec.iso`) and PS3 firmware (`dev_flash/` — auto-detected from RPCS3), and optionally import any RPCS3 save.
-3. Click **Build Game** once to compile your local game module. Once built, sign in to **OVERED** (Crossplay / ACV World Mode / ACVD Free Battle & Co-op) or launch **Independent** / **Offline** directly from the Hub (or enable *Skip Launcher* to boot straight in; use **Setup / Game Files** or `--setup` anytime to reconfigure).
+2. Open the **Overed Hub** and click **Armored Core V** or **Armored Core: Verdict Day** to run inline Setup — simply point **Box 01** at your legal `BLUS30516` and/or `BLUS31194` dump (`PS3_GAME/` folder or decrypted `.iso` / `.dec.iso`). *(If you already use RPCS3, Setup also auto-detects your existing `dev_flash` and offers 1-click RPCS3 save import.)*
+3. Click **Build Game** once to compile your local game module. Once built, enter the **Workshop**, equip your **1. Account Save** (World Mode / Verdict War + Online Free Battle) or any **2. Local Save** (Free Battle / Independent / Offline), and sortie directly from the Hub.
 
-**Requirements:** Your own `BLUS30516` (ACV US) and/or `BLUS31194` (ACVD US) PS3 dump, PS3 firmware (`libsre.sprx`, `libspurs_jq.sprx`, `flashMP3.pic`), **RPCS3** for one-time decryption (skipped if your files are already decrypted), and a 64-bit x86-64 PC meeting the [minimum GPU driver baselines](docs/COMPATIBILITY.md#2-os--gpu-vendor--minimum-driver-baselines):
+**Requirements:** Your own `BLUS30516` (ACV US) and/or `BLUS31194` (ACVD US) PS3 dump (`PS3_GAME/` folder or decrypted `.iso`), an internet connection during one-time initial Setup (to auto-fetch official Sony updates/firmware & portable tools if not already cached locally), and a 64-bit x86-64 PC meeting the [minimum GPU driver baselines](docs/COMPATIBILITY.md#2-os--gpu-vendor--minimum-driver-baselines):
 - **Linux / SteamOS:** Vulkan 1.2+ with **Mesa `24.0+` (`RADV`)** (`24.2+` / SteamOS `3.5.19+` recommended) or **NVIDIA `555.58+`** (`560+` recommended).
 - **Windows 10 (`22H2`) / Windows 11 (`x64`):** DirectX 12 Feature Level `12_0` with **AMD Adrenalin `24.1.1+`** (`24.8.1+` recommended) or **NVIDIA GeForce `551.23+`** (`560.70+` recommended).
 
