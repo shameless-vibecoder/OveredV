@@ -2946,6 +2946,72 @@ static void test_acvd_verdict_war_isolation_and_force_upload_prep(const fs::path
     std::printf("  [PASS] test_acvd_verdict_war_isolation_and_force_upload_prep\n");
 }
 
+static void test_clone_world_bound_profile_unbinds_gprog(const fs::path& tmp)
+{
+    clear_net_env();
+    const fs::path gd = tmp / "clone_world_unbind_gd";
+    const fs::path save_dir = gd / "savedata";
+    fs::create_directories(save_dir);
+
+    acv::LauncherConfig cfg{};
+    acv::config_init(cfg, save_dir.string().c_str());
+    cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
+    cfg.rpcn_username = "Gilgamesh";
+    cfg.rpcn_cred_host = "v.overed.link";
+    cfg.rpcn_verified = true;
+    cfg.world_mode = true;
+
+    std::string iso_id, err;
+    assert(acv::ensure_isolated_world_profile(cfg, "", &iso_id, &err));
+    assert(iso_id == "world_Gilgamesh");
+
+    /* Populate world_Gilgamesh with a world-bound GPROG.DAT (online pilot Vespucci, online Au 555000, non-zero sync_ts). */
+    const fs::path world_gprog = fs::path(cfg.profiles_root) / iso_id / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+    fs::create_directories(world_gprog.parent_path());
+    std::vector<uint8_t> buf(0x38510u, 0u);
+    std::memcpy(buf.data() + 0x7500u, "WORG", 4u);
+    const std::string off_name = "OldOffline";
+    for (size_t i = 0; i < off_name.size(); ++i) buf[0x27728u + i * 2u + 1u] = static_cast<uint8_t>(off_name[i]);
+    const std::string on_name = "Vespucci";
+    for (size_t i = 0; i < on_name.size(); ++i) buf[0x074B0u + i * 2u + 1u] = static_cast<uint8_t>(on_name[i]);
+    const uint32_t on_au = 555000u;
+    buf[0x074F0u] = static_cast<uint8_t>((on_au >> 24) & 0xFFu);
+    buf[0x074F1u] = static_cast<uint8_t>((on_au >> 16) & 0xFFu);
+    buf[0x074F2u] = static_cast<uint8_t>((on_au >> 8) & 0xFFu);
+    buf[0x074F3u] = static_cast<uint8_t>(on_au & 0xFFu);
+    buf[0x1D028u] = 0x55u;
+    buf[0x1D02Fu] = 0xAAu;
+    {
+        std::ofstream out(world_gprog, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+    acv::profiles_refresh(cfg);
+
+    /* Clone world_Gilgamesh -> Gilgamesh_local via profile_clone. */
+    std::string clone_err;
+    assert(acv::profile_clone(cfg, "world_Gilgamesh", "Gilgamesh_local", &clone_err));
+    assert(cfg.active_profile == "Gilgamesh_local");
+
+    /* Verify world_Gilgamesh remains world_bound while Gilgamesh_local is unbound and mirrors Vespucci / 555000 Au into offline block. */
+    bool saw_world = false, saw_clone = false;
+    for (const auto& p : cfg.profiles) {
+        if (p.id == "world_Gilgamesh") {
+            saw_world = true;
+            assert(p.world_synced);
+            assert(p.gprog_world_bound);
+        } else if (p.id == "Gilgamesh_local") {
+            saw_clone = true;
+            assert(!p.world_synced);
+            assert(!p.gprog_world_bound);
+            assert(p.pilot_name == "Vespucci");
+            assert(p.money_au == 555000u);
+        }
+    }
+    assert(saw_world && saw_clone);
+    clear_net_env();
+    std::printf("  [PASS] test_clone_world_bound_profile_unbinds_gprog\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(test_pid()));
@@ -2975,6 +3041,7 @@ int main()
     test_fps_90_120_and_perf_mode_labels(tmp);
     test_acvd_savedata_root_no_double_nesting(tmp);
     test_acvd_verdict_war_isolation_and_force_upload_prep(tmp);
+    test_clone_world_bound_profile_unbinds_gprog(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

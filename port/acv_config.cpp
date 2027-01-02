@@ -887,7 +887,8 @@ bool find_gprog_file_in_profile(const fs::path& root, fs::path& out_gprog)
     return false;
 }
 
-bool prepare_gprog_for_offline_to_online_upload(const fs::path& gprog_path, std::string* err)
+bool prepare_gprog_for_offline_to_online_upload(const fs::path& gprog_path, std::string* err,
+                                                bool world_to_local_clone = false)
 {
     std::error_code ec;
     const auto st = fs::symlink_status(gprog_path, ec);
@@ -909,35 +910,39 @@ bool prepare_gprog_for_offline_to_online_upload(const fs::path& gprog_path, std:
             return false;
         }
     }
+    auto any_nz = [&](size_t off, size_t n) {
+        for (size_t i = 0; i < n; ++i) if (data[off + i] != 0u) return true;
+        return false;
+    };
     if (is_acvd_gp) {
-        auto any_nz = [&](size_t off, size_t n) {
-            for (size_t i = 0; i < n; ++i) if (data[off + i] != 0u) return true;
-            return false;
-        };
         // Preserve pilot registration if source was online-only (+0x04..+0x0B -> +0x0C..+0x13),
-        // mirror online Au (+0x14) into offline Au (+0x18) when offline Au is 0, and clear
-        // online sync timestamp (+0x04..+0x0B) so ACVD runs SyncOfflineData / SyncMoney on login.
-        if (!any_nz(0x0Cu, 8u) && any_nz(0x04u, 8u)) {
+        // mirror online Au (+0x14) into offline Au (+0x18) when offline Au is 0 (or cloning World->Local),
+        // and clear online sync timestamp (+0x04..+0x0B).
+        if ((!any_nz(0x0Cu, 8u) || world_to_local_clone) && any_nz(0x04u, 8u)) {
             std::memcpy(data.data() + 0x0Cu, data.data() + 0x04u, 8u);
         }
-        if (!any_nz(0x18u, 4u) && any_nz(0x14u, 4u)) {
+        if ((!any_nz(0x18u, 4u) || world_to_local_clone) && any_nz(0x14u, 4u)) {
             std::memcpy(data.data() + 0x18u, data.data() + 0x14u, 4u);
         }
         std::memset(data.data() + 0x04u, 0, 8u);
     } else {
         // 1. Clear the 8-byte World sync timestamp @ 0x1D028..0x1D02F so ACV treats this copy
-        //    as an unsynced local save ready for offline->online upload (1073 -> 1145 -> 1144).
+        //    as an unsynced local save.
         std::memset(data.data() + 0x1D028u, 0, 8u);
 
-        // 2. If the offline pilot block (0x27728) has an empty name while the online block
-        //    (0x074B0) holds pilot data, mirror name (64 B), Au (4 B), and playtime (4 B) into
-        //    the offline block so ACV uploads the real pilot name & Au instead of blanks.
+        // 2. If the offline pilot block (0x27728) has an empty name (or we are cloning a World
+        //    save into a Local Save) while the online block (0x074B0) holds pilot data, mirror
+        //    online pilot name (64 B), Au (4 B), and playtime (4 B) into the offline block.
         const bool off_name_empty = (data[0x27728u] == 0u && data[0x27729u] == 0u);
         const bool on_name_present = (data[0x074B0u] != 0u || data[0x074B1u] != 0u);
-        if (off_name_empty && on_name_present) {
+        if ((off_name_empty || world_to_local_clone) && on_name_present) {
             std::memcpy(data.data() + 0x27728u, data.data() + 0x074B0u, 64u);
-            std::memcpy(data.data() + 0x27768u, data.data() + 0x074F0u, 4u);
-            std::memcpy(data.data() + 0x27770u, data.data() + 0x074F8u, 4u);
+            if (off_name_empty || any_nz(0x074F0u, 4u)) {
+                std::memcpy(data.data() + 0x27768u, data.data() + 0x074F0u, 4u);
+            }
+            if (off_name_empty || any_nz(0x074F8u, 4u)) {
+                std::memcpy(data.data() + 0x27770u, data.data() + 0x074F8u, 4u);
+            }
         }
     }
 
@@ -4292,6 +4297,29 @@ bool profile_clone(LauncherConfig& cfg, const std::string& src_id, const std::st
             if (ec) {
                 return rollback("Failed traversing source profile directory");
             }
+        }
+    }
+
+    // If the cloned source was a World-synced ACV/ACVD save (e.g. cloning world_<Account>
+    // into a Local Save for Offline / Independent / Free Battle sandbox play), unbind the
+    // cloned GPROG.DAT World sync timestamp and mirror online pilot/Au/playtime into the
+    // offline block so the local clone launches cleanly without World sync prompts.
+    {
+        bool src_world = false;
+        for (const auto& p : cfg.profiles) {
+            if (p.id == src_id) {
+                src_world = p.world_synced || p.gprog_world_bound;
+                break;
+            }
+        }
+        fs::path cloned_gprog;
+        GprogSaveSummary gs;
+        if (find_gprog_file_in_profile(dst, cloned_gprog) &&
+            read_gprog_save_summary(path_to_u8(dst), gs) && gs.valid &&
+            (src_world || gs.world_bound)) {
+            std::string prep_err;
+            (void)prepare_gprog_for_offline_to_online_upload(cloned_gprog, &prep_err,
+                                                            /*world_to_local_clone=*/true);
         }
     }
 

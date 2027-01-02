@@ -702,14 +702,39 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         if (param == 4) return { "NAV", "FRIENDS & ONLINE HUB", "View your Overed account friends list, invites, and live server status.", "", false, false };
         if (param == 6) return { "NAV", "SETUP & GAME FILES", "Install disc/ISO, update 01.03, RPCS3 saves, PS3 firmware, or rebuild.", "", false, false };
         return { "NAV", "MANAGE SAVES", "Create, clone, backup (.zip), import RPCS3 saves, or share AC & Emblem codes.", "", false, false };
+    case ACT_SELECT_PROFILE:
+        if (param < 0) {
+            return { "EQUIP SAVE", "EQUIP ACCOUNT SYNCED SAVE",
+                     "Selects your 1 server-synced Overed save (World Mode, Online Free Battle & Story).",
+                     "Loads its 3D AC in the hangar bay; click Launch Online below when ready.", false, false };
+        }
+        return { "EQUIP SAVE", "EQUIP LOCAL SAVE SLOT",
+                 "Equips this local save for Overed Free Battle (World OFF), Relay, or Offline play.",
+                 "Local saves never sync to or overwrite your Account Server-Synced save.", false, false };
+    case ACT_NEW_PROFILE:
+        return { "LOCAL SAVE", "CREATE NEW LOCAL SAVE",
+                 "Creates a fresh blank local save slot for Story, Offline, or Free Battle.",
+                 "Isolated from your Account Server-Synced World save.", false, false };
+    case ACT_CLONE_PROFILE:
+        return { "CLONE SAVE", "CLONE EQUIPPED SAVE -> LOCAL",
+                 "Duplicates the currently equipped Account or Local save into a new Local slot.",
+                 "World sync flags are automatically unbound so the clone plays cleanly locally.", false, false };
+    case ACT_NEW_PVP_PROFILE:
+        return { "PVP 100%", "CREATE 100% PVP-READY LOCAL SAVE",
+                 "Clones the equipped save into a new Local slot with 100% shop parts & 99M Au.",
+                 "Equip it and click Overed Free Battle or Launch Independent to test builds.", false, false };
+    case ACT_DELETE_PROFILE:
+        return { "DANGER", "DELETE LOCAL SAVE SLOT",
+                 "Moves the selected local save to recoverable trash (restorable via Backups).",
+                 "Your Account Server-Synced World save and default slot cannot be deleted here.", true, false };
     case ACT_PLAY_OVERED:
-        return { "PLAY", "PLAY WORLD / VERDICT WAR",
-                 "Launch into World Mode (ACV) or Verdict War (ACVD) with Teams, Mercs & Bosses.",
-                 "Uses your isolated [WORLD] slot; Independent local saves are untouched.", false, false };
+        return { "PLAY", "LAUNCH ONLINE (WORLD + FREE BATTLE)",
+                 "Plays World Mode / Verdict War, Online Free Battle & Story on your 1 synced save.",
+                 "Local Saves stay untouched. Use Clone -> Local anytime for sandbox builds.", false, false };
     case ACT_PLAY_FREE_BATTLE:
-        return { "PLAY", "PLAY FREE BATTLE",
-                 "Launch with your Overed account for Friends & RPCS3 crossplay (World OFF).",
-                 "Uses a local Independent save slot without syncing to World Mode.", false, false };
+        return { "PLAY", "OVERED FREE BATTLE (LOCAL SAVE)",
+                 "Plays Online Free Battle & Friends crossplay using the equipped Local Save.",
+                 "World Server OFF - never syncs to or overwrites your Account World save.", false, false };
     case ACT_OPEN_BACKUPS_MODAL:
         return { "ACTION", "BACKUPS & RESTORE",
                  "Restore .zip backups, pre-session World snapshots, trash, or pre-reset saves.",
@@ -903,9 +928,9 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Proceeds into the game immediately; remaining shaders compile on demand.",
                  "Completed shaders stay saved in your cache for future launches.", false, false };
     case ACT_PLAY_INDEP_SAVE:
-        return { "PLAY", "PLAY THIS SAVE",
-                 "Launch immediately with this save (no account login required).",
-                 "Independent & Offline saves never sync to or overwrite your Overed World save.", false, false };
+        return { "PLAY", "LAUNCH EQUIPPED LOCAL SAVE",
+                 "Boots the equipped Local Save in Independent Relay, Offline Solo, or Custom LAN.",
+                 "No account required; Local Saves never touch your Account World save.", false, false };
     case ACT_PLAY_ACVD_SINGLEPLAYER:
         return { "PLAY", "PLAY ARMORED CORE: VERDICT DAY",
                  "Launch Armored Core: Verdict Day (BLUS31194 v01.02) in the selected mode.",
