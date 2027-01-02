@@ -203,7 +203,7 @@ static const char s_bg_ps[] =
     "            uv_w = max_w;\n"
     "            uv_h = uv_w * (rt_aspect / logo_aspect);\n"
     "        }\n"
-    "        float2 logo_c = float2(0.50, (is_full > 0.5) ? 0.35 : 0.34);\n"
+    "        float2 logo_c = float2(0.50, (is_full > 0.5) ? 0.33 : 0.32);\n"
     "        float2 lmin   = logo_c - 0.5 * float2(uv_w, uv_h);\n"
     "        float2 luv    = (uv - lmin) / max(float2(uv_w, uv_h), float2(1e-4, 1e-4));\n"
     "        float  sh_a   = t_logo.SampleLevel(smp_logo, luv - float2(0.004, 0.007), 0.0).a;\n"
@@ -1471,32 +1471,40 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
     const float pivot_x = bcx, pivot_z = 0.0f;
 
     if (view_idx == 0) {
-        /* GameHub Hangar Bay Portrait: straight-on Head, Shoulders & Core bust */
-        target[0] = bcx;
-        target[1] = p->bust_bb_min[1] + bh * 0.50f;
-        target[2] = 0.5f * (p->bust_bb_min[2] + p->bust_bb_max[2]);
+        /* GameHub Hangar Bay Portrait: straight-on Head, Shoulders & Core bust,
+         * analytically anchored so head_center projects onto the 2:3 rule-of-thirds line
+         * of the visible hangar bay window above the 76px bottom dossier strip (uv.y = 0.282). */
         fov_deg = 26.0f;
         const float half_fov_v = (fov_deg * 0.5f) * 0.01745329f;
         const float dist_v = (bh * 0.72f) / tanf(half_fov_v);
         const float dist_h = (bw * 0.56f) / (tanf(half_fov_v) * aspect);
         const float dist = fmaxf(fmaxf(dist_v, dist_h), 4.2f);
+        const float head_uv_y = 0.282f;
+        const float head_ndc_y = 1.0f - 2.0f * head_uv_y;
+        target[0] = bcx;
+        target[2] = 0.5f * (p->bust_bb_min[2] + p->bust_bb_max[2]);
         eye[0] = target[0];
-        eye[1] = target[1] + bh * 0.03f;
         eye[2] = p->bust_bb_min[2] - dist;
+        const float dz_head = fmaxf(p->head_center[2] - eye[2], 1.0f);
+        target[1] = p->head_center[1] - head_ndc_y * dz_head * tanf(half_fov_v);
+        eye[1] = target[1];
     } else {
         /* ACVD Workshop Hangar Portrait (Play Select): straight-on Head, Shoulders & Core bust,
-         * horizontally centered directly in front of the back-wall V / VD logo. */
-        target[0] = bcx;
-        target[1] = p->bust_bb_min[1] + bh * 0.48f;
-        target[2] = 0.5f * (p->bust_bb_min[2] + p->bust_bb_max[2]);
+         * horizontally centered over the back-wall V / VD logo with head at the 2:3 line (uv.y = 0.300). */
         fov_deg = 26.0f;
         const float half_fov_v = (fov_deg * 0.5f) * 0.01745329f;
         const float dist_v = (bh * 0.71f) / tanf(half_fov_v);
         const float dist_h = (bw * 0.54f) / (tanf(half_fov_v) * aspect);
         const float dist = fmaxf(fmaxf(dist_v, dist_h), 4.2f);
+        const float head_uv_y = 0.300f;
+        const float head_ndc_y = 1.0f - 2.0f * head_uv_y;
+        target[0] = bcx;
+        target[2] = 0.5f * (p->bust_bb_min[2] + p->bust_bb_max[2]);
         eye[0] = target[0];
-        eye[1] = target[1] + bh * 0.03f;
         eye[2] = p->bust_bb_min[2] - dist;
+        const float dz_head = fmaxf(p->head_center[2] - eye[2], 1.0f);
+        target[1] = p->head_center[1] - head_ndc_y * dz_head * tanf(half_fov_v);
+        eye[1] = target[1];
     }
 
     const Mat4 M_model = mat4_rot_y(yaw, pivot_x, pivot_z);
