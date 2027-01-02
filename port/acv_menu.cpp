@@ -10293,9 +10293,9 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, unsigned win_w, unsigned win
         g_menu.hub_card_anim[bay_idx] += ((hov ? 1.0f : 0.0f) - g_menu.hub_card_anim[bay_idx]) * g_menu.ui_lerp_k;
         const float cy = bay_y - 2.0f * g_menu.hub_card_anim[bay_idx];
 
-        /* Recessed double-framed Blue Hangar Viewport */
-        sd.rect(bx - 1.0f, cy - 1.0f, bay_w + 2.0f, bay_h + 2.0f, 0x03060AD8u);
-        sd.grad(bx, cy, bay_w, bay_h, 0x0F1E2DFCu, 0x060C14FCu);
+        /* Recessed double-framed Dark Blue Hangar Viewport */
+        sd.rect(bx - 1.0f, cy - 1.0f, bay_w + 2.0f, bay_h + 2.0f, 0x020408D8u);
+        sd.grad(bx, cy, bay_w, bay_h, 0x07101AFCu, 0x03060BFCu);
 
         const auto& td = overed::title_descriptor(tid);
         const std::string sku  = overed::title_sku_patch_label(tid);
@@ -11060,8 +11060,8 @@ void draw_preboot_play_select_locked(const DrawCtx& d, unsigned win_w, unsigned 
      * RIGHT FULL-STAGE 3D HANGAR BAY (x=450, y=68, w=778, h=572)
      * ========================================================================= */
     const float hx = 450.0f, hy = 68.0f, hw = 778.0f, hh = 572.0f;
-    sd.rect(hx - 1.0f, hy - 1.0f, hw + 2.0f, hh + 2.0f, 0x03060AD8u);
-    sd.grad(hx, hy, hw, hh, 0x0F1E2DFCu, 0x060C14FCu);
+    sd.rect(hx - 1.0f, hy - 1.0f, hw + 2.0f, hh + 2.0f, 0x020408D8u);
+    sd.grad(hx, hy, hw, hh, 0x07101AFCu, 0x03060BFCu);
 
     const bool has_3d = is_vd
         ? (g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_full > 0)
