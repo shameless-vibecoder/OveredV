@@ -34,6 +34,8 @@ extern void rsx_d3d12_queue_unlock(void);
 #define ACV_PREV_MAX_MATS    64
 #define ACV_PREV_MAX_TEX     128
 #define ACV_PREV_SRVS_PER_MAT 5u
+#define ACV_PREV_LOGO_SRV_IDX (ACV_PREV_MAX_MATS * ACV_PREV_SRVS_PER_MAT)
+#define ACV_PREV_TOTAL_SRVS   (ACV_PREV_LOGO_SRV_IDX + 1u)
 #define ACV_PREV_CB_STRIDE   256u
 /* 2.0x supersampled offscreen render targets exact-aspect-matched to Hangar Bay viewports. */
 #define ACV_PREV_HEAD_W      1140u
@@ -107,6 +109,12 @@ struct AcvAcPreviewD3D12 {
     ID3D12Resource*            fb_up[5];
     int                        fb_uploaded;
 
+    /* Centered Hangar Back-Wall Title Logo (premultiplied RGBA8, persists across profile switches). */
+    ID3D12Resource*            logo_tex;
+    uint32_t                   logo_w;
+    uint32_t                   logo_h;
+    int                        has_logo;
+
     ID3D12CommandAllocator*    alloc[ACV_PREV_MAX_BUFFERS];
     ID3D12GraphicsCommandList* cl;
     ID3D12Fence*               fence;
@@ -153,41 +161,63 @@ static const char s_bg_vs[] =
     "}\n";
 
 static const char s_bg_ps[] =
+    "Texture2D<float4> t_logo : register(t0);\n"
+    "SamplerState smp_logo    : register(s0);\n"
     "cbuffer BgCB : register(b0) { float4 params; float4 accent; };\n"
     "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
-    "float seg_dist(float2 p, float2 a, float2 b) {\n"
-    "    float2 pa = p - a, ba = b - a;\n"
-    "    float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-5));\n"
-    "    return length(pa - ba * h);\n"
-    "}\n"
     "float4 main(PSIn i) : SV_Target {\n"
     "    float2 uv = i.uv;\n"
-    "    float is_full = params.x;\n"
-    "    /* Warm oiled-carbon ACV/ACVD hangar bay backdrop */\n"
-    "    float3 top_c = float3(0.030, 0.033, 0.036);\n"
-    "    float3 mid_c = float3(0.058, 0.050, 0.042);\n"
-    "    float3 col = lerp(top_c, mid_c, pow(saturate(uv.y * 1.25), 1.35));\n"
-    "    /* Structural vertical hangar bay ribs in background */\n"
-    "    float rib = smoothstep(0.018, 0.0, abs(frac(uv.x * (is_full > 0.5 ? 5.0 : 3.5)) - 0.5));\n"
-    "    col *= (1.0 - rib * 0.22 * smoothstep(0.74, 0.20, uv.y));\n"
-    "    /* Warm tungsten overhead hangar bay spotlight shaft */\n"
-    "    float cx_spot = (is_full > 0.5) ? 0.44 : 0.50;\n"
-    "    float beam_x = (uv.x - (cx_spot + 0.14 - uv.y * 0.20)) * 2.1;\n"
-    "    float beam = exp(-beam_x * beam_x * 2.6) * smoothstep(1.02, 0.04, uv.y);\n"
-    "    col += float3(0.145, 0.112, 0.076) * beam;\n"
-    "    /* Subtle warm atmospheric back-haze behind mech silhouette */\n"
-    "    float2 rim_l = (uv - float2(cx_spot, 0.46)) * float2(1.15, 1.25);\n"
-    "    col += float3(0.090, 0.070, 0.050) * exp(-dot(rim_l, rim_l) * 3.4);\n"
-    "    col += (accent.rgb * 0.35 + float3(0.42, 0.20, 0.07)) * 0.09 * exp(-dot(rim_l, rim_l) * 5.0);\n"
-    "    /* Upper hangar bay structural gantry & subtle warm lower bay shadow (portrait framing) */\n"
-    "    float gantry_y = smoothstep(0.008, 0.0, abs(uv.y - 0.18)) + smoothstep(0.006, 0.0, abs(uv.y - 0.82));\n"
-    "    col *= (1.0 - saturate(gantry_y) * 0.18);\n"
-    "    float bot_shade = smoothstep(0.76, 1.0, uv.y);\n"
-    "    col = lerp(col, float3(0.016, 0.018, 0.021), bot_shade * 0.55);\n"
-    "    /* Subtle horizontal CRT scanline modulation (<= 2%) + vignette */\n"
+    "    float is_full     = params.x;\n"
+    "    float rt_aspect   = max(params.z, 0.1);\n"
+    "    float logo_aspect = params.w;\n"
+    "    /* Tactical Phosphor-Slate / Steel-Blue Hangar Back Wall (matches OveredV CRT MFD palette) */\n"
+    "    float3 top_c = float3(0.042, 0.074, 0.108);\n"
+    "    float3 mid_c = float3(0.070, 0.120, 0.172);\n"
+    "    float3 bot_c = float3(0.024, 0.044, 0.068);\n"
+    "    float3 col = lerp(top_c, mid_c, smoothstep(0.0, 0.46, uv.y));\n"
+    "    col = lerp(col, bot_c, smoothstep(0.56, 1.0, uv.y));\n"
+    "    /* Subtle MFD blueprint grid on back wall */\n"
+    "    float2 g_cells = float2(rt_aspect * 15.0, 15.0);\n"
+    "    float2 gf = abs(frac(uv * g_cells) - 0.5);\n"
+    "    float grid = max(smoothstep(0.482, 0.50, gf.x), smoothstep(0.482, 0.50, gf.y));\n"
+    "    col += float3(0.032, 0.072, 0.104) * grid * smoothstep(0.92, 0.12, uv.y);\n"
+    "    /* Structural vertical hangar bay ribs & upper/lower bulkhead seams */\n"
+    "    float rib = smoothstep(0.016, 0.0, abs(frac(uv.x * (is_full > 0.5 ? 5.0 : 4.0)) - 0.5));\n"
+    "    col *= (1.0 - rib * 0.20 * smoothstep(0.82, 0.14, uv.y));\n"
+    "    float gantry_y = smoothstep(0.006, 0.0, abs(uv.y - 0.12)) + smoothstep(0.006, 0.0, abs(uv.y - 0.82));\n"
+    "    col += float3(0.026, 0.056, 0.082) * saturate(gantry_y);\n"
+    "    /* Cool steel-blue overhead hangar bay spotlight & centered back-wall wash behind AC */\n"
+    "    float beam_x = (uv.x - (0.50 + 0.10 - uv.y * 0.16)) * 2.0;\n"
+    "    float beam = exp(-beam_x * beam_x * 2.6) * smoothstep(1.02, 0.02, uv.y);\n"
+    "    col += float3(0.044, 0.088, 0.132) * beam;\n"
+    "    float2 rim_l = (uv - float2(0.50, 0.38)) * float2(1.12, 1.22);\n"
+    "    float wall_wash = exp(-dot(rim_l, rim_l) * 2.8);\n"
+    "    col += float3(0.052, 0.104, 0.154) * wall_wash;\n"
+    "    /* Official V / VD Logo painted on the blue back wall, centered directly behind the AC */\n"
+    "    if (logo_aspect > 0.01) {\n"
+    "        float max_w = (is_full > 0.5) ? 0.66 : 0.78;\n"
+    "        float max_h = (is_full > 0.5) ? 0.52 : 0.54;\n"
+    "        float uv_h = max_h;\n"
+    "        float uv_w = uv_h * (logo_aspect / rt_aspect);\n"
+    "        if (uv_w > max_w) {\n"
+    "            uv_w = max_w;\n"
+    "            uv_h = uv_w * (rt_aspect / logo_aspect);\n"
+    "        }\n"
+    "        float2 logo_c = float2(0.50, (is_full > 0.5) ? 0.35 : 0.34);\n"
+    "        float2 lmin   = logo_c - 0.5 * float2(uv_w, uv_h);\n"
+    "        float2 luv    = (uv - lmin) / max(float2(uv_w, uv_h), float2(1e-4, 1e-4));\n"
+    "        float  sh_a   = t_logo.SampleLevel(smp_logo, luv - float2(0.004, 0.007), 0.0).a;\n"
+    "        col *= (1.0 - sh_a * 0.46);\n"
+    "        float4 lg     = t_logo.SampleLevel(smp_logo, luv, 0.0);\n"
+    "        /* Premultiplied-alpha back-wall emblem composite subtly lit by the hangar wash */\n"
+    "        float3 wall_tint = lerp(float3(0.84, 0.91, 0.97), float3(0.98, 1.00, 1.02), wall_wash);\n"
+    "        float  wall_op   = 0.90;\n"
+    "        col = col * (1.0 - lg.a * wall_op) + lg.rgb * wall_tint * wall_op;\n"
+    "    }\n"
+    "    /* Subtle horizontal CRT scanline modulation (<= 1.5%) + soft edge vignette */\n"
     "    float scan = 0.986 + 0.014 * sin(uv.y * 432.0);\n"
     "    float2 v = uv * 2.0 - 1.0;\n"
-    "    float vig = 1.0 - saturate(dot(v * float2(0.72, 0.68), v * float2(0.72, 0.68))) * 0.52;\n"
+    "    float vig = 1.0 - saturate(dot(v * float2(0.70, 0.66), v * float2(0.70, 0.66))) * 0.44;\n"
     "    return float4(col * scan * vig, 1.0);\n"
     "}\n";
 
@@ -353,13 +383,13 @@ static const char s_ac_ps[] =
     "    float sp_f = pow(saturate(dot(N, H_fill)), 28.0)      * (spec_val * 0.50);\n"
     "    float sp_r = pow(saturate(dot(N, H_rim)),  26.0)      * (spec_val * 0.26);\n"
     "    float fres = pow(1.0 - ndv, 3.8) * (0.05 + 0.22 * spec_val);\n"
-    "    /* Warm industrial hangar hemisphere ambient */\n"
-    "    float3 amb = lerp(float3(0.115, 0.096, 0.080), float3(0.245, 0.228, 0.208), N.y * 0.5 + 0.5);\n"
-    "    float3 spec_tint = lerp(float3(1.00, 0.94, 0.87), albedo * 1.25 + 0.32, 0.24);\n"
-    "    float3 key_c    = float3(1.13, 1.01, 0.88) * 2.50;\n"
-    "    float3 fill_c   = float3(0.98, 0.88, 0.76) * 0.86;\n"
-    "    float3 bounce_c = float3(1.00, 0.78, 0.56) * 0.32;\n"
-    "    float3 rim_c    = float3(1.00, 0.82, 0.62) * 0.42;\n"
+    "    /* Cohesive steel-blue hangar hemisphere ambient & clean neutral front key light */\n"
+    "    float3 amb = lerp(float3(0.078, 0.104, 0.136), float3(0.210, 0.236, 0.266), N.y * 0.5 + 0.5);\n"
+    "    float3 spec_tint = lerp(float3(0.95, 0.97, 1.00), albedo * 1.25 + 0.32, 0.24);\n"
+    "    float3 key_c    = float3(1.06, 1.03, 0.99) * 2.48;\n"
+    "    float3 fill_c   = float3(0.84, 0.92, 1.00) * 0.86;\n"
+    "    float3 bounce_c = float3(0.66, 0.80, 0.96) * 0.30;\n"
+    "    float3 rim_c    = float3(0.60, 0.84, 1.00) * 0.46;\n"
     "    /* Full-color 6-zone paint + UV1 decals + GarageLighting.bin PBR-lite across BOTH GameHub and PlaySelect */\n"
     "    float key_wrap  = pow(ndl_k, 1.02);\n"
     "    float3 lit = albedo * (amb + key_c * key_wrap + fill_c * ndl_f + bounce_c * ndl_b + rim_c * ndl_r * 0.15);\n"
@@ -496,12 +526,7 @@ static int prev_create_rtts(AcvAcPreviewD3D12* p)
         D3D12_CLEAR_VALUE cv;
         memset(&cv, 0, sizeof cv);
         cv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        if (i == 0) {
-            /* Headshot renders on transparent alpha so it composites cleanly in front of the centered Hub logo. */
-            cv.Color[0] = 0.0f; cv.Color[1] = 0.0f; cv.Color[2] = 0.0f; cv.Color[3] = 0.0f;
-        } else {
-            cv.Color[0] = 0.03f; cv.Color[1] = 0.042f; cv.Color[2] = 0.058f; cv.Color[3] = 1.0f;
-        }
+        cv.Color[0] = 0.03f; cv.Color[1] = 0.055f; cv.Color[2] = 0.082f; cv.Color[3] = 1.0f;
 
         if (FAILED(p->dev->lpVtbl->CreateCommittedResource(p->dev, &hp, D3D12_HEAP_FLAG_NONE, &cd,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, &IID_ID3D12Resource, (void**)rtts[i]))) {
@@ -577,6 +602,20 @@ static int prev_create_fallbacks(AcvAcPreviewD3D12* p)
         memcpy(mp, px[i], 4);
         p->fb_up[i]->lpVtbl->Unmap(p->fb_up[i], 0, NULL);
     }
+
+    /* Seed back-wall logo SRV slot with transparent 1x1 fallback until acv_ac_preview_set_logo(). */
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE h;
+        p->srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(p->srv_heap, &h);
+        h.ptr += (SIZE_T)ACV_PREV_LOGO_SRV_IDX * p->srv_inc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv;
+        memset(&sv, 0, sizeof sv);
+        sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        p->dev->lpVtbl->CreateShaderResourceView(p->dev, p->fb_tex[4], &sv, h);
+    }
     return 1;
 }
 
@@ -606,19 +645,36 @@ static int prev_build_pipelines(AcvAcPreviewD3D12* p)
         goto fail;
     }
 
-    /* 1. Backdrop root signature (8 32-bit constants at b0) & PSO */
+    /* 1. Backdrop root signature (8 32-bit constants at b0 + 1-SRV logo table at t0 + border sampler s0) & PSO */
     {
-        D3D12_ROOT_PARAMETER rp;
-        memset(&rp, 0, sizeof rp);
-        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        rp.Constants.ShaderRegister = 0;
-        rp.Constants.Num32BitValues = 8;
-        rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_DESCRIPTOR_RANGE bg_range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0,
+                                            D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+        D3D12_ROOT_PARAMETER rp[2];
+        memset(rp, 0, sizeof rp);
+        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rp[0].Constants.ShaderRegister = 0;
+        rp[0].Constants.Num32BitValues = 8;
+        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[1].DescriptorTable.NumDescriptorRanges = 1;
+        rp[1].DescriptorTable.pDescriptorRanges = &bg_range;
+        rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_STATIC_SAMPLER_DESC bg_smp;
+        memset(&bg_smp, 0, sizeof bg_smp);
+        bg_smp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        bg_smp.AddressU = bg_smp.AddressV = bg_smp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+        bg_smp.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+        bg_smp.MaxLOD = D3D12_FLOAT32_MAX;
+        bg_smp.ShaderRegister = 0;
+        bg_smp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_ROOT_SIGNATURE_DESC rsd;
         memset(&rsd, 0, sizeof rsd);
-        rsd.NumParameters = 1;
-        rsd.pParameters = &rp;
+        rsd.NumParameters = 2;
+        rsd.pParameters = rp;
+        rsd.NumStaticSamplers = 1;
+        rsd.pStaticSamplers = &bg_smp;
         if (err) { err->lpVtbl->Release(err); err = NULL; }
         hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err);
         if (SUCCEEDED(hr))
@@ -786,7 +842,7 @@ AcvAcPreviewD3D12* acv_ac_preview_create(void* device, void* queue, unsigned buf
 
     memset(&hd, 0, sizeof hd);
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = ACV_PREV_MAX_MATS * ACV_PREV_SRVS_PER_MAT;
+    hd.NumDescriptors = ACV_PREV_TOTAL_SRVS;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(p->dev->lpVtbl->CreateDescriptorHeap(p->dev, &hd, &IID_ID3D12DescriptorHeap, (void**)&p->srv_heap))) {
         acv_ac_preview_destroy(p); return NULL;
@@ -879,6 +935,7 @@ void acv_ac_preview_destroy(AcvAcPreviewD3D12* p)
     }
     if (gpu_idle) {
         prev_clear_scene_internal(p);
+        if (p->logo_tex) { p->logo_tex->lpVtbl->Release(p->logo_tex); p->logo_tex = NULL; }
         if (p->cb_buf) {
             if (p->cb_mapped) p->cb_buf->lpVtbl->Unmap(p->cb_buf, 0, NULL);
             p->cb_buf->lpVtbl->Release(p->cb_buf);
@@ -1197,6 +1254,153 @@ fail:
     return 0;
 }
 
+int acv_ac_preview_set_logo(AcvAcPreviewD3D12* p, const uint8_t* rgba,
+                             unsigned width, unsigned height)
+{
+    if (!p || p->gpu_lost || !rgba || width == 0 || height == 0 || width > 2048u || height > 2048u) {
+        return 0;
+    }
+    if (p->fence_seq > 0 && !prev_wait_fence(p, p->fence_seq, 5000)) {
+        return 0;
+    }
+    if (p->logo_tex) {
+        p->logo_tex->lpVtbl->Release(p->logo_tex);
+        p->logo_tex = NULL;
+    }
+    p->has_logo = 0;
+    p->logo_w = 0;
+    p->logo_h = 0;
+
+    D3D12_HEAP_PROPERTIES hp, hu;
+    memset(&hp, 0, sizeof hp); hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    memset(&hu, 0, sizeof hu); hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+    D3D12_RESOURCE_DESC td;
+    memset(&td, 0, sizeof td);
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = width; td.Height = height; td.DepthOrArraySize = 1; td.MipLevels = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    if (FAILED(p->dev->lpVtbl->CreateCommittedResource(p->dev, &hp, D3D12_HEAP_FLAG_NONE, &td,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&p->logo_tex))) {
+        return 0;
+    }
+
+    const UINT pitch = ((width * 4u) + 255u) & ~255u;
+    D3D12_RESOURCE_DESC bd;
+    memset(&bd, 0, sizeof bd);
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = (UINT64)pitch * height;
+    bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    ID3D12Resource* logo_up = NULL;
+    if (FAILED(p->dev->lpVtbl->CreateCommittedResource(p->dev, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&logo_up))) {
+        p->logo_tex->lpVtbl->Release(p->logo_tex);
+        p->logo_tex = NULL;
+        return 0;
+    }
+
+    void* mp = NULL;
+    D3D12_RANGE nr = { 0, 0 };
+    if (FAILED(logo_up->lpVtbl->Map(logo_up, 0, &nr, &mp)) || !mp) {
+        logo_up->lpVtbl->Release(logo_up);
+        p->logo_tex->lpVtbl->Release(p->logo_tex);
+        p->logo_tex = NULL;
+        return 0;
+    }
+    /* Premultiply straight-alpha RGBA8 on upload so linear filtering on the back wall has zero dark fringe. */
+    for (unsigned y = 0; y < height; y++) {
+        uint8_t* dst = (uint8_t*)mp + (size_t)y * pitch;
+        const uint8_t* src = rgba + (size_t)y * (size_t)width * 4u;
+        for (unsigned x = 0; x < width; x++) {
+            const unsigned a = src[x * 4u + 3u];
+            dst[x * 4u + 0u] = (uint8_t)((src[x * 4u + 0u] * a + 127u) / 255u);
+            dst[x * 4u + 1u] = (uint8_t)((src[x * 4u + 1u] * a + 127u) / 255u);
+            dst[x * 4u + 2u] = (uint8_t)((src[x * 4u + 2u] * a + 127u) / 255u);
+            dst[x * 4u + 3u] = (uint8_t)a;
+        }
+    }
+    logo_up->lpVtbl->Unmap(logo_up, 0, NULL);
+
+    if (FAILED(p->alloc[0]->lpVtbl->Reset(p->alloc[0])) ||
+        FAILED(p->cl->lpVtbl->Reset(p->cl, p->alloc[0], NULL))) {
+        logo_up->lpVtbl->Release(logo_up);
+        p->logo_tex->lpVtbl->Release(p->logo_tex);
+        p->logo_tex = NULL;
+        return 0;
+    }
+
+    D3D12_TEXTURE_COPY_LOCATION dloc, sloc;
+    memset(&dloc, 0, sizeof dloc); memset(&sloc, 0, sizeof sloc);
+    dloc.pResource = p->logo_tex;
+    dloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    sloc.pResource = logo_up;
+    sloc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    sloc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sloc.PlacedFootprint.Footprint.Width = width;
+    sloc.PlacedFootprint.Footprint.Height = height;
+    sloc.PlacedFootprint.Footprint.Depth = 1;
+    sloc.PlacedFootprint.Footprint.RowPitch = pitch;
+    p->cl->lpVtbl->CopyTextureRegion(p->cl, &dloc, 0, 0, 0, &sloc, NULL);
+
+    D3D12_RESOURCE_BARRIER tb;
+    memset(&tb, 0, sizeof tb);
+    tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    tb.Transition.pResource = p->logo_tex;
+    tb.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    tb.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    tb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    p->cl->lpVtbl->ResourceBarrier(p->cl, 1, &tb);
+
+    if (FAILED(p->cl->lpVtbl->Close(p->cl))) {
+        logo_up->lpVtbl->Release(logo_up);
+        p->logo_tex->lpVtbl->Release(p->logo_tex);
+        p->logo_tex = NULL;
+        return 0;
+    }
+    {
+        ID3D12CommandList* lists[1] = { (ID3D12CommandList*)p->cl };
+        rsx_d3d12_queue_lock();
+        p->queue->lpVtbl->ExecuteCommandLists(p->queue, 1, lists);
+        const uint64_t seq = p->fence_seq + 1;
+        const HRESULT sig_hr = p->queue->lpVtbl->Signal(p->queue, p->fence, seq);
+        rsx_d3d12_queue_unlock();
+        if (FAILED(sig_hr)) {
+            p->gpu_lost = 1;
+            p->fence_seq = UINT64_MAX;
+            if (!prev_device_removed(p)) return 0;
+            logo_up->lpVtbl->Release(logo_up);
+            return 0;
+        }
+        p->fence_seq = seq;
+        if (!prev_wait_fence(p, seq, 5000)) {
+            p->gpu_lost = 1;
+            if (!prev_device_removed(p)) return 0;
+            logo_up->lpVtbl->Release(logo_up);
+            return 0;
+        }
+    }
+    logo_up->lpVtbl->Release(logo_up);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    p->srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(p->srv_heap, &h);
+    h.ptr += (SIZE_T)ACV_PREV_LOGO_SRV_IDX * p->srv_inc;
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv;
+    memset(&sv, 0, sizeof sv);
+    sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    p->dev->lpVtbl->CreateShaderResourceView(p->dev, p->logo_tex, &sv, h);
+
+    p->logo_w = width;
+    p->logo_h = height;
+    p->has_logo = 1;
+    return 1;
+}
+
 int acv_ac_preview_has_scene(const AcvAcPreviewD3D12* p)
 {
     return (p && p->has_scene) ? 1 : 0;
@@ -1220,9 +1424,8 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
     rtv.ptr += (SIZE_T)view_idx * p->rtv_inc;
     dsv.ptr += (SIZE_T)view_idx * p->dsv_inc;
 
-    const float clr_head[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    const float clr_full[4] = { 0.03f, 0.042f, 0.058f, 1.0f };
-    p->cl->lpVtbl->ClearRenderTargetView(p->cl, rtv, (view_idx == 0) ? clr_head : clr_full, 0, NULL);
+    const float clr_wall[4] = { 0.03f, 0.055f, 0.082f, 1.0f };
+    p->cl->lpVtbl->ClearRenderTargetView(p->cl, rtv, clr_wall, 0, NULL);
     p->cl->lpVtbl->ClearDepthStencilView(p->cl, dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL);
     p->cl->lpVtbl->OMSetRenderTargets(p->cl, 1, &rtv, FALSE, &dsv);
 
@@ -1230,26 +1433,33 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
     const D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
     p->cl->lpVtbl->RSSetViewports(p->cl, 1, &vp);
     p->cl->lpVtbl->RSSetScissorRects(p->cl, 1, &sc);
+    p->cl->lpVtbl->SetDescriptorHeaps(p->cl, 1, &p->srv_heap);
 
-    /* 1. Hangar backdrop (drawn in BOTH GameHub hero bays and PlaySelect Workshop stage) */
+    D3D12_GPU_DESCRIPTOR_HANDLE gh_base;
+    p->srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(p->srv_heap, &gh_base);
+
+    /* 1. Blue Hangar Back Wall + Centered Official V / VD Logo behind the AC */
     {
         AcvAcBgCB bg;
         bg.params[0] = (float)view_idx;
         bg.params[1] = time_sec;
         bg.params[2] = (float)w / (float)h;
-        bg.params[3] = 0.0f;
+        bg.params[3] = (p->has_logo && p->logo_h > 0) ? ((float)p->logo_w / (float)p->logo_h) : 0.0f;
         bg.accent[0] = p->glow_accent[0];
         bg.accent[1] = p->glow_accent[1];
         bg.accent[2] = p->glow_accent[2];
         bg.accent[3] = 1.0f;
+        D3D12_GPU_DESCRIPTOR_HANDLE gh_logo = gh_base;
+        gh_logo.ptr += (UINT64)ACV_PREV_LOGO_SRV_IDX * p->srv_inc;
         p->cl->lpVtbl->SetGraphicsRootSignature(p->cl, p->rs_bg);
         p->cl->lpVtbl->SetPipelineState(p->cl, p->pso_bg);
         p->cl->lpVtbl->SetGraphicsRoot32BitConstants(p->cl, 0, 8, &bg, 0);
+        p->cl->lpVtbl->SetGraphicsRootDescriptorTable(p->cl, 1, gh_logo);
         p->cl->lpVtbl->IASetPrimitiveTopology(p->cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         p->cl->lpVtbl->DrawInstanced(p->cl, 3, 1, 0, 0);
     }
 
-    /* 2. Front-facing Head + Shoulders + Core portrait framing (zero rotation, leg-height invariant) */
+    /* 2. Front-facing Head + Shoulders + Core portrait framing (centered over back-wall logo, zero rotation) */
     const float aspect = (float)w / (float)h;
     float target[3], eye[3];
     const float up[3] = { 0.0f, 1.0f, 0.0f };
@@ -1275,13 +1485,13 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
         eye[2] = p->bust_bb_min[2] - dist;
     } else {
         /* ACVD Workshop Hangar Portrait (Play Select): straight-on Head, Shoulders & Core bust,
-         * shifted slightly left-of-center so the lower-right micro-reticle dossier sits cleanly. */
-        target[0] = bcx - bw * 0.07f;
-        target[1] = p->bust_bb_min[1] + bh * 0.46f;
+         * horizontally centered directly in front of the back-wall V / VD logo. */
+        target[0] = bcx;
+        target[1] = p->bust_bb_min[1] + bh * 0.48f;
         target[2] = 0.5f * (p->bust_bb_min[2] + p->bust_bb_max[2]);
         fov_deg = 26.0f;
         const float half_fov_v = (fov_deg * 0.5f) * 0.01745329f;
-        const float dist_v = (bh * 0.70f) / tanf(half_fov_v);
+        const float dist_v = (bh * 0.71f) / tanf(half_fov_v);
         const float dist_h = (bw * 0.54f) / (tanf(half_fov_v) * aspect);
         const float dist = fmaxf(fmaxf(dist_v, dist_h), 4.2f);
         eye[0] = target[0];
@@ -1298,7 +1508,6 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
     /* 3. Draw all AC submeshes */
     p->cl->lpVtbl->SetGraphicsRootSignature(p->cl, p->rs_ac);
     p->cl->lpVtbl->SetPipelineState(p->cl, p->pso_ac);
-    p->cl->lpVtbl->SetDescriptorHeaps(p->cl, 1, &p->srv_heap);
     p->cl->lpVtbl->IASetPrimitiveTopology(p->cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     D3D12_VERTEX_BUFFER_VIEW vbv;
@@ -1315,8 +1524,6 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
 
     const D3D12_GPU_VIRTUAL_ADDRESS cb_gpu_base = p->cb_buf->lpVtbl->GetGPUVirtualAddress(p->cb_buf);
     const uint32_t cb_view_base = (slot * 2u + (uint32_t)view_idx) * ACV_PREV_MAX_MATS;
-    D3D12_GPU_DESCRIPTOR_HANDLE gh_base;
-    p->srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(p->srv_heap, &gh_base);
 
     /* Pre-fill per-material constant buffers for this view. */
     for (uint32_t m = 0; m < p->material_count; m++) {
@@ -1427,6 +1634,8 @@ void acv_ac_preview_clear_scene(AcvAcPreviewD3D12* p) { (void)p; }
 int acv_ac_preview_has_scene(const AcvAcPreviewD3D12* p) { (void)p; return 0; }
 void acv_ac_preview_render(AcvAcPreviewD3D12* p, unsigned i, float t, int h, int f)
 { (void)p; (void)i; (void)t; (void)h; (void)f; }
+int acv_ac_preview_set_logo(AcvAcPreviewD3D12* p, const uint8_t* r, unsigned w, unsigned h)
+{ (void)p; (void)r; (void)w; (void)h; return 0; }
 void acv_ac_preview_set_head_yaw(AcvAcPreviewD3D12* p, float y) { (void)p; (void)y; }
 void* acv_ac_preview_head_resource(const AcvAcPreviewD3D12* p, unsigned* w, unsigned* h)
 { (void)p; (void)w; (void)h; return NULL; }

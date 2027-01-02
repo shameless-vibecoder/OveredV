@@ -70,6 +70,11 @@ int  acv_ac_preview_upload_scene(AcvAcPreviewD3D12* p, const AcvAcPreviewSceneDe
 void acv_ac_preview_clear_scene(AcvAcPreviewD3D12* p);
 int  acv_ac_preview_has_scene(const AcvAcPreviewD3D12* p);
 
+/* Upload straight-alpha RGBA8 official V/VD title logo for the centered hangar back wall.
+ * Persists across acv_ac_preview_clear_scene() / profile switches. */
+int  acv_ac_preview_set_logo(AcvAcPreviewD3D12* p, const uint8_t* rgba,
+                             unsigned width, unsigned height);
+
 /* Render requested offscreen views on the command queue (transitions targets back to
  * PIXEL_SHADER_RESOURCE before returning, ready for AcvUiDraw in the same frame). */
 void acv_ac_preview_render(AcvAcPreviewD3D12* p, unsigned frame_index, float time_sec,

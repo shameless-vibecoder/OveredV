@@ -388,11 +388,13 @@ struct MenuState {
     int                 tex_acv_logo   = 0;
     int                 acv_logo_w     = 0;
     int                 acv_logo_h     = 0;
+    std::vector<uint8_t> acv_logo_rgba;
     int                 tex_acv_full   = 0;
     int                 tex_acvd_head  = 0;
     int                 tex_acvd_logo  = 0;
     int                 acvd_logo_w    = 0;
     int                 acvd_logo_h    = 0;
+    std::vector<uint8_t> acvd_logo_rgba;
     int                 tex_acvd_full  = 0;
     int                 tex_v_chevron  = 0;
     int                 v_chevron_w    = 0;
@@ -8740,6 +8742,11 @@ void ensure_launcher_art_locked(AcvUiDraw* ui)
         g_menu.tex_acv_logo = acv_ui_tex_upload_rgba8(ui, 3, static_cast<unsigned>(lw), static_cast<unsigned>(lh), rgba.data());
         g_menu.acv_logo_w = lw;
         g_menu.acv_logo_h = lh;
+        g_menu.acv_logo_rgba = rgba;
+        if (g_menu.ac_preview) {
+            acv_ac_preview_set_logo(g_menu.ac_preview, g_menu.acv_logo_rgba.data(),
+                                    static_cast<unsigned>(lw), static_cast<unsigned>(lh));
+        }
     }
     std::string acvd_gd;
     if (!paths.data_dir.empty()) {
@@ -8753,6 +8760,11 @@ void ensure_launcher_art_locked(AcvUiDraw* ui)
         g_menu.tex_acvd_logo = acv_ui_tex_upload_rgba8(ui, 9, static_cast<unsigned>(vdlw), static_cast<unsigned>(vdlh), rgba.data());
         g_menu.acvd_logo_w = vdlw;
         g_menu.acvd_logo_h = vdlh;
+        g_menu.acvd_logo_rgba = rgba;
+        if (g_menu.acvd_preview) {
+            acv_ac_preview_set_logo(g_menu.acvd_preview, g_menu.acvd_logo_rgba.data(),
+                                    static_cast<unsigned>(vdlw), static_cast<unsigned>(vdlh));
+        }
     }
     int vw = 0, vh = 0;
     if (acv::load_official_acv_logo_rgba8(true, vw, vh, rgba, acv_gd, paths.app_dir) &&
@@ -8922,6 +8934,26 @@ void tick_ac_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
             if (!g_menu.ac_preview) {
                 g_menu.ac_preview = acv_ac_preview_create(
                     rsx_d3d12_device(), rsx_d3d12_queue(), rsx_d3d12_back_buffer_count());
+                if (g_menu.ac_preview) {
+                    if (g_menu.acv_logo_rgba.empty()) {
+                        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+                        const std::string& acv_gd = !g_menu.cfg.acv_gamedata_root.empty()
+                            ? g_menu.cfg.acv_gamedata_root : g_menu.cfg.gamedata_root;
+                        int lw = 0, lh = 0;
+                        std::vector<uint8_t> lrgba;
+                        if (acv::load_official_acv_logo_rgba8(false, lw, lh, lrgba, acv_gd, paths.app_dir) &&
+                            lw > 0 && lh > 0 && lrgba.size() == static_cast<size_t>(lw) * static_cast<size_t>(lh) * 4u) {
+                            g_menu.acv_logo_w = lw;
+                            g_menu.acv_logo_h = lh;
+                            g_menu.acv_logo_rgba = std::move(lrgba);
+                        }
+                    }
+                    if (!g_menu.acv_logo_rgba.empty() && g_menu.acv_logo_w > 0 && g_menu.acv_logo_h > 0) {
+                        acv_ac_preview_set_logo(g_menu.ac_preview, g_menu.acv_logo_rgba.data(),
+                                                static_cast<unsigned>(g_menu.acv_logo_w),
+                                                static_cast<unsigned>(g_menu.acv_logo_h));
+                    }
+                }
             }
             if (g_menu.ac_preview) {
                 std::vector<AcvAcPreviewSubmesh> sms;
@@ -9225,6 +9257,30 @@ void tick_acvd_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
             if (!g_menu.acvd_preview) {
                 g_menu.acvd_preview = acv_ac_preview_create(
                     rsx_d3d12_device(), rsx_d3d12_queue(), rsx_d3d12_back_buffer_count());
+                if (g_menu.acvd_preview) {
+                    if (g_menu.acvd_logo_rgba.empty()) {
+                        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+                        std::string acvd_gd;
+                        if (!paths.data_dir.empty()) {
+                            acvd_gd = acv::setup::path_u8(acv::setup::u8_path(paths.data_dir) / "acvd" / "gamedata");
+                        } else if (g_menu.cfg.save_title_is_acvd && !g_menu.cfg.gamedata_root.empty()) {
+                            acvd_gd = g_menu.cfg.gamedata_root;
+                        }
+                        int vdlw = 0, vdlh = 0;
+                        std::vector<uint8_t> lrgba;
+                        if (acv::load_official_acvd_logo_rgba8(vdlw, vdlh, lrgba, acvd_gd, paths.app_dir) &&
+                            vdlw > 0 && vdlh > 0 && lrgba.size() == static_cast<size_t>(vdlw) * static_cast<size_t>(vdlh) * 4u) {
+                            g_menu.acvd_logo_w = vdlw;
+                            g_menu.acvd_logo_h = vdlh;
+                            g_menu.acvd_logo_rgba = std::move(lrgba);
+                        }
+                    }
+                    if (!g_menu.acvd_logo_rgba.empty() && g_menu.acvd_logo_w > 0 && g_menu.acvd_logo_h > 0) {
+                        acv_ac_preview_set_logo(g_menu.acvd_preview, g_menu.acvd_logo_rgba.data(),
+                                                static_cast<unsigned>(g_menu.acvd_logo_w),
+                                                static_cast<unsigned>(g_menu.acvd_logo_h));
+                    }
+                }
             }
             if (g_menu.acvd_preview) {
                 std::vector<AcvAcPreviewSubmesh> sms;
@@ -10237,39 +10293,30 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, unsigned win_w, unsigned win
         g_menu.hub_card_anim[bay_idx] += ((hov ? 1.0f : 0.0f) - g_menu.hub_card_anim[bay_idx]) * g_menu.ui_lerp_k;
         const float cy = bay_y - 2.0f * g_menu.hub_card_anim[bay_idx];
 
-        /* Recessed double-framed Hangar Viewport */
-        sd.rect(bx - 1.0f, cy - 1.0f, bay_w + 2.0f, bay_h + 2.0f, 0x030508D8u);
-        sd.grad(bx, cy, bay_w, bay_h, 0x101820FAu, 0x060A0FFCu);
+        /* Recessed double-framed Blue Hangar Viewport */
+        sd.rect(bx - 1.0f, cy - 1.0f, bay_w + 2.0f, bay_h + 2.0f, 0x03060AD8u);
+        sd.grad(bx, cy, bay_w, bay_h, 0x0F1E2DFCu, 0x060C14FCu);
 
         const auto& td = overed::title_descriptor(tid);
         const std::string sku  = overed::title_sku_patch_label(tid);
 
         if (files_ok && has_3d && tex_3d > 0) {
-            /* Full-color painted 3D AC standing on the [X] Hangar Bay deck! */
+            /* Full-color painted 3D AC standing in front of the blue hangar back wall + centered V/VD logo */
             sd.image(tex_3d, bx + 2.0f, cy + 2.0f, bay_w - 4.0f, bay_h - 4.0f,
-                     hov ? 0xFFFFFFFFu : 0xE2ECF4F8u);
-            sd.grad(bx + 2.0f, cy + 2.0f, bay_w - 4.0f, 84.0f, 0x05080CD8u, 0x05080C00u);
-            /* Top-left scaled official disc logo (never covers the AC's head/torso!) */
-            if (tex_logo > 0 && lw > 0 && lh > 0) {
-                const float aspect = static_cast<float>(lw) / static_cast<float>(lh);
-                float dh = 76.0f, dw = dh * aspect;
-                if (dw > 270.0f) { dw = 270.0f; dh = dw / aspect; }
-                sd.image(tex_logo, bx + 17.5f, cy + 15.5f, dw, dh, 0x030508C0u);
-                sd.image(tex_logo, bx + 16.0f, cy + 14.0f, dw, dh, 0xFFFFFFFFu);
-            } else {
-                sd.raw_text(bx + 18.0f, cy + 18.0f, 1.12f, 0xF4FAFFFFu, td.display_name);
-            }
+                     hov ? 0xFFFFFFFFu : 0xEAF2F8FCu);
+            sd.grad(bx + 2.0f, cy + 2.0f, bay_w - 4.0f, 44.0f, 0x060C1488u, 0x060C1400u);
         } else {
-            /* Clean hangar bay with centered official disc logo (or clean not-installed schematic) */
+            /* Clean blue hangar back wall with centered official disc logo (matching 3D back-wall placement) */
             sd.acv_blueprint_grid(bx + 8.0f, cy + 8.0f, bay_w - 16.0f, bay_h - 86.0f, 32.0f);
             if (tex_logo > 0 && lw > 0 && lh > 0) {
                 const float aspect = static_cast<float>(lw) / static_cast<float>(lh);
-                float dh = 164.0f, dw = dh * aspect;
-                if (dw > bay_w - 72.0f) { dw = bay_w - 72.0f; dh = dw / aspect; }
+                float dh = (bay_h - 4.0f) * 0.54f, dw = dh * aspect;
+                const float max_dw = (bay_w - 4.0f) * 0.78f;
+                if (dw > max_dw) { dw = max_dw; dh = dw / aspect; }
                 const float lx = bx + (bay_w - dw) * 0.5f;
-                const float ly = cy + (bay_h - 82.0f - dh) * 0.5f;
-                sd.image(tex_logo, lx + 2.0f, ly + 2.0f, dw, dh, 0x030508D0u);
-                sd.image(tex_logo, lx, ly, dw, dh, files_ok ? 0xF4FAFFFFu : 0xB8C6D298u);
+                const float ly = cy + 2.0f + (bay_h - 4.0f) * 0.34f - dh * 0.5f;
+                sd.image(tex_logo, lx + 2.0f, ly + 2.0f, dw, dh, 0x03060AC8u);
+                sd.image(tex_logo, lx, ly, dw, dh, files_ok ? 0xEBF4FAEEu : 0xB8CBE098u);
             } else {
                 const float mid_y = cy + (bay_h - 82.0f) * 0.5f;
                 draw_v_chevron(sd, bx + bay_w * 0.5f, mid_y - 36.0f, 1.85f, false,
@@ -11013,8 +11060,8 @@ void draw_preboot_play_select_locked(const DrawCtx& d, unsigned win_w, unsigned 
      * RIGHT FULL-STAGE 3D HANGAR BAY (x=450, y=68, w=778, h=572)
      * ========================================================================= */
     const float hx = 450.0f, hy = 68.0f, hw = 778.0f, hh = 572.0f;
-    sd.rect(hx - 1.0f, hy - 1.0f, hw + 2.0f, hh + 2.0f, 0x030508D8u);
-    sd.grad(hx, hy, hw, hh, 0x0D161FFAu, 0x05090DFCu);
+    sd.rect(hx - 1.0f, hy - 1.0f, hw + 2.0f, hh + 2.0f, 0x03060AD8u);
+    sd.grad(hx, hy, hw, hh, 0x0F1E2DFCu, 0x060C14FCu);
 
     const bool has_3d = is_vd
         ? (g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_full > 0)
@@ -11025,35 +11072,38 @@ void draw_preboot_play_select_locked(const DrawCtx& d, unsigned win_w, unsigned 
         : (!g_menu.ac_preview_inflight_key.empty());
     const std::string& ac_3d_name = is_vd ? g_menu.acvd_preview_ac_name : g_menu.ac_preview_ac_name;
 
+    const int tex_logo = is_vd ? g_menu.tex_acvd_logo : g_menu.tex_acv_logo;
+    const int lw = is_vd ? g_menu.acvd_logo_w : g_menu.acv_logo_w;
+    const int lh = is_vd ? g_menu.acvd_logo_h : g_menu.acv_logo_h;
+
     if (has_3d && !g_menu.preview_target_empty_slot) {
+        /* 3D AC standing in front of the blue hangar back wall + centered V/VD logo */
         sd.image(tex_3d, hx + 2.0f, hy + 2.0f, hw - 4.0f, hh - 4.0f, 0xFFFFFFFFu);
-        sd.grad(hx + 2.0f, hy + 2.0f, hw - 4.0f, 76.0f, 0x05080CD0u, 0x05080C00u);
-        sd.grad(hx + 2.0f, hy + hh - 64.0f, hw - 4.0f, 62.0f, 0x05080C00u, 0x05080CE0u);
+        sd.grad(hx + 2.0f, hy + 2.0f, hw - 4.0f, 44.0f, 0x060C1488u, 0x060C1400u);
+        sd.grad(hx + 2.0f, hy + hh - 64.0f, hw - 4.0f, 62.0f, 0x050A1000u, 0x050A10E0u);
     } else {
         sd.acv_blueprint_grid(hx + 8.0f, hy + 8.0f, hw - 16.0f, hh - 16.0f, 32.0f);
+        /* Centered V/VD logo on the blue hangar back wall (dimmed behind empty-slot schematic) */
+        if (tex_logo > 0 && lw > 0 && lh > 0) {
+            const float aspect = static_cast<float>(lw) / static_cast<float>(lh);
+            float dh = (hh - 4.0f) * 0.52f, dw = dh * aspect;
+            const float max_dw = (hw - 4.0f) * 0.66f;
+            if (dw > max_dw) { dw = max_dw; dh = dw / aspect; }
+            const float lx = hx + (hw - dw) * 0.5f;
+            const float ly = hy + 2.0f + (hh - 4.0f) * 0.35f - dh * 0.5f;
+            sd.image(tex_logo, lx + 2.0f, ly + 2.0f, dw, dh, 0x03060AA0u);
+            sd.image(tex_logo, lx, ly, dw, dh, g_menu.preview_target_empty_slot ? 0xC8DCE848u : 0xDCEAF4C0u);
+        }
         /* Empty / Fresh Save Slot Schematic Reticle */
-        const float cx = hx + hw * 0.44f, cy = hy + hh * 0.45f;
-        sd.acvd_micro_reticle(cx - 170.0f, cy - 54.0f, 340.0f, 108.0f, 0x32DEC866u);
-        draw_v_chevron(sd, cx, cy - 38.0f, 1.35f, false, 0x52CBE844u);
+        const float cx = hx + hw * 0.50f, cy = hy + hh * 0.52f;
+        sd.acvd_micro_reticle(cx - 170.0f, cy - 42.0f, 340.0f, 84.0f, 0x32DEC866u);
         const char* emp_t = loading_3d
             ? "ASSEMBLING 3D AC SCHEMATIC..."
             : (g_menu.preview_target_empty_slot
                    ? "FRESH PILOT SLOT  //  NO AC ASSEMBLED YET"
                    : "HANGAR BAY STANDBY");
         const float etw = sd.measure(emp_t, 0.84f);
-        sd.text(cx - etw * 0.5f, cy + 20.0f, 0.84f, loading_3d ? kColSeafoam : kOlMuted, emp_t);
-    }
-
-    /* Top-left subtle official disc logo + Top-right Hangar Bay telemetry stencil */
-    const int tex_logo = is_vd ? g_menu.tex_acvd_logo : g_menu.tex_acv_logo;
-    const int lw = is_vd ? g_menu.acvd_logo_w : g_menu.acv_logo_w;
-    const int lh = is_vd ? g_menu.acvd_logo_h : g_menu.acv_logo_h;
-    if (tex_logo > 0 && lw > 0 && lh > 0) {
-        const float aspect = static_cast<float>(lw) / static_cast<float>(lh);
-        float dh = 64.0f, dw = dh * aspect;
-        if (dw > 240.0f) { dw = 240.0f; dh = dw / aspect; }
-        sd.image(tex_logo, hx + 17.5f, hy + 13.5f, dw, dh, 0x030508B8u);
-        sd.image(tex_logo, hx + 16.0f, hy + 12.0f, dw, dh, 0xF4FAFFECu);
+        sd.text(cx - etw * 0.5f, cy - 6.0f, 0.84f, loading_3d ? kColSeafoam : kOlMuted, emp_t);
     }
 
     {
@@ -14501,11 +14551,13 @@ void overlay_release(void* /*user*/)
     g_menu.tex_acv_logo = 0;
     g_menu.acv_logo_w = 0;
     g_menu.acv_logo_h = 0;
+    g_menu.acv_logo_rgba.clear();
     g_menu.tex_acv_full = 0;
     g_menu.tex_acvd_head = 0;
     g_menu.tex_acvd_logo = 0;
     g_menu.acvd_logo_w = 0;
     g_menu.acvd_logo_h = 0;
+    g_menu.acvd_logo_rgba.clear();
     g_menu.tex_acvd_full = 0;
     g_menu.tex_v_chevron = 0;
     g_menu.v_chevron_w = 0;
